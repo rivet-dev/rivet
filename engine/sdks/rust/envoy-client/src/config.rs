@@ -57,6 +57,10 @@ pub struct EnvoyConfig {
 	/// Opens the byte stream the WebSocket runs over, for hosts with their own transport such
 	/// as a simulated network. `None` connects to `endpoint` over TCP, with TLS for `wss`.
 	pub connector: Option<Arc<dyn EnvoyConnector>>,
+	/// Persistent WASM registries may use an explicit transport factory instead of a
+	/// platform global that an application framework has replaced.
+	#[cfg(all(target_arch = "wasm32", feature = "wasm-transport"))]
+	pub websocket_factory: Option<Arc<WasmWebSocketFactory>>,
 }
 
 /// The byte stream a connector returns. Only native builds can supply one.
@@ -80,4 +84,49 @@ pub trait EnvoyConnector: Send + Sync {
 
 pub struct ActorName {
 	pub metadata: serde_json::Value,
+}
+
+/// A JavaScript-thread-owned factory for a persistent WASM Envoy transport.
+#[cfg(all(target_arch = "wasm32", feature = "wasm-transport"))]
+#[derive(Debug)]
+pub struct WasmWebSocketFactory(js_sys::Function);
+// WASM transport and its callbacks run exclusively on the local JavaScript task
+// set. These marker bounds match Core callback slots; no JS handle is sent to a
+// native thread. This type does not exist in native builds.
+#[cfg(all(target_arch = "wasm32", feature = "wasm-transport"))]
+unsafe impl Send for WasmWebSocketFactory {}
+#[cfg(all(target_arch = "wasm32", feature = "wasm-transport"))]
+unsafe impl Sync for WasmWebSocketFactory {}
+#[cfg(all(target_arch = "wasm32", feature = "wasm-transport"))]
+impl WasmWebSocketFactory {
+	pub fn new(factory: js_sys::Function) -> Self {
+		Self(factory)
+	}
+	pub(crate) fn create(
+		&self,
+		url: &str,
+		protocols: &wasm_bindgen::JsValue,
+	) -> Result<web_sys::WebSocket, wasm_bindgen::JsValue> {
+		use wasm_bindgen::{JsCast, JsValue};
+		let socket = self
+			.0
+			.call2(&JsValue::UNDEFINED, &JsValue::from_str(url), protocols)?;
+		if !socket.is_object() {
+			return Err(js_sys::TypeError::new(
+				"WebSocket factory must return a WebSocket-compatible object",
+			)
+			.into());
+		}
+		for name in ["send", "close", "addEventListener"] {
+			if !js_sys::Reflect::get(&socket, &JsValue::from_str(name))?.is_function() {
+				return Err(js_sys::TypeError::new(
+					"WebSocket factory result lacks required transport methods",
+				)
+				.into());
+			}
+		}
+		// A framework global may be a subclass of the provided native constructor,
+		// so instanceof the *current* global is not a valid brand check here.
+		Ok(socket.unchecked_into())
+	}
 }

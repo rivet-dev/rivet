@@ -528,6 +528,8 @@ fn start_envoy_sync_inner(config: EnvoyConfig) -> EnvoyHandle {
 
 	let envoy_key = uuid::Uuid::new_v4().to_string();
 	let shared = Arc::new(SharedContext {
+		#[cfg(all(feature = "wasm-transport", target_arch = "wasm32"))]
+		wasm_sync: Default::default(),
 		config,
 		envoy_key,
 		envoy_tx: envoy_tx.clone(),

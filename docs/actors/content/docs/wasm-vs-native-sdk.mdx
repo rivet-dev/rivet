@@ -44,6 +44,15 @@ const registry = setup({
 The process still runs as a long-lived node that keeps an outbound WebSocket to
 the control plane, so the runtime must provide `new WebSocket(url)`.
 
+For persistent registries, `wasm.webSocketFactory` can select a platform transport
+when a framework replaces the global WebSocket. It receives the connection URL
+and protocol strings and must synchronously return a standard WebSocket-compatible
+object. Capture the platform constructor before installing framework globals.
+The selected transport still uses the host runtime's network permissions.
+
+The WASM runtime sends core logs to the JavaScript console. Set `RIVET_LOG_LEVEL`
+(or `LOG_LEVEL` / `RUST_LOG`) before starting the runtime; the default is `warn`.
+
 ## Related
 
 - [Architecture](/docs/architecture)

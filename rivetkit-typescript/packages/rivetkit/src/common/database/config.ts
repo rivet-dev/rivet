@@ -163,7 +163,9 @@ export interface SqliteTransactionDatabase {
 /**
  * A native database as `NativeDatabaseProvider.open` returns it. The synchronous calls and commit
  * tickets work only when the database provider opts into deferred commits, which only embedders
- * that hold output until writes are durable do. Internal: not exported from `rivetkit/db`.
+ * that hold output until writes are durable do. On the wasm runtime the database is remote: a
+ * synchronous call waits for the engine's reply, each commit is durable when it returns, and the
+ * ticket is always 0. Internal: not exported from `rivetkit/db`.
  */
 export interface DeferredSqliteDatabase extends SqliteDatabase {
 	/**

@@ -112,22 +112,69 @@ pub async fn sleep(duration: Duration) {
 }
 
 #[cfg(target_arch = "wasm32")]
-pub async fn sleep(duration: Duration) {
-	let delay_ms = duration.as_millis().min(u32::MAX as u128) as f64;
-	let promise = js_sys::Promise::new(&mut |resolve, _reject| {
-		let global = js_sys::global();
-		let set_timeout = js_sys::Reflect::get(&global, &JsValue::from_str("setTimeout"))
-			.ok()
-			.and_then(|value| value.dyn_into::<js_sys::Function>().ok());
+struct WasmSleepTimer {
+	global: js_sys::Object,
+	clear_timeout: js_sys::Function,
+	handle: JsValue,
+	settle: js_sys::Function,
+}
 
-		if let Some(set_timeout) = set_timeout {
-			let _ = set_timeout.call2(&global, &resolve, &JsValue::from_f64(delay_ms));
-		} else {
-			let _ = resolve.call0(&JsValue::UNDEFINED);
+#[cfg(target_arch = "wasm32")]
+impl Drop for WasmSleepTimer {
+	fn drop(&mut self) {
+		if !self.handle.is_undefined() {
+			if let Err(error) = self.clear_timeout.call1(&self.global, &self.handle) {
+				tracing::error!(?error, "failed to cancel owned WASM sleep timer");
+			}
+		}
+		// Clearing a timer alone strands JsFuture's self-owned callback pair.
+		// This Promise is private to the dropped sleep, so settling it only
+		// releases that pair; no surviving sleeper or application callback runs.
+		if let Err(error) = self.settle.call0(&JsValue::UNDEFINED) {
+			tracing::error!(?error, "failed to release cancelled WASM sleep callbacks");
+		}
+	}
+}
+
+#[cfg(target_arch = "wasm32")]
+pub async fn sleep(duration: Duration) {
+	let global = js_sys::global();
+	let timer_function = |name: &str| {
+		js_sys::Reflect::get(&global, &JsValue::from_str(name))
+			.ok()
+			.and_then(|value| value.dyn_into::<js_sys::Function>().ok())
+	};
+	let (Some(set_timeout), Some(clear_timeout)) =
+		(timer_function("setTimeout"), timer_function("clearTimeout"))
+	else {
+		tracing::error!(
+			"wasm sleep needs setTimeout and clearTimeout, and the host lacks one of them"
+		);
+		return;
+	};
+	let delay_ms = duration.as_millis().min(u32::MAX as u128) as f64;
+	let mut handle = JsValue::UNDEFINED;
+	let mut settle = None;
+	let promise = js_sys::Promise::new(&mut |resolve, reject| {
+		settle = Some(resolve.clone());
+		match set_timeout.call2(&global, &resolve, &JsValue::from_f64(delay_ms)) {
+			Ok(value) => handle = value,
+			Err(error) => {
+				let _ = reject.call1(&JsValue::UNDEFINED, &error);
+			}
 		}
 	});
-
-	let _ = JsFuture::from(promise).await;
+	// A select/timeout drops its losing future. Keep the actual opaque JS handle
+	// until that drop, then release it through the same platform timer owner.
+	let _timer = WasmSleepTimer {
+		global,
+		clear_timeout,
+		handle,
+		settle: settle.expect("Promise executor did not run"),
+	};
+	if let Err(error) = JsFuture::from(promise).await {
+		tracing::error!(?error, "wasm sleep timer could not be scheduled");
+	}
 }
 
 #[cfg(not(target_arch = "wasm32"))]

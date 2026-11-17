@@ -962,13 +962,6 @@ export class Registry<A extends RegistryActors> {
 		}
 
 		const config = this.parseConfig();
-		if (config.runtime === "wasm") {
-			return Promise.reject(
-				new Error(
-					"registry.startAndWait() requires the native runtime; WebAssembly registries do not host an envoy",
-				),
-			);
-		}
 		this.#startEnvoy(config, true);
 		const configuredRegistryPromise = this.#runtimeServeConfiguredPromise;
 		const serveLifecyclePromise = this.#runtimeServeLifecyclePromise;

@@ -362,6 +362,9 @@ type NativeActorAbort = {
 };
 
 type NativeActorRuntimeState = {
+	// The WASM sleep hook already saved these bytes before retiring JS access.
+	// Core can still request its final serialization after that hook returns.
+	finalSleepSnapshot?: RuntimeStateDeltaPayload;
 	sql?: ReturnType<typeof wrapJsNativeDatabase>;
 	databaseClient?: NativeDatabaseClientState;
 	varsInitialized?: boolean;
@@ -562,6 +565,7 @@ function resolveNativeDestroy(runtime: CoreRuntime, ctx: ActorContextHandle) {
 function clearNativeRuntimeState(
 	runtime: CoreRuntime,
 	ctx: ActorContextHandle,
+	finalSleepSnapshot?: RuntimeStateDeltaPayload,
 ) {
 	// A coalesced save armed before the clear would otherwise fire against the
 	// cleared bag and throw outside any caller.
@@ -574,13 +578,19 @@ function clearNativeRuntimeState(
 	// The runtime hands out a fresh bag after a clear. Each generation has its
 	// own bag, so marking it makes later access from this generation fail typed
 	// without touching any newer generation of the same actor.
-	readNativeRuntimeStateBag(runtime, ctx).cleared = true;
+	const retired = readNativeRuntimeStateBag(runtime, ctx);
+	retired.cleared = true;
+	if (finalSleepSnapshot !== undefined) {
+		retired.finalSleepSnapshot = finalSleepSnapshot;
+	}
 }
 
 async function cleanupNativeSleepRuntimeState(
 	runtime: CoreRuntime,
 	ctx: ActorContextHandle,
-	afterTrackedWorkDrained?: () => Promise<void>,
+	afterTrackedWorkDrained?: () => Promise<
+		RuntimeStateDeltaPayload | undefined
+	>,
 ): Promise<void> {
 	// The bounded wait gives shutdown work one grace-period chance to finish.
 	// Drained means all tracked shutdown work completed before the deadline, so
@@ -593,8 +603,8 @@ async function cleanupNativeSleepRuntimeState(
 		void runtime
 			.actorWaitForTrackedShutdownWorkUnbounded(ctx)
 			.then(async () => {
-				await afterTrackedWorkDrained?.();
-				clearNativeRuntimeState(runtime, ctx);
+				const finalSleepSnapshot = await afterTrackedWorkDrained?.();
+				clearNativeRuntimeState(runtime, ctx, finalSleepSnapshot);
 			})
 			.catch((error) => {
 				logger().warn({
@@ -605,9 +615,9 @@ async function cleanupNativeSleepRuntimeState(
 		return;
 	}
 
-	await afterTrackedWorkDrained?.();
+	const finalSleepSnapshot = await afterTrackedWorkDrained?.();
 	await detachNativeDatabaseForShutdown(runtime, ctx);
-	clearNativeRuntimeState(runtime, ctx);
+	clearNativeRuntimeState(runtime, ctx, finalSleepSnapshot);
 }
 
 async function detachNativeDatabaseForShutdown(
@@ -2839,6 +2849,7 @@ export class ActorContextHandleAdapter {
 	#queue?: NativeQueueAdapter;
 	#request?: Request;
 	#schedule?: NativeScheduleAdapter;
+	#workflow?: NativeWorkflowRuntimeAdapter;
 	#run?: ActorRun;
 	#runHandlerConfigured: boolean;
 	#onStateChange?: NativeOnStateChangeHandler;
@@ -2873,18 +2884,20 @@ export class ActorContextHandleAdapter {
 			this.#databaseProvider = databaseProvider;
 		}
 		this.#request = request;
-		(
-			this as ActorContextHandleAdapter & {
-				[ACTOR_CONTEXT_INTERNAL_SYMBOL]?: unknown;
-			}
-		)[ACTOR_CONTEXT_INTERNAL_SYMBOL] = new NativeWorkflowRuntimeAdapter(
-			this,
-			() =>
+	}
+
+	get [ACTOR_CONTEXT_INTERNAL_SYMBOL](): NativeWorkflowRuntimeAdapter {
+		// Most actor contexts never run a workflow. Keep its queues, closures and
+		// completion map scoped to contexts that actually request the workflow API.
+		if (!this.#workflow) {
+			this.#workflow = new NativeWorkflowRuntimeAdapter(this, () =>
 				this.#logByInvocationScope.delete(
 					this.#runtime.currentInvocationScope() ??
 						NO_INVOCATION_SCOPE,
 				),
-		);
+			);
+		}
+		return this.#workflow;
 	}
 
 	get kv() {
@@ -3206,6 +3219,7 @@ export class ActorContextHandleAdapter {
 		const actorId = this.actorId;
 		const createdClient = await this.#databaseProvider.createClient({
 			actorId,
+
 			kv: {
 				batchPut: async (entries) => {
 					await this.kv.batchPut(
@@ -3219,7 +3233,7 @@ export class ActorContextHandleAdapter {
 					await this.kv.batchDelete([...keys]);
 				},
 				deleteRange: async (start, end) => {
-					await this.kv.deleteRange(start, end);
+					await this.kv.rawDeleteRange(start, end);
 				},
 			},
 			log: {
@@ -5015,14 +5029,15 @@ export function buildNativeFactory(
 				// TODO: Move this save hook into cleanupNativeSleepRuntimeState
 				// so immediate and deferred sleep cleanup share one save-state
 				// path instead of passing a callback through cleanup.
-				const saveActorState = async () => {
+				const saveActorState = async (): Promise<
+					RuntimeStateDeltaPayload | undefined
+				> => {
 					if (runtime.kind === "wasm") {
 						// Wasm cannot use the native context save helper here because
 						// the runtime owns the serialized state handoff.
-						await runtime.actorSaveState(
-							ctx,
-							actorCtx.serializeForTick("save"),
-						);
+						const snapshot = actorCtx.serializeForTick("save");
+						await runtime.actorSaveState(ctx, snapshot);
+						return snapshot;
 					} else {
 						await actorCtx.saveState({
 							immediate: true,
@@ -5857,6 +5872,18 @@ export function buildNativeFactory(
 				},
 			) => {
 				const { ctx, reason } = unwrapTsfnPayload(error, payload);
+				if (runtime.kind === "wasm") {
+					const retired = readNativeRuntimeStateBag(runtime, ctx);
+					if (
+						reason === "save" &&
+						retired.cleared &&
+						retired.finalSleepSnapshot !== undefined
+					) {
+						// Return real bytes captured after tracked work drained and its save
+						// completed. Never reopen a retired context or synthesize SQL results.
+						return retired.finalSleepSnapshot;
+					}
+				}
 				const actorCtx = makeActorCtx(ctx);
 				try {
 					return actorCtx.serializeForTick(reason);

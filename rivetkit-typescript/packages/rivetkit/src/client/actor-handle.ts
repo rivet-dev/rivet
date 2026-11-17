@@ -865,6 +865,7 @@ export class ActorHandleRaw {
 				}
 
 				throw new ActorError(group, code, message, {
+					cause: err,
 					public: isPublic,
 					statusCode,
 					metadata,
