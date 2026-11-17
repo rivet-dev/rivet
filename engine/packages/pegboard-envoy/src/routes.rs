@@ -524,6 +524,7 @@ pub async fn connect(
 	let mut response = ws
 		.protocols(protocols)
 		.max_message_size(32 * 1024 * 1024)
+		.max_frame_size(32 * 1024 * 1024)
 		.on_upgrade(move |socket| async move {
 			let _connection_owner = connection_owner;
 			let _process_owner = process_owner;

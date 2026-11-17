@@ -394,7 +394,8 @@ pub struct ActorConfig {
 	pub remote_sqlite: bool,
 	/// Commits SQLite writes locally and makes them durable in the background, so writes and
 	/// state saves resolve before they are durable. Only for embedders that gate every output
-	/// on `SqliteDb::when_durable`. Not user-facing. Requires local native SQLite.
+	/// on `SqliteDb::when_durable`. Not user-facing. Changes nothing for remote SQLite, whose
+	/// commits are durable when they return.
 	pub sqlite_deferred_commits: bool,
 	pub sqlite_profiling: SqliteProfilingConfig,
 	pub tracing: Arc<ActorTracingConfig>,

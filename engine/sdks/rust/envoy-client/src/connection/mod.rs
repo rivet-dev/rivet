@@ -138,6 +138,8 @@ fn record_contact_before_install(shared: &SharedContext) {
 }
 
 pub(crate) async fn remove_connection_for_session(shared: &SharedContext, session: u64) {
+	#[cfg(all(feature = "wasm-transport", target_arch = "wasm32"))]
+	wasm_sync::remove(shared, session);
 	let mut guard = shared.ws_tx.lock().await;
 	let mut http_guard = shared.http_ws_tx.lock().await;
 	if shared.connection_session.load(Ordering::Acquire) != session {
@@ -358,6 +360,8 @@ compile_error!(
 mod native;
 #[cfg(feature = "wasm-transport")]
 mod wasm;
+#[cfg(all(feature = "wasm-transport", target_arch = "wasm32"))]
+pub mod wasm_sync;
 
 #[cfg(feature = "native-transport")]
 pub use native::start_connection;
@@ -452,7 +456,10 @@ async fn forward_to_envoy(shared: &SharedContext, session: u64, message: protoco
 }
 
 /// Records a ping and encodes its pong, for a transport that writes pongs ahead of its queue.
-#[cfg(feature = "native-transport")]
+#[cfg(any(
+	feature = "native-transport",
+	all(feature = "wasm-transport", target_arch = "wasm32")
+))]
 fn encode_pong(shared: &SharedContext, ping: protocol::ToEnvoyPing) -> Option<Vec<u8>> {
 	let now = crate::time::now_millis();
 	shared.last_ping_ts.store(now, Ordering::Release);

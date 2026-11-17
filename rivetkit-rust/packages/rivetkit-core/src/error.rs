@@ -384,13 +384,6 @@ pub(crate) enum SqliteRuntimeError {
 	RemoteFenceMismatch { reason: String },
 
 	#[error(
-		"deferred_commits_unsupported",
-		"SQLite deferred commits are unavailable.",
-		"SQLite deferred commits require local native SQLite. Turn off remote SQLite for this actor, or do not opt it into deferred commits."
-	)]
-	DeferredCommitsUnsupported,
-
-	#[error(
 		"statement_failed",
 		"SQLite statement failed.",
 		"SQLite statement failed: {message} (SQLite result code {code}, error offset {offset:?})"

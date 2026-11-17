@@ -1,6 +1,7 @@
 import type { WorkflowSpan } from "@/actor/config";
 import { decodeBridgeRivetError, RivetError } from "@/actor/errors";
 import type { ActorInvocationTraceContext } from "@/common/actor-telemetry-context";
+import { getEnvUniversal } from "@/utils";
 import type {
 	WasmRuntimeBindings,
 	WasmRuntimeConfig,
@@ -58,7 +59,10 @@ import { normalizeRuntimeSqlExecuteResult } from "./runtime";
 type WasmBindings = WasmRuntimeBindings;
 export type WasmInitInput = WasmRuntimeInitInput;
 type AnyFunction = (...args: unknown[]) => unknown;
-type WasmRuntimeLoadConfig = Pick<WasmRuntimeConfig, "bindings" | "initInput">;
+type WasmRuntimeLoadConfig = Pick<
+	WasmRuntimeConfig,
+	"bindings" | "initInput" | "webSocketFactory"
+>;
 type WasmActorContext = object;
 type WasmActorFactory = object;
 type WasmConnHandle = object;
@@ -75,6 +79,8 @@ interface WasmCancellationToken {
 interface WasmCoreRegistry {
 	register(name: string, factory: WasmActorFactory): void;
 	serve(config: RuntimeServeConfig): Promise<void>;
+	waitReady(): Promise<void>;
+	metrics(): RuntimeRegistryRouteResponse;
 	shutdown(): Promise<void>;
 }
 
@@ -125,8 +131,14 @@ function asActorFactoryHandle(handle: WasmActorFactory): ActorFactoryHandle {
 	return handle as unknown as ActorFactoryHandle;
 }
 
-function toBytes(value: RuntimeBytes | null | undefined): RuntimeBytes {
-	return value ?? new Uint8Array(0);
+function toBytes(
+	value: RuntimeBytes | readonly number[] | null | undefined,
+): RuntimeBytes {
+	// serde-wasm-bindgen represents Vec<u8> fields in structured values as
+	// arrays; direct wasm-bindgen byte returns are already Uint8Array.
+	return Array.isArray(value)
+		? Uint8Array.from(value)
+		: ((value as RuntimeBytes) ?? new Uint8Array(0));
 }
 
 function optionalBytes(
@@ -149,18 +161,6 @@ function optionalWasmNumber(
 
 function wasmNumber(value: number | bigint): number {
 	return typeof value === "bigint" ? Number(value) : value;
-}
-
-function synchronousSqliteUnavailable(): never {
-	throw new RivetError(
-		"sqlite",
-		"sync_unsupported",
-		"Synchronous SQLite is unavailable because the actor runs on the wasm runtime.",
-		{
-			public: true,
-			metadata: { runtime: "wasm" },
-		},
-	);
 }
 
 function normalizeKvEntry(entry: RuntimeKvEntry): RuntimeKvEntry {
@@ -276,18 +276,33 @@ export class WasmCoreRuntime implements CoreRuntime {
 	readonly kind = "wasm";
 
 	#constructors: WasmConstructors;
-	#sql = new WeakMap<WasmActorContext, RuntimeSqlDatabase>();
+	#sql = new WeakMap<object, RuntimeSqlDatabase>();
 
-	constructor(bindings: WasmBindings) {
+	readonly #webSocketFactory: WasmRuntimeConfig["webSocketFactory"];
+	constructor(
+		bindings: WasmBindings,
+		webSocketFactory?: WasmRuntimeConfig["webSocketFactory"],
+	) {
+		this.#webSocketFactory = webSocketFactory;
 		this.#constructors = asWasmConstructors(bindings);
+	}
+
+	async registryMetrics(
+		registry: RegistryHandle,
+	): Promise<RuntimeRegistryRouteResponse> {
+		const response = callWasmSync(() => asWasmRegistry(registry).metrics());
+		return { ...response, body: toBytes(response.body) };
 	}
 
 	#actorSql(ctx: ActorContextHandle): RuntimeSqlDatabase {
 		const wasmCtx = asWasmActorContext(ctx);
-		let database = this.#sql.get(wasmCtx);
+		// Callback handles are cloned, but the runtime-state bag belongs to the
+		// actor generation. Share its SQL binding without an actor-id global cache.
+		const generation = this.actorRuntimeState(ctx);
+		let database = this.#sql.get(generation);
 		if (!database) {
 			database = callHandle<RuntimeSqlDatabase>(wasmCtx, "sql");
-			this.#sql.set(wasmCtx, database);
+			this.#sql.set(generation, database);
 		}
 		return database;
 	}
@@ -312,13 +327,18 @@ export class WasmCoreRuntime implements CoreRuntime {
 		registry: RegistryHandle,
 		config: RuntimeServeConfig,
 	): Promise<void> {
-		await callWasm(() => asWasmRegistry(registry).serve(config));
+		await callWasm(() =>
+			asWasmRegistry(registry).serve({
+				...config,
+				...(this.#webSocketFactory
+					? { webSocketFactory: this.#webSocketFactory }
+					: {}),
+			}),
+		);
 	}
 
-	async waitRegistryReady(): Promise<void> {
-		throw new Error(
-			"registry.startAndWait() is not supported by the WASM runtime",
-		);
+	async waitRegistryReady(registry: RegistryHandle): Promise<void> {
+		await callWasm(() => asWasmRegistry(registry).waitReady());
 	}
 
 	async shutdownRegistry(registry: RegistryHandle): Promise<void> {
@@ -380,14 +400,6 @@ export class WasmCoreRuntime implements CoreRuntime {
 		callbacks: object,
 		config?: RuntimeActorConfig | undefined | null,
 	): ActorFactoryHandle {
-		if (config?.sqliteDeferredCommits) {
-			throw new RivetError(
-				"sqlite",
-				"deferred_commits_unsupported",
-				"SQLite deferred commits require local native SQLite, but the wasm runtime uses remote SQLite.",
-				{ metadata: { runtime: "wasm" } },
-			);
-		}
 		return callWasmSync(() =>
 			asActorFactoryHandle(
 				new this.#constructors.ActorFactory(callbacks, config),
@@ -710,6 +722,7 @@ export class WasmCoreRuntime implements CoreRuntime {
 
 	actorClearRuntimeState(ctx: ActorContextHandle): void {
 		const runtimeState = this.actorRuntimeState(ctx);
+		this.#sql.delete(runtimeState);
 		for (const key of Object.keys(runtimeState)) {
 			delete (runtimeState as Record<string, unknown>)[key];
 		}
@@ -822,18 +835,80 @@ export class WasmCoreRuntime implements CoreRuntime {
 		await callHandleAsync(kv, "batchDelete", keys);
 	}
 
+	actorSqlExecSync(
+		ctx: ActorContextHandle,
+		sql: string,
+	): RuntimeSqlExecResult {
+		return callHandle(this.#actorSql(ctx), "execSync", sql);
+	}
+	actorSqlExecuteSync(
+		ctx: ActorContextHandle,
+		sql: string,
+		params?: RuntimeSqlBindParams,
+	): RuntimeSqlExecuteResult {
+		return normalizeRuntimeSqlExecuteResult(
+			callHandle(this.#actorSql(ctx), "executeSync", sql, params),
+		);
+	}
+	actorSqlBeginTransactionSync(
+		ctx: ActorContextHandle,
+		timeoutMs?: number,
+		name?: string,
+	): SqliteTransactionHandle {
+		return callHandle(
+			this.#actorSql(ctx),
+			"beginTransactionSync",
+			timeoutMs,
+			name,
+		);
+	}
+	actorSqlTransactionExecSync(
+		transaction: SqliteTransactionHandle,
+		sql: string,
+	): RuntimeSqlExecResult {
+		return callHandle(transaction, "execSync", sql);
+	}
+	actorSqlTransactionExecuteSync(
+		transaction: SqliteTransactionHandle,
+		sql: string,
+		params?: RuntimeSqlBindParams,
+	): RuntimeSqlExecuteResult {
+		return normalizeRuntimeSqlExecuteResult(
+			callHandle(transaction, "executeSync", sql, params),
+		);
+	}
+	actorSqlTransactionCommitSync(transaction: SqliteTransactionHandle): void {
+		callHandle(transaction, "commitSync");
+	}
+	actorSqlTransactionRollbackSync(
+		transaction: SqliteTransactionHandle,
+	): void {
+		callHandle(transaction, "rollbackSync");
+	}
+	actorSqlCommitTicket(ctx: ActorContextHandle): number {
+		return callHandle(this.#actorSql(ctx), "commitTicket");
+	}
+	async actorSqlWhenDurable(
+		ctx: ActorContextHandle,
+		ticket: number,
+	): Promise<void> {
+		await callWasm(() =>
+			callHandle<Promise<void>>(
+				this.#actorSql(ctx),
+				"whenDurable",
+				ticket,
+			),
+		);
+	}
+	actorSqlAbortGeneration(ctx: ActorContextHandle, reason: string): void {
+		callHandle(this.#actorSql(ctx), "abortGeneration", reason);
+	}
+
 	async actorSqlExec(
 		ctx: ActorContextHandle,
 		sql: string,
 	): Promise<RuntimeSqlExecResult> {
 		return await callWasm(() => this.#actorSql(ctx).exec(sql));
-	}
-
-	actorSqlExecSync(
-		_ctx: ActorContextHandle,
-		_sql: string,
-	): RuntimeSqlExecResult {
-		return synchronousSqliteUnavailable();
 	}
 
 	async actorSqlExecute(
@@ -845,14 +920,6 @@ export class WasmCoreRuntime implements CoreRuntime {
 			this.#actorSql(ctx).execute(sql, params),
 		);
 		return normalizeRuntimeSqlExecuteResult(result);
-	}
-
-	actorSqlExecuteSync(
-		_ctx: ActorContextHandle,
-		_sql: string,
-		_params?: RuntimeSqlBindParams,
-	): RuntimeSqlExecuteResult {
-		return synchronousSqliteUnavailable();
 	}
 
 	async actorSqlExecuteBatch(
@@ -875,14 +942,6 @@ export class WasmCoreRuntime implements CoreRuntime {
 		)) as unknown as SqliteTransactionHandle;
 	}
 
-	actorSqlBeginTransactionSync(
-		_ctx: ActorContextHandle,
-		_timeoutMs?: number,
-		_name?: string,
-	): SqliteTransactionHandle {
-		return synchronousSqliteUnavailable();
-	}
-
 	async actorSqlTransactionExec(
 		transaction: SqliteTransactionHandle,
 		sql: string,
@@ -894,13 +953,6 @@ export class WasmCoreRuntime implements CoreRuntime {
 				}
 			).exec(sql),
 		);
-	}
-
-	actorSqlTransactionExecSync(
-		_transaction: SqliteTransactionHandle,
-		_sql: string,
-	): RuntimeSqlExecResult {
-		return synchronousSqliteUnavailable();
 	}
 
 	async actorSqlTransactionExecute(
@@ -921,24 +973,12 @@ export class WasmCoreRuntime implements CoreRuntime {
 		return normalizeRuntimeSqlExecuteResult(result);
 	}
 
-	actorSqlTransactionExecuteSync(
-		_transaction: SqliteTransactionHandle,
-		_sql: string,
-		_params?: RuntimeSqlBindParams,
-	): RuntimeSqlExecuteResult {
-		return synchronousSqliteUnavailable();
-	}
-
 	async actorSqlTransactionCommit(
 		transaction: SqliteTransactionHandle,
 	): Promise<void> {
 		await callWasm(() =>
 			(transaction as unknown as { commit(): Promise<void> }).commit(),
 		);
-	}
-
-	actorSqlTransactionCommitSync(_transaction: SqliteTransactionHandle): void {
-		synchronousSqliteUnavailable();
 	}
 
 	async actorSqlTransactionRollback(
@@ -949,12 +989,6 @@ export class WasmCoreRuntime implements CoreRuntime {
 				transaction as unknown as { rollback(): Promise<void> }
 			).rollback(),
 		);
-	}
-
-	actorSqlTransactionRollbackSync(
-		_transaction: SqliteTransactionHandle,
-	): void {
-		synchronousSqliteUnavailable();
 	}
 
 	async actorBeginStateTransaction(
@@ -1043,29 +1077,14 @@ export class WasmCoreRuntime implements CoreRuntime {
 		// Remote SQLite opens on the engine side with each request.
 	}
 
-	actorSqlCommitTicket(_ctx: ActorContextHandle): number {
-		return synchronousSqliteUnavailable();
-	}
-
-	actorSqlAbortGeneration(_ctx: ActorContextHandle, _reason: string): void {
-		synchronousSqliteUnavailable();
-	}
-
-	async actorSqlWhenDurable(
-		_ctx: ActorContextHandle,
-		_ticket: number,
-	): Promise<void> {
-		synchronousSqliteUnavailable();
-	}
-
 	async actorSqlClose(ctx: ActorContextHandle): Promise<void> {
-		const wasmCtx = asWasmActorContext(ctx);
-		const database = this.#sql.get(wasmCtx);
+		const generation = this.actorRuntimeState(ctx);
+		const database = this.#sql.get(generation);
 		if (!database) {
 			return;
 		}
 
-		this.#sql.delete(wasmCtx);
+		this.#sql.delete(generation);
 		await callWasm(() => database.close());
 	}
 
@@ -1233,19 +1252,19 @@ export class WasmCoreRuntime implements CoreRuntime {
 
 	async actorScheduleGet(ctx: ActorContextHandle, id: string) {
 		const schedule = childHandle(asWasmActorContext(ctx), "schedule");
-		return await callHandleAsync<RuntimeScheduledEventInfo | undefined>(
-			schedule,
-			"get",
-			id,
-		);
+		const value = await callHandleAsync<
+			RuntimeScheduledEventInfo | undefined
+		>(schedule, "get", id);
+		return value == null ? value : { ...value, args: toBytes(value.args) };
 	}
 
 	async actorScheduleList(ctx: ActorContextHandle) {
 		const schedule = childHandle(asWasmActorContext(ctx), "schedule");
-		return await callHandleAsync<RuntimeScheduledEventInfo[]>(
+		const values = await callHandleAsync<RuntimeScheduledEventInfo[]>(
 			schedule,
 			"list",
 		);
+		return values.map((value) => ({ ...value, args: toBytes(value.args) }));
 	}
 
 	async actorCronSet(
@@ -1292,19 +1311,21 @@ export class WasmCoreRuntime implements CoreRuntime {
 
 	async actorCronGet(ctx: ActorContextHandle, name: string) {
 		const schedule = childHandle(asWasmActorContext(ctx), "schedule");
-		return await callHandleAsync<RuntimeCronJobInfo | undefined>(
+		const value = await callHandleAsync<RuntimeCronJobInfo | undefined>(
 			schedule,
 			"cronGet",
 			name,
 		);
+		return value == null ? value : { ...value, args: toBytes(value.args) };
 	}
 
 	async actorCronList(ctx: ActorContextHandle) {
 		const schedule = childHandle(asWasmActorContext(ctx), "schedule");
-		return await callHandleAsync<RuntimeCronJobInfo[]>(
+		const values = await callHandleAsync<RuntimeCronJobInfo[]>(
 			schedule,
 			"cronList",
 		);
+		return values.map((value) => ({ ...value, args: toBytes(value.args) }));
 	}
 
 	async actorCronDelete(ctx: ActorContextHandle, name: string) {
@@ -1404,8 +1425,15 @@ export async function loadWasmRuntime(config?: WasmRuntimeLoadConfig): Promise<{
 		config?.bindings ??
 		(await import(["@rivetkit", "rivetkit-wasm"].join("/")));
 	await bindings.default(config?.initInput);
+	// Rust's std::env and stdout are unavailable in the WASM target.
+	bindings.initTracing?.(
+		getEnvUniversal("RIVET_LOG_LEVEL") ??
+			getEnvUniversal("LOG_LEVEL") ??
+			getEnvUniversal("RUST_LOG") ??
+			"warn",
+	);
 	return {
 		bindings,
-		runtime: new WasmCoreRuntime(bindings),
+		runtime: new WasmCoreRuntime(bindings, config?.webSocketFactory),
 	};
 }
