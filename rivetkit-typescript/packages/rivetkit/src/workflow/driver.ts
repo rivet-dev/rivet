@@ -189,7 +189,10 @@ class WorkflowStorage {
 	 * step's enclosing entries and the workflow state, so it stays far below the
 	 * batch budget and is never split.
 	 */
-	async commitReplay(writes: KVWrite[], deletes: Uint8Array[]): Promise<void> {
+	async commitReplay(
+		writes: KVWrite[],
+		deletes: Uint8Array[],
+	): Promise<void> {
 		await this.#db.transaction(
 			async (tx) => {
 				for (const key of deletes) {
@@ -517,7 +520,10 @@ export class ActorWorkflowControlDriver implements EngineDriver {
 		await this.#storage.batch(writes);
 	}
 
-	async commitReplay(writes: KVWrite[], deletes: Uint8Array[]): Promise<void> {
+	async commitReplay(
+		writes: KVWrite[],
+		deletes: Uint8Array[],
+	): Promise<void> {
 		await this.#storage.commitReplay(writes, deletes);
 	}
 

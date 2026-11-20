@@ -214,7 +214,10 @@ export class InMemoryDriver implements EngineDriver {
 	}
 
 	/** Commit replay changes without yielding between writes and deletes. */
-	async commitReplay(writes: KVWrite[], deletes: Uint8Array[]): Promise<void> {
+	async commitReplay(
+		writes: KVWrite[],
+		deletes: Uint8Array[],
+	): Promise<void> {
 		await sleep(this.latency);
 		for (const { key, value } of writes)
 			this.kv.set(keyToHex(key), { key, value });
