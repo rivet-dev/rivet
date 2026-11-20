@@ -81,7 +81,7 @@ mod moved_tests {
 		assert!(config.sqlite_profiling.enabled);
 		assert_eq!(
 			config.sqlite_profiling.max_tracked_statement_fingerprints,
-			128
+			512
 		);
 		assert_eq!(
 			config.sqlite_profiling.max_tracked_transaction_fingerprints,
