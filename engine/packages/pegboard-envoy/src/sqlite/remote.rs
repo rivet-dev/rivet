@@ -8,7 +8,10 @@ use rivet_envoy_protocol as p;
 use sqlite_embedded::{
 	database::{NativeDatabaseHandle, open_database_from_transport_with_guard},
 	guard::ConnectionGuard,
-	query::{BindParam, ColumnValue, ExecuteResult, QueryResult, SqliteResultTooLargeError},
+	query::{
+		BindParam, ColumnValue, ExecuteResult, QueryResult, SqliteResultTooLargeError,
+		SqliteStatementError,
+	},
 	vfs::SqliteTransactionTooLargeError,
 	worker::SqlitePool,
 };
@@ -213,9 +216,10 @@ async fn execute_batch(
 	database.exec("SAVEPOINT rivet_batch".into()).await?;
 	let mut results = Vec::new();
 	let mut bytes = 0usize;
-	for statement in statements {
+	for (index, statement) in statements.into_iter().enumerate() {
 		let result = execute_one(database, statement.sql.to_string(), statement.params)
 			.await
+			.map_err(|error| with_statement_index(error, index))
 			.and_then(|result| {
 				bytes += logical_bytes(&result.rows);
 				if bytes > max_response_bytes {
@@ -229,15 +233,47 @@ async fn execute_batch(
 		match result {
 			Ok(result) => results.push(result),
 			Err(error) => {
-				database
+				let rollback = database
 					.exec("ROLLBACK TO rivet_batch; RELEASE rivet_batch".into())
-					.await?;
-				return Err(error);
+					.await
+					.map(|_| ());
+				return Err(batch_failure(error, rollback));
 			}
 		}
 	}
 	database.exec("RELEASE rivet_batch".into()).await?;
 	Ok(results)
+}
+
+/// Each batch statement runs alone, so SQLite numbers it 0. Name its place in the batch instead.
+fn with_statement_index(error: anyhow::Error, index: usize) -> anyhow::Error {
+	let Some(statement) = error.downcast_ref::<SqliteStatementError>() else {
+		return error;
+	};
+	let Ok(statement_index) = u32::try_from(index) else {
+		return error;
+	};
+	SqliteStatementError {
+		code: statement.code,
+		statement_index,
+		message: statement.message.clone(),
+		detail: statement.detail.clone(),
+		offset: statement.offset,
+	}
+	.into()
+}
+
+// SQLite can roll a failed transaction back itself, removing the savepoint. Keep
+// the original refusal (including its typed error) when explicit cleanup fails.
+fn batch_failure(error: anyhow::Error, rollback: Result<()>) -> anyhow::Error {
+	match rollback {
+		Ok(()) => error,
+		Err(rollback) => {
+			let message =
+				format!("remote SQLite batch failed: {error}; rollback also failed: {rollback}");
+			error.context(message)
+		}
+	}
 }
 
 async fn execute_one(
