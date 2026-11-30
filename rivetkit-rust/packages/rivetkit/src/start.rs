@@ -10,7 +10,7 @@ use anyhow::{Context, Result};
 use futures::FutureExt;
 use rivet_error::RivetError;
 use rivetkit_core::actor::ShutdownKind;
-use rivetkit_core::error::{ActorLifecycle, ActorRuntime, action_not_found};
+use rivetkit_core::error::{ActorRuntime, action_not_found};
 use rivetkit_core::{ActorEvent, ActorEvents, ActorStart, Reply};
 use serde::de::DeserializeOwned;
 use tokio::{sync::OwnedSemaphorePermit, task::JoinHandle};
@@ -510,16 +510,9 @@ fn spawn_action_reply<A: Actor>(
 	reply: Reply<Vec<u8>>,
 	future: crate::action::BoxActionFuture,
 ) {
-	tokio::spawn(async move {
-		let abort = ctx.abort_signal();
-		tokio::select! {
-			_ = abort.cancelled() => {
-				reply.send(Err(ActorLifecycle::Stopping.build()));
-			}
-			result = future => {
-				reply.send(result);
-			}
-		}
+	// The abort signal is cooperative. Core drops this task at the shutdown deadline.
+	ctx.register_task(async move {
+		reply.send(future.await);
 	});
 }
 
