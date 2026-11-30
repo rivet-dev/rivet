@@ -78,7 +78,11 @@ export interface ActorActionOptions extends ActorGatewayOptions {
 
 export type ActorConnectOptions = ActorGatewayOptions;
 
-export type ActorFetchInit = RequestInit & ActorGatewayOptions;
+export type ActorFetchInit = RequestInit &
+	ActorGatewayOptions & {
+		// Node 22's fetch types expose cache on Request but omit it from RequestInit.
+		cache?: Request["cache"];
+	};
 
 export type ActorWebSocketOptions = ActorGatewayOptions;
 

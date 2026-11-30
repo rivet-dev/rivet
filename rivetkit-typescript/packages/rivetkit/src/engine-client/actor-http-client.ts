@@ -40,19 +40,21 @@ export async function sendHttpRequestToGateway(
 	}
 
 	const fetchImpl = runConfig.fetch ?? fetch;
-	return fetchImpl(gatewayUrl, {
+	const init = {
 		method: actorRequest.method,
 		headers: guardHeaders,
 		body: bodyToSend,
 		signal: actorRequest.signal,
 		mode: actorRequest.mode,
 		credentials: actorRequest.credentials,
+		cache: actorRequest.cache,
 		redirect: actorRequest.redirect,
 		referrer: actorRequest.referrer,
 		referrerPolicy: actorRequest.referrerPolicy,
 		integrity: actorRequest.integrity,
 		keepalive: actorRequest.keepalive,
-	});
+	};
+	return fetchImpl(gatewayUrl, init);
 }
 
 function buildGuardHeaders(
