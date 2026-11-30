@@ -290,10 +290,11 @@ export const coordinator = actor({
 			assertCoordinatorKey(c);
 			const limit = params?.pagination?.limit ?? 100;
 			const cursor = decodeCursor(params?.pagination?.cursor);
+			const asc = params?.pagination?.sortOrder === "asc";
 			const where = ["status = 'active'"];
 			const args: unknown[] = [];
 			if (cursor) {
-				where.push("(created_at, hook_id) < (?, ?)");
+				where.push(`(created_at, hook_id) ${asc ? ">" : "<"} (?, ?)`);
 				args.push(...cursor);
 			}
 			const rows = await c.db.execute(
@@ -301,7 +302,7 @@ export const coordinator = actor({
 				SELECT hook_id, run_id, created_at
 				FROM hooks_index
 				WHERE ${where.join(" AND ")}
-				ORDER BY created_at DESC, hook_id DESC
+				ORDER BY created_at ${asc ? "ASC" : "DESC"}, hook_id ${asc ? "ASC" : "DESC"}
 				LIMIT ?
 				`,
 				...args,
@@ -322,10 +323,11 @@ export const coordinator = actor({
 			assertCoordinatorKey(c);
 			const limit = params?.pagination?.limit ?? 20;
 			const cursor = decodeCursor(params?.pagination?.cursor);
+			const asc = params?.pagination?.sortOrder === "asc";
 			const where: string[] = [];
 			const args: unknown[] = [];
 			if (cursor) {
-				where.push("(created_at, run_id) < (?, ?)");
+				where.push(`(created_at, run_id) ${asc ? ">" : "<"} (?, ?)`);
 				args.push(...cursor);
 			}
 			if (params?.workflowName) {
@@ -349,7 +351,7 @@ export const coordinator = actor({
 				`
 				SELECT * FROM runs_index
 				${where.length > 0 ? `WHERE ${where.join(" AND ")}` : ""}
-				ORDER BY created_at DESC, run_id DESC
+				ORDER BY created_at ${asc ? "ASC" : "DESC"}, run_id ${asc ? "ASC" : "DESC"}
 				LIMIT ?
 				`,
 				...args,
