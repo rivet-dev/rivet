@@ -329,7 +329,7 @@ New connections and raw WebSocket upgrades are rejected as soon as the shutdown 
 
 If `schedule.after` is called during shutdown, the event is persisted so it survives the sleep/wake cycle, but no local timeout is scheduled. The event will fire after the actor wakes.
 
-In-flight actions are **not** waited on during shutdown. If an action must complete before the actor stops, wrap the critical work with `c.waitUntil()`.
+In-flight actions can continue running until they finish or the graceful shutdown window ends. Actions that are still running when the deadline is reached are cancelled. Long-running actions can observe `c.abortSignal` to stop early.
 
 ## Options
 
