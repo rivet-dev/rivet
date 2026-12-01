@@ -1380,11 +1380,12 @@ export const workflowRun = actor({
 			assertRunKey(c, params.runId);
 			const limit = params.pagination?.limit ?? 100;
 			const cursor = params.pagination?.cursor;
+			const desc = params.pagination?.sortOrder === "desc";
 			const rows = await c.db.execute(
 				`
 				SELECT * FROM workflow_events
-				WHERE run_id = ? AND correlation_id = ? AND (? IS NULL OR event_id > ?)
-				ORDER BY event_id ASC
+				WHERE run_id = ? AND correlation_id = ? AND (? IS NULL OR event_id ${desc ? "<" : ">"} ?)
+				ORDER BY event_id ${desc ? "DESC" : "ASC"}
 				LIMIT ?
 				`,
 				params.runId,
