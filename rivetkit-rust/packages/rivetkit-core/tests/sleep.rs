@@ -561,11 +561,12 @@ mod moved_tests {
 		use std::sync::atomic::AtomicBool;
 		use std::time::Duration;
 
+		use rivet_envoy_client::async_counter::AsyncCounter;
 		use rivet_envoy_client::config::{
 			BoxFuture, EnvoyCallbacks, EnvoyConfig, HttpRequest, HttpResponse, WebSocketHandler,
 			WebSocketSender,
 		};
-		use rivet_envoy_client::context::{SharedContext, WsTxMessage};
+		use rivet_envoy_client::context::{SharedActorEntry, SharedContext, WsTxMessage};
 		use rivet_envoy_client::envoy::ToEnvoyMessage;
 		use rivet_envoy_client::handle::EnvoyHandle;
 		use rivet_envoy_client::protocol;
@@ -630,6 +631,11 @@ mod moved_tests {
 		}
 
 		fn test_envoy_handle() -> (EnvoyHandle, mpsc::UnboundedReceiver<ToEnvoyMessage>) {
+			let (shared, envoy_rx) = test_shared_context();
+			(EnvoyHandle::from_shared(shared), envoy_rx)
+		}
+
+		fn test_shared_context() -> (Arc<SharedContext>, mpsc::UnboundedReceiver<ToEnvoyMessage>) {
 			let (envoy_tx, envoy_rx) = mpsc::unbounded_channel();
 			let shared = Arc::new(SharedContext {
 				config: EnvoyConfig {
@@ -663,7 +669,40 @@ mod moved_tests {
 				stopped_tx: tokio::sync::watch::channel(true).0,
 			});
 
-			(EnvoyHandle::from_shared(shared), envoy_rx)
+			(shared, envoy_rx)
+		}
+
+		#[tokio::test(start_paused = true)]
+		async fn stopped_actor_context_is_freed_while_envoy_keeps_request_counter() {
+			let (shared, _rx) = test_shared_context();
+			let counter = Arc::new(AsyncCounter::new());
+			let (actor_tx, _actor_rx) = mpsc::unbounded_channel();
+			shared.actors.lock().expect("actors lock").insert(
+				"actor-context-freed".to_string(),
+				HashMap::from([(
+					3,
+					SharedActorEntry {
+						handle: actor_tx,
+						active_http_request_count: counter.clone(),
+					},
+				)]),
+			);
+
+			let ctx = ActorContext::new_for_sleep_tests("actor-context-freed");
+			ctx.configure_sleep_envoy(EnvoyHandle::from_shared(shared.clone()), Some(3));
+			let weak_ctx = ctx.downgrade();
+			drop(ctx);
+
+			// The envoy owns the request counter and outlives every actor
+			// generation, so it must not keep a stopped actor's context alive.
+			assert!(
+				weak_ctx.upgrade().is_none(),
+				"actor context outlived the actor"
+			);
+
+			// A request on the dead generation's counter must not revive the context.
+			counter.increment();
+			counter.decrement();
 		}
 
 		async fn recv_stop_intent(

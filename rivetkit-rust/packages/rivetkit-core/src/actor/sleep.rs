@@ -143,8 +143,11 @@ impl ActorContext {
 	pub(crate) fn configure_sleep_envoy(&self, envoy_handle: EnvoyHandle, generation: Option<u32>) {
 		*self.0.sleep.envoy_handle.lock() = Some(envoy_handle);
 		*self.0.sleep.generation.lock() = generation;
-		*self.0.sleep.http_request_counter.lock() =
-			self.lookup_http_request_counter(self.actor_id());
+		let counter = self.lookup_http_request_counter(self.actor_id());
+		if let Some(counter) = &counter {
+			self.observe_http_request_counter(counter);
+		}
+		*self.0.sleep.http_request_counter.lock() = counter;
 	}
 
 	pub(crate) fn sleep_envoy_handle(&self) -> Option<EnvoyHandle> {
@@ -888,7 +891,18 @@ impl ActorContext {
 		}
 
 		let counter = self.lookup_http_request_counter(self.actor_id())?;
-		*self.0.sleep.http_request_counter.lock() = Some(counter.clone());
+
+		// Concurrent cache misses can both find the counter. Only the call that
+		// installs it registers observers, so callbacks are not duplicated.
+		{
+			let mut cached = self.0.sleep.http_request_counter.lock();
+			if let Some(existing) = cached.as_ref() {
+				return Some(existing.clone());
+			}
+			*cached = Some(counter.clone());
+		}
+
+		self.observe_http_request_counter(&counter);
 		Some(counter)
 	}
 
@@ -896,21 +910,31 @@ impl ActorContext {
 		let envoy_handle = self.0.sleep.envoy_handle.lock().clone();
 		let generation = *self.0.sleep.generation.lock();
 		let envoy_handle = envoy_handle?;
-		let counter = envoy_handle.http_request_counter(actor_id, generation)?;
+		envoy_handle.http_request_counter(actor_id, generation)
+	}
+
+	/// Hooks this context into an envoy-owned HTTP request counter.
+	///
+	/// The counter can only push registrations, and the context caches the
+	/// counter, so the change callback holds a weak reference. A strong one
+	/// would form a cycle that keeps the context alive after the actor stops.
+	fn observe_http_request_counter(&self, counter: &AsyncCounter) {
 		counter.register_zero_notify(&self.0.sleep.work.idle_notify);
 		// The HTTP counter is owned by envoy-client, so neither increment nor
 		// decrement goes through a rivetkit-core guard. Hook every transition
 		// into the sleep activity notify so the sleep deadline gets
 		// re-evaluated when a request starts or completes.
-		let ctx = self.clone();
+		let weak_ctx = self.downgrade();
 		counter.register_change_callback(Arc::new(move || {
+			let Some(ctx) = ActorContext::from_weak(&weak_ctx) else {
+				return;
+			};
 			ctx.0
 				.metrics
 				.set_http_requests_active(ctx.active_http_request_count());
 			ctx.reset_sleep_timer();
 		}));
 		self.0.metrics.set_http_requests_active(counter.load());
-		Some(counter)
 	}
 }
 
