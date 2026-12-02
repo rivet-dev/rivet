@@ -8,7 +8,7 @@ use crate::{
 	common::{ActorKey, EncodingKind, TransportKind},
 	handle::ActorHandle,
 	protocol::query::*,
-	remote_manager::{DEFAULT_CONNECT_TIMEOUT, DEFAULT_CONTROL_TIMEOUT, RemoteManager, Timeouts},
+	remote_manager::{RemoteManager, Timeouts, DEFAULT_CONNECT_TIMEOUT, DEFAULT_CONTROL_TIMEOUT},
 };
 
 #[derive(Default)]

@@ -17,7 +17,7 @@ pub use client::{
 	Client, ClientConfig, CreateOptions, GetOptions, GetOrCreateOptions, GetWithIdOptions,
 };
 pub use common::{EncodingKind, RawWebSocket, TransportKind};
-pub use connection::{ConnectionStatus, Event, SubscriptionHandle};
+pub use connection::{ConnectionClosed, ConnectionStatus, Event, SubscriptionHandle};
 pub use handle::{
 	QueueSendOptions, QueueSendResult, QueueSendStatus, ResolvedActorHandle, SendAndWaitOpts,
 	SendOpts,

@@ -28,6 +28,29 @@ struct InFlightRpc {
 	/// the actor, so a sent action never gets a reply after its socket closes.
 	sent: bool,
 }
+/// An action over a connection ended without a reply because its connection closed. The action
+/// may still have run on the actor, so treat its outcome as unknown.
+///
+/// Match on it with `error.downcast_ref::<ConnectionClosed>()`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConnectionClosed {
+	/// The socket closed after the action was sent.
+	SocketClosed,
+	/// `disconnect()` was called before the action got a reply.
+	Disconnected,
+}
+
+impl Display for ConnectionClosed {
+	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+		match self {
+			Self::SocketClosed => write!(f, "connection closed before the action replied"),
+			Self::Disconnected => write!(f, "connection disconnected before the action replied"),
+		}
+	}
+}
+
+impl std::error::Error for ConnectionClosed {}
+
 type EventCallback = dyn Fn(Event) + Send + Sync;
 type VoidCallback = dyn Fn() + Send + Sync;
 type ErrorCallback = dyn Fn(&str) + Send + Sync;
@@ -531,6 +554,10 @@ impl ActorConnectionInner {
 		if let Some(stop_error) = self.stop_error.lock().await.as_ref() {
 			return Err(stop_error.to_rpc_error());
 		}
+		// A disconnected connection never redials, so a queued action would never be sent.
+		if self.is_disconnecting() {
+			return Err(ConnectionClosed::Disconnected.into());
+		}
 		let id: u64 = self.rpc_counter.fetch_add(1, Ordering::SeqCst);
 
 		let (tx, rx) = oneshot::channel();
@@ -547,6 +574,11 @@ impl ActorConnectionInner {
 		if let Some(stop_error) = self.stop_error.lock().await.as_ref() {
 			self.in_flight_rpcs.remove_async(&id).await;
 			return Err(stop_error.to_rpc_error());
+		}
+		// Same for a disconnect() that cleared the map before the insert.
+		if self.is_disconnecting() {
+			self.in_flight_rpcs.remove_async(&id).await;
+			return Err(ConnectionClosed::Disconnected.into());
 		}
 
 		// Encode params as CBOR
@@ -568,7 +600,12 @@ impl ActorConnectionInner {
 			if let Some(stop_error) = self.stop_error.lock().await.as_ref() {
 				return Err(stop_error.to_rpc_error());
 			}
-			return Err(anyhow::anyhow!("Socket closed during rpc"));
+			let closed = if self.is_disconnecting() {
+				ConnectionClosed::Disconnected
+			} else {
+				ConnectionClosed::SocketClosed
+			};
+			return Err(closed.into());
 		};
 
 		match res {
