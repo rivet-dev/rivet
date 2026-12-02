@@ -15,7 +15,7 @@ use rivetkit_client_protocol::telemetry_headers::{
 use rivetkit_shared_types::actor_key;
 use serde::{Deserialize, Serialize};
 use serde_cbor;
-use std::{collections::HashMap, str::FromStr, sync::Arc};
+use std::{collections::HashMap, str::FromStr, sync::Arc, time::Duration};
 use tokio::sync::OnceCell;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tracing_opentelemetry::OpenTelemetrySpanExt as _;
@@ -31,6 +31,45 @@ use crate::{
 	protocol::query::ActorQuery,
 };
 
+/// Default bound on establishing a TCP connection or completing a WebSocket
+/// handshake.
+pub(crate) const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Default bound on a control request, from send until the response body has
+/// been read.
+pub(crate) const DEFAULT_CONTROL_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Network timeouts applied to the requests the manager makes.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Timeouts {
+	/// Bounds TCP connect for HTTP and the full WebSocket handshake.
+	pub(crate) connect: Duration,
+	/// Bounds each control request end to end, including the response.
+	pub(crate) control: Duration,
+	/// Bounds each user request end to end, or `None` for no overall limit.
+	pub(crate) request: Option<Duration>,
+}
+
+impl Default for Timeouts {
+	fn default() -> Self {
+		Self {
+			connect: DEFAULT_CONNECT_TIMEOUT,
+			control: DEFAULT_CONTROL_TIMEOUT,
+			request: None,
+		}
+	}
+}
+
+/// Builds the shared HTTP client. Only the connect timeout is set here. Control
+/// and user requests apply their own end-to-end bound per request, so neither
+/// overrides the other.
+fn build_http_client(connect_timeout: Duration) -> reqwest::Client {
+	reqwest::Client::builder()
+		.connect_timeout(connect_timeout)
+		.build()
+		.expect("failed to build reqwest client")
+}
+
 #[derive(Clone)]
 pub struct RemoteManager {
 	endpoint: String,
@@ -40,6 +79,7 @@ pub struct RemoteManager {
 	headers: HashMap<String, String>,
 	max_input_size: usize,
 	disable_metadata_lookup: bool,
+	timeouts: Timeouts,
 	resolved_config: Arc<OnceCell<ResolvedClientConfig>>,
 	/// Set when the connection settings could not be resolved. Every request
 	/// returns it, because `Client::new` cannot fail.
@@ -133,7 +173,8 @@ pub enum GatewayTarget {
 impl RemoteManager {
 	/// Takes connection settings that `Client::new` has already resolved, so
 	/// no defaults are applied here.
-	pub fn from_config(
+	#[allow(clippy::too_many_arguments)]
+	pub(crate) fn from_config(
 		endpoint: String,
 		token: Option<String>,
 		namespace: String,
@@ -141,6 +182,7 @@ impl RemoteManager {
 		headers: Option<HashMap<String, String>>,
 		max_input_size: Option<usize>,
 		disable_metadata_lookup: bool,
+		timeouts: Timeouts,
 	) -> Self {
 		Self {
 			endpoint,
@@ -150,9 +192,10 @@ impl RemoteManager {
 			headers: headers.unwrap_or_default(),
 			max_input_size: max_input_size.unwrap_or_else(default_max_input_size),
 			disable_metadata_lookup,
+			timeouts,
 			resolved_config: Arc::new(OnceCell::new()),
 			connection_error: None,
-			client: reqwest::Client::new(),
+			client: build_http_client(timeouts.connect),
 		}
 	}
 
@@ -197,10 +240,21 @@ impl RemoteManager {
 			.cloned()
 	}
 
+	/// Starts a control request. Control requests are short Engine calls the
+	/// client makes on its own behalf, so they are always bounded end to end by
+	/// the control timeout. That bound includes the response, which keeps a peer
+	/// that accepts the connection and then never answers from hanging the call.
+	fn control_request(&self, method: Method, url: &str) -> reqwest::RequestBuilder {
+		self.client
+			.request(method, url)
+			.timeout(self.timeouts.control)
+	}
+
 	async fn lookup_metadata(&self) -> Result<ResolvedClientConfig> {
 		let base_config = self.base_config();
 		let url = combine_url_path(&base_config.endpoint, "/metadata");
-		let req = self.apply_common_headers_with(self.client.get(&url), &base_config)?;
+		let req =
+			self.apply_common_headers_with(self.control_request(Method::GET, &url), &base_config)?;
 		let res = req.send().await?;
 
 		if !res.status().is_success() {
@@ -262,7 +316,8 @@ impl RemoteManager {
 			),
 		);
 
-		let req = self.apply_common_headers_with(self.client.get(&url), &config)?;
+		let req =
+			self.apply_common_headers_with(self.control_request(Method::GET, &url), &config)?;
 
 		let res = req.send().await?;
 
@@ -296,7 +351,8 @@ impl RemoteManager {
 			),
 		);
 
-		let req = self.apply_common_headers_with(self.client.get(&url), &config)?;
+		let req =
+			self.apply_common_headers_with(self.control_request(Method::GET, &url), &config)?;
 
 		let res = req.send().await?;
 
@@ -341,15 +397,17 @@ impl RemoteManager {
 		};
 
 		let req = self.apply_common_headers_with(
-			self.client
-				.put(combine_url_path(
+			self.control_request(
+				Method::PUT,
+				&combine_url_path(
 					&config.endpoint,
 					&format!(
 						"/actors?namespace={}",
 						urlencoding::encode(&config.namespace)
 					),
-				))
-				.json(&request_body),
+				),
+			)
+			.json(&request_body),
 			&config,
 		)?;
 
@@ -405,15 +463,17 @@ impl RemoteManager {
 		};
 
 		let req = self.apply_common_headers_with(
-			self.client
-				.post(combine_url_path(
+			self.control_request(
+				Method::POST,
+				&combine_url_path(
 					&config.endpoint,
 					&format!(
 						"/actors?namespace={}",
 						urlencoding::encode(&config.namespace)
 					),
-				))
-				.json(&request_body),
+				),
+			)
+			.json(&request_body),
 			&config,
 		)?;
 
@@ -501,6 +561,11 @@ impl RemoteManager {
 		let url = self.build_gateway_url(&config, target, path)?;
 
 		let mut builder = self.client.request(method, &url);
+		// User requests such as actions and queue waits can legitimately run for
+		// minutes, so they are only bounded when the caller opts in.
+		if let Some(request) = self.timeouts.request {
+			builder = builder.timeout(request);
+		}
 		// Query targets are resolved by the gateway from the URL, so no actor
 		// headers are sent.
 		if let GatewayTarget::Direct { actor_id } = target {
@@ -765,7 +830,9 @@ impl RemoteManager {
 			.insert("Sec-WebSocket-Protocol", protocols.join(", ").parse()?);
 		self.apply_websocket_headers(request.headers_mut())?;
 
-		let (ws_stream, _) = connect_async(request).await?;
+		let (ws_stream, _) = tokio::time::timeout(self.timeouts.connect, connect_async(request))
+			.await
+			.context("websocket handshake timed out")??;
 		Ok(ws_stream)
 	}
 
@@ -809,7 +876,9 @@ impl RemoteManager {
 			.insert("Sec-WebSocket-Protocol", all_protocols.join(", ").parse()?);
 		self.apply_websocket_headers(request.headers_mut())?;
 
-		let (ws_stream, _) = connect_async(request).await?;
+		let (ws_stream, _) = tokio::time::timeout(self.timeouts.connect, connect_async(request))
+			.await
+			.context("websocket handshake timed out")??;
 		Ok(ws_stream)
 	}
 
