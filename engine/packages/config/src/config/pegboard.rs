@@ -109,22 +109,43 @@ pub struct Pegboard {
 	/// Unit is in milliseconds (default 40000).
 	#[serde(rename = "node_lost_threshold")]
 	pub envoy_lost_threshold: Option<u64>,
-	/// How long the engine waits after sending an actor's start for the node to report it
-	/// running. Past it the start is given up: the node is told to stop that epoch, and the
+	/// How long the engine waits after sending an actor's start for the node to acknowledge
+	/// receiving it. Past it the start is given up: the node is told to stop that epoch, and the
 	/// actor starts again once the node reports it stopped, is proven gone, or the stop
-	/// threshold passes.
+	/// threshold passes. Once the node acknowledges the start, the wait for it to report the
+	/// actor running is `actor_lost_threshold` instead.
 	///
 	/// Unit is in milliseconds (default 30000, 30 seconds).
 	pub actor_start_threshold: Option<u64>,
-	/// Maximum time for an actor to stop before it is considered lost. The engine resends an
-	/// unanswered stop, and once this threshold plus a 5 second margin has passed since the
-	/// first stop it ends the actor's run as lost and moves on, as if the node were gone. It is
-	/// also advertised to the node on connect as the time each actor is given to stop: a node
+	/// Maximum time for a node to acknowledge an actor's stop before the actor is considered
+	/// lost. The engine resends an unacknowledged stop, and once the longer of this threshold
+	/// and `node_lost_threshold`, plus a 5 second margin, has passed since the first stop it ends
+	/// the actor's run as lost and moves on, as if the node were gone. Once the node acknowledges
+	/// the stop, the wait for it to report the actor stopped is `actor_lost_threshold` plus the
+	/// margin instead. It is also advertised to the node on connect as the time each actor is given to stop: a node
 	/// shutting down drains its actors within its pool's eviction delay and period plus this
 	/// budget, and RivetKit uses that sum as the default shutdown grace period.
 	///
 	/// Unit is in milliseconds (default 30000, 30 seconds).
 	pub actor_stop_threshold: Option<u64>,
+	/// How long the engine waits for an actor to report running, or stopped, after the node
+	/// acknowledged its start or stop. Past it the start is given up as for
+	/// `actor_start_threshold`, or the stop ends the actor's run as lost as for
+	/// `actor_stop_threshold`. It bounds actor startup and shutdown work, which can take far
+	/// longer than delivering the command. When set, it must be at least `actor_start_threshold`,
+	/// `actor_stop_threshold` and `node_lost_threshold`. When unset, the default is raised to the
+	/// longest of them if that is longer.
+	///
+	/// Unit is in milliseconds (default 300000, 5 minutes).
+	pub actor_lost_threshold: Option<u64>,
+	/// How long the engine waits, after an actor's alarm fired, for the node to acknowledge
+	/// that every scheduled action due by then ran, or to report that a pass is still running.
+	/// Past it the engine stops the actor, puts it to sleep and lists it in the namespace's
+	/// lost actors. It is advertised to the node on connect, and RivetKit times a scheduled
+	/// action out below it so a hung action is acknowledged as failed instead.
+	///
+	/// Unit is in milliseconds (default 300000, 5 minutes).
+	pub alarm_ack_timeout_ms: Option<u64>,
 	/// Max time since last pong before the node connection is terminated. Unit is in milliseconds.
 	#[serde(rename = "node_ping_timeout")]
 	pub envoy_ping_timeout: Option<i64>,
@@ -218,6 +239,26 @@ impl Pegboard {
 		}
 		if self.actor_stop_threshold() == 0 {
 			bail!("pegboard.actor_stop_threshold must be greater than 0");
+		}
+		if let Some(actor_lost_threshold) = self.actor_lost_threshold {
+			if actor_lost_threshold < self.actor_start_threshold() {
+				bail!(
+					"pegboard.actor_lost_threshold must be at least pegboard.actor_start_threshold"
+				);
+			}
+			if actor_lost_threshold < self.actor_stop_threshold() {
+				bail!(
+					"pegboard.actor_lost_threshold must be at least pegboard.actor_stop_threshold"
+				);
+			}
+			if actor_lost_threshold < self.envoy_lost_threshold() {
+				bail!(
+					"pegboard.actor_lost_threshold must be at least pegboard.node_lost_threshold"
+				);
+			}
+		}
+		if !(1_000..=3_600_000).contains(&self.alarm_ack_timeout_ms()) {
+			bail!("pegboard.alarm_ack_timeout_ms must be in 1000..=3600000");
 		}
 		if !(1..self.envoy_lost_threshold()).contains(&self.envoy_update_ping_interval()) {
 			bail!(
@@ -532,6 +573,24 @@ impl Pegboard {
 
 	pub fn actor_stop_threshold(&self) -> u64 {
 		self.actor_stop_threshold.unwrap_or(30_000)
+	}
+
+	/// The actor lost threshold. When unset, the default is raised to the start, stop and node
+	/// lost thresholds if one of them is longer, so an acknowledged start or stop never gets a
+	/// shorter deadline than an unacknowledged one. A set value is used as given; validation
+	/// refuses one shorter than those thresholds.
+	pub fn actor_lost_threshold(&self) -> u64 {
+		match self.actor_lost_threshold {
+			Some(actor_lost_threshold) => actor_lost_threshold,
+			None => 300_000
+				.max(self.actor_start_threshold())
+				.max(self.actor_stop_threshold())
+				.max(self.envoy_lost_threshold()),
+		}
+	}
+
+	pub fn alarm_ack_timeout_ms(&self) -> u64 {
+		self.alarm_ack_timeout_ms.unwrap_or(300_000)
 	}
 
 	pub fn envoy_ping_timeout(&self) -> i64 {

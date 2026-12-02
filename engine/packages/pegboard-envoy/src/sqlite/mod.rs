@@ -19,7 +19,7 @@ pub(crate) use routing::{
 };
 use std::sync::{
 	Arc, Weak,
-	atomic::{AtomicBool, AtomicUsize, Ordering},
+	atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
 };
 use tokio::sync::{Mutex, Notify};
 pub(crate) use trace_scope::scope as trace_request;
@@ -152,9 +152,12 @@ impl LegacyNamespaceCheck {
 	}
 }
 
+const RETIRED_LANE: u64 = u64::MAX;
+
 struct Lane {
 	actor: Arc<Mutex<Actor>>,
-	active: AtomicBool,
+	// 0 before first use, epoch + 1 while bound, RETIRED_LANE after revocation.
+	epoch: AtomicU64,
 	volume: std::sync::Mutex<Option<VolumeRetirement>>,
 	server_prefetch: ServerPrefetch,
 	/// Whether the volume this lane opened, or is opening, may still dispatch. The volume
@@ -182,15 +185,45 @@ impl Lane {
 	fn new(server_prefetch: ServerPrefetch) -> Self {
 		Self {
 			actor: Arc::new(Mutex::new(Actor::default())),
-			active: AtomicBool::new(true),
+			epoch: AtomicU64::new(0),
 			volume: std::sync::Mutex::new(None),
 			server_prefetch,
 			serving: std::sync::Mutex::new(Arc::new(AtomicBool::new(true))),
 		}
 	}
+	fn bind_epoch(&self, epoch: u32) -> Result<()> {
+		ensure!(
+			self.epoch
+				.try_update(Ordering::AcqRel, Ordering::Acquire, |current| {
+					(current != RETIRED_LANE).then_some(u64::from(epoch) + 1)
+				})
+				.is_ok(),
+			"SQLite session ended"
+		);
+		Ok(())
+	}
+
 	fn retire(&self) {
-		self.active.store(false, Ordering::Release);
+		self.epoch.store(RETIRED_LANE, Ordering::Release);
 		self.fence();
+	}
+
+	fn retire_through(&self, through: u32) -> bool {
+		if self
+			.epoch
+			.try_update(Ordering::AcqRel, Ordering::Acquire, |current| {
+				let newer = current
+					.checked_sub(1)
+					.and_then(|epoch| u32::try_from(epoch).ok())
+					.is_some_and(|epoch| wrapping_gt(epoch, through));
+				(!newer).then_some(RETIRED_LANE)
+			})
+			.is_err()
+		{
+			return false;
+		}
+		self.fence();
+		true
 	}
 
 	/// Revoke dispatch and release the exact owner bound to this lane, even while a request
@@ -210,12 +243,15 @@ impl Lane {
 	}
 
 	fn check(&self) -> Result<()> {
-		ensure!(self.active.load(Ordering::Acquire), "SQLite session ended");
+		ensure!(
+			self.epoch.load(Ordering::Acquire) != RETIRED_LANE,
+			"SQLite session ended"
+		);
 		Ok(())
 	}
 	fn install(&self, volume: &OpenVolume) -> Result<()> {
 		let mut slot = self.volume.lock().unwrap();
-		if !self.active.load(Ordering::Acquire) {
+		if self.epoch.load(Ordering::Acquire) == RETIRED_LANE {
 			volume.retire();
 			anyhow::bail!("SQLite session ended");
 		}
@@ -545,15 +581,22 @@ impl Sessions {
 		self.expiry.lock().cancel(&id);
 	}
 
-	/// Retires `id`'s session at once, without waiting for a request that holds it. Only for
-	/// a stop whose drain timed out: no newer epoch can hold the session yet, and the
-	/// stuck request fails at its next session check.
-	pub async fn retire_now(&self, id: Id) {
-		if let Some((_, lane)) = self.actors.remove_async(&id).await {
+	/// Retires a stopped epoch's lane without waiting for a stuck request.
+	pub async fn retire_now(&self, id: Id, through: u32) {
+		if self
+			.actors
+			.remove_if_async(&id, |lane| {
+				if !lane.retire_through(through) {
+					return false;
+				}
+				self.expiry.lock().cancel(&id);
+				true
+			})
+			.await
+			.is_some()
+		{
 			self.lanes.fetch_sub(1, Ordering::AcqRel);
-			lane.retire();
 		}
-		self.expiry.lock().cancel(&id);
 	}
 
 	/// Retires `id`'s session when it belongs to `through` or an older epoch. A session a
@@ -795,6 +838,7 @@ impl Sessions {
 			if !actor.bound || actor.epoch != epoch {
 				actor.session = None;
 				pages.stage = None;
+				lane.bind_epoch(epoch)?;
 				actor.epoch = epoch;
 				actor.bound = true;
 				pages.epoch = epoch;
@@ -1107,6 +1151,7 @@ impl Sessions {
 			// exclusive filesystem owner instead of claiming it on every request.
 			actor.session = None;
 			pages.stage = None;
+			lane.bind_epoch(epoch)?;
 			actor.epoch = epoch;
 			actor.bound = true;
 			pages.epoch = epoch;
@@ -1554,13 +1599,57 @@ impl std::fmt::Display for LegacyEpochMoved {
 
 impl std::error::Error for LegacyEpochMoved {}
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DepotPageOperation {
+	Read,
+	Commit,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct UnconfirmedDepotOperation {
+	operation: DepotPageOperation,
+	error_kind: &'static str,
+}
+
 #[derive(Debug)]
-pub(crate) struct IndeterminateResult;
-impl std::fmt::Display for IndeterminateResult {
-	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-		f.write_str("SQLite result is indeterminate; recover the filesystem before retrying")
+enum IndeterminateResult {
+	FilesystemFenced,
+	DepotUnconfirmed {
+		unconfirmed: UnconfirmedDepotOperation,
+		filesystem_fenced: bool,
+	},
+}
+
+impl IndeterminateResult {
+	fn reason(&self) -> impl std::fmt::Display + '_ {
+		std::fmt::from_fn(|f| match self {
+			Self::FilesystemFenced => f.write_str("the filesystem was fenced"),
+			Self::DepotUnconfirmed {
+				unconfirmed,
+				filesystem_fenced,
+			} => {
+				if *filesystem_fenced {
+					f.write_str("the filesystem was fenced and ")?;
+				}
+				f.write_str(match unconfirmed.operation {
+					DepotPageOperation::Read => "Depot could not confirm the SQLite page read",
+					DepotPageOperation::Commit => "Depot could not confirm the SQLite commit",
+				})
+			}
+		})
 	}
 }
+
+impl std::fmt::Display for IndeterminateResult {
+	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+		write!(
+			f,
+			"SQLite result is indeterminate because {}. Recover the filesystem before retrying.",
+			self.reason()
+		)
+	}
+}
+
 impl std::error::Error for IndeterminateResult {}
 
 impl Drop for Sessions {

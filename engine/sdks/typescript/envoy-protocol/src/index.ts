@@ -1931,10 +1931,38 @@ export function writeEventActorSetAlarm(bc: bare.ByteCursor, x: EventActorSetAla
     write12(bc, x.alarmTs)
 }
 
+/**
+ * The runtime finished every schedule entry due at or before `throughTs`, its own scan time,
+ * and pushed the alarm for the next one. The engine stops retrying the wake for an alarm whose
+ * deadline is at or before it. Sent after every schedule pass, including one that found nothing
+ * due, and always behind the `EventActorSetAlarm` the pass produced.
+ */
+export type EventActorAckAlarm = {
+    readonly throughTs: i64
+}
+
+export function readEventActorAckAlarm(bc: bare.ByteCursor): EventActorAckAlarm {
+    return {
+        throughTs: bare.readI64(bc),
+    }
+}
+
+export function writeEventActorAckAlarm(bc: bare.ByteCursor, x: EventActorAckAlarm): void {
+    bare.writeI64(bc, x.throughTs)
+}
+
+/**
+ * A schedule pass with more than one due action is still running: sent before each action
+ * after the first, so the engine restarts its ack deadline instead of giving up on the alarm.
+ */
+export type EventActorAlarmProgress = null
+
 export type Event =
     | { readonly tag: "EventActorIntent"; readonly val: EventActorIntent }
     | { readonly tag: "EventActorStateUpdate"; readonly val: EventActorStateUpdate }
     | { readonly tag: "EventActorSetAlarm"; readonly val: EventActorSetAlarm }
+    | { readonly tag: "EventActorAckAlarm"; readonly val: EventActorAckAlarm }
+    | { readonly tag: "EventActorAlarmProgress"; readonly val: EventActorAlarmProgress }
 
 export function readEvent(bc: bare.ByteCursor): Event {
     const offset = bc.offset
@@ -1946,6 +1974,10 @@ export function readEvent(bc: bare.ByteCursor): Event {
             return { tag: "EventActorStateUpdate", val: readEventActorStateUpdate(bc) }
         case 2:
             return { tag: "EventActorSetAlarm", val: readEventActorSetAlarm(bc) }
+        case 3:
+            return { tag: "EventActorAckAlarm", val: readEventActorAckAlarm(bc) }
+        case 4:
+            return { tag: "EventActorAlarmProgress", val: null }
         default: {
             bc.offset = offset
             throw new bare.BareError(offset, "invalid tag")
@@ -1968,6 +2000,15 @@ export function writeEvent(bc: bare.ByteCursor, x: Event): void {
         case "EventActorSetAlarm": {
             bare.writeU8(bc, 2)
             writeEventActorSetAlarm(bc, x.val)
+            break
+        }
+        case "EventActorAckAlarm": {
+            bare.writeU8(bc, 3)
+            writeEventActorAckAlarm(bc, x.val)
+            break
+        }
+        case "EventActorAlarmProgress": {
+            bare.writeU8(bc, 4)
             break
         }
     }
@@ -3587,6 +3628,12 @@ export type ProtocolMetadata = {
      * the engine's stop commands, so its drain deadline is this period plus actorStopThreshold.
      */
     readonly envoyDrainPeriod: i64
+    /**
+     * Milliseconds the engine waits for `EventActorAckAlarm` or `EventActorAlarmProgress` after
+     * an alarm fired before it gives up on the alarm and records the actor as lost. The runtime
+     * times a scheduled action out below it, so a hung action is acked as failed instead.
+     */
+    readonly alarmAckTimeout: i64
 }
 
 export function readProtocolMetadata(bc: bare.ByteCursor): ProtocolMetadata {
@@ -3595,6 +3642,7 @@ export function readProtocolMetadata(bc: bare.ByteCursor): ProtocolMetadata {
         actorStopThreshold: bare.readI64(bc),
         maxResponsePayloadSize: bare.readU64(bc),
         envoyDrainPeriod: bare.readI64(bc),
+        alarmAckTimeout: bare.readI64(bc),
     }
 }
 
@@ -3603,6 +3651,7 @@ export function writeProtocolMetadata(bc: bare.ByteCursor, x: ProtocolMetadata):
     bare.writeI64(bc, x.actorStopThreshold)
     bare.writeU64(bc, x.maxResponsePayloadSize)
     bare.writeI64(bc, x.envoyDrainPeriod)
+    bare.writeI64(bc, x.alarmAckTimeout)
 }
 
 export type ToEnvoyInit = {
@@ -4279,4 +4328,4 @@ function assert(condition: boolean, message?: string): asserts condition {
     if (!condition) throw new Error(message ?? "Assertion failed")
 }
 
-export const VERSION = 10;
+export const VERSION = 11;

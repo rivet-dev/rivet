@@ -10,13 +10,13 @@ use crate::time::Instant;
 use anyhow::{Context as AnyhowContext, Result};
 use futures::future::BoxFuture;
 use parking_lot::{Mutex, RwLock};
-use rivet_envoy_client::handle::EnvoyHandle;
 use rivet_envoy_client::tunnel::HibernatingWebSocketMetadata;
+use rivet_envoy_client::{handle::EnvoyHandle, protocol::StopActorReason};
 use rivet_error::ActorSpecifier;
 use scc::HashMap as SccHashMap;
 use scc::HashSet as SccHashSet;
 use tokio::runtime::Handle;
-use tokio::sync::{Mutex as AsyncMutex, Notify, OnceCell, broadcast, mpsc, oneshot};
+use tokio::sync::{Mutex as AsyncMutex, Notify, OnceCell, broadcast, mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
@@ -109,6 +109,7 @@ pub(crate) struct ActorContextInner {
 	// accessors and are never held across `.await`.
 	pub(super) current_state: RwLock<Vec<u8>>,
 	pub(super) persisted: RwLock<PersistedActor>,
+	/// The alarm this generation last pushed to the engine, used only to skip repeated pushes.
 	pub(super) last_pushed_alarm: RwLock<Option<i64>>,
 	pub(super) run_wake_at: RwLock<Option<i64>>,
 	pub(super) run_wake_revision: AtomicU64,
@@ -156,11 +157,8 @@ pub(crate) struct ActorContextInner {
 	pub(super) schedule_local_alarm_task: Mutex<Option<LocalAlarmTask>>,
 	// Forced-sync: receivers are pushed/taken from sync paths and awaited after
 	// being moved out of the lock.
-	pub(super) schedule_pending_alarm_writes: Mutex<Vec<oneshot::Receiver<()>>>,
+	pub(super) schedule_pending_alarm_pushes: Mutex<Vec<oneshot::Receiver<()>>>,
 	pub(super) schedule_local_alarm_epoch: AtomicU64,
-	pub(super) schedule_alarm_push_epoch: AtomicU64,
-	/// Serializes the persists of acknowledged alarm pushes.
-	pub(super) schedule_alarm_persist_lock: AsyncMutex<()>,
 	pub(super) schedule_alarm_dispatch_enabled: AtomicBool,
 	pub(super) schedule_dirty_since_push: AtomicBool,
 	pub(super) schedule_mutation_lock: AsyncMutex<()>,
@@ -195,7 +193,10 @@ pub(crate) struct ActorContextInner {
 	destroy_completed: AtomicBool,
 	destroy_completion_notify: Notify,
 	abort_signal: Mutex<CancellationToken>,
+	startup_stop: OnceLock<watch::Receiver<Option<StopActorReason>>>,
+	migration_stop_reason: OnceLock<StopActorReason>,
 	shutdown_deadline: CancellationToken,
+	action_execution_revoked: CancellationToken,
 	// Forced-sync: runtime wiring slots are configured through synchronous
 	// lifecycle setup and cloned before sending events.
 	inspector: RwLock<Option<Inspector>>,
@@ -479,10 +480,8 @@ impl ActorContext {
 			schedule_internal_keep_awake: Mutex::new(None),
 			schedule_local_alarm_callback: Mutex::new(None),
 			schedule_local_alarm_task: Mutex::new(None),
-			schedule_pending_alarm_writes: Mutex::new(Vec::new()),
+			schedule_pending_alarm_pushes: Mutex::new(Vec::new()),
 			schedule_local_alarm_epoch: AtomicU64::new(0),
-			schedule_alarm_push_epoch: AtomicU64::new(0),
-			schedule_alarm_persist_lock: AsyncMutex::new(()),
 			schedule_alarm_dispatch_enabled: AtomicBool::new(true),
 			// A fresh actor context has no in-process record of a successful
 			// envoy alarm push yet, so the first sync must always push.
@@ -513,7 +512,10 @@ impl ActorContext {
 			destroy_completed: AtomicBool::new(false),
 			destroy_completion_notify: Notify::new(),
 			abort_signal: Mutex::new(abort_signal),
+			startup_stop: OnceLock::new(),
+			migration_stop_reason: OnceLock::new(),
 			shutdown_deadline,
+			action_execution_revoked: CancellationToken::new(),
 			inspector: RwLock::new(None),
 			inspector_attach_count: RwLock::new(None),
 			inspector_overlay_tx: RwLock::new(None),
@@ -840,6 +842,71 @@ impl ActorContext {
 		self.0.destroy_completed.store(false, Ordering::SeqCst);
 	}
 
+	pub(crate) fn migration_stopped(&self) -> Option<&StopActorReason> {
+		self.0.migration_stop_reason.get()
+	}
+
+	#[doc(hidden)]
+	pub fn migration_aborted_for_destroy(&self) -> bool {
+		matches!(
+			self.migration_stopped(),
+			Some(StopActorReason::Destroy | StopActorReason::StopIntent),
+		)
+	}
+
+	#[doc(hidden)]
+	pub async fn run_destroy_after_migration_abort(
+		&self,
+		callback: impl Future<Output = Result<()>>,
+	) {
+		if !self.migration_aborted_for_destroy() {
+			return;
+		}
+		let grace = self.sleep_config().effective_sleep_grace_period();
+		match crate::time::timeout(grace, callback).await {
+			Ok(Ok(())) => {}
+			Ok(Err(error)) => {
+				tracing::error!(actor_id = %self.actor_id(), ?error, "onDestroy failed after migration cancellation")
+			}
+			Err(_) => {
+				self.cancel_shutdown_deadline();
+				tracing::warn!(actor_id = %self.actor_id(), "onDestroy timed out after migration cancellation")
+			}
+		}
+	}
+
+	/// Runs the startup hook until it settles or Engine stops this generation.
+	pub async fn run_migration<T>(
+		&self,
+		callback: impl Future<Output = Result<T>>,
+		cancel_token: CancellationToken,
+		destroy_token: CancellationToken,
+	) -> Result<T> {
+		let result = if let Some(mut stop) = self.0.startup_stop.get().cloned() {
+			let result = tokio::select! {
+				biased;
+				_ = stop.wait_for(Option::is_some) => Err(ActorLifecycleError::Stopping.build()),
+				result = callback => result,
+			};
+			if let Some(reason) = stop.borrow().clone() {
+				let _ = self.0.migration_stop_reason.set(reason);
+				Err(ActorLifecycleError::Stopping.build())
+			} else {
+				result
+			}
+		} else {
+			callback.await
+		};
+		if result.is_err() {
+			if self.migration_aborted_for_destroy() {
+				destroy_token.cancel();
+			}
+			cancel_token.cancel();
+			self.cancel_actor_abort_signal();
+		}
+		result
+	}
+
 	#[doc(hidden)]
 	pub fn cancel_actor_abort_signal(&self) {
 		self.0.abort_signal.lock().cancel();
@@ -881,6 +948,31 @@ impl ActorContext {
 	#[doc(hidden)]
 	pub fn cancel_shutdown_deadline(&self) {
 		self.0.shutdown_deadline.cancel();
+	}
+
+	pub(crate) fn revoke_action_execution(&self) {
+		self.0.action_execution_revoked.cancel();
+	}
+
+	#[doc(hidden)]
+	pub async fn wait_for_action_revocation(&self) {
+		tokio::select! {
+			_ = self.0.shutdown_deadline.cancelled() => {}
+			_ = self.0.action_execution_revoked.cancelled() => {}
+			_ = self.wait_for_envoy_revocation() => {}
+		}
+	}
+
+	async fn wait_for_envoy_revocation(&self) {
+		let Some(mut stop) = self.0.startup_stop.get().cloned() else {
+			return std::future::pending().await;
+		};
+		// Loss drops the generation's sender even if a graceful stop
+		// already supplied the first stop reason.
+		drop(
+			stop.wait_for(|reason| matches!(reason, Some(StopActorReason::Lost)))
+				.await,
+		);
 	}
 
 	/// Deprecated no-op. Use `keep_awake` to hold the actor awake for the
@@ -1120,15 +1212,91 @@ impl ActorContext {
 		self.persisted()
 	}
 
-	/// Dispatches any scheduled actions whose deadline has already passed.
+	/// Claims every scheduled action whose deadline has already passed and runs them as one
+	/// schedule pass in a tracked shutdown task.
+	///
+	/// Returns once the claim committed. The pass itself runs the claimed actions one at a time
+	/// and acknowledges the engine's fired alarm when the last one finished; a claim that fails
+	/// sends nothing, which leaves the engine to retry the wake.
 	///
 	/// Foreign-runtime adapters should call this after startup callbacks complete
 	/// so overdue scheduled work enters the normal actor event loop.
 	pub async fn drain_overdue_scheduled_events(&self) -> Result<()> {
-		for dispatch in self.take_due_schedule_dispatches().await? {
-			self.dispatch_scheduled_action(dispatch).await;
-		}
+		let pass = self.take_due_schedule_dispatches().await?;
+		self.spawn_schedule_pass(pass);
 		Ok(())
+	}
+
+	/// Runs a claimed schedule pass off the actor task so a long action never blocks the
+	/// lifecycle loop. A pass that scanned nothing because dispatch is suspended is dropped
+	/// without an acknowledgement, since nothing due was handled. A pass that claimed nothing
+	/// has nothing to wait for and is acknowledged right away.
+	fn spawn_schedule_pass(&self, pass: crate::actor::schedule::DueSchedulePass) {
+		let Some(now_ms) = pass.now_ms else {
+			return;
+		};
+		if pass.dispatches.is_empty() {
+			self.send_alarm_ack(now_ms);
+			return;
+		}
+		let ctx = self.clone();
+		let internal_keep_awake_region = self.begin_work_region(ActorWorkKind::InternalKeepAwake);
+		let spawned = self.track_shutdown_task(async move {
+			let _internal_keep_awake_region = internal_keep_awake_region;
+			ctx.run_schedule_pass(now_ms, pass.dispatches).await;
+		});
+		if !spawned {
+			tracing::warn!(
+				actor_id = %self.actor_id(),
+				now_ms,
+				"schedule pass not run because the actor is tearing down; the engine retries the alarm"
+			);
+		}
+	}
+
+	/// Runs the claimed actions in order. Each action runs in its own tracked task; the pass
+	/// waits for its completion signal, bounded by `scheduled_action_timeout`, and records a
+	/// timed-out action as failed without aborting it. Progress is reported between actions and
+	/// the alarm is acknowledged through the claim's scan time after the last one, so the ack
+	/// follows every alarm the actions pushed.
+	async fn run_schedule_pass(
+		&self,
+		now_ms: i64,
+		dispatches: Vec<crate::actor::schedule::DueScheduleDispatch>,
+	) {
+		let action_timeout = self.scheduled_action_timeout().await;
+		for (index, dispatch) in dispatches.into_iter().enumerate() {
+			if index > 0 {
+				self.send_alarm_progress();
+			}
+			let event_id = dispatch.event_id.clone();
+			let action_name = dispatch.action.clone();
+			let history_id = dispatch.history_id;
+			let Some(done_rx) = self.dispatch_scheduled_action(dispatch) else {
+				tracing::warn!(
+					actor_id = %self.actor_id(),
+					event_id,
+					action_name,
+					"scheduled action not run because the actor is tearing down"
+				);
+				continue;
+			};
+			if crate::time::timeout(action_timeout, done_rx).await.is_ok() {
+				continue;
+			}
+			let timeout_ms = i64::try_from(action_timeout.as_millis()).unwrap_or(i64::MAX);
+			tracing::warn!(
+				actor_id = %self.actor_id(),
+				event_id,
+				action_name,
+				timeout_ms,
+				"scheduled action exceeded the alarm ack deadline margin; recording it as failed"
+			);
+			let error = crate::error::ScheduleRuntimeError::Timeout { timeout_ms }.build();
+			self.finish_schedule_dispatch(&event_id, history_id, Some(&error))
+				.await;
+		}
+		self.send_alarm_ack(now_ms);
 	}
 
 	pub(crate) fn metrics(&self) -> &ActorMetrics {
@@ -1244,6 +1412,9 @@ impl ActorContext {
 
 	#[doc(hidden)]
 	pub fn configure_envoy(&self, envoy_handle: EnvoyHandle, generation: Option<u32>) {
+		if let Some(stop) = envoy_handle.startup_stop() {
+			let _ = self.0.startup_stop.set(stop);
+		}
 		let _ = self
 			.0
 			.client_endpoint
@@ -1510,7 +1681,11 @@ impl ActorContext {
 						})
 					})
 					.collect();
-				envoy_handle.restore_hibernating_requests(self.actor_id().to_owned(), meta_entries);
+				envoy_handle.restore_hibernating_requests_for_generation(
+					self.actor_id().to_owned(),
+					self.sleep_generation(),
+					meta_entries,
+				);
 			}
 			self.record_connections_updated();
 			self.reset_sleep_timer();
@@ -1957,10 +2132,13 @@ impl ActorContext {
 		}
 	}
 
-	async fn dispatch_scheduled_action(
+	/// Runs one claimed scheduled action in a tracked shutdown task. The returned signal fires
+	/// once the action finished and its history row and recurring cleanup were recorded, or
+	/// never if the task could not be spawned, in which case `None` is returned.
+	fn dispatch_scheduled_action(
 		&self,
 		dispatch: crate::actor::schedule::DueScheduleDispatch,
-	) {
+	) -> Option<oneshot::Receiver<()>> {
 		let ctx = self.clone();
 		let event_id = dispatch.event_id;
 		let action = dispatch.action;
@@ -1969,8 +2147,9 @@ impl ActorContext {
 		let recurring_name = scheduled_fire.name.clone();
 		let history_id = dispatch.history_id;
 		let internal_keep_awake_region = self.begin_work_region(ActorWorkKind::InternalKeepAwake);
+		let (done_tx, done_rx) = oneshot::channel();
 
-		self.track_shutdown_task(async move {
+		let spawned = self.track_shutdown_task(async move {
 			let _internal_keep_awake_region = internal_keep_awake_region;
 			ctx.record_user_task_started(UserTaskKind::ScheduledAction);
 			let user_task_started_at = Instant::now();
@@ -2048,7 +2227,9 @@ impl ActorContext {
 				UserTaskKind::ScheduledAction,
 				user_task_started_at.elapsed(),
 			);
+			let _ = done_tx.send(());
 		});
+		if spawned { Some(done_rx) } else { None }
 	}
 
 	fn inspector_attach_count_arc(&self) -> Option<Arc<AtomicU32>> {

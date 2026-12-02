@@ -63,24 +63,26 @@ fn permitted(
 }
 impl Executor<ClusterConfigStateMachine> for ConfigExecutor {
 	fn execute(&self, effect: Effect, ctx: EffectContext<ClusterConfigStateMachine>) {
-		let inbox = ctx.inbox();
-		let env = ctx.env();
-		if let Effect::CancelOperation { op } = effect {
-			let mut active = self.active.lock();
-			if active.as_ref().is_some_and(|(current, _)| *current == op)
-				&& let Some((_, task)) = active.take()
-			{
-				task.abort();
-			}
-			return;
-		}
 		let op = match &effect {
 			Effect::ReadConfigRequest { op }
 			| Effect::PrepareConfigRequest { op, .. }
 			| Effect::WriteConfigRequest { op, .. }
 			| Effect::ApplyConfigRequest { op, .. } => *op,
-			Effect::CancelOperation { .. } => unreachable!(),
+			Effect::CancelOperation { op } => {
+				let mut active = self.active.lock();
+				if active.as_ref().is_some_and(|(current, _)| current == op)
+					&& let Some((_, task)) = active.take()
+				{
+					task.abort();
+				}
+				return;
+			}
+			Effect::WarnBootstrapFailure { error } => {
+				tracing::warn!(%error, "cluster config bootstrap attempt failed");
+				return;
+			}
 		};
+		let env = ctx.env();
 		if !permitted(&self.snapshot, &self.alive, env.as_ref(), op) {
 			return;
 		}
@@ -109,7 +111,7 @@ impl Executor<ClusterConfigStateMachine> for ConfigExecutor {
 		let snapshot = self.snapshot.clone();
 		let alive = self.alive.clone();
 		let store = self.store.clone();
-		let inbox = inbox.clone();
+		let inbox = ctx.inbox().clone();
 		let task = ctx.spawn_in(&self.tasks, async move {
 			if !permitted(&snapshot, &alive, env_task.as_ref(), op) {
 				return;

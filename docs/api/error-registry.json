@@ -36,6 +36,7 @@
 						{
 							"status": 409,
 							"surfaces": [
+								"control plane",
 								"gateway"
 							]
 						}
@@ -59,22 +60,50 @@
 				{
 					"code": "duplicate_key",
 					"message": "Actor key already in use.",
-					"statuses": []
+					"statuses": [
+						{
+							"status": 409,
+							"surfaces": [
+								"control plane"
+							]
+						}
+					]
 				},
 				{
 					"code": "fork_failed",
 					"message": "The actor fork failed.",
-					"statuses": []
+					"statuses": [
+						{
+							"status": 409,
+							"surfaces": [
+								"control plane"
+							]
+						}
+					]
 				},
 				{
 					"code": "fork_pending",
 					"message": "The actor fork is still in progress; read the new actor later.",
-					"statuses": []
+					"statuses": [
+						{
+							"status": 504,
+							"surfaces": [
+								"control plane"
+							]
+						}
+					]
 				},
 				{
 					"code": "fork_too_deep",
 					"message": "The actor is too many forks deep to fork again.",
-					"statuses": []
+					"statuses": [
+						{
+							"status": 409,
+							"surfaces": [
+								"control plane"
+							]
+						}
+					]
 				},
 				{
 					"code": "fork_unavailable",
@@ -273,7 +302,6 @@
 						{
 							"status": 403,
 							"surfaces": [
-								"control plane",
 								"gateway"
 							]
 						}
@@ -291,7 +319,6 @@
 						{
 							"status": 404,
 							"surfaces": [
-								"control plane",
 								"gateway"
 							]
 						}
@@ -304,7 +331,6 @@
 						{
 							"status": 401,
 							"surfaces": [
-								"control plane",
 								"gateway"
 							]
 						}
@@ -323,7 +349,6 @@
 						{
 							"status": 403,
 							"surfaces": [
-								"control plane",
 								"gateway"
 							]
 						}
@@ -369,7 +394,14 @@
 				{
 					"code": "operation_unavailable",
 					"message": "The operation cannot be granted until every engine worker supports it. Retry after the engine upgrade finishes.",
-					"statuses": []
+					"statuses": [
+						{
+							"status": 503,
+							"surfaces": [
+								"control plane"
+							]
+						}
+					]
 				},
 				{
 					"code": "token_expired",
@@ -931,6 +963,7 @@
 						{
 							"status": 503,
 							"surfaces": [
+								"control plane",
 								"gateway"
 							]
 						}
@@ -989,7 +1022,14 @@
 				{
 					"code": "protected",
 					"message": "The default namespace cannot be archived.",
-					"statuses": []
+					"statuses": [
+						{
+							"status": 403,
+							"surfaces": [
+								"control plane"
+							]
+						}
+					]
 				}
 			]
 		},
@@ -1325,6 +1365,18 @@
 				{
 					"code": "max_schedules_exceeded",
 					"message": "Actor schedule limit reached.",
+					"statuses": [
+						{
+							"status": 400,
+							"surfaces": [
+								"gateway"
+							]
+						}
+					]
+				},
+				{
+					"code": "timeout",
+					"message": "Scheduled action timed out.",
 					"statuses": [
 						{
 							"status": 400,

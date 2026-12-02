@@ -36,10 +36,11 @@ use crate::keys::{
 	kv::ActiveEnvoyStateKey, kv::ActiveEnvoyStatePrefix, kv::ActiveEnvoyVersionKey,
 	kv::ActiveEnvoyVersionPrefix, kv::ActorIndexKey, kv::ActorIndexPrefix,
 	kv::DestroyedActorIndexKey, kv::DestroyedActorIndexPrefix, kv::EnvoyIndexKey,
-	kv::EnvoyIndexPrefix, kv::EnvoyPoolKey, kv::EnvoyPoolPrefix, kv::PoolEnvoyVersionKey,
-	kv::at_write_version, partition::ActiveEnvoyIndexVolume, partition::ActorIndexVolume,
-	partition::EnvoyIndexVolume, partition::EnvoyPoolIndexVolume, partition::EnvoyVolume,
-	partition::LegacyActorIndexVolume, partition::actor_index_bucket,
+	kv::EnvoyIndexPrefix, kv::EnvoyPoolKey, kv::EnvoyPoolPrefix, kv::LostActorIndexKey,
+	kv::LostActorIndexPrefix, kv::PoolEnvoyVersionKey, kv::at_write_version,
+	partition::ActiveEnvoyIndexVolume, partition::ActorIndexVolume, partition::EnvoyIndexVolume,
+	partition::EnvoyPoolIndexVolume, partition::EnvoyVolume, partition::LegacyActorIndexVolume,
+	partition::LostActorIndexVolume, partition::actor_index_bucket,
 };
 use crate::wire;
 use anyhow::{Context, Result, ensure};
@@ -56,10 +57,12 @@ use rivet_keys::keys::{
 	codec::{AtVersion, DescendingU64, FormalKey, SubspaceRange},
 	tags::depot_command::{
 		PEGBOARD_INDEX_DELETE_ACTIVE_ENVOY, PEGBOARD_INDEX_DELETE_ACTOR,
-		PEGBOARD_INDEX_INSERT_ACTOR, PEGBOARD_INDEX_INSERT_ENVOY,
-		PEGBOARD_INDEX_LIST_ACTIVE_ENVOY_STATES, PEGBOARD_INDEX_LIST_ACTIVE_ENVOYS,
-		PEGBOARD_INDEX_LIST_ACTORS, PEGBOARD_INDEX_LIST_ENVOY_POOLS, PEGBOARD_INDEX_LIST_ENVOYS,
-		PEGBOARD_INDEX_READ_DESTROYED_ACTOR, PEGBOARD_INDEX_UPSERT_ACTIVE_ENVOY,
+		PEGBOARD_INDEX_DELETE_LOST_ACTOR, PEGBOARD_INDEX_INSERT_ACTOR, PEGBOARD_INDEX_INSERT_ENVOY,
+		PEGBOARD_INDEX_INSERT_LOST_ACTOR, PEGBOARD_INDEX_LIST_ACTIVE_ENVOY_STATES,
+		PEGBOARD_INDEX_LIST_ACTIVE_ENVOYS, PEGBOARD_INDEX_LIST_ACTORS,
+		PEGBOARD_INDEX_LIST_ENVOY_POOLS, PEGBOARD_INDEX_LIST_ENVOYS,
+		PEGBOARD_INDEX_LIST_LOST_ACTORS, PEGBOARD_INDEX_READ_DESTROYED_ACTOR,
+		PEGBOARD_INDEX_UPSERT_ACTIVE_ENVOY,
 	},
 };
 use rivet_util::Id;
@@ -130,6 +133,41 @@ impl Command for IndexListActors {
 	const CREATE_IF_MISSING: bool = false;
 	type Request = rivet_data::versioned::IndexListActorsRequest;
 	type Response = rivet_data::versioned::IndexListActorsResponse;
+}
+
+/// Records an actor in its namespace's lost actor index, at the time its state names.
+pub struct IndexInsertLostActor;
+
+impl Command for IndexInsertLostActor {
+	const TAG: CommandTag = CommandTag(PEGBOARD_INDEX_INSERT_LOST_ACTOR);
+	const CREATE_IF_MISSING: bool = true;
+	type Request = rivet_data::versioned::IndexInsertLostActorRequest;
+	type Response = rivet_data::versioned::IndexInsertLostActorResponse;
+}
+
+/// Removes an actor's entry from its namespace's lost actor index. A namespace whose index
+/// volume was never created has no entry to remove, so a missing volume is reported as
+/// `VolumeNotFound` and the caller treats it as done.
+pub struct IndexDeleteLostActor;
+
+impl Command for IndexDeleteLostActor {
+	const TAG: CommandTag = CommandTag(PEGBOARD_INDEX_DELETE_LOST_ACTOR);
+	const CREATE_IF_MISSING: bool = false;
+	type Request = rivet_data::versioned::IndexDeleteLostActorRequest;
+	type Response = rivet_data::versioned::IndexDeleteLostActorResponse;
+}
+
+/// Lists a namespace's lost actors, newest first. A listing must not create the index volume,
+/// so a missing one is reported as `VolumeNotFound` and [`list_lost_actors`] treats it as
+/// empty.
+pub struct IndexListLostActors;
+
+impl Command for IndexListLostActors {
+	const TAG: CommandTag = CommandTag(PEGBOARD_INDEX_LIST_LOST_ACTORS);
+	const READ_ONLY: bool = true;
+	const CREATE_IF_MISSING: bool = false;
+	type Request = rivet_data::versioned::IndexListLostActorsRequest;
+	type Response = rivet_data::versioned::IndexListLostActorsResponse;
 }
 
 /// Reads when one destroyed incarnation of an actor left the index. A bucket volume that was
@@ -240,6 +278,19 @@ pub fn register(registry: &mut CommandRegistry, ctx: &EngineContext) -> Result<(
 	registry.register_with_concurrency::<IndexListActors>(
 		concurrency,
 		move |db: KvHandle, request| list_actors_handler(buckets, db, request),
+	)?;
+	registry.register_with_concurrency::<IndexInsertLostActor>(
+		concurrency,
+		|db: KvHandle, request| insert_lost_actor_handler(db, request),
+	)?;
+	registry.register_with_concurrency::<IndexDeleteLostActor>(
+		concurrency,
+		|db: KvHandle, request| delete_lost_actor_handler(db, request),
+	)?;
+	registry.register_snapshot_read::<IndexListLostActors>(
+		concurrency,
+		None,
+		|db: KvHandle, request| list_lost_actors_handler(db, request),
 	)?;
 	registry
 		.register_with_concurrency::<IndexInsertEnvoy>(concurrency, |db: KvHandle, request| {
@@ -450,6 +501,133 @@ async fn list_actors_handler(
 		actors,
 		has_more,
 		destroyed,
+	})
+}
+
+async fn insert_lost_actor_handler(
+	db: KvHandle,
+	request: wire::IndexInsertLostActorRequest,
+) -> Result<()> {
+	let actor_id = Id::from_slice(&request.actor_id).context("invalid lost index actor id")?;
+	let key = LostActorIndexKey::new(request.lost_unix_ms, actor_id);
+
+	let mut txn = db.begin().await?;
+	txn.put(&key.pack(), &[])?;
+	db.commit(txn).await?;
+
+	Ok(())
+}
+
+async fn delete_lost_actor_handler(
+	db: KvHandle,
+	request: wire::IndexDeleteLostActorRequest,
+) -> Result<()> {
+	let actor_id = Id::from_slice(&request.actor_id).context("invalid lost index actor id")?;
+	let key = LostActorIndexKey::new(request.lost_unix_ms, actor_id);
+
+	let mut txn = db.begin().await?;
+	txn.delete(&key.pack())?;
+	db.commit(txn).await?;
+
+	Ok(())
+}
+
+/// Lists the lost entries newest first, strictly after `request.after`. Reads at most
+/// `min(limit, 100) + 1` entries.
+async fn list_lost_actors_handler(
+	db: KvHandle,
+	request: wire::IndexListLostActorsRequest,
+) -> Result<wire::IndexListLostActorsResponse> {
+	ensure!(
+		request.limit > 0,
+		"lost actor index listing limit must be positive"
+	);
+	let limit = (request.limit as usize).min(PAGE_SIZE);
+	let range = LostActorIndexPrefix::new().range();
+	let upper = match &request.after {
+		Some(after) => {
+			let actor_id =
+				Id::from_slice(&after.actor_id).context("invalid lost index cursor actor id")?;
+			LostActorIndexKey::new(after.lost_unix_ms, actor_id)
+				.pack()
+				.to_vec()
+		}
+		None => range.end.clone(),
+	};
+
+	let mut snapshot = db.snapshot().await?;
+	let rows = snapshot
+		.scan(
+			(
+				Bound::Included(range.start.as_slice()),
+				Bound::Excluded(upper.as_slice()),
+			),
+			Some(limit + 1),
+			true,
+		)
+		.await?;
+	let has_more = rows.len() > limit;
+	let mut actors = Vec::with_capacity(rows.len().min(limit));
+	for (raw_key, _) in rows.into_iter().take(limit) {
+		let key = LostActorIndexKey::unpack(&raw_key).context("invalid lost actor index key")?;
+		actors.push(wire::IndexLostActorCursor {
+			lost_unix_ms: key.lost_unix_ms,
+			actor_id: key.actor_id.as_bytes().into(),
+		});
+	}
+
+	Ok(wire::IndexListLostActorsResponse { actors, has_more })
+}
+
+/// One page of a namespace's lost actors.
+pub struct LostActorPage {
+	/// Entries in descending `(lost_unix_ms, actor_id)` order.
+	pub actors: Vec<wire::IndexLostActorCursor>,
+	/// The position to resume from, present only when more entries may follow.
+	pub cursor: Option<wire::IndexLostActorCursor>,
+}
+
+/// Lists up to `limit` (at most 100) lost actors of `namespace`, newest first, strictly after
+/// `after`. Legacy: an ungrouped namespace has no lost actor index, so it lists none.
+pub async fn list_lost_actors(
+	ctx: &EngineContext,
+	namespace: &crate::NamespaceStanding,
+	after: Option<wire::IndexLostActorCursor>,
+	limit: usize,
+) -> Result<LostActorPage> {
+	ensure!(limit > 0, "lost actor listing limit must be positive");
+	let limit = limit.min(PAGE_SIZE);
+	let Some(group) = namespace.group_id() else {
+		return Ok(LostActorPage {
+			actors: Vec::new(),
+			cursor: None,
+		});
+	};
+	let result = ctx
+		.depot()
+		.command::<IndexListLostActors>(
+			&LostActorIndexVolume::new(group).volume_key(),
+			wire::IndexListLostActorsRequest {
+				after,
+				limit: limit as u32,
+			},
+		)
+		.await;
+	let page = match result {
+		Ok(page) => page,
+		Err(error) if is_volume_not_found(&error) => wire::IndexListLostActorsResponse {
+			actors: Vec::new(),
+			has_more: false,
+		},
+		Err(error) => return Err(error),
+	};
+	let cursor = match page.has_more {
+		true => page.actors.last().cloned(),
+		false => None,
+	};
+	Ok(LostActorPage {
+		actors: page.actors,
+		cursor,
 	})
 }
 

@@ -62,6 +62,7 @@ Matching actors and a cursor for the next page. `pagination.cursor` is `null` on
 | `actors[].sleep_ts` | `integer \| null` | When a sleeping actor went to sleep, in Unix milliseconds. `null` while the actor is not asleep, and for an actor that has not slept since the engine began recording it. |
 | `actors[].reschedule_ts` | `integer \| null` | When the actor will next try to allocate. Not recorded, so always `null`. Deprecated. |
 | `actors[].destroy_ts` | `integer \| null` | When the actor was destroyed, in Unix milliseconds. Only set in listings that include destroyed actors; otherwise `null`. |
+| `actors[].lost_ts` | `integer \| null` | When the engine recorded the actor lost, in Unix milliseconds: its wake attempts kept failing, or a fired alarm was never acknowledged by the runtime. `null` while the actor is not lost. A lost actor is listed by [List Lost Actors](/docs/api/actors/list-lost) until a request, a reschedule or [Wake Lost Actors](/docs/api/actors/wake-lost) wakes it. |
 | `actors[].forked_from` | `any \| null \| string` | ID of the source actor this actor's database was forked from, or `null` for an actor that was not made by [Fork Actor](/docs/api/actors/fork). |
 | `pagination` | `object` |  |
 | `pagination.cursor` | `string \| null` | Cursor for the next page, or `null` when there are no more results. |
@@ -79,6 +80,7 @@ Matching actors and a cursor for the next page. `pagination.cursor` is `null` on
       "connectable_ts": null,
       "sleep_ts": null,
       "destroy_ts": null,
+      "lost_ts": null,
       "forked_from": null
     }
   ],

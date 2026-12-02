@@ -21,4 +21,15 @@ lazy_static::lazy_static! {
 		"Configured cap on the pool names one process tracks for refused node connects."),
 		*REGISTRY
 	).unwrap();
+	pub(crate) static ref PENDING_COMMAND_ACKS: IntGauge = register_int_gauge_with_registry!(
+		Opts::new("pegboard_node_pending_command_acks",
+		"Node command acks held across node connections before delivery to their actors. Each connection holds at most pegboard_node_actor_handles_capacity."),
+		*REGISTRY
+	).unwrap();
+	pub(crate) static ref COMMAND_ACKS_TOTAL: IntCounterVec = register_int_counter_vec_with_registry!(
+		Opts::new("pegboard_node_command_acks_total",
+		"Node command acks by result: delivered to the actor, discarded because the actor reported running or stopped first, or dropped because the fleet cannot carry them yet or delivery failed."),
+		&["result"],
+		*REGISTRY
+	).unwrap();
 }

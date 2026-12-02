@@ -1098,7 +1098,7 @@ async fn create_actor_inner(
 			.await?
 			.context("keyless actor was destroyed during creation")?;
 		return Ok(Created::Actor(Json(
-			json!({ "actor": actor_json(&data, None, &namespace.name, None)?, "created": true }),
+			json!({ "actor": actor_json(&data, None, &namespace.name, None, None)?, "created": true }),
 		)));
 	};
 
@@ -1122,7 +1122,13 @@ async fn create_actor_inner(
 		if !get_or_create {
 			return Err(DuplicateKey.build());
 		}
-		let listed = actor_json(&actor.data, actor.phase.as_ref(), &namespace.name, None)?;
+		let listed = actor_json(
+			&actor.data,
+			actor.phase.as_ref(),
+			&namespace.name,
+			None,
+			actor.lost_unix_ms,
+		)?;
 		return Ok(Created::Actor(Json(
 			json!({ "actor": listed, "created": false }),
 		)));
@@ -1175,7 +1181,13 @@ async fn create_actor_inner(
 				if !get_or_create {
 					return Err(DuplicateKey.build());
 				}
-				let listed = actor_json(&actor.data, actor.phase.as_ref(), &namespace.name, None)?;
+				let listed = actor_json(
+					&actor.data,
+					actor.phase.as_ref(),
+					&namespace.name,
+					None,
+					actor.lost_unix_ms,
+				)?;
 				return Ok(Created::Actor(Json(
 					json!({ "actor": listed, "created": false }),
 				)));
@@ -1215,7 +1227,7 @@ async fn create_actor_inner(
 			continue;
 		};
 		return Ok(Created::Actor(Json(
-			json!({ "actor": actor_json(&data, None, &namespace.name, None)?, "created": true }),
+			json!({ "actor": actor_json(&data, None, &namespace.name, None, None)?, "created": true }),
 		)));
 	}
 }
@@ -1739,7 +1751,7 @@ async fn fork_actor_inner(
 			)
 			.await?;
 			return Ok(Json(
-				json!({ "actor": actor_json(&data, None, &namespace.name, None)? }),
+				json!({ "actor": actor_json(&data, None, &namespace.name, None, None)? }),
 			));
 		}
 	})
@@ -2027,6 +2039,7 @@ pub async fn list_actors(
 						actor.phase.as_ref(),
 						&namespace.name,
 						None,
+						actor.lost_unix_ms,
 					)?),
 				}
 			}
@@ -2064,6 +2077,7 @@ async fn lookup_actor(
 			actor.phase.as_ref(),
 			&namespace.name,
 			None,
+			actor.lost_unix_ms,
 		)?));
 	}
 	if !include_destroyed {
@@ -2083,6 +2097,7 @@ async fn lookup_actor(
 		actor.phase.as_ref(),
 		&namespace.name,
 		destroy_unix_ms,
+		actor.lost_unix_ms,
 	)?))
 }
 
@@ -2096,7 +2111,7 @@ fn destroyed_entry_json(
 	create_unix_ms: i64,
 	destroy_unix_ms: i64,
 ) -> Result<Value> {
-	let mut actor = actor_json(data, None, namespace, Some(destroy_unix_ms))?;
+	let mut actor = actor_json(data, None, namespace, Some(destroy_unix_ms), None)?;
 	actor["create_ts"] = json!(create_unix_ms);
 	Ok(actor)
 }
@@ -2242,6 +2257,196 @@ fn parse_cursor(value: &str) -> Result<wire::IndexActorCursor> {
 	}
 }
 
+/// Lists the namespace's lost actors, newest first: actors whose wake retries ran out or whose
+/// fired alarm the runtime never acknowledged. Each index entry is joined with its actor's
+/// record, as a listing by name is.
+pub async fn list_lost_actors(
+	State(ctx): State<EngineContext>,
+	Query(query): Query<HashMap<String, String>>,
+) -> Result<Json<Value>, ApiError> {
+	let namespace = namespace(&ctx, query.get("namespace").map(String::as_str)).await?;
+	let limit = parse_limit(query.get("limit").map(String::as_str))?;
+	let after = query
+		.get("cursor")
+		.map(|cursor| parse_lost_cursor(cursor))
+		.transpose()?;
+
+	let page = pegboard::index::list_lost_actors(&ctx, &namespace, after, limit).await?;
+	let reads = read_lost_entries(&ctx, &namespace, &page.actors).await?;
+	let mut actors = Vec::with_capacity(reads.len());
+	for (_entry, actor) in reads {
+		if let Some(listed) = lost_actor_json(actor.as_ref(), &namespace)? {
+			actors.push(listed);
+		}
+	}
+	let next_cursor = page
+		.cursor
+		.map(|cursor| format_lost_cursor(&cursor))
+		.transpose()?;
+
+	Ok(Json(json!({
+		"actors": actors,
+		"pagination": { "cursor": next_cursor },
+	})))
+}
+
+/// Reads the record of every lost index entry's actor. The reads run in parallel and keep the
+/// index order.
+async fn read_lost_entries(
+	ctx: &EngineContext,
+	namespace: &NamespaceStanding,
+	entries: &[wire::IndexLostActorCursor],
+) -> Result<Vec<(wire::IndexLostActorCursor, Option<ReadActor>)>> {
+	let reads = futures_util::stream::iter(entries.iter().cloned())
+		.map(|entry| async move {
+			let actor_id = Id::from_slice(&entry.actor_id)?;
+			let (_group, read) = resolve_actor(ctx, namespace, actor_id).await?;
+			let actor = read.and_then(read_actor_of);
+			anyhow::Ok((entry, actor))
+		})
+		.buffered(ACTOR_READ_CONCURRENCY)
+		.collect::<Vec<_>>()
+		.await;
+	reads.into_iter().collect()
+}
+
+/// A lost index entry's actor in the listing's public shape, whose `lost_ts` comes from the
+/// actor's own state. `None` when the entry's actor has no data yet, is gone, was destroyed, or
+/// belongs to another namespace: the entry is left out of the page and the cursor still
+/// advances.
+fn lost_actor_json(
+	actor: Option<&ReadActor>,
+	namespace: &NamespaceStanding,
+) -> Result<Option<Value>> {
+	let Some(actor) = actor else {
+		return Ok(None);
+	};
+	if actor.destroyed || !belongs(&actor.data, namespace) {
+		return Ok(None);
+	}
+	let listed = actor_json(
+		&actor.data,
+		actor.phase.as_ref(),
+		&namespace.name,
+		None,
+		actor.lost_unix_ms,
+	)?;
+	Ok(Some(listed))
+}
+
+/// One page of the namespace's lost actor index to wake.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WakeLostActorsRequest {
+	limit: Option<usize>,
+	cursor: Option<String>,
+}
+
+/// The validated form of a [`WakeLostActorsRequest`].
+#[derive(Debug, PartialEq, Eq)]
+struct WakeLostPage {
+	limit: usize,
+	after: Option<wire::IndexLostActorCursor>,
+}
+
+impl WakeLostActorsRequest {
+	/// An empty body wakes the first page with the default limit.
+	fn validate(self) -> Result<WakeLostPage> {
+		let limit = self.limit.unwrap_or(LIST_PAGE_SIZE);
+		if !(1..=LIST_PAGE_SIZE).contains(&limit) {
+			return Err(InvalidLimit.build());
+		}
+		let after = self.cursor.as_deref().map(parse_lost_cursor).transpose()?;
+		Ok(WakeLostPage { limit, after })
+	}
+}
+
+/// Wakes one page of the namespace's lost actor index. Each wake sends the actor a start
+/// attempt, as a request to it would; the actor removes its own lost index entry when it wakes.
+/// An entry whose actor the namespace no longer holds, as one destroyed since it was listed, is
+/// reported as skipped. A single actor is woken through its reschedule endpoint instead.
+pub async fn wake_lost_actors(
+	State(ctx): State<EngineContext>,
+	Query(query): Query<NamespaceQuery>,
+	Json(body): Json<WakeLostActorsRequest>,
+) -> Result<Json<Value>, ApiError> {
+	let namespace = namespace(&ctx, query.namespace.as_deref()).await?;
+	let WakeLostPage { limit, after } = body.validate()?;
+
+	let page = pegboard::index::list_lost_actors(&ctx, &namespace, after, limit).await?;
+	let actor_ids = page
+		.actors
+		.iter()
+		.map(|entry| Id::from_slice(&entry.actor_id))
+		.collect::<Result<Vec<_>, _>>()?;
+	let next_cursor = page
+		.cursor
+		.map(|cursor| format_lost_cursor(&cursor))
+		.transpose()?;
+
+	let mut woken = Vec::new();
+	let mut skipped = Vec::new();
+	for actor_id in actor_ids {
+		if wake_lost_actor(&ctx, &namespace, actor_id).await? {
+			woken.push(actor_id.to_string());
+		} else {
+			skipped.push(actor_id.to_string());
+		}
+	}
+
+	Ok(Json(json!({
+		"woken": woken,
+		"skipped": skipped,
+		"pagination": { "cursor": next_cursor },
+	})))
+}
+
+/// Sends one lost actor a start attempt. `false` when the namespace holds no such actor, which
+/// a wake of a page tolerates: the entry's actor may have been destroyed since it was listed.
+async fn wake_lost_actor(
+	ctx: &EngineContext,
+	namespace: &NamespaceStanding,
+	actor_id: Id,
+) -> Result<bool> {
+	let event = wire::ActorEvent::TryStart(wire::TryStart { waiter: None });
+	let v2_call = (Method::POST, format!("/actors/{actor_id}/wake"));
+	match send_actor_event(ctx, namespace, actor_id, event, v2_call).await {
+		Ok(_) => Ok(true),
+		Err(error) if is_actor_not_found(&error) => Ok(false),
+		Err(error) => Err(error),
+	}
+}
+
+fn is_actor_not_found(error: &anyhow::Error) -> bool {
+	error.chain().any(|cause| {
+		cause
+			.downcast_ref::<rivet_error::RivetError>()
+			.is_some_and(|error| error.group() == "actor" && error.code() == "not_found")
+	})
+}
+
+/// Encodes a lost listing position as the opaque public cursor `"{lost_ms}.{actor_id}"`.
+fn format_lost_cursor(cursor: &wire::IndexLostActorCursor) -> Result<String> {
+	let actor_id = Id::from_slice(&cursor.actor_id)?;
+	Ok(format!("{}.{}", cursor.lost_unix_ms, actor_id))
+}
+
+/// Parses a lost listing cursor: the exact encoding [`format_lost_cursor`] produces.
+fn parse_lost_cursor(value: &str) -> Result<wire::IndexLostActorCursor> {
+	let parsed = value.split_once('.').and_then(|(ms, actor_id)| {
+		let lost_unix_ms = ms.parse::<i64>().ok()?;
+		let actor_id = Id::parse(actor_id).ok()?;
+		Some(wire::IndexLostActorCursor {
+			lost_unix_ms,
+			actor_id: actor_id.as_bytes().into(),
+		})
+	});
+	match parsed {
+		Some(cursor) if format_lost_cursor(&cursor).ok().as_deref() == Some(value) => Ok(cursor),
+		Some(_) | None => Err(InvalidCursor.build()),
+	}
+}
+
 pub async fn get_actor(
 	State(ctx): State<EngineContext>,
 	Path(actor_id): Path<String>,
@@ -2266,7 +2471,13 @@ pub async fn get_actor(
 		return Err(ActorNotFound.build().into());
 	};
 
-	let listed = actor_json(&actor.data, actor.phase.as_ref(), &namespace.name, None)?;
+	let listed = actor_json(
+		&actor.data,
+		actor.phase.as_ref(),
+		&namespace.name,
+		None,
+		actor.lost_unix_ms,
+	)?;
 	Ok(Json(json!({ "actor": listed })))
 }
 
@@ -2654,6 +2865,8 @@ pub(super) struct ReadActor {
 	/// The current incarnation's phase, which says when the actor last became connectable or
 	/// went to sleep.
 	phase: Option<wire::ActorPhase>,
+	/// When the actor was recorded lost, while it is in its namespace's lost actor index.
+	lost_unix_ms: Option<i64>,
 }
 
 /// What a read of an actor found.
@@ -2698,6 +2911,7 @@ fn read_actor_of(res: wire::ActorReadResponse) -> Option<ReadActor> {
 		destroyed,
 		held,
 		phase: res.phase,
+		lost_unix_ms: res.lost_unix_ms,
 	})
 }
 
@@ -2742,6 +2956,7 @@ pub fn actor_json(
 	phase: Option<&wire::ActorPhase>,
 	namespace: &str,
 	destroy_unix_ms: Option<i64>,
+	lost_unix_ms: Option<i64>,
 ) -> Result<Value> {
 	let (connectable_unix_ms, sleep_unix_ms) = match phase {
 		Some(wire::ActorPhase::Running(running)) => (running.connectable_unix_ms, None),
@@ -2771,6 +2986,7 @@ pub fn actor_json(
 		"sleep_ts": sleep_unix_ms,
 		"reschedule_ts": null,
 		"destroy_ts": destroy_unix_ms,
+		"lost_ts": lost_unix_ms,
 		"forked_from": forked_from_json(actor)?,
 	}))
 }

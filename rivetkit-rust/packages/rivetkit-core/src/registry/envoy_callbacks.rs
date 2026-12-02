@@ -56,17 +56,23 @@ impl EnvoyCallbacks for RegistryCallbacks {
 			ctx.set_start_received_at(received_at);
 			ctx.set_start_fork(fork);
 
-			dispatcher
+			let result = dispatcher
 				.start_actor(StartActorRequest {
 					actor_id: actor_id.clone(),
 					generation,
 					actor_name: actor_name.to_string(),
 					input: input.map(Into::into),
-					ctx,
+					ctx: ctx.clone(),
 				})
-				.await?;
-
-			Ok(())
+				.await;
+			if result.is_err()
+				&& ctx
+					.migration_stopped()
+					.is_some_and(|reason| !matches!(reason, protocol::StopActorReason::Lost))
+			{
+				return Err(rivet_envoy_client::callbacks::ActorStartStopped.into());
+			}
+			result
 		})
 	}
 

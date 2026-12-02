@@ -77,6 +77,18 @@ impl ActorStopHandle {
 	}
 }
 
+/// The start returned after handling an explicit stop, and its cleanup is complete.
+#[derive(Debug)]
+pub struct ActorStartStopped;
+
+impl std::fmt::Display for ActorStartStopped {
+	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+		f.write_str("actor stopped during startup")
+	}
+}
+
+impl std::error::Error for ActorStartStopped {}
+
 /// Callbacks that the consumer of the envoy client must implement.
 pub trait EnvoyCallbacks: Send + Sync + 'static {
 	fn on_connect(&self, _handle: EnvoyHandle) {}

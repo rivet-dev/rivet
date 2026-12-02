@@ -9,15 +9,20 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 /// Maps one envoy event to the actor event it drives. The envoy protocol's epoch is the
-/// actor's epoch.
-pub(crate) fn actor_event(event: &p::EventWrapper) -> wire::ActorEvent {
+/// actor's epoch. `protocol_version` is the connection's, carried on the running report so the
+/// state machine knows what the hosting envoy sends with no lookup of its own.
+pub(crate) fn actor_event(event: &p::EventWrapper, protocol_version: u16) -> wire::ActorEvent {
 	let kind = match &event.inner {
 		p::Event::EventActorIntent(intent) => match intent.intent {
 			p::ActorIntent::ActorIntentSleep => wire::ToEnvoyEventKind::ToEnvoyEventKindSleepIntent,
 			p::ActorIntent::ActorIntentStop => wire::ToEnvoyEventKind::ToEnvoyEventKindStopIntent,
 		},
 		p::Event::EventActorStateUpdate(update) => match &update.state {
-			p::ActorState::ActorStateRunning => wire::ToEnvoyEventKind::ToEnvoyEventKindRunning,
+			p::ActorState::ActorStateRunning => {
+				wire::ToEnvoyEventKind::ToEnvoyEventKindRunning(wire::ToEnvoyEventKindRunning {
+					envoy_protocol_version: protocol_version,
+				})
+			}
 			p::ActorState::ActorStateStopped(stopped) => {
 				wire::ToEnvoyEventKind::ToEnvoyEventKindStopped(wire::ToEnvoyEventKindStopped {
 					ok: match stopped.code {
@@ -37,6 +42,13 @@ pub(crate) fn actor_event(event: &p::EventWrapper) -> wire::ActorEvent {
 				alarm_unix_ms: alarm.alarm_ts,
 			})
 		}
+		// Any `throughTs` is safe to compare; the state machine decides what it clears.
+		p::Event::EventActorAckAlarm(ack) => {
+			wire::ToEnvoyEventKind::ToEnvoyEventKindAckAlarm(wire::ToEnvoyEventKindAckAlarm {
+				through_unix_ms: ack.through_ts,
+			})
+		}
+		p::Event::EventActorAlarmProgress => wire::ToEnvoyEventKind::ToEnvoyEventKindAlarmProgress,
 	};
 
 	wire::ActorEvent::ToEnvoyEvent(wire::ToEnvoyEvent {
@@ -56,6 +68,17 @@ pub(crate) fn truncate_message(message: &str) -> String {
 		end -= 1;
 	}
 	message[..end].to_owned()
+}
+
+/// Whether the event reports its epoch running or stopped, which ends the engine's wait on the
+/// epoch's start or stop, so a held ack of that command no longer needs delivering.
+pub(crate) fn ends_command_wait(event: &p::EventWrapper) -> bool {
+	matches!(
+		&event.inner,
+		p::Event::EventActorStateUpdate(p::EventActorStateUpdate {
+			state: p::ActorState::ActorStateRunning | p::ActorState::ActorStateStopped(_)
+		})
+	)
 }
 
 /// Whether the event reports that its epoch stopped.
@@ -86,31 +109,12 @@ pub(crate) async fn deliver(
 	ctx: &EngineContext,
 	scope: &crate::routes::EnvoyScope,
 	legacy_foreign_logged: &AtomicBool,
+	protocol_version: u16,
 	actor_id: &str,
 	event: p::EventWrapper,
 ) -> Result<bool> {
-	let id = Id::parse(actor_id).context("invalid envoy event actor id")?;
-	let budget = Duration::from_millis(ctx.config().pegboard().envoy_event_delivery_timeout_ms());
-	let delivery = loop {
-		let fallback = scope.legacy_fallback_now(ctx).await;
-		let store = DepotEventStore {
-			ctx,
-			scope,
-			fallback,
-			actor_id: id,
-			event: actor_event(&event),
-		};
-		let falls_back = fallback.namespace_for(id).is_some();
-		let delivery = deliver_within(ctx.env().as_ref(), budget, scope, falls_back, &store).await;
-		// Legacy: a delivery ends this way only on a connection without a group, and an adopt
-		// gives the connection one, so the event is delivered again at most once.
-		if let Delivery::LegacyNamespaceMoved(group) = delivery
-			&& scope.legacy_adopt_group(group)
-		{
-			continue;
-		}
-		break delivery;
-	};
+	let delivery =
+		deliver_actor_event(ctx, scope, actor_id, actor_event(&event, protocol_version)).await?;
 
 	match delivery {
 		Delivery::Delivered => Ok(true),
@@ -156,6 +160,88 @@ pub(crate) async fn deliver(
 			Ok(false)
 		}
 	}
+}
+
+/// Sends `event` to the actor's state machine within the event delivery budget, resolving the
+/// actor's volume as [`deliver`] describes. Legacy: when the connection's namespace moved into its
+/// group after connect, the connection adopts the group and the event is sent again there, at
+/// most once.
+async fn deliver_actor_event(
+	ctx: &EngineContext,
+	scope: &crate::routes::EnvoyScope,
+	actor_id: &str,
+	event: wire::ActorEvent,
+) -> Result<Delivery> {
+	let id = Id::parse(actor_id).context("invalid envoy event actor id")?;
+	let budget = Duration::from_millis(ctx.config().pegboard().envoy_event_delivery_timeout_ms());
+	loop {
+		let fallback = scope.legacy_fallback_now(ctx).await;
+		let store = DepotEventStore {
+			ctx,
+			scope,
+			fallback,
+			actor_id: id,
+			event: event.clone(),
+		};
+		let falls_back = fallback.namespace_for(id).is_some();
+		let delivery = deliver_within(ctx.env().as_ref(), budget, scope, falls_back, &store).await;
+		// Legacy: a delivery ends this way only on a connection without a group, and an adopt
+		// gives the connection one, so the event is delivered again at most once.
+		if let Delivery::LegacyNamespaceMoved(group) = delivery
+			&& scope.legacy_adopt_group(group)
+		{
+			continue;
+		}
+		return Ok(delivery);
+	}
+}
+
+/// Delivers the envoy's ack of `epoch`'s commands through `command_index` to the actor's state
+/// machine, which moves the deadline of an acknowledged start or stop to the actor lost
+/// threshold. Best effort: an ack that cannot be delivered is dropped, and the start or stop keeps
+/// its own shorter deadline, which is how it behaved before acks were delivered at all. The
+/// caller sends acks only once every storage worker reads the version that carries them.
+pub(crate) async fn deliver_command_ack(
+	ctx: &EngineContext,
+	scope: &crate::routes::EnvoyScope,
+	actor_id: &str,
+	epoch: u32,
+	command_index: i64,
+) {
+	let event = wire::ActorEvent::ToEnvoyEvent(wire::ToEnvoyEvent {
+		epoch,
+		kind: wire::ToEnvoyEventKind::ToEnvoyEventKindCommandAck(
+			wire::ToEnvoyEventKindCommandAck { command_index },
+		),
+	});
+	let outcome = match deliver_actor_event(ctx, scope, actor_id, event).await {
+		Ok(Delivery::Delivered) => "delivered",
+		Ok(Delivery::Gone) => "gone",
+		Ok(Delivery::LegacyForeign) => "foreign",
+		Ok(Delivery::LegacyNamespaceMoved(_)) => "namespace_moved",
+		Ok(Delivery::Exhausted) => {
+			tracing::debug!(
+				%actor_id,
+				epoch,
+				command_index,
+				"command ack delivery exhausted its budget; the start or stop keeps its own deadline"
+			);
+			"exhausted"
+		}
+		Err(error) => {
+			tracing::debug!(
+				?error,
+				%actor_id,
+				epoch,
+				command_index,
+				"command ack delivery failed; the start or stop keeps its own deadline"
+			);
+			"error"
+		}
+	};
+	crate::metrics::COMMAND_ACKS_TOTAL
+		.with_label_values(&[outcome])
+		.inc();
 }
 
 /// How a delivery ended.

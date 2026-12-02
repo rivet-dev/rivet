@@ -12,6 +12,7 @@ use pegboard::{
 	},
 	wire,
 };
+use rivet_data::families::VersionFamily;
 use rivet_engine_context::EngineContext;
 use rivet_env::{
 	TaskScope,
@@ -85,6 +86,9 @@ struct Connection {
 	tunnel_removed: tokio::sync::Notify,
 	actor_handles: scc::HashMap<String, Arc<ActorHandle>>,
 	actor_handle_budget: crate::admission::ActorHandleBudget,
+	/// The envoy's command acks, held briefly so a start or stop that reports back quickly
+	/// costs no extra actor state machine commit; see [`crate::command_acks`].
+	command_acks: crate::command_acks::CommandAcks,
 	/// This process's pool names refused node connects, for the sustained refusal warning.
 	missing_pools: Arc<crate::missing_pools::MissingPools>,
 	connection_id: Uuid,
@@ -259,6 +263,10 @@ pub async fn run(
 		tunnel_removed: tokio::sync::Notify::new(),
 		actor_handles: scc::HashMap::new(),
 		actor_handle_budget,
+		command_acks: crate::command_acks::CommandAcks::new(
+			command_ack_hold_ms(ctx),
+			ctx.config().pegboard().envoy_actor_handles_capacity(),
+		),
 		missing_pools: service.missing_pools.clone(),
 		connection_id,
 		version,
@@ -378,6 +386,17 @@ pub async fn run(
 			version,
 		)
 		.await
+	});
+
+	let conn2 = conn.clone();
+	let tasks2 = tasks.clone();
+	tasks.spawn(async move {
+		if let Err(error) = flush_command_acks(&conn2, &tasks2).await {
+			tracing::warn!(
+				?error,
+				"command ack flusher stopped; later acks on this connection are not delivered and their actors keep their start and stop thresholds"
+			);
+		}
 	});
 
 	let conn2 = conn.clone();
@@ -946,7 +965,8 @@ async fn handle_sub_stream(
 						// No acknowledgement: the sender's attempt has already ended.
 						return anyhow::Ok(());
 					}
-					let handle = actor_handle(&conn, &tasks, &command.checkpoint.actor_id).await?;
+					let actor_id: &str = &command.checkpoint.actor_id;
+					let handle;
 					let started_epoch = match &command.inner {
 						p::Command::CommandStartActor(_) => Some(command.checkpoint.generation),
 						p::Command::CommandStopActor(_) => None,
@@ -959,12 +979,15 @@ async fn handle_sub_stream(
 							Some(_) => conn.scope.group(),
 							None => None,
 						};
-						handle.bind_epoch(crate::sqlite::OwnedEpoch {
+						let owned = crate::sqlite::OwnedEpoch {
 							epoch: command.checkpoint.generation,
 							create_unix_ms: start.config.create_ts,
 							group,
-						});
-						let id = rivet_util_id::Id::parse(&command.checkpoint.actor_id);
+						};
+						handle = actor_handle_with_incarnation(
+							&conn, &tasks, actor_id, ActorHandleBinding::Start(owned),
+						).await?;
+						let id = rivet_util_id::Id::parse(actor_id);
 						// A start whose storage was never written, as only a first epoch's
 						// preload shows, creates its database volume with its first SQLite
 						// commit instead of opening it ahead of time.
@@ -1000,6 +1023,8 @@ async fn handle_sub_stream(
 								Err(error) => tracing::debug!(%id, ?error, "actor database could not be prefetched; its first request opens it"),
 							}
 						}
+					} else {
+						handle = actor_handle(&conn, &tasks, actor_id).await?;
 					}
 
 					handle.recv_command(command, deadline_boot_ms).await?;
@@ -1330,6 +1355,122 @@ fn refuse_inbound(conn: &Connection, message: p::ToRivet) -> Result<()> {
 	conn.send_storage_refusal(reply)
 }
 
+/// How long a command ack is held before delivery: a third of the shorter of the start and stop
+/// thresholds, the deadlines an ack extends, so a delivered ack lands well inside them.
+fn command_ack_hold_ms(ctx: &EngineContext) -> u64 {
+	let pegboard = ctx.config().pegboard();
+	pegboard
+		.actor_start_threshold()
+		.min(pegboard.actor_stop_threshold())
+		/ 3
+}
+
+/// Holds the envoy's acks of commands for actors this connection was sent commands for. An ack
+/// naming another actor is dropped: the envoy is untrusted, and only the connection an actor's
+/// commands went to may move its deadlines. Until every storage worker reads the actor version
+/// that carries acks, they are dropped as before. An ack past the table's capacity is dropped
+/// too, leaving its start or stop on its own threshold.
+async fn hold_command_acks(
+	ctx: &EngineContext,
+	conn: &Connection,
+	acks: p::ToRivetAckCommands,
+) -> Result<()> {
+	let checkpoints = acks.last_command_checkpoints;
+	if checkpoints.is_empty() {
+		return Ok(());
+	}
+
+	// An ack only moves a deadline, so a version that cannot be read drops the acks instead of
+	// ending the connection.
+	let write_version = match ctx
+		.depot()
+		.topology()
+		.write_version(VersionFamily::PEGBOARD_ACTOR)
+	{
+		Ok(write_version) => write_version,
+		Err(error) => {
+			tracing::debug!(
+				?error,
+				"actor write version unavailable; dropping command acks, so their actors keep their start and stop thresholds"
+			);
+			0
+		}
+	};
+	if write_version < pegboard::actor_machine::COMMAND_ACK_VERSION {
+		crate::metrics::COMMAND_ACKS_TOTAL
+			.with_label_values(&["unsupported"])
+			.inc_by(checkpoints.len() as u64);
+		return Ok(());
+	}
+
+	let now_boot_ms = ctx.env().clock().boot_ms()?;
+	for checkpoint in checkpoints {
+		let actor_id = checkpoint.actor_id.to_string();
+		if !conn.actor_handles.contains_async(&actor_id).await {
+			crate::metrics::COMMAND_ACKS_TOTAL
+				.with_label_values(&["unowned"])
+				.inc();
+			continue;
+		}
+
+		let key = (actor_id, checkpoint.generation);
+		match conn
+			.command_acks
+			.hold(key, checkpoint.index, now_boot_ms)
+			.await
+		{
+			crate::command_acks::Hold::Held => {}
+			crate::command_acks::Hold::Full => {
+				crate::metrics::COMMAND_ACKS_TOTAL
+					.with_label_values(&["full"])
+					.inc();
+				if conn.queue_pressure.claim_warning(now_boot_ms) {
+					tracing::warn!(
+						capacity = ctx.config().pegboard().envoy_actor_handles_capacity(),
+						"held command acks reached node_actor_handles_capacity; dropping acks, so their actors keep their start and stop thresholds"
+					);
+				}
+			}
+		}
+	}
+
+	Ok(())
+}
+
+/// Delivers each held command ack once its hold ends, until the connection's tasks are
+/// cancelled. Each delivery runs as its own task, so one slow actor never delays another's ack.
+async fn flush_command_acks(conn: &Arc<Connection>, tasks: &Arc<TaskScope>) -> Result<()> {
+	let clock = conn.ctx.env().clock();
+	loop {
+		let now_boot_ms = clock.boot_ms()?;
+		let due = conn.command_acks.take_due(now_boot_ms).await;
+		for ((actor_id, epoch), command_index) in due {
+			let conn = conn.clone();
+			tasks.spawn(async move {
+				crate::lifecycle::deliver_command_ack(
+					&conn.ctx,
+					&conn.scope,
+					&actor_id,
+					epoch,
+					command_index,
+				)
+				.await;
+			});
+		}
+
+		match conn.command_acks.next_due().await {
+			Some(due_boot_ms) if due_boot_ms <= now_boot_ms => {}
+			Some(due_boot_ms) => {
+				rivet_env::select_biased!("an ack held meanwhile may be due sooner",
+					slept = clock.sleep_until(due_boot_ms) => slept?,
+					_ = conn.command_acks.changed() => {},
+				);
+			}
+			None => conn.command_acks.changed().await,
+		}
+	}
+}
+
 /// Reads heartbeat traffic without waiting for actor ownership lookup, registration,
 /// durable event delivery or response queue capacity. All other ordered work uses one
 /// bounded dispatcher; storage admission failures are refused without disconnecting
@@ -1391,8 +1532,12 @@ where
 				};
 				match msg {
 					p::ToRivet::ToRivetPong(_) => record_pong(ctx, conn)?,
-					// Command ACKs currently have no effects or ordering requirements.
-					p::ToRivet::ToRivetAckCommands(_) => {}
+					// Acks are held here, off the ordered dispatcher, so they never wait behind
+					// event delivery. A later running or stopped report discards one in the
+					// dispatcher, which reads frames after this reader.
+					p::ToRivet::ToRivetAckCommands(acks) => {
+						hold_command_acks(ctx, conn, acks).await?
+					}
 					msg => {
 						if let Some(reply) = crate::sqlite::missing_generation_reply(&msg) {
 							conn.send_storage_refusal(reply)?;
@@ -1526,6 +1671,10 @@ async fn handle_ws_msg(
 						.context(
 							"the pool's eviction delay and period exceed the protocol's range",
 						)?,
+						alarm_ack_timeout: i64::try_from(
+							ctx.config().pegboard().alarm_ack_timeout_ms(),
+						)
+						.context("pegboard.alarm_ack_timeout_ms exceeds the protocol's range")?,
 					},
 				}))
 				.await?;
@@ -1556,6 +1705,7 @@ async fn handle_ws_msg(
 				}
 			}
 		}
+		// The socket reader holds acks; see `hold_command_acks`.
 		p::ToRivet::ToRivetAckCommands(_) => {}
 		p::ToRivet::ToRivetEvents(events) => {
 			// This ordered dispatcher is separate from the socket reader. Wait for bounded
@@ -1564,6 +1714,13 @@ async fn handle_ws_msg(
 			let mut orphan_checkpoints = Vec::new();
 			let mut legacy_group_checked = false;
 			for event in events {
+				// The epoch reported running or stopped, so a held ack of its start or stop no
+				// longer needs delivering.
+				if crate::lifecycle::ends_command_wait(&event) {
+					conn.command_acks
+						.discard(&event.checkpoint.actor_id, event.checkpoint.generation)
+						.await;
+				}
 				let mut handle = inbound_actor_handle(
 					conn,
 					tasks,
@@ -2131,9 +2288,11 @@ async fn inbound_actor_handle(
 	};
 	match existing {
 		Some(handle) => Ok(Some(handle)),
-		None => actor_handle_with_incarnation(conn, tasks, actor_id, bind)
-			.await
-			.map(Some),
+		None => {
+			actor_handle_with_incarnation(conn, tasks, actor_id, ActorHandleBinding::OnInsert(bind))
+				.await
+				.map(Some)
+		}
 	}
 }
 
@@ -2143,37 +2302,52 @@ async fn actor_handle(
 	tasks: &Arc<TaskScope>,
 	actor_id: &str,
 ) -> Result<Arc<ActorHandle>> {
-	actor_handle_with_incarnation(conn, tasks, actor_id, None).await
+	actor_handle_with_incarnation(conn, tasks, actor_id, ActorHandleBinding::OnInsert(None)).await
+}
+
+enum ActorHandleBinding {
+	OnInsert(Option<crate::sqlite::OwnedEpoch>),
+	Start(crate::sqlite::OwnedEpoch),
 }
 
 async fn actor_handle_with_incarnation(
 	conn: &Arc<Connection>,
 	tasks: &Arc<TaskScope>,
 	actor_id: &str,
-	owned: Option<crate::sqlite::OwnedEpoch>,
+	binding: ActorHandleBinding,
 ) -> Result<Arc<ActorHandle>> {
+	// A trusted start binds the resident handle while terminal cleanup is excluded.
+	let existing = |handle: &Arc<ActorHandle>| {
+		if let ActorHandleBinding::Start(owned) = binding {
+			handle.bind_epoch(owned);
+		}
+		handle.clone()
+	};
 	if let Some(handle) = conn
 		.actor_handles
-		.read_async(actor_id, |_, handle| handle.clone())
+		.read_async(actor_id, |_, handle| existing(handle))
 		.await
 	{
 		return Ok(handle);
 	}
-	let permit = conn
-		.actor_handle_budget
-		.try_admit(conn.ctx.env().clock().boot_ms()?)?;
-	Ok(conn
-		.actor_handles
-		.entry_async(actor_id.to_owned())
-		.await
-		.or_insert_with(|| {
-			let handle = ActorHandle::new(conn, tasks, actor_id.to_owned(), permit);
+	match conn.actor_handles.entry_async(actor_id.to_owned()).await {
+		scc::hash_map::Entry::Occupied(entry) => Ok(existing(entry.get())),
+		scc::hash_map::Entry::Vacant(entry) => {
+			let permit = conn
+				.actor_handle_budget
+				.try_admit(conn.ctx.env().clock().boot_ms()?)?;
+			let handle = Arc::new(ActorHandle::new(conn, tasks, actor_id.to_owned(), permit));
+			let owned = match binding {
+				ActorHandleBinding::OnInsert(owned) => owned,
+				ActorHandleBinding::Start(owned) => Some(owned),
+			};
 			if let Some(owned) = owned {
 				handle.bind_epoch(owned);
 			}
-			Arc::new(handle)
-		})
-		.clone())
+			entry.insert_entry(handle.clone());
+			Ok(handle)
+		}
+	}
 }
 
 /// Per-actor lanes on one connection. Outbound commands and tunnel messages keep their order on
@@ -2404,19 +2578,33 @@ impl ActorHandle {
 		// its actor and is idle almost all the time, does not reserve space for the largest
 		// request inline. Inline, the SQLite path made every held actor's lane future about
 		// 90 KiB.
+		let deliver = |event| {
+			crate::lifecycle::deliver(
+				&conn.ctx,
+				&conn.scope,
+				&conn.legacy_foreign_event_logged,
+				conn.version,
+				actor_id,
+				event,
+			)
+		};
 		while let Some(QueuedInbound { msg }) = rx.recv().await {
-			Box::pin(Self::handle_inbound(conn, actor_id, epoch, msg, storage)).await?;
+			Box::pin(Self::handle_inbound(
+				conn, actor_id, epoch, msg, storage, deliver,
+			))
+			.await?;
 		}
 
 		Ok(())
 	}
 
-	async fn handle_inbound(
+	async fn handle_inbound<F: std::future::Future<Output = Result<bool>>>(
 		conn: &Arc<Connection>,
 		actor_id: &str,
 		epoch: &BoundEpoch,
 		msg: InboundMsg,
 		storage: Option<&crate::queue::Sender<QueuedInbound>>,
+		deliver: impl FnOnce(p::EventWrapper) -> F,
 	) -> Result<()> {
 		match msg {
 			InboundMsg::Drained(barrier) => reach_stop_barrier(epoch, *barrier),
@@ -2448,6 +2636,7 @@ impl ActorHandle {
 				// A stop is delivered only after every storage request queued before it ran, as
 				// when both shared one lane: the stopped epoch's writes finish before the
 				// actor may start elsewhere, and none of them can reopen the volume afterward.
+				let mut drained = true;
 				if stopped && let Some(storage) = storage {
 					let budget = std::time::Duration::from_millis(
 						conn.ctx
@@ -2455,7 +2644,7 @@ impl ActorHandle {
 							.pegboard()
 							.envoy_event_delivery_timeout_ms(),
 					);
-					let drained = drain_storage_lane_within(
+					drained = drain_storage_lane_within(
 						conn.ctx.env().clock().as_ref(),
 						budget,
 						storage,
@@ -2473,27 +2662,19 @@ impl ActorHandle {
 						);
 						epoch.stop(checkpoint.generation);
 						if let Ok(id) = rivet_util_id::Id::parse(actor_id) {
-							conn.sqlite.retire_now(id).await;
+							conn.sqlite.retire_now(id, checkpoint.generation).await;
 						}
 					}
 				}
-				// The stopped epoch's session is retired before the stop is delivered, so
-				// no later epoch can have taken it yet, and only a session of this
-				// epoch or older is retired. Its database volume closes.
-				if stopped && let Ok(id) = rivet_util_id::Id::parse(actor_id) {
+				if stopped
+					&& drained && let Ok(id) = rivet_util_id::Id::parse(actor_id)
+				{
 					conn.sqlite.stop(id, checkpoint.generation).await;
 				}
 				// Stop this lane before any later checkpoint can cumulatively acknowledge
 				// past this event. Its owner closes the connection to trigger SDK replay.
 				ensure!(
-					crate::lifecycle::deliver(
-						&conn.ctx,
-						&conn.scope,
-						&conn.legacy_foreign_event_logged,
-						actor_id,
-						*event
-					)
-					.await?,
+					deliver(*event).await?,
 					"actor lifecycle event delivery exhausted"
 				);
 
@@ -2504,13 +2685,15 @@ impl ActorHandle {
 				// work drains.
 				if stopped {
 					stop_tunnels(conn, actor_id, checkpoint.generation).await;
-					conn.actor_handles
-						.remove_if_async(actor_id, |handle| {
-							handle
-								.epoch()
-								.is_none_or(|epoch| epoch == checkpoint.generation)
-						})
-						.await;
+					if let Some(entry) = conn.actor_handles.get_async(actor_id).await
+						&& std::ptr::eq(entry.get().epoch.as_ref(), epoch)
+					{
+						let bound = epoch.bound.lock();
+						if bound.is_none_or(|owned| wrapping_le(owned.epoch, checkpoint.generation))
+						{
+							let _ = entry.remove_entry();
+						}
+					}
 				}
 			}
 		}

@@ -1,11 +1,11 @@
-//! A grant-scoped, bounded suffix copy. Client matching alone makes a learner vote.
+//! A grant-scoped, bounded suffix copy and matching of proven committed learner histories.
 
 mod progress;
 use crate::tablet_maintainer_machine::types::MAX_COLD_BYTES;
 use progress::ready_to_report;
 pub(crate) use progress::{Checks, Goal, mark, stop_requested, untrack};
 
-use super::{MaintainerPhase, MaintainerState, Operation, cold};
+use super::{LoadedVolume, MaintainerPhase, MaintainerState, Operation, cold};
 use crate::tablet_maintainer_machine::{Effects, effect::MaintainerEffect, types::*};
 use depot_types::VolumeLogKey;
 use rivet_data::generated::{
@@ -15,7 +15,9 @@ use rivet_data::generated::{
 		StorageWorkerResponse as Response,
 	},
 	shared_depot_fs_v2::{FsVolumeRecord, FsVolumeStatus},
-	shared_depot_types_v1::{TabletPhase, VolumeLogPosition, VolumeLogReplicaStatus as Status},
+	shared_depot_types_v1::{
+		ClientIdentity, TabletPhase, VolumeLogPosition, VolumeLogReplicaStatus as Status,
+	},
 };
 use rivet_topology::worker::WorkerId;
 use serde::{Deserialize, Serialize};
@@ -71,6 +73,12 @@ pub(crate) enum CopyStep {
 	Append {
 		previous: VolumeLogPosition,
 		entries: Vec<VolumeLogEntry>,
+	},
+	/// Copies the current claim with a trim at the existing cold position, or marks a
+	/// verified learner in sync under its exact claim, incarnation and tail.
+	Match {
+		replica_set_version: u64,
+		replica: VolumeLogReplicaState,
 	},
 }
 
@@ -368,13 +376,11 @@ pub(crate) fn drive(state: &mut MaintainerState, fx: &mut Effects) {
 			let Some(learning_version) = learning_version else {
 				continue;
 			};
-			// Copy the fence and cold position from one observation. The learner's
-			// acknowledgements cannot replace the members that fence an older client.
-			let Some(source) = volume
-				.members
-				.values()
-				.filter(|replica| replica.status == Status::InSync)
-				.max_by_key(|replica| replica.cold.volume_seq)
+			// Old voters prove the cold floor and the newest observed claim independently.
+			// A voter with the same cold position may still carry an earlier claim.
+			let Some(source) = in_sync_voters(state, volume)
+				.max_by_key(|(_, replica)| replica.cold.volume_seq)
+				.map(|(_, replica)| replica)
 			else {
 				continue;
 			};
@@ -385,7 +391,7 @@ pub(crate) fn drive(state: &mut MaintainerState, fx: &mut Effects) {
 				open_claim: None,
 				learner_replica_set_version: Some(learning_version),
 				disk_incarnation: state.disk_incarnation(&target).expect("current learner"),
-				claimed_client: source.claimed_client.clone(),
+				claimed_client: newest_voter_claim(state, volume).cloned(),
 				claimed_holder: None,
 				header: header(state, &key),
 				cold: row.cold.clone(),
@@ -544,6 +550,22 @@ fn read_next(
 		cold::trim(state, key, target, fx);
 		return false;
 	}
+	if let Some(request) = match_request(state, &key, &target) {
+		let replica_set_version = state.tablet.replica_set.tablet_replica_set_version;
+		let replica = replica.clone();
+		send(
+			state,
+			key,
+			target,
+			CopyStep::Match {
+				replica_set_version,
+				replica,
+			},
+			request,
+			fx,
+		);
+		return true;
+	}
 	let base = replica.appended.clone();
 	let source = volume
 		.members
@@ -553,12 +575,12 @@ fn read_next(
 				*worker != target
 					&& r.status == Status::InSync
 					&& r.cold.volume_seq <= base.volume_seq
-					&& super::filesystem::committed_on(state, &key, r) > base.volume_seq
+					&& super::filesystem::committed_for_catch_up(state, &key, r) > base.volume_seq
 			},
 			|candidates| {
 				candidates.max_by_key(|(_, r)| {
 					(
-						super::filesystem::committed_on(state, &key, r),
+						super::filesystem::committed_for_catch_up(state, &key, r),
 						r.cold.volume_seq,
 					)
 				})
@@ -586,6 +608,113 @@ fn read_next(
 		fx,
 	);
 	true
+}
+
+fn in_sync_voters<'a>(
+	state: &'a MaintainerState,
+	volume: &'a LoadedVolume,
+) -> impl Iterator<Item = (WorkerId, &'a VolumeLogReplicaState)> {
+	state
+		.tablet
+		.replica_set
+		.members
+		.iter()
+		.filter_map(move |id| {
+			let worker = WorkerId::from_bytes(*id);
+			let replica = volume.members.get(&worker)?;
+			(replica.status == Status::InSync).then_some((worker, replica))
+		})
+}
+
+fn newest_voter_claim<'a>(
+	state: &'a MaintainerState,
+	volume: &'a LoadedVolume,
+) -> Option<&'a ClientIdentity> {
+	in_sync_voters(state, volume)
+		.filter_map(|(_, replica)| replica.claimed_client.as_ref())
+		.max_by_key(|client| client.client_epoch)
+}
+
+/// A committed prefix can be marked in sync under its current claim. If the learner
+/// missed that claim, first copy it under the grant without advancing the cold position.
+fn match_request(
+	state: &MaintainerState,
+	key: &VolumeLogKey,
+	target: &WorkerId,
+) -> Option<Request> {
+	if !matches!(state.tablet.replica_set.phase, TabletPhase::Learning(_))
+		|| !state.listed.contains(target)
+	{
+		return None;
+	}
+	let volume = &state.loaded_volumes[key];
+	let replica = &volume.members[target];
+	let version = state.tablet.replica_set.tablet_replica_set_version;
+	let goal = state.membership_goals.get(key)?;
+	if replica.status != Status::Repairing
+		|| replica.lost_entries
+		|| replica.learner_replica_set_version != version
+		|| !goal.covers(&replica.appended)
+	{
+		return None;
+	}
+
+	let committed = if replica.appended == replica.cold {
+		// A fully cold replica has no hot history to check. A current voter must
+		// attest to that exact cold position before the learner can count it.
+		in_sync_voters(state, volume)
+			.any(|(worker, source)| state.listed.contains(&worker) && source.cold == replica.cold)
+	} else {
+		// One writer owns each epoch. A committed position from the same epoch
+		// proves the learner's prefix even when a later writer has already claimed it.
+		state.filesystem.volumes.get(key).is_some_and(|applied| {
+			applied.applied.client_epoch == replica.appended.client_epoch
+				&& applied.applied.volume_seq >= replica.appended.volume_seq
+		}) || in_sync_voters(state, volume).any(|(worker, source)| {
+			state.listed.contains(&worker)
+				&& source.appended.client_epoch == replica.appended.client_epoch
+				&& super::filesystem::committed_for_catch_up(state, key, source)
+					>= replica.appended.volume_seq
+		})
+	};
+	if !committed {
+		return None;
+	}
+	let client = replica
+		.claimed_client
+		.iter()
+		.chain(newest_voter_claim(state, volume))
+		.max_by_key(|client| client.client_epoch)?
+		.clone();
+	if client.client_epoch < replica.appended.client_epoch {
+		return None;
+	}
+
+	if replica
+		.claimed_client
+		.as_ref()
+		.is_none_or(|claim| claim.client_epoch < client.client_epoch)
+	{
+		return Some(Request::TrimRequest(wire::TrimRequest {
+			header: header(state, key),
+			cold: replica.cold.clone(),
+			claimed_client: Some(client),
+		}));
+	}
+	if replica.claimed_client.as_ref() != Some(&client) {
+		return None;
+	}
+	Some(Request::MarkInSyncRequest(wire::MarkInSyncRequest {
+		header: wire::ReplicaRequestHeader::GrantClientRequestHeader(
+			wire::GrantClientRequestHeader {
+				volume_log_key: key.0.clone(),
+				tablet_grant: state.grant(),
+				client,
+			},
+		),
+		replica_incarnation: replica.replica_incarnation,
+		expected_appended: replica.appended.clone(),
+	}))
 }
 
 /// Request the boundary once, then continue after it if the page had no room for new entries.
@@ -745,6 +874,20 @@ pub(crate) fn completed(
 				read_next(state, key, target, fx);
 			}
 		}
+		CopyStep::Match {
+			replica_set_version,
+			replica,
+		} => {
+			if replica_set_version == state.tablet.replica_set.tablet_replica_set_version
+				&& matches!(state.tablet.replica_set.phase, TabletPhase::Learning(_))
+				&& learner(state).as_ref() == Some(&target)
+				&& eligible(state, &key)
+				// A delayed match must not replace a more recent claim, tail, or incarnation.
+				&& state.loaded_volumes[&key].members.get(&target) == Some(&replica)
+			{
+				observe(state, key, target, result);
+			}
+		}
 		CopyStep::Read(source) => {
 			if learner(state).as_ref() == Some(&target) {
 				read(state, key, target, source, result, fx);
@@ -815,8 +958,9 @@ fn read(
 		super::fence(state, fx);
 		return;
 	}
-	let committed = super::filesystem::committed_on(state, &key, &proof)
-		.min(super::filesystem::committed_on(state, &key, &page.state));
+	let committed = super::filesystem::committed_for_catch_up(state, &key, &proof).min(
+		super::filesystem::committed_for_catch_up(state, &key, &page.state),
+	);
 	let source_cold = page.state.cold.volume_seq;
 	cold::observe(state, &key, source.clone(), page.state);
 	if committed <= base.volume_seq || source_cold > base.volume_seq {

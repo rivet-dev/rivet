@@ -105,6 +105,7 @@ pub struct WebSocketRoute {
 }
 
 pub struct ActorEntry {
+	pub(crate) startup_stop: Option<tokio::sync::watch::Sender<Option<protocol::StopActorReason>>>,
 	pub handle: mpsc::UnboundedSender<ToActor>,
 	pub active_http_request_count: Arc<AsyncCounter>,
 	pub name: String,
@@ -112,6 +113,20 @@ pub struct ActorEntry {
 	pub received_stop: bool,
 	/// HTTP requests admitted to this generation and still in its inbox.
 	pub queued_requests: Arc<crate::actor::QueuedRequests>,
+}
+
+impl ActorEntry {
+	pub(crate) fn signal_startup_stop(&self, reason: protocol::StopActorReason) {
+		if let Some(stop) = &self.startup_stop {
+			stop.send_if_modified(|previous| {
+				if previous.is_some() {
+					return false;
+				}
+				*previous = Some(reason);
+				true
+			});
+		}
+	}
 }
 
 #[derive(Default)]
@@ -225,6 +240,15 @@ pub enum ToEnvoyMessage {
 		alarm_ts: Option<i64>,
 		ack_tx: Option<oneshot::Sender<()>>,
 	},
+	AckAlarm {
+		actor_id: String,
+		generation: Option<u32>,
+		through_ts: i64,
+	},
+	AlarmProgress {
+		actor_id: String,
+		generation: Option<u32>,
+	},
 	HwsAck {
 		gateway_id: protocol::GatewayId,
 		request_id: protocol::RequestId,
@@ -328,6 +352,7 @@ impl EnvoyContext {
 			.insert(
 				generation,
 				ActorEntry {
+					startup_stop: None,
 					handle: handle.clone(),
 					active_http_request_count: active_http_request_count.clone(),
 					name,
@@ -526,6 +551,7 @@ fn start_envoy_sync_inner(config: EnvoyConfig) -> EnvoyHandle {
 
 	let handle = EnvoyHandle {
 		shared: shared.clone(),
+		startup_stop: None,
 		started_rx: start_rx,
 	};
 
@@ -698,6 +724,16 @@ async fn envoy_loop(
 							}
 						} else if let Some(ack_tx) = ack_tx {
 							let _ = ack_tx.send(());
+						}
+					}
+					ToEnvoyMessage::AckAlarm { actor_id, generation, through_ts } => {
+						if let Some(entry) = ctx.get_actor(&actor_id, generation) {
+							let _ = entry.handle.send(ToActor::AckAlarm { through_ts });
+						}
+					}
+					ToEnvoyMessage::AlarmProgress { actor_id, generation } => {
+						if let Some(entry) = ctx.get_actor(&actor_id, generation) {
+							let _ = entry.handle.send(ToActor::AlarmProgress);
 						}
 					}
 					ToEnvoyMessage::HwsAck { gateway_id, request_id, envoy_message_index } => {
@@ -1009,6 +1045,7 @@ fn stop_all_actors_lost(ctx: &mut EnvoyContext) -> usize {
 		for (_actor_id, gens) in &ctx.actors {
 			for (_g, entry) in gens {
 				if !entry.handle.is_closed() {
+					entry.signal_startup_stop(protocol::StopActorReason::Lost);
 					let _ = entry.handle.send(ToActor::Lost);
 				}
 			}

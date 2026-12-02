@@ -938,10 +938,17 @@ export async function buildServeConfig(
 	try {
 		serveConfig.engineBinaryPath = await loadEnginePath();
 	} catch (error) {
-		// The engine binary could not be resolved. The core still decides whether
-		// it needs to spawn a local engine; if it does, it will fail with
-		// engine.binary_unavailable (auto-download is off in the napi runtime).
-		logger().warn({
+		// The core still decides whether it needs a local engine, and fails with an
+		// actionable engine.binary_unavailable error if it does (auto-download is
+		// off in the napi runtime). A missing platform package is expected with a
+		// remote endpoint, so log it at debug. A set override that does not
+		// resolve is a misconfiguration, so warn.
+		const level =
+			process.env.RIVET_ENGINE_BINARY ||
+			process.env.RIVET_ENGINE_BINARY_PATH
+				? "warn"
+				: "debug";
+		logger()[level]({
 			msg: "could not resolve a local engine binary; if a local engine must be spawned it will fail with engine.binary_unavailable — set RIVET_ENGINE_BINARY_PATH or install the @rivetkit/engine-cli platform package",
 			error: stringifyError(error),
 		});

@@ -30,7 +30,7 @@ CREATE TABLE IF NOT EXISTS _rivet_meta (
 pub(crate) const MIGRATIONS: &[&[&str]] = &[MIGRATION_V1, MIGRATION_V2];
 
 const MIGRATION_V1: &[&str] = &[
-	// W[queue_next_id per enqueue; alarm per head-change; token once | point UPDATE of one column | <100 B | single-row: all runtime singletons on one leaf]
+	// W[queue_next_id per enqueue; last_pushed_alarm legacy, no longer written; token once | point UPDATE of one column | <100 B | single-row: all runtime singletons on one leaf]
 	r#"
 CREATE TABLE _rivet_runtime (
     id                INTEGER PRIMARY KEY CHECK (id = 1),

@@ -7,6 +7,8 @@ export * from "./ActorsGetOrCreateResponse";
 export * from "./ActorsGetResponse";
 export * from "./ActorsListNamesResponse";
 export * from "./ActorsListResponse";
+export * from "./ActorsListLostResponse";
+export * from "./ActorsWakeLostResponse";
 export * from "./ActorsRescheduleResponse";
 export * from "./ActorsSleepResponse";
 export * from "./AuthOperationKind";

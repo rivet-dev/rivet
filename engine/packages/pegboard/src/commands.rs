@@ -206,6 +206,7 @@ async fn actor_create_handler(
 	request: wire::ActorCreateRequest,
 ) -> Result<wire::ActorCreateResponse> {
 	let (group, actor_id) = keys::partition::ActorVolume::parse(db.volume_key())?;
+
 	// A keyed create in a namespace migrating in from V2 may delegate its key to V2, which
 	// only the version that stores a delegated actor can write.
 	if request.init.key.is_some() {
@@ -275,6 +276,11 @@ fn default_state(ctx: &EngineContext, init: &wire::ActorCreateData) -> State {
 		database_origin: wire::ActorDatabaseOrigin::DatabaseEmpty,
 		legacy_move: None,
 		legacy_namespace: init.legacy_namespace.clone(),
+		pending_ack: None,
+		envoy_protocol_version: 0,
+		failed_start_count: 0,
+		last_failed_start_unix_ms: None,
+		lost_unix_ms: None,
 	})
 }
 
@@ -412,6 +418,7 @@ async fn actor_read_handler(
 			command_index: None,
 			legacy_move: None,
 			legacy_write_index_phase: None,
+			lost_unix_ms: None,
 		});
 	};
 	let state = ActorStateMachine::deserialize_state(&state)?.0;
@@ -430,6 +437,7 @@ async fn actor_read_handler(
 		command_index: Some(state.command_index),
 		legacy_move: state.legacy_move,
 		legacy_write_index_phase: Some(state.write_index.state.phase),
+		lost_unix_ms: state.lost_unix_ms,
 	})
 }
 
@@ -446,7 +454,10 @@ async fn legacy_alarm_read_handler(
 	_request: (),
 ) -> Result<wire::LegacyActorAlarmReadResponse> {
 	keys::partition::ActorVolume::parse(db.volume_key())?;
-	let timer_id = ActorStateMachine::timer_id(&wire::ActorTimer::AlarmTimeout);
+	let timer_id =
+		ActorStateMachine::timer_id(&wire::ActorTimer::AlarmTimeout(wire::AlarmTimeout {
+			alarm_unix_ms: None,
+		}));
 	let timer_key =
 		rivet_state_machine_durable::keys::kv::MachineTimerByIdKey::new(timer_id.into());
 	let state_key = rivet_state_machine_durable::keys::kv::MachineStateKey::new();
@@ -483,7 +494,7 @@ async fn legacy_row_alarm_unix_ms(snapshot: &mut Transaction) -> Result<Option<i
 	for (row, _) in rows {
 		let row = rivet_state_machine_durable::keys::kv::LegacyMachineTimerKey::unpack(&row)?;
 		let timer = ActorStateMachine::deserialize_timer(&row.timer)?;
-		if matches!(timer, wire::ActorTimer::AlarmTimeout) {
+		if matches!(timer, wire::ActorTimer::AlarmTimeout(_)) {
 			return Ok(Some(row.deadline_unix_ms.0));
 		}
 	}

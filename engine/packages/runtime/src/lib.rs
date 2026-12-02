@@ -22,7 +22,7 @@ mod malloc_trim;
 mod metrics;
 mod traces;
 
-pub use traces::{reload_log_filter, sentry_layer};
+pub use traces::{reload_log_filter, reset_log_filter, sentry_layer, validate_log_filter};
 
 /// Builds the process runtime, installs tracing and runtime metrics, and runs `f` to completion.
 pub fn run<F: Future>(f: F) -> F::Output {

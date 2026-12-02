@@ -40,13 +40,6 @@ pub(crate) fn decode_persisted_actor(payload: &[u8]) -> Result<PersistedActor> {
 	Ok(actor)
 }
 
-pub(crate) fn decode_last_pushed_alarm(payload: &[u8]) -> Result<Option<i64>> {
-	decode_latest_with_embedded_version::<persist_versioned::LastPushedAlarm>(
-		payload,
-		"last pushed alarm",
-	)
-}
-
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct RequestSaveOpts {
 	pub immediate: bool,
@@ -1146,14 +1139,6 @@ impl ActorContext {
 		*self.0.last_pushed_alarm.read()
 	}
 
-	/// Persists an acknowledged alarm push. The in-memory value was already set when the
-	/// push was sent, and a newer push may have replaced it since, so this leaves it alone.
-	pub(crate) async fn persist_last_pushed_alarm(&self, alarm_ts: Option<i64>) -> Result<()> {
-		internal_storage::persist_last_pushed_alarm(self.sql(), alarm_ts)
-			.await
-			.context("persist last pushed alarm to sqlite")
-	}
-
 	pub(crate) fn load_run_wake_at(&self, wake_at: Option<i64>) {
 		*self.0.run_wake_at.write() = wake_at;
 	}
@@ -1418,6 +1403,10 @@ impl ActorContext {
 			async move {
 				let result = commit.await;
 				drop(write);
+				if result.is_err() {
+					// The actor's startup state is no longer valid for action execution.
+					ctx.revoke_action_execution();
+				}
 				let failure = result.as_ref().err().map(rivet_error::RivetError::extract);
 				let mut returned = false;
 				ctx.0.startup_commit.send_modify(|startup| {

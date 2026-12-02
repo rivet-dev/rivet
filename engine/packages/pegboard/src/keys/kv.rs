@@ -49,6 +49,18 @@ pub struct DestroyedActorIndexKey {
 #[kv(key = [DESTROYED_ACTOR])]
 pub struct DestroyedActorIndexPrefix {}
 
+// A lost actor's entry in its namespace's lost actor index, keyed by when it was recorded lost
+// so a listing reads the newest first and a wake deletes exactly the entry its state names.
+#[derive(Clone, Debug, PartialEq, Eq, rivet_keys::VolumeKvKey)]
+#[kv(key = [LOST_ACTOR, lost_unix_ms, actor_id])]
+pub struct LostActorIndexKey {
+	pub lost_unix_ms: i64,
+	pub actor_id: Id,
+}
+#[derive(Clone, Debug, PartialEq, Eq, rivet_keys::VolumeKvKey)]
+#[kv(key = [LOST_ACTOR])]
+pub struct LostActorIndexPrefix {}
+
 #[derive(Clone, Debug, PartialEq, Eq, rivet_keys::VolumeKvKey)]
 #[kv(key = [ENVOY, created_at, envoy_key])]
 pub struct EnvoyIndexKey {

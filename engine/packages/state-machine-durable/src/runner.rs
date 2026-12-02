@@ -240,7 +240,7 @@ impl<M: DurableStateMachine> Runner<M> {
 					let now = ctx.env().clock().observe()?;
 					let mut effects =
 						Self::apply(ctx, &mut machine, &mut metrics, body, preparation, now).await;
-					let transition = Transition::new(Some(due), &mut effects);
+					let transition = Transition::new(Some(due.key), &mut effects);
 					for effect in &transition.effects {
 						match effect {
 							RuntimeEffect::ArmTimer { timer, at_boot_ms } => {
@@ -329,7 +329,7 @@ impl<M: DurableStateMachine> Runner<M> {
 		let mut nondurable = Vec::new();
 		for transition in plan {
 			if let Some(fired) = &transition.fired {
-				timers.remove(&mut tx, &fired.key)?;
+				timers.remove(&mut tx, fired)?;
 			}
 			for write in transition.writes {
 				executor.write(write, &mut tx, state_version).await?;
@@ -341,16 +341,7 @@ impl<M: DurableStateMachine> Runner<M> {
 					RuntimeEffect::Execute(effect) => executions.push(effect),
 					RuntimeEffect::ArmTimer { timer, at_boot_ms } => {
 						let timer_id = Bytes::from(M::timer_id(&timer));
-						// A rearm of the timer that just fired keeps at least the version its fired
-						// payload was stored at. That payload is already in this tablet, so the
-						// tablet's version mark covers its version.
-						let (payload, payload_version) = timer_encoding::<M>(&timer, selected)?;
-						let payload = match &transition.fired {
-							Some(fired) if fired.key.timer_id == timer_id => {
-								M::serialize_rearmed_timer(&timer, payload_version, &fired.payload)?
-							}
-							_ => payload,
-						};
+						let (payload, _) = timer_encoding::<M>(&timer, selected)?;
 						timers
 							.arm(
 								&mut tx,
@@ -483,7 +474,7 @@ impl<M: DurableStateMachine> Runner<M> {
 /// One planned transition: the timer it fired for, if any, and the effects it emitted, with
 /// the clock snapshot its timer deadlines are relative to.
 struct Transition<M: DurableStateMachine> {
-	fired: Option<DueTimer>,
+	fired: Option<MachineTimerKey>,
 	clocks: Clocks,
 	effects: Vec<RuntimeEffect<M::Effect, M::Timer>>,
 	nondurable: Vec<M::Effect>,
@@ -498,7 +489,7 @@ impl<M: DurableStateMachine> Transition<M> {
 	}
 
 	fn new(
-		fired: Option<DueTimer>,
+		fired: Option<MachineTimerKey>,
 		effects: &mut Effects<M::Effect, M::Timer, M::WriteEffect>,
 	) -> Self {
 		Self {

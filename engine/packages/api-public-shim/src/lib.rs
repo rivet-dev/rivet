@@ -71,6 +71,8 @@ pub fn router_with_retry_budget(
 		.route("/actors", post(routes::create_actor))
 		.route("/actors", put(routes::get_or_create_actor))
 		.route("/actors/names", get(routes::list_actor_names))
+		.route("/actors/lost", get(routes::list_lost_actors))
+		.route("/actors/lost/wake", post(routes::wake_lost_actors))
 		.route("/actors/{actor_id}", get(routes::get_actor))
 		.route("/actors/{actor_id}", delete(routes::destroy_actor))
 		.route("/actors/{actor_id}/sleep", post(routes::sleep_actor))

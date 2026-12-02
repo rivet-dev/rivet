@@ -2801,6 +2801,7 @@ export class ActorContextHandleAdapter {
 	#connMap?: NativeConnectionMap;
 	#cron?: NativeCronAdapter;
 	#databaseProvider?: Exclude<AnyDatabaseProvider, undefined>;
+	#isMigrationAborted?: () => boolean;
 	#db?: unknown;
 	#dispatchCancelToken?: CancellationTokenHandle;
 	#kv?: NativeKvAdapter;
@@ -2827,9 +2828,11 @@ export class ActorContextHandleAdapter {
 		onStateChange?: NativeOnStateChangeHandler,
 		dispatchCancelToken?: CancellationTokenHandle,
 		runHandlerConfigured = false,
+		abortSignal?: AbortSignal,
 	) {
 		this.#runtime = runtime;
 		this.#ctx = ctx;
+		this.#abortSignal = abortSignal;
 		this.#clientFactory = clientFactory;
 		this.#schemas = schemas;
 		this.#dispatchCancelToken = dispatchCancelToken;
@@ -3209,6 +3212,10 @@ export class ActorContextHandleAdapter {
 					).beginStateTransaction(timeoutMs, context, name),
 			),
 		});
+		if (this.#isMigrationAborted?.()) {
+			await createdClient?.close?.();
+			throw actorStopping(actorId);
+		}
 		runtimeState.databaseClient = {
 			client: createdClient,
 		};
@@ -3343,14 +3350,16 @@ export class ActorContextHandleAdapter {
 		await this.ensureDatabaseClient();
 	}
 
-	async runDatabaseMigrations(): Promise<void> {
+	async runDatabaseMigrations(isAborted?: () => boolean): Promise<void> {
+		this.#isMigrationAborted = isAborted;
 		if (!this.#databaseProvider) {
 			return;
 		}
 
-		await this.#databaseProvider.onMigrate(
-			(await this.ensureDatabaseClient()) as never,
-		);
+		if (isAborted?.()) return;
+		const client = await this.ensureDatabaseClient();
+		if (isAborted?.()) return;
+		await this.#databaseProvider.onMigrate(client as never);
 	}
 
 	async closeDatabase(): Promise<void> {
@@ -3706,6 +3715,7 @@ export class ActorContextHandleAdapter {
 			actorState.pendingSaveHandle = undefined;
 		}
 
+		if (this.#isMigrationAborted?.()) return;
 		callNativeSync(() =>
 			this.#runtime.actorRequestSave(this.#ctx, { immediate: false }),
 		);
@@ -4232,6 +4242,7 @@ export function buildNativeFactory(
 		ctx: ActorContextHandle,
 		request?: Request,
 		cancelToken?: CancellationTokenHandle,
+		abortSignal?: AbortSignal,
 	) =>
 		new ActorContextHandleAdapter(
 			runtime,
@@ -4244,6 +4255,7 @@ export function buildNativeFactory(
 			onStateChange,
 			cancelToken,
 			run !== undefined,
+			abortSignal,
 		);
 	const makeConnCtx = (
 		ctx: ActorContextHandle,
@@ -4825,26 +4837,51 @@ export function buildNativeFactory(
 							payload: {
 								ctx: ActorContextHandle;
 								isNew: boolean;
+								cancelToken?: CancellationTokenHandle;
+								destroyToken?: CancellationTokenHandle;
 							},
 						) => {
-							const { ctx, isNew } = unwrapTsfnPayload(
-								error,
-								payload,
-							);
+							const { ctx, isNew, cancelToken, destroyToken } =
+								unwrapTsfnPayload(error, payload);
 							const actorCtx = makeActorCtx(ctx);
+							const isAborted = () =>
+								cancelToken !== undefined &&
+								runtime.cancellationTokenAborted(cancelToken);
 							try {
+								if (isAborted()) return;
 								if (!isNew) {
 									await actorCtx.closeDatabase();
 								}
-								await actorCtx.runDatabaseMigrations();
+								await actorCtx.runDatabaseMigrations(isAborted);
+								if (isAborted()) return;
 								if (typeof config.onMigrate === "function") {
 									await config.onMigrate(actorCtx, isNew);
 								}
 							} catch (error) {
-								await actorCtx.closeDatabase();
-								throw error;
+								if (!isAborted()) {
+									await actorCtx.closeDatabase();
+									throw error;
+								}
 							} finally {
-								await actorCtx.dispose();
+								try {
+									// A concurrent onDestroy owns closing the prepared client.
+									if (
+										isAborted() &&
+										!(
+											destroyToken &&
+											runtime.cancellationTokenAborted(
+												destroyToken,
+											)
+										)
+									) {
+										await closeNativeDatabaseClient(
+											runtime,
+											ctx,
+										);
+									}
+								} finally {
+									await actorCtx.dispose();
+								}
 							}
 						},
 					)
@@ -4964,23 +5001,84 @@ export function buildNativeFactory(
 			},
 		),
 		onDestroy: wrapNativeCallback(
-			async (error: unknown, payload: { ctx: ActorContextHandle }) => {
-				const { ctx } = unwrapTsfnPayload(error, payload);
-				const actorCtx = makeActorCtx(ctx);
+			async (
+				error: unknown,
+				payload: {
+					ctx: ActorContextHandle;
+					startupDeadline?: CancellationTokenHandle;
+				},
+			) => {
+				const { ctx, startupDeadline } = unwrapTsfnPayload(
+					error,
+					payload,
+				);
+				const abort = startupDeadline
+					? readNativeRuntimeStateBag(runtime, ctx).actorAbort
+					: undefined;
+				const signal =
+					startupDeadline && typeof config.onDestroy === "function"
+						? (abort?.signal ??
+							callNativeSync(() => runtime.actorAbortSignal(ctx)))
+						: undefined;
+				const actorCtx = makeActorCtx(
+					ctx,
+					undefined,
+					undefined,
+					signal,
+				);
 				const actorId = callNativeSync(() => runtime.actorId(ctx));
 				// Close run control before user cleanup so replay cannot race actor
 				// destruction. Recreating this actor id receives a fresh controller.
 				runHandlerCoordinator?.destroy(actorId);
 				disposeRunInspector(config.run, actorId);
+				let releaseDeadline: (() => void) | undefined;
 				try {
 					if (typeof config.onDestroy === "function") {
-						await config.onDestroy(actorCtx);
+						if (startupDeadline && signal) {
+							const deadline = new Promise<void>((resolve) => {
+								releaseDeadline =
+									runtime.onCancellationTokenCancelled(
+										startupDeadline,
+										() => resolve(),
+									);
+							});
+							const invoke = async () => {
+								if (!signal.aborted) {
+									await new Promise<void>((resolve) => {
+										// Public abort listeners can stop propagation.
+										if (abort) abort.listeners.add(resolve);
+										else
+											signal.addEventListener(
+												"abort",
+												() => resolve(),
+												{ once: true },
+											);
+									});
+								}
+								if (
+									!runtime.cancellationTokenAborted(
+										startupDeadline,
+									)
+								) {
+									await config.onDestroy(actorCtx);
+								}
+							};
+							await Promise.race([deadline, invoke()]);
+						} else {
+							await config.onDestroy(actorCtx);
+						}
 					}
 				} finally {
-					resolveNativeDestroy(runtime, ctx);
-					await detachNativeDatabaseForShutdown(runtime, ctx);
-					clearNativeRuntimeState(runtime, ctx);
-					await actorCtx.dispose();
+					releaseDeadline?.();
+					try {
+						if (startupDeadline)
+							await runtime.actorWaitForTrackedShutdownWork(ctx);
+					} finally {
+						resolveNativeDestroy(runtime, ctx);
+						await detachNativeDatabaseForShutdown(runtime, ctx);
+						clearNativeRuntimeState(runtime, ctx);
+						await actorCtx.dispose();
+					}
 				}
 			},
 		),
@@ -5765,11 +5863,17 @@ export async function buildServeConfig(
 			const { getEnginePath } = await loadEngineCli();
 			serveConfig.engineBinaryPath = getEnginePath();
 		} catch (error) {
-			// The npm-installed engine binary could not be resolved. The core still
-			// decides whether it needs to spawn a local engine; if it does, it will
-			// fail with engine.binary_unavailable (auto-download is off in the napi
-			// runtime). Warn so the cause is actionable.
-			logger().warn({
+			// The core still decides whether it needs a local engine, and fails with an
+			// actionable engine.binary_unavailable error if it does (auto-download is
+			// off in the napi runtime). A missing platform package is expected with a
+			// remote endpoint, so log it at debug. A set override that does not
+			// resolve is a misconfiguration, so warn.
+			const level =
+				getEnvUniversal("RIVET_ENGINE_BINARY") ||
+				getEnvUniversal("RIVET_ENGINE_BINARY_PATH")
+					? "warn"
+					: "debug";
+			logger()[level]({
 				msg: "could not resolve a local engine binary; if a local engine must be spawned it will fail with engine.binary_unavailable — set RIVET_ENGINE_BINARY_PATH or install the @rivetkit/engine-cli platform package",
 				error: stringifyError(error),
 			});

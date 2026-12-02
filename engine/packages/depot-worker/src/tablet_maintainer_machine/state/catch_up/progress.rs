@@ -17,6 +17,13 @@ pub(crate) struct Goal {
 	verification: Option<poll::VolumeBarrier>,
 }
 
+impl Goal {
+	pub(super) fn covers(&self, position: &VolumeLogPosition) -> bool {
+		position.volume_seq >= self.observed.volume_seq.max(self.committed_floor)
+			&& position.client_epoch >= self.observed.client_epoch
+	}
+}
+
 fn discovered(state: &MaintainerState) -> bool {
 	if matches!(state.tablet.replica_set.phase, TabletPhase::Joint(_)) {
 		return promotion::observed(state);
@@ -349,9 +356,7 @@ fn covered(state: &MaintainerState, key: &VolumeLogKey, worker: &Id, goal: &Goal
 				// The member holds the goal's entries; the goal itself was proven committed
 				// when it was set, so the member's own commit knowledge is not needed.
 				member.status == Status::InSync
-					&& member.appended.volume_seq
-						>= goal.observed.volume_seq.max(goal.committed_floor)
-					&& member.appended.client_epoch >= goal.observed.client_epoch
+					&& goal.covers(&member.appended)
 					&& (!matches!(state.tablet.replica_set.phase, TabletPhase::Learning(_))
 						|| state.tablet.replica_set.members.contains(worker)
 						|| member.learner_replica_set_version

@@ -613,6 +613,13 @@ async fn run_actor_adapter(callbacks: WasmCallbacks, start: ActorStart) -> Resul
 
 	let ctx = WasmActorContext::from_core(core_ctx.clone(), callbacks.clone());
 	let preamble = run_preamble(&callbacks, &ctx, input, is_new, snapshot, fork).await;
+	if preamble.is_err()
+		&& let Some(callback) = callbacks.on_destroy.as_ref()
+	{
+		core_ctx
+			.run_destroy_after_migration_abort(call_cleanup_callback(callback, &ctx))
+			.await;
+	}
 	if let Some(reply) = startup_ready {
 		let _ = reply.send(
 			preamble
@@ -682,10 +689,32 @@ async fn run_preamble(
 	fork: Option<rivetkit_core::ActorForkStart>,
 ) -> Result<()> {
 	if let Some(callback) = &callbacks.on_migrate {
+		let cancel_token = CoreCancellationToken::new();
+		let destroy_token = CoreCancellationToken::new();
 		let payload = object();
 		set_anyhow(&payload, "ctx", JsValue::from(ctx.clone()))?;
 		set_anyhow(&payload, "isNew", JsValue::from_bool(is_new))?;
-		call_callback(callback, &payload.into()).await?;
+		set_anyhow(
+			&payload,
+			"cancelToken",
+			JsValue::from(WasmCancellationToken {
+				inner: cancel_token.clone(),
+			}),
+		)?;
+		set_anyhow(
+			&payload,
+			"destroyToken",
+			JsValue::from(WasmCancellationToken {
+				inner: destroy_token.clone(),
+			}),
+		)?;
+		ctx.inner
+			.run_migration(
+				call_callback(callback, &payload.into()),
+				cancel_token,
+				destroy_token,
+			)
+			.await?;
 	}
 
 	if is_new {
@@ -847,18 +876,11 @@ async fn dispatch_event(
 				rivetkit_core::ShutdownKind::Sleep => callbacks.on_sleep.as_ref(),
 				rivetkit_core::ShutdownKind::Destroy => callbacks.on_destroy.as_ref(),
 			};
-			if let Some(callback) = callback {
-				let payload = object();
-				let result = async {
-					set_anyhow(&payload, "ctx", JsValue::from(ctx.clone()))?;
-					call_callback(callback, &payload.into()).await?;
-					Ok(())
-				}
-				.await;
-				reply.send(result);
-			} else {
-				reply.send(Ok(()));
-			}
+			let result = match callback {
+				Some(callback) => call_cleanup_callback(callback, ctx).await,
+				None => Ok(()),
+			};
+			reply.send(result);
 		}
 		ActorEvent::WorkflowHistoryRequested { reply } => {
 			let Some(callback) = callbacks.get_workflow_history.as_ref() else {
@@ -3098,6 +3120,22 @@ fn kv_entries_to_js(entries: Vec<(Vec<u8>, Vec<u8>)>) -> JsValue {
 
 fn action_callback(actions: &JsValue, name: &str) -> Option<Function> {
 	function_property(actions, name)
+}
+
+async fn call_cleanup_callback(callback: &Function, ctx: &WasmActorContext) -> Result<()> {
+	let payload = object();
+	set_anyhow(&payload, "ctx", JsValue::from(ctx.clone()))?;
+	if ctx.inner.migration_aborted_for_destroy() {
+		set_anyhow(
+			&payload,
+			"startupDeadline",
+			JsValue::from(WasmCancellationToken {
+				inner: ctx.inner.shutdown_deadline_token(),
+			}),
+		)?;
+	}
+	call_callback(callback, &payload.into()).await?;
+	Ok(())
 }
 
 async fn call_callback(callback: &Function, payload: &JsValue) -> Result<JsValue> {

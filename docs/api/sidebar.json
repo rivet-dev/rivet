@@ -77,6 +77,16 @@
 					"title": "List Actor Names",
 					"href": "/docs/api/actors/list-names",
 					"badge": "GET"
+				},
+				{
+					"title": "List Lost Actors",
+					"href": "/docs/api/actors/list-lost",
+					"badge": "GET"
+				},
+				{
+					"title": "Wake Lost Actors",
+					"href": "/docs/api/actors/wake-lost",
+					"badge": "POST"
 				}
 			]
 		},

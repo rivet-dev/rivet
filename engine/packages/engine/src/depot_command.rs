@@ -8,6 +8,8 @@ pub(crate) mod health;
 pub(crate) mod jwt;
 #[path = "depot_command/kv.rs"]
 pub(crate) mod kv;
+#[path = "depot_command/log_filter.rs"]
+pub(crate) mod log_filter;
 #[path = "depot_command/migrate_from_v2.rs"]
 pub(crate) mod migrate_from_v2;
 #[path = "depot_command/provision.rs"]
@@ -81,6 +83,7 @@ pub enum OperatorCommand {
 	Storage(Command),
 	Jwt(jwt::Command),
 	MigrateFromV2(migrate_from_v2::Command),
+	LogFilter(log_filter::Command),
 }
 
 #[derive(Debug, Subcommand)]
@@ -263,6 +266,9 @@ pub fn service(
 						OperatorCommand::Jwt(command) => jwt::execute(&ctx, command).await,
 						OperatorCommand::MigrateFromV2(command) => {
 							migrate_from_v2::execute(&ctx, command).await
+						}
+						OperatorCommand::LogFilter(command) => {
+							log_filter::execute(&ctx, command).await
 						}
 					}
 					.inspect_err(|error| {

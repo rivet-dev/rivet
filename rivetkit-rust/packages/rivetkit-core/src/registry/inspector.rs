@@ -342,6 +342,7 @@ impl RegistryDispatcher {
 		);
 		let output = dispatch_action_through_task(
 			&instance.dispatch,
+			&instance.ctx,
 			conn.clone(),
 			action_name.to_owned(),
 			args,

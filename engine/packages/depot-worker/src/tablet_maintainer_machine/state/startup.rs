@@ -254,6 +254,7 @@ pub(super) fn completed(state: &mut MaintainerState, fx: &mut Effects) {
 		.map(|(id, (worker, _))| (*id, worker.clone()))
 		.collect::<Vec<_>>();
 	let mut repairs = Vec::new();
+	let mut hot_leftovers = BTreeSet::new();
 	for (id, worker) in done {
 		state.stop_checks.startup.pending.remove(&id);
 		let mut session = state
@@ -301,6 +302,14 @@ pub(super) fn completed(state: &mut MaintainerState, fx: &mut Effects) {
 						.is_some_and(|absent| absent.contains(&member))
 			});
 			if cold_observed && minority_leftover(state, key, volume, goal, &worker) {
+				// The leftover may still pin a segment even though startup can proceed.
+				if observed.is_some_and(|replica| {
+					replica.status == VolumeLogReplicaStatus::InSync
+						&& !replica.lost_entries
+						&& replica.cold.volume_seq < replica.appended.volume_seq
+				}) {
+					hot_leftovers.insert(key.clone());
+				}
 				return false;
 			}
 			let ready = observed.is_some_and(|replica| {
@@ -386,6 +395,15 @@ pub(super) fn completed(state: &mut MaintainerState, fx: &mut Effects) {
 				})
 			},
 		);
+	}
+	for key in hot_leftovers {
+		match state.loaded_volumes[&key].stored_row.as_deref() {
+			None => filesystem::load_stop_record(state, key),
+			Some(row) if row.status == FsVolumeStatus::Live => {
+				super::cold::queue_lagging_trims(state, &key);
+			}
+			Some(_) => {}
+		}
 	}
 	// Give volumes that have never tried, or have waited the longest since their
 	// last attempt, first use of the available recovery slots.

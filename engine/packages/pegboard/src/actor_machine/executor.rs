@@ -1272,8 +1272,10 @@ impl rivet_state_machine_durable::Executor<ActorStateMachine> for Executor {
 			let pegboard_config = self.ctx.config().pegboard();
 			let start_threshold_ms = pegboard_config.actor_start_threshold();
 			let stop_threshold_ms = pegboard_config.actor_stop_threshold();
+			let lost_threshold_ms = pegboard_config.actor_lost_threshold();
 			let start_waiters_capacity = pegboard_config.actor_start_waiters_capacity();
 			let envoy_lost_threshold_ms = pegboard_config.envoy_lost_threshold();
+			let alarm_ack_timeout_ms = pegboard_config.alarm_ack_timeout_ms();
 			let write_version = self.db.write_version(VersionFamily::PEGBOARD_ACTOR)?;
 			let create_placement = self.create_placement(event).await?;
 			let fork_reset = self
@@ -1318,8 +1320,10 @@ impl rivet_state_machine_durable::Executor<ActorStateMachine> for Executor {
 					allocation: None,
 					start_threshold_ms,
 					stop_threshold_ms,
+					lost_threshold_ms,
 					start_waiters_capacity,
 					envoy_lost_threshold_ms,
+					alarm_ack_timeout_ms,
 					write_version,
 					create_placement,
 					fork_reset,
@@ -1330,7 +1334,9 @@ impl rivet_state_machine_durable::Executor<ActorStateMachine> for Executor {
 			let durable_retry = matches!(
 				event,
 				RuntimeEvent::Timer(
-					wire::ActorTimer::AllocationRetry(_) | wire::ActorTimer::AlarmTimeout
+					wire::ActorTimer::AllocationRetry(_)
+						| wire::ActorTimer::AlarmTimeout(_)
+						| wire::ActorTimer::FailureRetry
 				)
 			);
 			let clock = self.ctx.env().clock();
@@ -1367,8 +1373,10 @@ impl rivet_state_machine_durable::Executor<ActorStateMachine> for Executor {
 				allocation,
 				start_threshold_ms,
 				stop_threshold_ms,
+				lost_threshold_ms,
 				start_waiters_capacity,
 				envoy_lost_threshold_ms,
+				alarm_ack_timeout_ms,
 				write_version,
 				create_placement,
 				fork_reset,
@@ -1871,6 +1879,70 @@ impl rivet_state_machine_durable::Executor<ActorStateMachine> for Executor {
 							create_unix_ms,
 							"could not report an actor database fork step; the fork timer sends it again"
 						);
+					}
+				}));
+			}
+			Effect::WriteLostIndex { lost_unix_ms } => {
+				let self2 = self.clone();
+				ctx.spawn(Box::pin(async move {
+					let Some(group) = self2.group else {
+						tracing::warn!(
+							lost_unix_ms,
+							"a lost actor in an ungrouped namespace is not listed; its state keeps the mark"
+						);
+						return;
+					};
+					let namespace = self2.fork_metrics_namespace().await;
+					crate::metrics::ACTORS_LOST
+						.with_label_values(&[namespace.as_str()])
+						.inc();
+					let written = self2
+						.ctx
+						.depot()
+						.command::<crate::index::IndexInsertLostActor>(
+							&keys::partition::LostActorIndexVolume::new(group).volume_key(),
+							wire::IndexInsertLostActorRequest {
+								lost_unix_ms,
+								actor_id: self2.actor_id.as_bytes().into(),
+							},
+						)
+						.await;
+					if let Err(err) = written {
+						tracing::error!(
+							?err,
+							lost_unix_ms,
+							"could not list the lost actor; its state keeps the mark, so a wake still clears it, but the lost listing misses it until then"
+						);
+					}
+				}));
+			}
+			Effect::DeleteLostIndex { lost_unix_ms } => {
+				let self2 = self.clone();
+				ctx.spawn(Box::pin(async move {
+					let Some(group) = self2.group else {
+						return;
+					};
+					let deleted = self2
+						.ctx
+						.depot()
+						.command::<crate::index::IndexDeleteLostActor>(
+							&keys::partition::LostActorIndexVolume::new(group).volume_key(),
+							wire::IndexDeleteLostActorRequest {
+								lost_unix_ms,
+								actor_id: self2.actor_id.as_bytes().into(),
+							},
+						)
+						.await;
+					match deleted {
+						Ok(()) => {}
+						Err(err) if crate::index::is_volume_not_found(&err) => {}
+						Err(err) => {
+							tracing::error!(
+								?err,
+								lost_unix_ms,
+								"could not remove the woken actor from the lost actor index; the entry is stale until an operator wakes it again"
+							);
+						}
 					}
 				}));
 			}

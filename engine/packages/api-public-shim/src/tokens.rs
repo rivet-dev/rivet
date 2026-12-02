@@ -172,7 +172,7 @@ pub async fn authorize(
 	route_access(method, path)?;
 	// The id names the resource's copy in the request's namespace, whose group holds its
 	// volumes; the same id in another namespace is another resource.
-	let target = if path.starts_with("/actors/") && path != "/actors/names" {
+	let target = if path.starts_with("/actors/") && !is_actor_collection_route(path) {
 		let id = Id::parse(path["/actors/".len()..].split('/').next().unwrap_or(""))?;
 		let standing = pegboard::catalog::namespace_standing(ctx, &namespace).await?;
 		let (_group, read) = super::routes::resolve_actor(ctx, &standing, id).await?;
@@ -218,6 +218,12 @@ pub(crate) fn authorize_access(
 	Ok(())
 }
 
+/// Routes under `/actors/` that address the namespace's actors as a whole rather than one
+/// actor by ID, so they have no target to resolve.
+fn is_actor_collection_route(path: &str) -> bool {
+	matches!(path, "/actors/names" | "/actors/lost" | "/actors/lost/wake")
+}
+
 fn is_fork(method: &str, path: &str) -> bool {
 	method == "POST" && path.starts_with("/actors/") && path.ends_with("/fork")
 }
@@ -241,7 +247,9 @@ pub(crate) fn route_access(
 	Ok(match (method, path) {
 		("GET", "/actors") => (ResourceKind::Actor, OperationKind::List),
 		("POST" | "PUT", "/actors") => (ResourceKind::Actor, OperationKind::Create),
-		("GET", "/actors/names") => (ResourceKind::Actor, OperationKind::List),
+		("GET", "/actors/names" | "/actors/lost") => (ResourceKind::Actor, OperationKind::List),
+		// A page wake names no actor up front, so only an update grant on every actor allows it.
+		("POST", "/actors/lost/wake") => (ResourceKind::Actor, OperationKind::Update),
 		("GET", "/envoys" | "/nodes") => (ResourceKind::Runner, OperationKind::List),
 		("GET", "/pools") => (ResourceKind::RunnerPool, OperationKind::List),
 		("GET", "/datacenters") => (ResourceKind::Datacenter, OperationKind::List),

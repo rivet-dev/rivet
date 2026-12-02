@@ -82,9 +82,12 @@ impl Filesystem {
 	/// observed applied position. Its rows are not needed, and a refusal or timeout leaves the
 	/// observed position as it is.
 	pub(super) async fn observe_applied(&self, state: &State, deadline: u64) {
-		let _ = state
-			.cold
-			.snapshot
+		// The opening may still use EmptyColdSnapshot, whose reads never reach the
+		// maintainer. Probe a real claim snapshot without changing the read floor.
+		let snapshot = self
+			.cold_store
+			.claim_snapshot(self.key.clone(), state.cold.snapshot.position().clone());
+		let _ = snapshot
 			.get_inode(depot_fs_core::ROOT_INO, state.last_seq, deadline)
 			.await;
 	}

@@ -235,6 +235,16 @@ impl VolumeHandle {
 		self.snapshot.borrow().created.clone()
 	}
 
+	/// The last captured initial write committed by the creating open or confirmed by recovery.
+	pub fn initial_writes_committed_through(&self) -> Option<u64> {
+		let snapshot = self.snapshot.borrow();
+		snapshot
+			.created
+			.as_ref()
+			.map(|position| position.volume_seq)
+			.or(snapshot.recovered_initial_writes_through)
+	}
+
 	/// The values the creating open read back from an existing volume, one per requested key,
 	/// when the maintainer could answer them; see `VolumeOpenResponse.read`.
 	pub fn read_back(&self) -> Option<Vec<Option<vbare::Bytes>>> {

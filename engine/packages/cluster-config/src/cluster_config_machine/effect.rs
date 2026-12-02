@@ -2,7 +2,7 @@
 use super::types::*;
 use serde::{Deserialize, Serialize};
 
-/// The executor returns matching response variants; only cancellation is one-way.
+/// The executor returns matching response variants for config requests.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum Effect {
 	/// Read the fixed ClusterConfigKey and return ReadConfigResponse.
@@ -16,4 +16,12 @@ pub enum Effect {
 	ApplyConfigRequest { op: OpId, snapshot: StoredConfig },
 	/// Cancel a local executor future after its alarm/response; does not retract remote writes.
 	CancelOperation { op: OpId },
+	/// **When**
+	///
+	/// A bootstrap attempt fails and the state machine records the diagnostic.
+	///
+	/// **Executor**
+	///
+	/// Logs one warning with the diagnostic and sends no response.
+	WarnBootstrapFailure { error: String },
 }

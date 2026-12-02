@@ -88,12 +88,15 @@ const CLAIM_RETRY_MAX_INTERVAL: Duration = Duration::from_secs(5);
 const MOVE_AFTER_STOP_MS: u64 = 15_000;
 
 /// Legacy: the longest an old actor's stop runs once a move put it to sleep. The actor state
-/// machine ends an unanswered stop as lost once the longer of the stop and node lost thresholds,
-/// plus its margin, has passed.
+/// machine ends an unacknowledged stop as lost once the longer of the stop and node lost
+/// thresholds, plus its margin, has passed, and an acknowledged stop once the actor lost
+/// threshold plus the margin has. A valid config keeps the actor lost threshold at least the other
+/// two, but the longest of the three is taken so it bounds every stop either way.
 pub(crate) fn actor_stop_deadline_ms(pegboard: &rivet_config::config::Pegboard) -> u64 {
 	pegboard
 		.actor_stop_threshold()
 		.max(pegboard.envoy_lost_threshold())
+		.max(pegboard.actor_lost_threshold())
 		.saturating_add(crate::actor_machine::STOP_LOST_MARGIN_MS)
 }
 
@@ -102,8 +105,9 @@ pub(crate) fn actor_stop_deadline_ms(pegboard: &rivet_config::config::Pegboard) 
 /// [`actor_stop_deadline_ms`] plus [`MOVE_AFTER_STOP_MS`]. A healthy actor's stop then never
 /// outlasts the move that started it, however long it takes. The page deadlines, the moving
 /// mark's lifetime and the namespace machine's page retry all use it. A shorter configured
-/// timeout is raised rather than refused at load, so a deployment that raised its lost threshold
-/// still starts. The defaults need no raise.
+/// timeout is raised rather than refused at load, so a deployment that raised a threshold still
+/// starts. The default timeout is raised too: an acknowledged stop may run the whole default
+/// actor lost threshold.
 pub(crate) fn page_timeout_ms(pegboard: &rivet_config::config::Pegboard) -> u64 {
 	let first_move_ms = actor_stop_deadline_ms(pegboard).saturating_add(MOVE_AFTER_STOP_MS);
 	pegboard

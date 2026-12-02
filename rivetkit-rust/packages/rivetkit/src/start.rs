@@ -511,15 +511,14 @@ fn spawn_action_reply<A: Actor>(
 	future: crate::action::BoxActionFuture,
 ) {
 	tokio::spawn(async move {
-		let abort = ctx.abort_signal();
-		tokio::select! {
-			_ = abort.cancelled() => {
-				reply.send(Err(ActorLifecycle::Stopping.build()));
-			}
-			result = future => {
-				reply.send(result);
-			}
-		}
+		// The actor abort signal fires at the start of grace. Admitted actions
+		// can still finish until core forces shutdown.
+		let result = tokio::select! {
+			biased;
+			_ = ctx.inner().wait_for_action_revocation() => Err(ActorLifecycle::ShutdownTimeout.build()),
+			result = future => result,
+		};
+		reply.send(result);
 	});
 }
 

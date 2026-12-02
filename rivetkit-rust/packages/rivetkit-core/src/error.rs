@@ -106,6 +106,13 @@ pub enum ScheduleRuntimeError {
 		"Scheduled action was interrupted before completion."
 	)]
 	Interrupted,
+
+	#[error(
+		"timeout",
+		"Scheduled action timed out.",
+		"Scheduled action did not complete within {timeout_ms} ms."
+	)]
+	Timeout { timeout_ms: i64 },
 }
 
 #[derive(RivetError, Debug, Clone, Deserialize, Serialize)]
@@ -141,6 +148,9 @@ pub(crate) fn client_error_message<'a>(group: &str, code: &str, message: &'a str
 	}
 
 	match (group, code) {
+		("actor", "shutdown_timeout") => {
+			"The actor stopped before answering. The operation may have completed. Verify the outcome before retrying."
+		}
 		("actor", "overloaded") => {
 			"The actor is at capacity. Reduce concurrent requests to this actor. Retry with backoff only if the action is safe to repeat."
 		}

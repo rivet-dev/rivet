@@ -11,7 +11,7 @@ use crate::{
 };
 use std::{
 	io,
-	path::{Path, PathBuf},
+	path::{Component, Path, PathBuf},
 };
 
 /// `/proc/diskstats` counts sectors of 512 bytes regardless of the device's sector size.
@@ -126,22 +126,45 @@ pub(crate) fn split_dev(dev: u64) -> (u64, u64) {
 	(major, minor)
 }
 
-/// Reads the limit of this process's cgroup, trying cgroup v2 at the process's own
-/// cgroup, then at the namespace root, then cgroup v1.
+/// Reads the effective memory limit in the process's cgroup hierarchy.
 fn cgroup_memory_limit() -> Option<u64> {
-	let mut candidates = Vec::new();
-	if let Ok(text) = std::fs::read_to_string("/proc/self/cgroup")
-		&& let Some(relative) = parse_cgroup_v2_path(&text)
-	{
-		candidates.push(format!("/sys/fs/cgroup{relative}/memory.max"));
-	}
-	candidates.push("/sys/fs/cgroup/memory.max".to_owned());
-	candidates.push("/sys/fs/cgroup/memory/memory.limit_in_bytes".to_owned());
+	let membership = std::fs::read_to_string("/proc/self/cgroup").unwrap_or_default();
+	cgroup_memory_limit_under(Path::new("/sys/fs/cgroup"), &membership)
+}
 
-	candidates
-		.iter()
-		.find_map(|path| std::fs::read_to_string(path).ok())
-		.and_then(|text| parse_cgroup_limit(&text))
+fn cgroup_memory_limit_under(root: &Path, membership: &str) -> Option<u64> {
+	let v2 = visible_cgroup_path(membership, "");
+	cgroup_ancestor_limit(root, v2, "memory.max").or_else(|| {
+		let root = root.join("memory");
+		let v1 = visible_cgroup_path(membership, "memory");
+		// v1 reports inherited limits in memory.stat, even above the mounted subtree.
+		let hierarchy_limit = std::fs::read_to_string(root.join(v1).join("memory.stat"))
+			.ok()
+			.and_then(|text| {
+				text.lines()
+					.find_map(|line| line.strip_prefix("hierarchical_memory_limit "))
+					.and_then(parse_cgroup_limit)
+			});
+		hierarchy_limit.or_else(|| cgroup_ancestor_limit(&root, v1, "memory.limit_in_bytes"))
+	})
+}
+
+fn visible_cgroup_path<'a>(membership: &'a str, controller: &str) -> &'a Path {
+	let relative = parse_cgroup_path(membership, controller).unwrap_or_default();
+	let path = Path::new(relative.trim_start_matches('/'));
+	// The kernel uses ".." for membership outside the visible cgroup namespace.
+	if path.components().any(|part| part == Component::ParentDir) {
+		Path::new("")
+	} else {
+		path
+	}
+}
+
+fn cgroup_ancestor_limit(root: &Path, leaf: &Path, file: &str) -> Option<u64> {
+	leaf.ancestors()
+		.filter_map(|path| std::fs::read_to_string(root.join(path).join(file)).ok())
+		.filter_map(|text| parse_cgroup_limit(&text))
+		.min()
 }
 
 /// The first model line of `/proc/cpuinfo`, with runs of whitespace collapsed.
@@ -173,11 +196,12 @@ pub(crate) fn parse_meminfo_total(meminfo: &str) -> Option<u64> {
 	})
 }
 
-/// The cgroup v2 path in `/proc/self/cgroup`, from its `0::<path>` line.
-pub(crate) fn parse_cgroup_v2_path(text: &str) -> Option<&str> {
+/// Reads a controller's membership path. The unified v2 hierarchy has an empty controller list.
+fn parse_cgroup_path<'a>(text: &'a str, controller: &str) -> Option<&'a str> {
 	text.lines()
-		.find_map(|line| line.strip_prefix("0::"))
-		.map(|path| path.trim_end_matches('/'))
+		.filter_map(|line| line.split_once(':')?.1.split_once(':'))
+		.find(|(controllers, _)| controllers.split(',').any(|name| name == controller))
+		.map(|(_, path)| path.trim_end_matches('/'))
 }
 
 /// Parses `memory.max` or `memory.limit_in_bytes`. Both spellings of "no limit" map to `None`.

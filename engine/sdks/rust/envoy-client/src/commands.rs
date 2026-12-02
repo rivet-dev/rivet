@@ -3,7 +3,7 @@ use std::time::Duration;
 
 use rivet_envoy_protocol as protocol;
 
-use crate::actor::create_actor;
+use crate::actor::create_actor_with_stop;
 use crate::connection::ws_send;
 use crate::envoy::EnvoyContext;
 use crate::metrics;
@@ -188,7 +188,8 @@ pub async fn handle_commands(ctx: &mut EnvoyContext, commands: Vec<protocol::Com
 					continue;
 				}
 				let actor_name = val.config.name.clone();
-				let (handle, active_http_request_count) = create_actor(
+				let (stop_tx, stop_rx) = tokio::sync::watch::channel(None);
+				let (handle, active_http_request_count) = create_actor_with_stop(
 					ctx.shared.clone(),
 					checkpoint.actor_id.clone().to_string(),
 					checkpoint.generation,
@@ -196,6 +197,7 @@ pub async fn handle_commands(ctx: &mut EnvoyContext, commands: Vec<protocol::Com
 					val.hibernating_requests,
 					val.preloaded_kv,
 					val.fork,
+					Some(stop_rx),
 				);
 
 				ctx.insert_actor(
@@ -206,12 +208,16 @@ pub async fn handle_commands(ctx: &mut EnvoyContext, commands: Vec<protocol::Com
 					actor_name.to_string(),
 					checkpoint.index,
 				);
+				ctx.get_actor_entry_mut(&checkpoint.actor_id, checkpoint.generation)
+					.expect("actor was inserted")
+					.startup_stop = Some(stop_tx);
 			}
 			protocol::Command::CommandStopActor(val) => {
 				let entry = ctx.get_actor_entry_mut(&checkpoint.actor_id, checkpoint.generation);
 
 				if let Some(entry) = entry {
 					entry.received_stop = true;
+					entry.signal_startup_stop(val.reason.clone());
 					entry.last_command_idx = checkpoint.index;
 					let _ = entry.handle.send(crate::actor::ToActor::Stop {
 						command_idx: checkpoint.index,

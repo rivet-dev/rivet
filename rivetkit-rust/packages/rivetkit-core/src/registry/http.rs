@@ -268,6 +268,7 @@ impl RegistryDispatcher {
 			config.action_timeout,
 			dispatch_action_through_task(
 				&instance.dispatch,
+				&instance.ctx,
 				conn.clone(),
 				action_name.clone(),
 				args,

@@ -11,6 +11,7 @@ import {
 	runWorkflow,
 	StepExhaustedError,
 	type WorkflowErrorEvent,
+	WorkflowReplayError,
 } from "@rivetkit/workflow-engine";
 import invariant from "invariant";
 import {
@@ -87,6 +88,15 @@ function workflowReplayInFlightError(): RivetError {
 			statusCode: 409,
 		},
 	);
+}
+
+function workflowReplayUnavailableError(
+	error: WorkflowReplayError,
+): RivetError {
+	return new RivetError("actor", "workflow_replay_unavailable", error.message, {
+		public: true,
+		statusCode: 409,
+	});
 }
 
 function isWorkflowReplayBlockedByRunningEntry(error: unknown): boolean {
@@ -239,6 +249,9 @@ export function workflow<
 					isRunHandlerUnavailable(error)
 				) {
 					throw workflowReplayInFlightError();
+				}
+				if (error instanceof WorkflowReplayError) {
+					throw workflowReplayUnavailableError(error);
 				}
 				throw error;
 			}

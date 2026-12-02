@@ -59,6 +59,8 @@ pub struct VolumeClientSnapshot {
 	pub opened_empty: bool,
 	/// The open created the volume with the opener's initial writes, committed through here.
 	pub created: Option<rivet_data::generated::shared_depot_types_v1::VolumeLogPosition>,
+	/// The normal open confirmed the captured initial writes during recovery through this sequence.
+	pub recovered_initial_writes_through: Option<u64>,
 	/// The values the creating open read back from an existing volume; see `VolumeOpenResponse.read`.
 	pub read_back: Option<Arc<Vec<Option<vbare::Bytes>>>>,
 	pub last_client_seq: u64,

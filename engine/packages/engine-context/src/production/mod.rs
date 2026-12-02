@@ -32,11 +32,16 @@ pub async fn storage_adapters(
 	reqwest::outbound_policy(config).await?;
 	let fs = env.fs();
 	// One bounded cache serves every cold-store database this process opens.
-	let cold_store = &config.depot().cold_store;
-	let cache = rivet_env::backends::production::slatedb::SharedSlateDbCache::new(
-		cold_store.block_cache_bytes(),
-		cold_store.meta_cache_bytes(),
-	)?;
+	let depot = config.depot();
+	let cold_store = &depot.cold_store;
+	let available_bytes = env.host().memory().await.ok().map(|memory| {
+		memory
+			.total_bytes
+			.min(memory.limit_bytes.unwrap_or(u64::MAX))
+	});
+	let (block_bytes, meta_bytes) = depot.cold_store_memory_cache_bytes(available_bytes);
+	let cache =
+		rivet_env::backends::production::slatedb::SharedSlateDbCache::new(block_bytes, meta_bytes)?;
 	let mut factory = rivet_env::backends::production::slatedb::ProductionSlateDbFactory::new(
 		env,
 		object_stores.primary.clone(),

@@ -38,6 +38,7 @@ export {
 	SleepError,
 	StepExhaustedError,
 	StepFailedError,
+	WorkflowReplayError,
 } from "./errors.js";
 
 // Location utilities
@@ -169,6 +170,7 @@ import {
 	SleepError,
 	StepExhaustedError,
 	StepFailedError,
+	WorkflowReplayError,
 } from "./errors.js";
 import {
 	buildEntryMetadataKey,
@@ -180,6 +182,7 @@ import {
 	buildWorkflowStateKey,
 } from "./keys.js";
 import { isLocationPrefix } from "./location.js";
+import { replayFailedStep } from "./replay-failed-step.js";
 import {
 	createHistorySnapshot,
 	flush,
@@ -786,9 +789,12 @@ export function runWorkflow<TInput, TOutput>(
 }
 
 /**
- * Remove a step and every later workflow entry, then schedule the workflow to
- * start again immediately. Omitting `entryId` replays the workflow from the
- * beginning.
+ * Replay a workflow from a step and schedule it to run again immediately.
+ *
+ * A failed step in a failed workflow reruns in place, keeping completed work,
+ * consumed messages, and loop checkpoints. A completed step removes it and
+ * every later workflow entry. Omitting `entryId` replays the workflow from the
+ * beginning. The host must exclude workflow execution until this returns.
  */
 export async function replayWorkflowFromStep(
 	workflowId: string,
@@ -799,6 +805,17 @@ export async function replayWorkflowFromStep(
 	},
 ): Promise<WorkflowHistorySnapshot> {
 	const storage = await loadStorage(driver);
+	const failedTarget =
+		storage.state === "failed" && entryId !== undefined
+			? findIncompleteStep(storage, entryId)
+			: undefined;
+	if (failedTarget) {
+		const history = await replayFailedStep(driver, storage, failedTarget);
+		if (options?.scheduleAlarm ?? true) {
+			await driver.setAlarm(workflowId, Date.now());
+		}
+		return history;
+	}
 	const entries = await Promise.all(
 		Array.from(storage.history.entries.entries()).map(
 			async ([key, entry]) => ({
@@ -819,10 +836,10 @@ export async function replayWorkflowFromStep(
 	if (entryId !== undefined) {
 		const target = entries.find(({ entry }) => entry.id === entryId);
 		if (!target) {
-			throw new Error(`Workflow step not found: ${entryId}`);
+			throw new WorkflowReplayError(`Workflow step not found: ${entryId}`);
 		}
 		if (target.entry.kind.type !== "step") {
-			throw new Error("Workflow replay target must be a step");
+			throw new WorkflowReplayError("Workflow replay target must be a step");
 		}
 
 		const replayBoundary = findReplayBoundaryEntry(entries, target);
@@ -876,6 +893,22 @@ export async function replayWorkflowFromStep(
 	}
 
 	return createHistorySnapshot(storage);
+}
+
+// A failed workflow's step that never completed must rerun in place. Rewinding
+// it by timestamp could delete consumed messages and loop progress.
+function findIncompleteStep(
+	storage: Storage,
+	entryId: string,
+): Entry | undefined {
+	for (const entry of storage.history.entries.values()) {
+		if (entry.id !== entryId || entry.kind.type !== "step") continue;
+		const completed =
+			storage.entryMetadata.get(entry.id)?.status === "completed" ||
+			entry.kind.data.output !== undefined;
+		return completed ? undefined : entry;
+	}
+	return undefined;
 }
 
 function findReplayBoundaryEntry(

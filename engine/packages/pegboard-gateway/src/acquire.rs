@@ -526,8 +526,8 @@ impl Acquire<'_> {
 				// dead envoy is found sooner by the gateway, and a draining one moves the
 				// actor. The gateway judges the envoy on its fallback polls only, so a burst
 				// of starts does not read every envoy record.
-				wire::ActorPhase::Starting(wire::Starting { allocation })
-				| wire::ActorPhase::Stopping(wire::Stopping { allocation }) => {
+				wire::ActorPhase::Starting(wire::Starting { allocation, .. })
+				| wire::ActorPhase::Stopping(wire::Stopping { allocation, .. }) => {
 					next = match self.check_envoy_on_poll(&actor, epoch, &allocation).await? {
 						Some(reallocated) => reallocated,
 						None => self.not_running().await?,

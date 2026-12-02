@@ -406,11 +406,11 @@
       ]
     },
     "ColdStoreConfig": {
-      "description": "SlateDB caches shared by every cold-store database of one engine process.\n\nThese are fixed RAM caps of the storage worker process, separate from the log shard's and filesystems' budgets. With the defaults they hold up to 2 GiB together: 512 MiB of data blocks, 512 MiB of SST metadata and 1 GiB of unflushed memtables. Size a host for them beside `filesystem.max_process_cache_bytes`, the log shard's `max_memory_bytes` and loaded replicas, and the KV volume budget `kv_commands.max_worker_open_volume_bytes`.",
+      "description": "SlateDB caches shared by every cold-store database of one engine process.\n\nThese budgets are separate from those of the log shard, filesystems, and KV volumes.",
       "type": "object",
       "properties": {
         "block_cache_bytes": {
-          "description": "Data block cache bytes for the whole process, not per database. Defaults to 512 MiB.",
+          "description": "Data block cache bytes for the whole process. Defaults to 512 MiB, or 32 MiB at 1 GiB of RAM with `storage.auto_provision_partitions` enabled, rising to 128 MiB at 2 GiB and above.",
           "type": [
             "integer",
             "null"
@@ -485,7 +485,7 @@
           "minimum": 0.0
         },
         "meta_cache_bytes": {
-          "description": "Index, filter and statistics cache bytes for the whole process. Defaults to 512 MiB.\n\nEvery SST probe needs that SST's index and filter in this cache, and a miss loads and decodes the SST's whole index. Indexes are about 2% of SST bytes, so 512 MiB keeps the metadata of about 25 GiB of SSTs per process in memory. Past that, reads start evicting indexes other reads need, and each actor start pays for more index decodes. A smaller cache reaches that point at proportionally less data.",
+          "description": "Index, filter and statistics cache bytes for the whole process. Defaults to 512 MiB, or 4 MiB at 1 GiB of RAM and above with `storage.auto_provision_partitions` enabled. Both defaults for auto-provisioned storage scale proportionally below 1 GiB. An index miss loads and decodes the SST's whole index, about 2% of its size.",
           "type": [
             "integer",
             "null"
@@ -2207,6 +2207,15 @@
           "format": "uint64",
           "minimum": 0.0
         },
+        "actor_lost_threshold": {
+          "description": "How long the engine waits for an actor to report running, or stopped, after the node acknowledged its start or stop. Past it the start is given up as for `actor_start_threshold`, or the stop ends the actor's run as lost as for `actor_stop_threshold`. It bounds actor startup and shutdown work, which can take far longer than delivering the command. When set, it must be at least `actor_start_threshold`, `actor_stop_threshold` and `node_lost_threshold`. When unset, the default is raised to the longest of them if that is longer.\n\nUnit is in milliseconds (default 300000, 5 minutes).",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0.0
+        },
         "actor_start_notice_timeout_ms": {
           "description": "Timeout of one start notice to a waiting gateway worker. Unit is in milliseconds (default 2000, 100..=30000).",
           "type": [
@@ -2217,7 +2226,7 @@
           "minimum": 0.0
         },
         "actor_start_threshold": {
-          "description": "How long the engine waits after sending an actor's start for the node to report it running. Past it the start is given up: the node is told to stop that epoch, and the actor starts again once the node reports it stopped, is proven gone, or the stop threshold passes.\n\nUnit is in milliseconds (default 30000, 30 seconds).",
+          "description": "How long the engine waits after sending an actor's start for the node to acknowledge receiving it. Past it the start is given up: the node is told to stop that epoch, and the actor starts again once the node reports it stopped, is proven gone, or the stop threshold passes. Once the node acknowledges the start, the wait for it to report the actor running is `actor_lost_threshold` instead.\n\nUnit is in milliseconds (default 30000, 30 seconds).",
           "type": [
             "integer",
             "null"
@@ -2235,7 +2244,16 @@
           "minimum": 0.0
         },
         "actor_stop_threshold": {
-          "description": "Maximum time for an actor to stop before it is considered lost. The engine resends an unanswered stop, and once this threshold plus a 5 second margin has passed since the first stop it ends the actor's run as lost and moves on, as if the node were gone. It is also advertised to the node on connect as the time each actor is given to stop: a node shutting down drains its actors within its pool's eviction delay and period plus this budget, and RivetKit uses that sum as the default shutdown grace period.\n\nUnit is in milliseconds (default 30000, 30 seconds).",
+          "description": "Maximum time for a node to acknowledge an actor's stop before the actor is considered lost. The engine resends an unacknowledged stop, and once the longer of this threshold and `node_lost_threshold`, plus a 5 second margin, has passed since the first stop it ends the actor's run as lost and moves on, as if the node were gone. Once the node acknowledges the stop, the wait for it to report the actor stopped is `actor_lost_threshold` plus the margin instead. It is also advertised to the node on connect as the time each actor is given to stop: a node shutting down drains its actors within its pool's eviction delay and period plus this budget, and RivetKit uses that sum as the default shutdown grace period.\n\nUnit is in milliseconds (default 30000, 30 seconds).",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0.0
+        },
+        "alarm_ack_timeout_ms": {
+          "description": "How long the engine waits, after an actor's alarm fired, for the node to acknowledge that every scheduled action due by then ran, or to report that a pass is still running. Past it the engine stops the actor, puts it to sleep and lists it in the namespace's lost actors. It is advertised to the node on connect, and RivetKit times a scheduled action out below it so a hung action is acknowledged as failed instead.\n\nUnit is in milliseconds (default 300000, 5 minutes).",
           "type": [
             "integer",
             "null"

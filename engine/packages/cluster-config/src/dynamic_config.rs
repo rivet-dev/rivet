@@ -9,8 +9,8 @@ pub(crate) fn apply_tracing(update: &DynamicConfigUpdate) {
 			}
 		}
 		Some(None) => {
-			if let Err(err) = rivet_runtime::reload_log_filter("") {
-				tracing::error!(?err, "failed to reload log filter to default");
+			if let Err(err) = rivet_runtime::reset_log_filter() {
+				tracing::error!(?err, "failed to restore the startup log filter");
 			}
 		}
 		None => {}

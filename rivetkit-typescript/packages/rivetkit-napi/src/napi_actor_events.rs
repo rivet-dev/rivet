@@ -156,6 +156,13 @@ pub(crate) async fn run_adapter_loop(
 			run_handler
 		}
 		Err(error) => {
+			if let Some(callback) = &bindings.on_destroy {
+				core_ctx
+					.run_destroy_after_migration_abort(async {
+						call_on_destroy(callback, &ctx).await.map_err(Into::into)
+					})
+					.await;
+			}
 			if let Some(reply) = startup_ready {
 				let startup_error = anyhow::Error::new(RivetTransportError::extract(&error));
 				let _ = reply.send(Err(startup_error));
@@ -245,15 +252,24 @@ async fn run_preamble(
 	// Run database migrations before any user lifecycle hook so `c.db` is
 	// usable from createState, onCreate, and createVars.
 	if let Some(callback) = &bindings.on_migrate {
-		ctx.inner()
-			.time_runtime_callback(
+		let cancel_token = CancellationToken::new();
+		let destroy_token = CancellationToken::new();
+		let migration = ctx.inner().time_runtime_callback(
+			"onMigrate",
+			with_timeout(
 				"onMigrate",
-				with_timeout(
-					"onMigrate",
-					config.on_migrate_timeout,
-					call_on_migrate(callback, ctx, is_new),
+				config.on_migrate_timeout,
+				call_on_migrate(
+					callback,
+					ctx,
+					is_new,
+					cancel_token.clone(),
+					destroy_token.clone(),
 				),
-			)
+			),
+		);
+		ctx.inner()
+			.run_migration(migration, cancel_token, destroy_token)
 			.await?;
 	}
 
@@ -1155,6 +1171,8 @@ async fn call_on_migrate(
 	callback: &crate::actor_factory::CallbackTsfn<MigratePayload>,
 	ctx: &ActorContext,
 	is_new: bool,
+	cancel_token: CancellationToken,
+	destroy_token: CancellationToken,
 ) -> Result<()> {
 	call_void(
 		"onMigrate",
@@ -1162,6 +1180,8 @@ async fn call_on_migrate(
 		MigratePayload {
 			ctx: ctx.inner().clone(),
 			is_new,
+			cancel_token,
+			destroy_token,
 		},
 	)
 	.await

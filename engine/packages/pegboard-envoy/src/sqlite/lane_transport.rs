@@ -1,12 +1,14 @@
 //! In-process page transport for remote SQL: the actor VFS reads and commits pages through the
 //! same page protocol the Envoy page path uses, on the lane's database and stage.
-use super::Pages;
+use super::{DepotPageOperation, IndeterminateResult, Pages, UnconfirmedDepotOperation};
 use anyhow::{Result, bail, ensure};
 use async_trait::async_trait;
+use depot_client::filesystem::Error as FilesystemError;
+use depot_volume::volume_client_machine::types::{ErrorDisposition, WriteError};
 use rivet_envoy_protocol as p;
 use std::sync::{
-	Arc, Weak,
-	atomic::{AtomicBool, AtomicU32, Ordering},
+	Arc, OnceLock, Weak,
+	atomic::{AtomicU32, Ordering},
 };
 use tokio::sync::Mutex;
 
@@ -24,9 +26,8 @@ pub(super) struct LaneTransport {
 	/// rejected, so a session that outlived its epoch cannot touch the database.
 	epoch: u32,
 	next_request_id: AtomicU32,
-	/// An undecided page commit invalidates SQLite's rollback state, even while the
-	/// filesystem retains its writer claim and can resolve the write by reading it back.
-	unknown_commit: Arc<AtomicBool>,
+	/// An unconfirmed Depot operation invalidates the session even if its writer claim is live.
+	unconfirmed_operation: Arc<OnceLock<UnconfirmedDepotOperation>>,
 }
 
 impl LaneTransport {
@@ -36,7 +37,7 @@ impl LaneTransport {
 		filesystem: Arc<depot_client::filesystem::Filesystem>,
 		lane: Weak<super::Lane>,
 		epoch: u32,
-		unknown_commit: Arc<AtomicBool>,
+		unconfirmed_operation: Arc<OnceLock<UnconfirmedDepotOperation>>,
 	) -> Self {
 		Self {
 			env,
@@ -45,7 +46,7 @@ impl LaneTransport {
 			lane,
 			epoch,
 			next_request_id: AtomicU32::new(0),
-			unknown_commit,
+			unconfirmed_operation,
 		}
 	}
 
@@ -63,10 +64,13 @@ impl LaneTransport {
 			bail!("SQLite session ended");
 		};
 		lane.check()?;
-		ensure!(
-			!self.unknown_commit.load(Ordering::Acquire),
-			super::IndeterminateResult
-		);
+		if let Some(&unconfirmed) = self.unconfirmed_operation.get() {
+			return Err(IndeterminateResult::DepotUnconfirmed {
+				unconfirmed,
+				filesystem_fenced: false,
+			}
+			.into());
+		}
 		let mut pages = self.pages.lock().await;
 		ensure!(pages.epoch == self.epoch, "SQLite session ended");
 		let Pages {
@@ -77,16 +81,23 @@ impl LaneTransport {
 		};
 		let guard = lane.guard();
 		database.set_server_prefetch((lane.server_prefetch)());
+		let operation = if matches!(message, p::ToRivet::ToRivetSqliteGetPagesRequest(_)) {
+			DepotPageOperation::Read
+		} else {
+			DepotPageOperation::Commit
+		};
 		let reply = super::execute_pages(&self.env, guard.as_ref(), stage, database, message).await;
 		if let Err(error) = &reply
-			&& let Some(depot_client::filesystem::Error::Log(error)) =
-				error.downcast_ref::<depot_client::filesystem::Error>()
-			&& error.disposition()
-				== depot_volume::volume_client_machine::types::ErrorDisposition::OutcomeUnknown
+			&& let Some(FilesystemError::Log(error)) = error.downcast_ref::<FilesystemError>()
+			&& error.disposition() == ErrorDisposition::OutcomeUnknown
 		{
-			// SQLite must not issue rollback writes or reuse cached pages after a commit
-			// whose outcome it cannot determine. Keep that uncertainty local to this session.
-			self.unknown_commit.store(true, Ordering::Release);
+			// Block further VFS requests, including rollback writes, and retain the
+			// first operation and error kind for the remote SQL warning.
+			self.unconfirmed_operation
+				.get_or_init(|| UnconfirmedDepotOperation {
+					operation,
+					error_kind: depot_error_kind(error),
+				});
 		}
 		lane.check()?;
 		reply
@@ -94,6 +105,26 @@ impl LaneTransport {
 
 	fn request_id(&self) -> u32 {
 		self.next_request_id.fetch_add(1, Ordering::Relaxed)
+	}
+}
+
+/// Names the Depot error without including its payload, which can contain a write token.
+fn depot_error_kind(error: &WriteError) -> &'static str {
+	match error {
+		WriteError::DeadlineExceeded { .. } => "DeadlineExceeded",
+		WriteError::VolumeNotFound => "VolumeNotFound",
+		WriteError::RoutingUnavailable => "RoutingUnavailable",
+		WriteError::ColdStoreUnavailable => "ColdStoreUnavailable",
+		WriteError::LifecycleRejected(_) => "LifecycleRejected",
+		WriteError::RecoveryFailed => "RecoveryFailed",
+		WriteError::QuorumUnavailable { .. } => "QuorumUnavailable",
+		WriteError::Overloaded { .. } => "Overloaded",
+		WriteError::Refused { .. } => "Refused",
+		WriteError::Fenced { .. } => "Fenced",
+		WriteError::RetryConflict => "RetryConflict",
+		WriteError::RetryIndeterminate { .. } => "RetryIndeterminate",
+		WriteError::EntryTooLarge { .. } => "EntryTooLarge",
+		WriteError::HistoryBlocked { .. } => "HistoryBlocked",
 	}
 }
 

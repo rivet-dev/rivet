@@ -50,6 +50,9 @@ enum SubCommand {
 	/// Operate the migration of a V2 namespace into this cluster.
 	#[command(subcommand)]
 	MigrateFromV2(depot_command::migrate_from_v2::Command),
+	/// Override the log filter on every process at runtime, or restore each one's `RUST_LOG`.
+	#[command(subcommand)]
+	LogFilter(depot_command::log_filter::Command),
 }
 
 #[derive(clap::Subcommand)]
@@ -167,6 +170,9 @@ async fn main_inner(
 				}
 				Some(SubCommand::MigrateFromV2(command)) => {
 					Some(depot_command::OperatorCommand::MigrateFromV2(command))
+				}
+				Some(SubCommand::LogFilter(command)) => {
+					Some(depot_command::OperatorCommand::LogFilter(command))
 				}
 				Some(SubCommand::ObjectStoreCanary(_)) | None => None,
 			};
@@ -288,7 +294,12 @@ fn select_command_services(
 ) -> bool {
 	let operator = matches!(
 		command,
-		Some(SubCommand::Depot(_) | SubCommand::Auth(_) | SubCommand::MigrateFromV2(_))
+		Some(
+			SubCommand::Depot(_)
+				| SubCommand::Auth(_)
+				| SubCommand::MigrateFromV2(_)
+				| SubCommand::LogFilter(_)
+		)
 	);
 	if operator {
 		services.retain(|service| service.name == "api_peer");

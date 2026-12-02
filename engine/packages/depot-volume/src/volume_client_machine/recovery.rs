@@ -6,7 +6,8 @@ use super::{
 	effect::VolumeClientEffect as Effect,
 	event::RpcError,
 	state::{
-		MatchStep, ProbeSearch, RecoveryPhase, ReplayStart, VolumeClientPhase, VolumeClientState,
+		InitialWriteRecovery, MatchStep, ProbeSearch, RecoveryPhase, ReplayStart,
+		VolumeClientPhase, VolumeClientState,
 	},
 	types::*,
 };
@@ -108,20 +109,22 @@ pub(super) fn begin_recovery(s: &mut VolumeClientState, fx: &mut Effects) {
 
 	super::requests::unknown_waiters(s, fx);
 	s.dedupe.clear();
+	s.recovering_initial_writes.reset();
 	s.history_epochs.clear();
 	s.above_cold.clear();
 	s.last_client_seq = 0;
 	s.claim_entry = None;
 	for receipt in s.cold_receipts.clone() {
-		super::requests::remember(
-			s,
-			MutationIdentity {
-				client_seq: receipt.client_seq,
-				request_id: receipt.request_id,
-				payload_digest: receipt.payload_digest,
-			},
-			receipt.volume_seq,
-		);
+		let identity = MutationIdentity {
+			client_seq: receipt.client_seq,
+			request_id: receipt.request_id,
+			payload_digest: receipt.payload_digest,
+		};
+		if receipt.volume_seq <= s.cold.volume_seq {
+			s.recovering_initial_writes
+				.observe(&identity, receipt.volume_seq);
+		}
+		super::requests::remember(s, identity, receipt.volume_seq);
 	}
 	s.memory_bytes = 0;
 	s.next_volume_seq = proof.appended.volume_seq.saturating_add(1);
@@ -144,16 +147,34 @@ pub(super) fn begin_recovery(s: &mut VolumeClientState, fx: &mut Effects) {
 		replayed(s, source, proof, fx);
 	} else if let Some(applied) = install_applied_history(s, &proof) {
 		super::metrics::replay_started(Some(ReplayStart::Applied));
-		let next = applied.volume_seq;
-		replay_page(
-			s,
-			source,
-			proof,
-			next,
-			Some(applied),
-			ReplayStart::Applied,
-			fx,
-		);
+		if let Some(seq) = s
+			.recovering_initial_writes
+			.probe_before_applied(s.cold.volume_seq, applied.volume_seq)
+		{
+			let Some(expected) = s.position(seq) else {
+				super::lifecycle::fail(s, WriteError::RecoveryFailed, fx);
+				return;
+			};
+			replay_page(
+				s,
+				source,
+				proof,
+				seq,
+				Some(expected),
+				ReplayStart::InitialWrite { applied },
+				fx,
+			);
+		} else {
+			replay_page(
+				s,
+				source,
+				proof,
+				applied.volume_seq,
+				Some(applied),
+				ReplayStart::Applied,
+				fx,
+			);
+		}
 	} else {
 		super::metrics::replay_started(Some(ReplayStart::Cold));
 		let next = s.cold.volume_seq + 1;
@@ -223,15 +244,14 @@ fn install_applied_history(
 		super::retained::remember_position(s, boundary);
 	}
 	for receipt in receipts {
-		super::requests::remember(
-			s,
-			MutationIdentity {
-				client_seq: receipt.client_seq,
-				request_id: receipt.request_id,
-				payload_digest: receipt.payload_digest,
-			},
-			receipt.volume_seq,
-		);
+		let identity = MutationIdentity {
+			client_seq: receipt.client_seq,
+			request_id: receipt.request_id,
+			payload_digest: receipt.payload_digest,
+		};
+		s.recovering_initial_writes
+			.observe(&identity, receipt.volume_seq);
+		super::requests::remember(s, identity, receipt.volume_seq);
 	}
 	Some(applied)
 }
@@ -358,7 +378,10 @@ fn replay_page(
 		.volume_seq
 		.saturating_sub(next)
 		.saturating_add(1);
-	let max_entries = remaining.min(1024) as u32;
+	let max_entries = match start {
+		ReplayStart::InitialWrite { .. } => 1,
+		ReplayStart::Cold | ReplayStart::Applied => remaining.min(1024) as u32,
+	};
 	s.phase = VolumeClientPhase::Recovering(RecoveryPhase::Replaying {
 		source: source.clone(),
 		proof,
@@ -588,6 +611,7 @@ pub(super) fn read(
 			&& state.status == VolumeLogReplicaStatus::InSync
 			&& recovered_tail(s, &state, &proof)
 			&& !entries.is_empty()
+			&& (!matches!(start, ReplayStart::InitialWrite { .. }) || entries.len() == 1)
 			&& entries.iter().all(|e| {
 				let valid =
 					e.id.volume_seq == expected && e.id.volume_seq <= proof.appended.volume_seq;
@@ -616,9 +640,30 @@ pub(super) fn read(
 			return;
 		}
 
-		super::metrics::replay_page(start, entries.len() as u64, page_bytes);
+		if let ReplayStart::InitialWrite { applied } = start {
+			// The applied history already includes this position. Read just its identity,
+			// then verify the applied anchor and replay only the suffix after it.
+			if let Some(identity) = &entries[0].mutation {
+				s.recovering_initial_writes.observe(identity, next);
+			}
+			release(entries, fx);
+			replay_page(
+				s,
+				source,
+				proof,
+				applied.volume_seq,
+				Some(applied),
+				ReplayStart::Applied,
+				fx,
+			);
+			return;
+		}
+
+		super::metrics::replay_page(&start, entries.len() as u64, page_bytes);
 		for entry in entries {
 			if let Some(identity) = &entry.mutation {
+				s.recovering_initial_writes
+					.observe(identity, entry.id.volume_seq);
 				super::requests::remember(s, identity.clone(), entry.id.volume_seq);
 			}
 
@@ -1173,8 +1218,7 @@ pub(super) fn end_matching(s: &mut VolumeClientState, fx: &mut Effects) {
 			.commit_publishing
 			.committed
 			.max(s.next_volume_seq.saturating_sub(1));
-		s.phase = VolumeClientPhase::Appending;
-		super::waiting::ready(s, Ok(()), fx);
+		serve_recovered(s, fx);
 		return;
 	}
 
@@ -1204,10 +1248,23 @@ pub(super) fn committed(s: &mut VolumeClientState, fx: &mut Effects) {
 				s.config.finish_recovery_timeout_ms,
 			);
 		} else {
-			s.phase = VolumeClientPhase::Appending;
-			super::waiting::ready(s, Ok(()), fx);
+			serve_recovered(s, fx);
 		}
 	}
+}
+
+/// An open across a replica-set change can commit its initial writes during recovery even
+/// when the creating reply did not certify them. The batch's final receipt must be in the
+/// committed prefix before the caller can treat its first write as complete.
+fn serve_recovered(s: &mut VolumeClientState, fx: &mut Effects) {
+	let initial = std::mem::take(&mut s.recovering_initial_writes);
+	if let Some(through) = initial.recovered_through()
+		&& through <= s.commit_publishing.committed
+	{
+		s.recovered_initial_writes_through = Some(through);
+	}
+	s.phase = VolumeClientPhase::Appending;
+	super::waiting::ready(s, Ok(()), fx);
 }
 
 /// Discard an incomplete recovery round when its correlated I/O expires.
@@ -1353,6 +1410,9 @@ pub(super) fn created(
 		answering.iter().any(|(answered, _)| answered == worker)
 	});
 	if !accepted {
+		if !initial.is_empty() {
+			s.recovering_initial_writes = InitialWriteRecovery::new(&initial);
+		}
 		release_writes(&initial, fx);
 		return false;
 	}

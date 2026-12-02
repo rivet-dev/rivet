@@ -214,6 +214,8 @@ pub(crate) struct ForkPayload {
 pub(crate) struct MigratePayload {
 	pub(crate) ctx: CoreActorContext,
 	pub(crate) is_new: bool,
+	pub(crate) cancel_token: tokio_util::sync::CancellationToken,
+	pub(crate) destroy_token: tokio_util::sync::CancellationToken,
 }
 
 #[derive(Clone)]
@@ -490,7 +492,7 @@ impl CallbackBindings {
 				build_lifecycle_payload,
 			)?,
 			on_sleep: optional_tsfn(&callbacks, "onSleep", build_lifecycle_payload)?,
-			on_destroy: optional_tsfn(&callbacks, "onDestroy", build_lifecycle_payload)?,
+			on_destroy: optional_tsfn(&callbacks, "onDestroy", build_destroy_payload)?,
 			on_before_connect: optional_tsfn(
 				&callbacks,
 				"onBeforeConnect",
@@ -847,6 +849,21 @@ fn build_lifecycle_payload(
 	Ok(vec![object.into_unknown()])
 }
 
+fn build_destroy_payload(
+	env: &Env,
+	payload: LifecyclePayload,
+) -> napi::Result<Vec<napi::JsUnknown>> {
+	let mut object = env.create_object()?;
+	if payload.ctx.migration_aborted_for_destroy() {
+		object.set(
+			"startupDeadline",
+			CancellationToken::new(payload.ctx.shutdown_deadline_token()),
+		)?;
+	}
+	object.set("ctx", ActorContext::new(payload.ctx))?;
+	Ok(vec![object.into_unknown()])
+}
+
 fn build_fork_payload(env: &Env, payload: ForkPayload) -> napi::Result<Vec<napi::JsUnknown>> {
 	let mut fork = env.create_object()?;
 	let link = crate::actor_context::js_fork_link(&payload.fork.link);
@@ -888,6 +905,11 @@ fn build_migrate_payload(env: &Env, payload: MigratePayload) -> napi::Result<Vec
 	let mut object = env.create_object()?;
 	object.set("ctx", ActorContext::new(payload.ctx))?;
 	object.set("isNew", payload.is_new)?;
+	object.set("cancelToken", CancellationToken::new(payload.cancel_token))?;
+	object.set(
+		"destroyToken",
+		CancellationToken::new(payload.destroy_token),
+	)?;
 	Ok(vec![object.into_unknown()])
 }
 

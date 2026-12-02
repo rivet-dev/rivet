@@ -182,16 +182,14 @@ struct PendingStop {
 	stop_handle: ActorStopHandle,
 }
 
-/// An actor id whose start is in flight on this process.
-///
-/// A stop that arrives during the start parks in this entry, so checking for the
-/// start and parking the stop are one atomic map operation. Only a stop for
-/// `generation` parks here; a stop for any other generation is stale and is
-/// completed immediately. The start takes the parked stop when it removes the
-/// entry, after it has published the instance.
+/// The latest startup registered for this actor. Replaced attempts keep their own stop.
 struct StartingInstance {
 	generation: u32,
-	pending_stop: Option<PendingStop>,
+	pending_stop: Mutex<Option<PendingStop>>,
+}
+
+fn newer_generation(candidate: u32, current: u32) -> bool {
+	candidate != current && candidate.wrapping_sub(current) < u32::MAX / 2
 }
 
 /// Outcome of attempting to transition the actor instance under an id to stopping
@@ -209,7 +207,7 @@ enum TransitionResult {
 pub(crate) struct RegistryDispatcher {
 	pub(crate) factories: HashMap<String, Arc<ActorFactory>>,
 	actor_instances: SccHashMap<String, ActorInstanceState>,
-	starting_instances: SccHashMap<String, StartingInstance>,
+	starting_instances: SccHashMap<String, Arc<StartingInstance>>,
 	pending_stops: SccHashMap<String, PendingStop>,
 	region: String,
 	handle_inspector_http_in_runtime: bool,
@@ -877,19 +875,9 @@ impl RegistryDispatcher {
 				}
 				.build()
 			})?;
-		let _ = self
-			.starting_instances
-			.insert_async(
-				request.actor_id.clone(),
-				StartingInstance {
-					generation: request.generation,
-					pending_stop: None,
-				},
-			)
-			.await;
-		// Test-only seam: lets a test hold a generation in the "starting" window so it
-		// can deterministically deliver a stop for a previous generation that parks
-		// under the actor id and gets consumed by this startup.
+		let starting = self
+			.register_start(&request.actor_id, request.generation)
+			.await?;
 		let (lifecycle_tx, lifecycle_rx) = mpsc::unbounded_channel();
 		let (dispatch_tx, dispatch_rx) = mpsc::unbounded_channel();
 		let (lifecycle_events_tx, lifecycle_events_rx) = mpsc::unbounded_channel();
@@ -951,6 +939,36 @@ impl RegistryDispatcher {
 		.await
 		.with_context(|| format!("start actor `{}`", request.actor_id));
 
+		let Some(entry) = self
+			.starting_instances
+			.get_async(&request.actor_id)
+			.await
+			.filter(|entry| Arc::ptr_eq(entry.get(), &starting))
+		else {
+			let stop = starting.pending_stop.lock().take();
+			match result {
+				Ok(instance) => {
+					self.shutdown_started_instance(
+						&request.actor_id,
+						instance,
+						protocol::StopActorReason::Lost,
+						stop.map(|stop| stop.stop_handle),
+					)
+					.await?;
+					anyhow::bail!("actor startup superseded by a newer generation");
+				}
+				Err(error) => {
+					if let Some(stop) = stop {
+						let _ = stop.stop_handle.complete();
+					}
+					return Err(error);
+				}
+			}
+		};
+
+		// Keep the startup slot locked through publication and stop claiming.
+		let can_claim_stop =
+			|stop: &mut PendingStop| !newer_generation(stop.generation, request.generation);
 		match result {
 			Ok(instance) => {
 				// Publish the instance before leaving the starting window. A stop that
@@ -960,14 +978,10 @@ impl RegistryDispatcher {
 					ActorInstanceState::Active(instance),
 				)
 				.await;
-				let parked_during_start = self
-					.starting_instances
-					.remove_async(&request.actor_id)
-					.await
-					.and_then(|(_, starting)| starting.pending_stop);
+				let parked_during_start = starting.pending_stop.lock().take();
 				let parked_before_start = self
 					.pending_stops
-					.remove_async(&request.actor_id)
+					.remove_if_async(&request.actor_id, can_claim_stop)
 					.await
 					.map(|(_, pending_stop)| pending_stop);
 
@@ -975,7 +989,7 @@ impl RegistryDispatcher {
 				// A stop parked for a previous generation is stale: complete its handle
 				// so teardown finalizes, but leave the new generation running.
 				let mut current_generation_stop = None;
-				for pending_stop in [parked_before_start, parked_during_start]
+				for pending_stop in [parked_during_start, parked_before_start]
 					.into_iter()
 					.flatten()
 				{
@@ -992,27 +1006,60 @@ impl RegistryDispatcher {
 					self.apply_stop_queued_during_startup(&request.actor_id, pending_stop)
 						.await;
 				}
+				let _ = entry.remove_entry();
 				Ok(())
 			}
 			Err(error) => {
 				// A stop parked while this start was in flight would otherwise leak its
 				// ActorStopHandle in the map (the map holds the sender alive, hanging the
 				// caller). Drain and complete it since there is no instance to stop.
-				if let Some((_, starting)) = self
-					.starting_instances
-					.remove_async(&request.actor_id)
-					.await && let Some(pending_stop) = starting.pending_stop
+				if let Some(pending_stop) = starting.pending_stop.lock().take() {
+					let _ = pending_stop.stop_handle.complete();
+				}
+				if let Some((_, pending_stop)) = self
+					.pending_stops
+					.remove_if_async(&request.actor_id, can_claim_stop)
+					.await
 				{
 					let _ = pending_stop.stop_handle.complete();
 				}
-				if let Some((_, pending_stop)) =
-					self.pending_stops.remove_async(&request.actor_id).await
-				{
-					let _ = pending_stop.stop_handle.complete();
-				}
+				let _ = entry.remove_entry();
 				Err(error)
 			}
 		}
+	}
+
+	async fn register_start(
+		&self,
+		actor_id: &str,
+		generation: u32,
+	) -> Result<Arc<StartingInstance>> {
+		let slot = self
+			.starting_instances
+			.entry_async(actor_id.to_owned())
+			.await;
+		let current = match &slot {
+			SccEntry::Occupied(entry) => Some(entry.get().generation),
+			SccEntry::Vacant(_) => {
+				self.actor_instances
+					.read_async(actor_id, |_, state| state.instance().generation)
+					.await
+			}
+		};
+		anyhow::ensure!(
+			current.is_none_or(|current| newer_generation(generation, current)),
+			"actor startup superseded by a newer generation"
+		);
+		let parked = self
+			.pending_stops
+			.remove_if_async(actor_id, |stop| stop.generation == generation)
+			.await;
+		let starting = Arc::new(StartingInstance {
+			generation,
+			pending_stop: Mutex::new(parked.map(|(_, stop)| stop)),
+		});
+		slot.insert_entry(starting.clone());
+		Ok(starting)
 	}
 
 	/// Stops a just-started instance for a stop that targeted its generation
@@ -1044,7 +1091,7 @@ impl RegistryDispatcher {
 					&actor_id,
 					instance.clone(),
 					pending_stop.reason,
-					pending_stop.stop_handle,
+					Some(pending_stop.stop_handle),
 				)
 				.await
 			{
@@ -1201,21 +1248,23 @@ impl RegistryDispatcher {
 				.entry_async(actor_id.to_owned())
 				.await
 			{
-				SccEntry::Occupied(mut entry) => {
-					let starting = entry.get_mut();
+				SccEntry::Occupied(entry) => {
+					let starting = entry.get();
+					let mut parked = starting.pending_stop.lock();
 					let rejected = if starting.generation != pending_stop.generation {
 						// The stop targets a generation other than the one being
 						// started, so it is stale. It must not displace a parked stop
 						// for the starting generation.
 						Some(pending_stop)
-					} else if starting.pending_stop.is_some() {
+					} else if parked.is_some() {
 						// A stop for this generation is already parked and will be
 						// applied by startup. Keep the first one.
 						Some(pending_stop)
 					} else {
-						starting.pending_stop = Some(pending_stop);
+						*parked = Some(pending_stop);
 						None
 					};
+					drop(parked);
 					drop(entry);
 
 					if let Some(rejected) = rejected {
@@ -1239,7 +1288,7 @@ impl RegistryDispatcher {
 							actor_id,
 							instance.clone(),
 							pending_stop.reason,
-							pending_stop.stop_handle,
+							Some(pending_stop.stop_handle),
 						)
 						.await;
 					self.remove_stopping_actor_instance(actor_id, &instance)
@@ -1294,10 +1343,14 @@ impl RegistryDispatcher {
 		actor_id: &str,
 		instance: Arc<ActorTaskHandle>,
 		reason: protocol::StopActorReason,
-		stop_handle: ActorStopHandle,
+		stop_handle: Option<ActorStopHandle>,
 	) -> Result<()> {
 		let task_stop_reason = map_envoy_stop_reason(&reason);
 
+		if matches!(reason, protocol::StopActorReason::Lost) {
+			// A replacement may already own the actor.
+			instance.ctx.revoke_action_execution();
+		}
 		if matches!(task_stop_reason, ShutdownKind::Destroy) {
 			instance.ctx.mark_destroy_requested();
 		}
@@ -1381,13 +1434,12 @@ impl RegistryDispatcher {
 		}
 
 		let final_result = shutdown_result.and(join_result);
-		match &final_result {
-			Ok(_) => {
-				let _ = stop_handle.complete();
-			}
-			Err(error) => {
-				let _ = stop_handle.fail(anyhow::Error::new(RivetError::extract(error)));
-			}
+		if let Some(stop_handle) = stop_handle {
+			let completion = final_result
+				.as_ref()
+				.map(|_| ())
+				.map_err(|error| anyhow::Error::new(RivetError::extract(error)));
+			let _ = stop_handle.finish(completion);
 		}
 
 		final_result.with_context(|| format!("stop actor `{actor_id}`"))

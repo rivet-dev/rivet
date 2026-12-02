@@ -85,6 +85,12 @@ pub enum ToActor {
 		alarm_ts: Option<i64>,
 		ack_tx: Option<oneshot::Sender<()>>,
 	},
+	/// The runtime finished every schedule entry due at or before `through_ts`.
+	AckAlarm {
+		through_ts: i64,
+	},
+	/// A schedule pass with more than one due action is still running.
+	AlarmProgress,
 	ReqStart {
 		message_id: protocol::MessageId,
 		req: protocol::ToEnvoyRequestStart,
@@ -238,6 +244,28 @@ pub fn create_actor(
 	preloaded_kv: Option<protocol::PreloadedKv>,
 	fork: Option<protocol::ActorFork>,
 ) -> (mpsc::UnboundedSender<ToActor>, Arc<AsyncCounter>) {
+	create_actor_with_stop(
+		shared,
+		actor_id,
+		generation,
+		config,
+		hibernating_requests,
+		preloaded_kv,
+		fork,
+		None,
+	)
+}
+
+pub(crate) fn create_actor_with_stop(
+	shared: Arc<SharedContext>,
+	actor_id: String,
+	generation: u32,
+	config: protocol::ActorConfig,
+	hibernating_requests: Vec<protocol::HibernatingRequest>,
+	preloaded_kv: Option<protocol::PreloadedKv>,
+	fork: Option<protocol::ActorFork>,
+	startup_stop: Option<tokio::sync::watch::Receiver<Option<protocol::StopActorReason>>>,
+) -> (mpsc::UnboundedSender<ToActor>, Arc<AsyncCounter>) {
 	// The start command is handled synchronously on receipt, so this is its receipt time.
 	let received = crate::time::Instant::now();
 	let (tx, rx) = mpsc::unbounded_channel();
@@ -254,6 +282,7 @@ pub fn create_actor(
 		tx.clone(),
 		rx,
 		active_http_request_count.clone(),
+		startup_stop,
 	);
 	spawn_detached(async move {
 		actor.await;
@@ -292,9 +321,11 @@ async fn actor_inner(
 	tx: mpsc::UnboundedSender<ToActor>,
 	mut rx: mpsc::UnboundedReceiver<ToActor>,
 	active_http_request_count: Arc<AsyncCounter>,
+	startup_stop: Option<tokio::sync::watch::Receiver<Option<protocol::StopActorReason>>>,
 ) {
 	let handle = EnvoyHandle {
 		shared: shared.clone(),
+		startup_stop,
 		// Fake channel, don't care
 		started_rx: tokio::sync::watch::channel(None).1,
 	};
@@ -333,6 +364,12 @@ async fn actor_inner(
 		.await;
 
 	if let Err(error) = start_result {
+		handle.take_pending_hibernation_restore(&actor_id, Some(generation));
+		if error.is::<crate::callbacks::ActorStartStopped>() {
+			reject_queued_requests(&shared, &actor_id, generation, &mut rx).await;
+			send_stopped_event(&mut ctx, protocol::StopCode::Ok, None);
+			return;
+		}
 		let error_chain = error.chain().map(ToString::to_string).collect::<Vec<_>>();
 		tracing::error!(?error, error_chain = ?error_chain, "actor start failed");
 		reject_queued_requests(&shared, &actor_id, generation, &mut rx).await;
@@ -348,7 +385,10 @@ async fn actor_inner(
 		return;
 	}
 
-	if let Some(meta_entries) = handle.take_pending_hibernation_restore(&actor_id) {
+	if let Some(meta_entries) = handle
+		.take_pending_hibernation_restore(&actor_id, Some(generation))
+		.or_else(|| handle.take_pending_hibernation_restore(&actor_id, None))
+	{
 		if let Err(error) = handle_hws_restore(&mut ctx, &handle, meta_entries).await {
 			tracing::error!(?error, "actor hibernation restore failed");
 			reject_queued_requests(&shared, &actor_id, generation, &mut rx).await;
@@ -470,6 +510,15 @@ async fn actor_inner(
 						if let Some(ack_tx) = ack_tx {
 							let _ = ack_tx.send(());
 						}
+					}
+					ToActor::AckAlarm { through_ts } => {
+						send_event(
+							&mut ctx,
+							protocol::Event::EventActorAckAlarm(protocol::EventActorAckAlarm { through_ts }),
+						);
+					}
+					ToActor::AlarmProgress => {
+						send_event(&mut ctx, protocol::Event::EventActorAlarmProgress);
 					}
 					ToActor::ReqStart {
 						message_id,

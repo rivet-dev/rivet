@@ -32,8 +32,6 @@ Start, and Vite.
 npm install workflow @rivet-dev/workflow-world
 ```
 
-The World requires `workflow` 5.8 or a later 5.x release.
-
 </Step>
 
 <Step title="Write a workflow">
@@ -195,10 +193,7 @@ The World stores runs, event logs, queues, streams, hook tokens, and recovery
 alarms in Rivet Actors.
 
 Recovery is local to each run; startup does not scan all actors. Queue an initial
-workflow with the default namespace or `WORKFLOW_QUEUE_NAMESPACE`. The current
-Workflow SDK does not include a per-call `start({ namespace })` value in the
-`run_created` event, so that per-call override cannot be reconstructed after a
-crash and is not supported by this World.
+workflow with the default namespace or `WORKFLOW_QUEUE_NAMESPACE`.
 
 Application code continues to use `"use workflow"`, `"use step"`,
 `workflow/api`, hooks, sleeps, and streams exactly as documented by the Workflow
@@ -206,20 +201,20 @@ SDK.
 
 ## Compatibility
 
-The World creates runs at Workflow SDK spec version 8. Two SDK features are not
-supported:
+These Workflow SDK options are not supported:
 
-- `createHook({ experimental_force: true })` fails, because the World does not
-  take over a hook token that another run holds.
-- `experimental_rateLimit()` is not available, because it needs runs at spec
-  version 10.
+- `createHook({ experimental_force: true })`. `createHook()` works, but the
+  `experimental_force` option fails: when another run holds the token, the World
+  does not take it over.
+- `experimental_rateLimit()`.
+- A per-call `start({ namespace })`. The World recovers an initial dispatch on
+  the default queue namespace or `WORKFLOW_QUEUE_NAMESPACE`, so set the
+  namespace with `WORKFLOW_QUEUE_NAMESPACE` instead.
 
 ### Upgrading from an earlier release
 
-Releases of `@rivet-dev/workflow-world` that supported `workflow` 5.0 betas
-numbered events with ULIDs. The Workflow SDK 5 runtime cannot replay those runs.
-Every run is served by the deployment at `WORKFLOW_RUNTIME_URL`, so let in-flight
-runs finish on the previous release before you upgrade.
+Runs started on an earlier release of the World cannot continue after you
+upgrade. Let in-flight runs finish before you upgrade.
 
 ## Testing
 

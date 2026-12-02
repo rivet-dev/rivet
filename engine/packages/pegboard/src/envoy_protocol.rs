@@ -24,6 +24,11 @@ pub const FLEET_PENDING_RETRY_AFTER_MS: u64 = 5_000;
 /// The version family engine workers advertise for the envoy protocol.
 pub const FAMILY: VersionFamily = VersionFamily::ENVOY_PROTOCOL;
 
+/// The first envoy protocol version whose runtime acknowledges fired alarms with
+/// `EventActorAckAlarm` and reports long passes with `EventActorAlarmProgress`. An actor whose
+/// epoch runs on an older connection has its fire consumed by the running report, as before acks.
+pub const ALARM_ACK_PROTOCOL_VERSION: u16 = 11;
+
 /// The kind of engine-internal envoy message being encoded, for the downgrade counter.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum InternalMessage {

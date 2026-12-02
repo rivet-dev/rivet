@@ -109,6 +109,18 @@ pub struct ActorIndexVolume {
 	pub bucket: u64,
 }
 
+/// A namespace's lost actors: the actors whose wake retries ran out or whose fired alarm went
+/// unacknowledged, which an operator lists and wakes in batches. One volume per namespace, under
+/// its volume group with no namespace string, so a fork's index key differs from its parent's
+/// only in the group prefix. Legacy: an ungrouped namespace has none; its lost actors keep
+/// their `lostUnixMs` mark in their state but are not listed.
+#[derive(Clone, Debug, PartialEq, Eq, rivet_keys::VolumeKey)]
+#[volume(key = [LOST_ACTOR_INDEX])]
+pub struct LostActorIndexVolume {
+	#[group]
+	pub group: GroupId,
+}
+
 /// Legacy: an index bucket at its unprefixed key, which names its namespace. Buckets created
 /// before namespaces had groups live at unprefixed keys; new behavior puts every bucket under its
 /// namespace's group with no namespace string ([`ActorIndexVolume`]). Taken only to list or read

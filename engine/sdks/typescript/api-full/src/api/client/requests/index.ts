@@ -7,3 +7,5 @@ export { type ActorsDeleteRequest } from "./ActorsDeleteRequest";
 export { type ActorsRescheduleRequest } from "./ActorsRescheduleRequest";
 export { type ActorsSleepRequest } from "./ActorsSleepRequest";
 export { type ActorsForkRequest } from "./ActorsForkRequest";
+export { type ActorsListLostRequest } from "./ActorsListLostRequest";
+export { type ActorsWakeLostRequest } from "./ActorsWakeLostRequest";

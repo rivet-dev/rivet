@@ -183,6 +183,20 @@ fn build_filter_from_env_var(env_var_name: &str) -> EnvFilter {
 	build_filter_from_spec(&filter_spec).expect("invalid env filter")
 }
 
+/// Check a filter specification without applying it, so a bad value is refused before it
+/// is stored cluster-wide.
+pub fn validate_log_filter(filter_spec: &str) -> anyhow::Result<()> {
+	build_filter_from_spec(filter_spec)?;
+	Ok(())
+}
+
+/// Restore the filter this process started with from `RUST_LOG`, replacing any runtime
+/// override.
+pub fn reset_log_filter() -> anyhow::Result<()> {
+	let filter_spec = std::env::var("RUST_LOG").unwrap_or_default();
+	reload_log_filter(&filter_spec)
+}
+
 /// Reload the log filter with a new specification
 pub fn reload_log_filter(filter_spec: &str) -> anyhow::Result<()> {
 	let handle = RELOAD_HANDLE

@@ -20,6 +20,7 @@ const WORKFLOW_SQLITE_MAX_BATCH_BYTES = 512 * 1024;
 // Static names group each kind of workflow storage transaction in SQLite profiles.
 const WORKFLOW_BATCH_TRANSACTION_NAME = "rivetkit-workflow-batch";
 const WORKFLOW_DELETE_TRANSACTION_NAME = "rivetkit-workflow-delete";
+const WORKFLOW_REPLAY_TRANSACTION_NAME = "rivetkit-workflow-replay";
 
 // Mirrors the element shape returned by `queueManager.receive`. The actor
 // instance is reached through a loose type here, so the call's result is
@@ -181,6 +182,32 @@ class WorkflowStorage {
 				{ name: WORKFLOW_BATCH_TRANSACTION_NAME },
 			);
 		}
+	}
+
+	/**
+	 * Applies a failed-step replay in one transaction. A replay writes only the
+	 * step's enclosing entries and the workflow state, so it stays far below the
+	 * batch budget and is never split.
+	 */
+	async commitReplay(writes: KVWrite[], deletes: Uint8Array[]): Promise<void> {
+		await this.#db.transaction(
+			async (tx) => {
+				for (const key of deletes) {
+					await tx.execute(
+						"DELETE FROM _rivet_wf_kv WHERE key = ?",
+						makeWorkflowKey(key),
+					);
+				}
+				for (const { key, value } of writes) {
+					await tx.execute(
+						"INSERT INTO _rivet_wf_kv (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+						makeWorkflowKey(key),
+						value,
+					);
+				}
+			},
+			{ name: WORKFLOW_REPLAY_TRANSACTION_NAME },
+		);
 	}
 
 	async listRaw(prefix: Uint8Array): Promise<KVEntryTuple[]> {
@@ -488,6 +515,10 @@ export class ActorWorkflowControlDriver implements EngineDriver {
 		}
 
 		await this.#storage.batch(writes);
+	}
+
+	async commitReplay(writes: KVWrite[], deletes: Uint8Array[]): Promise<void> {
+		await this.#storage.commitReplay(writes, deletes);
 	}
 
 	async setAlarm(_workflowId: string, wakeAt: number): Promise<void> {

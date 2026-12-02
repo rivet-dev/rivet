@@ -15,6 +15,8 @@ use crate::tunnel::HibernatingWebSocketMetadata;
 #[derive(Clone)]
 pub struct EnvoyHandle {
 	pub(crate) shared: Arc<SharedContext>,
+	pub(crate) startup_stop:
+		Option<tokio::sync::watch::Receiver<Option<protocol::StopActorReason>>>,
 	// A version change with None signals init; Some retains a fatal registration error.
 	pub(crate) started_rx: tokio::sync::watch::Receiver<Option<String>>,
 }
@@ -32,7 +34,18 @@ impl EnvoyHandle {
 		// that is already running, so it reports as started.
 		let (started_tx, started_rx) = tokio::sync::watch::channel(None);
 		started_tx.send_replace(None);
-		Self { shared, started_rx }
+		Self {
+			shared,
+			started_rx,
+			startup_stop: None,
+		}
+	}
+
+	/// The first stop received for this start callback's actor generation.
+	pub fn startup_stop(
+		&self,
+	) -> Option<tokio::sync::watch::Receiver<Option<protocol::StopActorReason>>> {
+		self.startup_stop.clone()
 	}
 
 	pub fn shutdown(&self, immediate: bool) {
@@ -371,7 +384,7 @@ impl EnvoyHandle {
 	pub fn hibernatable_connection_is_live(
 		&self,
 		actor_id: &str,
-		_generation: Option<u32>,
+		generation: Option<u32>,
 		gateway_id: protocol::GatewayId,
 		request_id: protocol::RequestId,
 	) -> bool {
@@ -387,11 +400,14 @@ impl EnvoyHandle {
 			return true;
 		}
 
-		self.shared
+		let pending = self
+			.shared
 			.pending_hibernation_restores
 			.lock()
-			.expect("shared pending hibernation restore registry poisoned")
-			.get(actor_id)
+			.expect("shared pending hibernation restore registry poisoned");
+		pending
+			.get(&(actor_id.to_owned(), generation))
+			.or_else(|| pending.get(&(actor_id.to_owned(), None)))
 			.is_some_and(|entries| {
 				entries
 					.iter()
@@ -417,6 +433,31 @@ impl EnvoyHandle {
 				generation,
 				alarm_ts,
 				ack_tx,
+			},
+		);
+	}
+
+	/// Reports that every schedule entry due at or before `through_ts` has finished. Must be
+	/// sent after every `set_alarm` the same schedule pass produced so the engine never clears
+	/// a fired alarm while holding only the used one.
+	pub fn ack_alarm(&self, actor_id: String, through_ts: i64, generation: Option<u32>) {
+		let _ = crate::envoy::send_to_envoy_tx(
+			&self.shared,
+			ToEnvoyMessage::AckAlarm {
+				actor_id,
+				generation,
+				through_ts,
+			},
+		);
+	}
+
+	/// Reports that a schedule pass is still running so the engine restarts its ack deadline.
+	pub fn alarm_progress(&self, actor_id: String, generation: Option<u32>) {
+		let _ = crate::envoy::send_to_envoy_tx(
+			&self.shared,
+			ToEnvoyMessage::AlarmProgress {
+				actor_id,
+				generation,
 			},
 		);
 	}
@@ -747,22 +788,33 @@ impl EnvoyHandle {
 		actor_id: String,
 		meta_entries: Vec<HibernatingWebSocketMetadata>,
 	) {
+		self.restore_hibernating_requests_for_generation(actor_id, None, meta_entries);
+	}
+
+	/// Stages restore metadata for an individual generation's startup.
+	pub fn restore_hibernating_requests_for_generation(
+		&self,
+		actor_id: String,
+		generation: Option<u32>,
+		meta_entries: Vec<HibernatingWebSocketMetadata>,
+	) {
 		self.shared
 			.pending_hibernation_restores
 			.lock()
 			.expect("shared pending hibernation restore registry poisoned")
-			.insert(actor_id, meta_entries);
+			.insert((actor_id, generation), meta_entries);
 	}
 
 	pub(crate) fn take_pending_hibernation_restore(
 		&self,
 		actor_id: &str,
+		generation: Option<u32>,
 	) -> Option<Vec<HibernatingWebSocketMetadata>> {
 		self.shared
 			.pending_hibernation_restores
 			.lock()
 			.expect("shared pending hibernation restore registry poisoned")
-			.remove(actor_id)
+			.remove(&(actor_id.to_owned(), generation))
 	}
 
 	pub fn send_hibernatable_ws_message_ack(

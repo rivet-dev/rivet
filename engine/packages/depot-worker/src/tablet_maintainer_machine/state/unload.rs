@@ -334,6 +334,16 @@ fn begin_requested(
 	}
 }
 
+/// Explicitly released volumes can publish their pending writes early.
+pub(crate) fn released(state: &MaintainerState, key: &VolumeLogKey) -> bool {
+	state.unloading.get(key).is_some_and(|unload| {
+		matches!(
+			unload.reason,
+			UnloadReason::Requested | UnloadReason::Released { .. }
+		)
+	})
+}
+
 /// Schedule one closed incarnation without synthesizing a client request or reply.
 pub(crate) fn begin(state: &mut MaintainerState, key: VolumeLogKey, reason: UnloadReason) {
 	// An incarnation whose stored record is lost is never unloaded, whatever the reason: the
@@ -370,6 +380,7 @@ pub(crate) fn begin(state: &mut MaintainerState, key: VolumeLogKey, reason: Unlo
 	);
 	state.unload_drive.dirty.insert(key.clone());
 	super::catch_up::mark(state, &key);
+	super::filesystem::offer_release_flush(state, &key);
 	if !recheck && wrote_stored_row(state, &key) {
 		state
 			.unloading
@@ -1234,9 +1245,8 @@ pub(crate) fn drive(state: &mut MaintainerState, fx: &mut Effects) {
 			continue;
 		}
 		if super::filesystem::known_committed(state, &key) > row.cold.volume_seq {
-			// The volume is put away only once ordinary tiering uploaded its data; it never
-			// asks for a pass of its own. The pass's completion, and the trims and status
-			// observations that then raise the members' cold positions, mark this volume.
+			// The covering batch, its trims and the following status observations
+			// mark the unload again.
 			continue;
 		}
 

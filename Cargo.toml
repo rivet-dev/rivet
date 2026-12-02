@@ -4,11 +4,8 @@ exclude = ["vendor/object_store/out", "vendor/slatedb/out"]
 members = [
   "engine/packages/auth-jwt",
   "engine/packages/auth-policy",
-#   "engine/packages/api-builder",
   "engine/packages/api-peer",
-#   "engine/packages/api-public",
   "engine/packages/api-public-shim",
-#   "engine/packages/api-types",
 #   "engine/packages/build-meta",
   "engine/packages/cli",
   "engine/packages/config",
@@ -337,9 +334,6 @@ members = [
     [workspace.dependencies.vbare-gen]
     version = "0.2.0"
 
-    [workspace.dependencies.rivet-api-builder]
-    path = "engine/packages/api-builder"
-
     [workspace.dependencies.rivet-auth-policy]
     path = "engine/packages/auth-policy"
 
@@ -349,14 +343,8 @@ members = [
     [workspace.dependencies.rivet-api-peer]
     path = "engine/packages/api-peer"
 
-    [workspace.dependencies.rivet-api-public]
-    path = "engine/packages/api-public"
-
     [workspace.dependencies.rivet-api-public-shim]
     path = "engine/packages/api-public-shim"
-
-    [workspace.dependencies.rivet-api-types]
-    path = "engine/packages/api-types"
 
     [workspace.dependencies.rivet-build-meta]
     path = "engine/packages/build-meta"

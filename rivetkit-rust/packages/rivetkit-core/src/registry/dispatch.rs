@@ -5,11 +5,24 @@ use crate::time;
 
 pub(super) async fn dispatch_action_through_task(
 	dispatch: &mpsc::UnboundedSender<DispatchCommand>,
+	ctx: &ActorContext,
 	conn: ConnHandle,
 	name: String,
 	args: Vec<u8>,
 	incoming: IncomingInvocationContext,
 ) -> std::result::Result<Vec<u8>, ActionDispatchError> {
+	let reply = submit_action(dispatch, conn, name, args, incoming)
+		.map_err(ActionDispatchError::from_anyhow)?;
+	receive_action_reply(ctx, reply).await
+}
+
+pub(super) fn submit_action(
+	dispatch: &mpsc::UnboundedSender<DispatchCommand>,
+	conn: ConnHandle,
+	name: String,
+	args: Vec<u8>,
+	incoming: IncomingInvocationContext,
+) -> Result<oneshot::Receiver<Result<Vec<u8>>>> {
 	let (reply_tx, reply_rx) = oneshot::channel();
 	try_send_dispatch_command(
 		dispatch,
@@ -20,12 +33,26 @@ pub(super) async fn dispatch_action_through_task(
 			conn,
 			reply: reply_tx,
 		},
-	)
-	.map_err(ActionDispatchError::from_anyhow)?;
-	reply_rx
+	)?;
+	Ok(reply_rx)
+}
+
+pub(super) async fn receive_action_reply(
+	ctx: &ActorContext,
+	reply_rx: oneshot::Receiver<Result<Vec<u8>>>,
+) -> std::result::Result<Vec<u8>, ActionDispatchError> {
+	let result = reply_rx
 		.await
-		.map_err(|_| ActionDispatchError::from_anyhow(ActorLifecycleError::DroppedReply.build()))?
-		.map_err(ActionDispatchError::from_anyhow)
+		.unwrap_or_else(|_| Err(ActorLifecycleError::DroppedReply.build()));
+	// Forced shutdown can drop the reply before the adapter reports the
+	// deadline. The action may have run, so a client must not replay it.
+	if result.as_ref().is_err_and(is_dropped_reply_error)
+		&& ctx.shutdown_deadline_token().is_cancelled()
+	{
+		let error = ctx.attach_actor_to_error(ActorLifecycleError::ShutdownTimeout.build());
+		return Err(ActionDispatchError::from_anyhow(error));
+	}
+	result.map_err(ActionDispatchError::from_anyhow)
 }
 
 pub(super) async fn with_action_dispatch_timeout<T, F>(

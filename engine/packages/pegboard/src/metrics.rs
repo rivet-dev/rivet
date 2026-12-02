@@ -31,10 +31,19 @@ lazy_static::lazy_static! {
 		&["event", "reason"],
 		*REGISTRY
 	).unwrap();
-	pub static ref ACTOR_ALARM_RETRIES: IntCounterVec = register_int_counter_vec_with_registry!(
-		Opts::new("pegboard_actor_alarm_retries_total",
-		"Actor alarms armed again after a start that did not complete, so the alarm is not lost, by reason: start_timeout or start_failed."),
+}
+
+lazy_static::lazy_static! {
+	pub static ref ACTOR_WAKE_FAILURES: IntCounterVec = register_int_counter_vec_with_registry!(
+		Opts::new("pegboard_actor_wake_failures_total",
+		"Actor starts that failed and were retried or recorded lost, by reason: start_timeout (never acknowledged), start_lost (acknowledged but never running), start_failed, start_error, lost_before_ack, stopped_before_ack or ack_timeout."),
 		&["reason"],
+		*REGISTRY
+	).unwrap();
+	pub static ref ACTORS_LOST: IntCounterVec = register_int_counter_vec_with_registry!(
+		Opts::new("pegboard_actors_lost_total",
+		"Actors recorded in their namespace's lost actor index, after their wake retries ran out or their alarm went unacknowledged."),
+		&["namespace_id"],
 		*REGISTRY
 	).unwrap();
 	pub static ref ACTOR_FORK_RESETS: IntCounterVec = register_int_counter_vec_with_registry!(

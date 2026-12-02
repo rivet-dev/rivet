@@ -122,6 +122,12 @@ export interface EngineDriver {
 	 */
 	batch(writes: KVWrite[]): Promise<void>;
 
+	/**
+	 * Atomically apply the writes and deletes of a failed-step replay. Hosts
+	 * without it cannot replay a failed step in place.
+	 */
+	commitReplay?(writes: KVWrite[], deletes: Uint8Array[]): Promise<void>;
+
 	// === Scheduling ===
 
 	/**

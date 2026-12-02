@@ -1376,6 +1376,7 @@ fn load(
 		row: row.clone(),
 		succeeded: BTreeSet::new(),
 		operations: BTreeSet::new(),
+		replica_cap_refused: false,
 		read_wait: false,
 		promoted: None,
 		lost: BTreeMap::new(),
@@ -1707,6 +1708,12 @@ pub(crate) fn loaded(
 
 	// A replica retaining the floor and its newer suffix can serve immediately;
 	// background trims may lag without making the open wait for their delivery.
+	let replica_cap_refused = matches!(
+		&result,
+		Ok(StorageWorkerResponse::RejectResponse(
+			wire::RejectResponse::TooManyLoadedVolumes(_)
+		))
+	);
 	let mut succeeded = false;
 	let mut returned_state = None;
 	let mut deleted = false;
@@ -1741,6 +1748,7 @@ pub(crate) fn loaded(
 	if loading.key != key || !loading.operations.remove(&op_id) {
 		return;
 	}
+	loading.replica_cap_refused |= replica_cap_refused;
 	if let Some(returned) = returned_state {
 		loading.states.insert(worker.clone(), returned);
 	}
@@ -2165,7 +2173,16 @@ pub(crate) fn complete_load(
 		}
 		reject(
 			pending.caller.request_id,
-			depot_types::client::overloaded(),
+			if loading.replica_cap_refused {
+				// Give a released volume's final-append barrier and durable
+				// tiering a chance to finish before the edge retries.
+				VolumeRejectResponse::Overloaded(client::Overloaded {
+					retry_after_ms: CLOSE_NOTICE_WAIT_MS
+						+ depot_types::client::MAINTAINER_OVERLOAD_RETRY_AFTER_MS,
+				})
+			} else {
+				depot_types::client::overloaded()
+			},
 			effects,
 		);
 		return;

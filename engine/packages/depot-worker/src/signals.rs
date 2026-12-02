@@ -357,6 +357,7 @@ impl SignalObserver {
 		}
 
 		if self.learner.is_none()
+			&& snapshot.phase == MaintainerPhase::Serving
 			&& let Some(worker) = learning
 		{
 			tracing::info!(

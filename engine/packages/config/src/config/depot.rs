@@ -209,6 +209,23 @@ pub struct DepotConfig {
 const MIN_LEARNING_DEADLINE_MS: u64 = (15 + 30) * 60 * 1000;
 
 impl DepotConfig {
+	/// Size the single-process RAM caches at startup, assuming 1 GiB if probing fails.
+	pub fn cold_store_memory_cache_bytes(&self, available_bytes: Option<u64>) -> (u64, u64) {
+		const GIB: u64 = 1024 * 1024 * 1024;
+		let (block, meta) = if self.auto_provision_tablets.is_some() {
+			let ram = available_bytes.unwrap_or(GIB).min(2 * GIB);
+			let first_gib = ram.min(GIB);
+			let extra = ram - first_gib;
+			(first_gib / 32 + extra * 3 / 32, first_gib / 256)
+		} else {
+			(GIB / 2, GIB / 2)
+		};
+		(
+			self.cold_store.block_cache_bytes.unwrap_or(block.max(1)),
+			self.cold_store.meta_cache_bytes.unwrap_or(meta.max(1)),
+		)
+	}
+
 	pub fn stop_poll_ms(&self) -> u64 {
 		self.stop_poll_ms.unwrap_or(1000)
 	}
@@ -652,23 +669,19 @@ pub struct LogShardConfig {
 
 /// SlateDB caches shared by every cold-store database of one engine process.
 ///
-/// These are fixed RAM caps of the storage worker process, separate from the log shard's
-/// and filesystems' budgets. With the defaults they hold up to 2 GiB together: 512 MiB of
-/// data blocks, 512 MiB of SST metadata and 1 GiB of unflushed memtables. Size a host for
-/// them beside `filesystem.max_process_cache_bytes`, the log shard's `max_memory_bytes` and
-/// loaded replicas, and the KV volume budget `kv_commands.max_worker_open_volume_bytes`.
+/// These budgets are separate from those of the log shard, filesystems, and KV volumes.
 #[derive(Debug, Serialize, Deserialize, Clone, Default, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ColdStoreConfig {
-	/// Data block cache bytes for the whole process, not per database. Defaults to 512 MiB.
+	/// Data block cache bytes for the whole process. Defaults to 512 MiB, or
+	/// 32 MiB at 1 GiB of RAM with `storage.auto_provision_partitions` enabled,
+	/// rising to 128 MiB at 2 GiB and above.
 	pub block_cache_bytes: Option<u64>,
-	/// Index, filter and statistics cache bytes for the whole process. Defaults to 512 MiB.
-	///
-	/// Every SST probe needs that SST's index and filter in this cache, and a miss loads and
-	/// decodes the SST's whole index. Indexes are about 2% of SST bytes, so 512 MiB keeps the
-	/// metadata of about 25 GiB of SSTs per process in memory. Past that, reads start
-	/// evicting indexes other reads need, and each actor start pays for more index decodes.
-	/// A smaller cache reaches that point at proportionally less data.
+	/// Index, filter and statistics cache bytes for the whole process. Defaults to
+	/// 512 MiB, or 4 MiB at 1 GiB of RAM and above with
+	/// `storage.auto_provision_partitions` enabled. Both defaults for auto-provisioned
+	/// storage scale proportionally below 1 GiB.
+	/// An index miss loads and decodes the SST's whole index, about 2% of its size.
 	pub meta_cache_bytes: Option<u64>,
 	/// Unflushed memtable bytes for the whole process, split evenly across the partitions this
 	/// worker maintains (at most 512 MiB and at least 8 MiB per partition). Defaults to 1 GiB.
@@ -705,14 +718,6 @@ pub struct ColdStoreConfig {
 }
 
 impl ColdStoreConfig {
-	pub fn block_cache_bytes(&self) -> u64 {
-		self.block_cache_bytes.unwrap_or(512 * 1024 * 1024)
-	}
-
-	pub fn meta_cache_bytes(&self) -> u64 {
-		self.meta_cache_bytes.unwrap_or(512 * 1024 * 1024)
-	}
-
 	pub fn unflushed_budget_bytes(&self) -> usize {
 		self.unflushed_budget_bytes
 			.map_or(1024 * 1024 * 1024, |bytes| {

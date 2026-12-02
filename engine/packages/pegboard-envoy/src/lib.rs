@@ -6,6 +6,7 @@ use hyper::StatusCode;
 use rivet_engine_context::EngineContext;
 
 mod admission;
+mod command_acks;
 mod connection;
 mod drain;
 mod envoy_record;

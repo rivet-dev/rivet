@@ -606,6 +606,8 @@ pub(crate) struct LoadingVolume {
 	pub row: FsVolumeRecord,
 	pub succeeded: BTreeSet<WorkerId>,
 	pub operations: BTreeSet<OpId>,
+	/// A shard refused a load because its replica table was full.
+	pub replica_cap_refused: bool,
 	/// Where the opener's initial writes end, when this attempt creates the volume and sends
 	/// them with the loads. The open reports them committed only if every answering member
 	/// holds them.

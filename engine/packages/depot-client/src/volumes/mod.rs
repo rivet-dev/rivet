@@ -333,12 +333,9 @@ impl VolumeClient {
 	/// entries become the creating open's initial writes, so the volume's creation and the
 	/// commit share one disk write.
 	///
-	/// The write's commit waits for the open. When the open created the volume with those
-	/// entries, the commit succeeds with them durable and the write's result is returned in
-	/// [`FirstWriteOpen::first`]. When the volume already existed, the entries were too large
-	/// for the creating open, or the write finished without committing, its commit fails
-	/// before the write acts on it and `first` is `None`: the caller runs the write again on
-	/// the opened filesystem, which then reads whatever the volume holds.
+	/// The write's commit waits for the open. If creation or recovery commits those exact
+	/// entries, [`FirstWriteOpen::first`] carries the write's result. Otherwise `first` is
+	/// `None` and the caller runs the write again on the opened filesystem.
 	pub async fn open_or_create_filesystem_with_first_write<T, F>(
 		&self,
 		key: depot_types::VolumeKey,
@@ -394,13 +391,16 @@ impl VolumeClient {
 			crate::filesystem::transport::OpenPrefetch::default(),
 		)
 		.await?;
-		let mut run = write(empty);
+		let mut run = write(empty.clone());
 		let committing = rivet_env::select_biased!("a write that finished needs no creating writes",
 			_ = &mut run => false,
 			() = journal.commit_requested() => true,
 		);
 		let initial = journal.initial_writes();
 		if !committing || initial.is_empty() {
+			if committing {
+				empty.release_lost_speculation();
+			}
 			journal.decide(false);
 			let opened = self.open_listed(key, true, prefetch).await?;
 			return Ok(FirstWriteOpen {
@@ -409,7 +409,7 @@ impl VolumeClient {
 			});
 		}
 
-		// Open with those entries; the write's commit stands only if they created the volume.
+		// The open must confirm those entries before the captured commit can succeed.
 		let opened = self
 			.request(Command::Open {
 				key,
@@ -418,6 +418,11 @@ impl VolumeClient {
 				prefetch,
 			})
 			.await;
+		// Only the real opened volume can retain authority. A captured commit abandoned
+		// below belongs to this in-memory speculation and must not report a writer fence.
+		if !matches!(&opened, Ok(Response::Opened(_, true))) {
+			empty.release_lost_speculation();
+		}
 		let (opened, created) = match opened {
 			Ok(Response::Opened(opened, created)) => (opened, created),
 			Ok(_) => unreachable!("open has one response type"),

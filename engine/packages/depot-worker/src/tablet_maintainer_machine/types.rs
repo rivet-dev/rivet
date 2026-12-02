@@ -766,15 +766,15 @@ pub enum MaintainerTimer {
 	FilesystemDue(depot_types::VolumeLogKey),
 	/// **When**
 	///
-	/// A failed committed read reaches its bounded retry delay.
+	/// A failed committed read or a hot leftover's cold-row lookup reaches its retry delay.
 	///
 	/// **State**
 	///
-	/// Releases that volume for another qualified read.
+	/// Releases that volume for another qualified read or queues the cold-row lookup.
 	///
 	/// **Effects**
 	///
-	/// The shared dispatch selects a current InSync source.
+	/// The shared dispatch reads from a current InSync source or the durable store.
 	///
 	FilesystemRetry(depot_types::VolumeLogKey),
 	/// **When**

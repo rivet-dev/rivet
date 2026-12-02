@@ -237,6 +237,10 @@ pub fn stringify_event(event: &protocol::Event) -> String {
 			};
 			format!("EventActorSetAlarm{{alarmTs: {alarm_str}}}")
 		}
+		protocol::Event::EventActorAckAlarm(val) => {
+			format!("EventActorAckAlarm{{throughTs: {}}}", val.through_ts)
+		}
+		protocol::Event::EventActorAlarmProgress => "EventActorAlarmProgress".to_string(),
 	}
 }
 

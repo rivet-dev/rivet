@@ -92,7 +92,7 @@
       },
       {
         "label": "control plane",
-        "file": "engine/packages/api-builder/src/error_response.rs"
+        "file": "engine/packages/api-public-shim/src/lib.rs"
       },
       {
         "label": "gateway",
@@ -345,6 +345,71 @@
               "namespace": "$RIVET_NAMESPACE"
             }
           }
+        },
+        {
+          "spec": "engine",
+          "method": "get",
+          "path": "/actors/lost",
+          "slug": "list-lost",
+          "title": "List Lost Actors",
+          "description": "List the actors the engine stopped retrying: their wake attempts kept failing, or a fired alarm was never acknowledged by the runtime. Newest first.",
+          "notes": "An actor becomes lost when its start fails repeatedly in a row, for example because no node accepts its pool, or when a fired alarm goes unacknowledged past its deadline. A lost actor sleeps and no longer retries on its own; a request to it, or [Wake Lost Actors](/docs/api/actors/wake-lost), wakes it and removes it from this list. `lost_ts` is when the actor was recorded lost; the same field is `null` on every other actor listing. A page can hold fewer than `limit` actors when entries whose actor was destroyed since are left out; `pagination.cursor` still advances past them.",
+          "parameters": {
+            "limit": "Maximum number of actors to return, from 1 to 100. Defaults to 100.",
+            "cursor": "Opaque cursor from the previous response's `pagination.cursor`."
+          },
+          "examples": {
+            "query": {
+              "namespace": "$RIVET_NAMESPACE"
+            }
+          },
+          "responses": {
+            "200": "The lost actors, newest first, and a cursor for the next page. `pagination.cursor` is `null` on the last page."
+          },
+          "related": [
+            {
+              "title": "Wake Lost Actors",
+              "href": "/docs/api/actors/wake-lost"
+            },
+            {
+              "title": "Lifecycle",
+              "href": "/actors/docs/lifecycle"
+            }
+          ]
+        },
+        {
+          "spec": "engine",
+          "method": "post",
+          "path": "/actors/lost/wake",
+          "slug": "wake-lost",
+          "title": "Wake Lost Actors",
+          "description": "Wake one page of the lost actor list at a time. Each actor is started again and leaves the lost list once it wakes.",
+          "notes": "Send `limit` and `cursor` to wake one page of [List Lost Actors](/docs/api/actors/list-lost); an empty body wakes the first page with the default limit. Each wake sends the actor a start attempt, like a request to it would: the actor's lost entry is removed when it wakes, and an actor that fails to start again is recorded lost again. An entry whose actor the namespace no longer holds, for example an actor destroyed since it was listed, is reported in `skipped` rather than failing the request. `pagination.cursor` names the next page to wake and is `null` on the last page. To wake one actor, use [Reschedule Actor](/docs/api/actors/reschedule) instead. A namespace token needs `update` on every actor (`any`), since a page wake names no actor up front.",
+          "parameters": {
+            "limit": "Maximum number of lost actors to wake from the page, from 1 to 100. Defaults to 100.",
+            "cursor": "Opaque cursor from a previous list or wake response's `pagination.cursor`."
+          },
+          "examples": {
+            "query": {
+              "namespace": "$RIVET_NAMESPACE"
+            },
+            "body": {
+              "limit": 100
+            }
+          },
+          "responses": {
+            "200": "The actors that were woken and the IDs that were skipped. `pagination.cursor` is the next page for a page wake, or `null`."
+          },
+          "related": [
+            {
+              "title": "List Lost Actors",
+              "href": "/docs/api/actors/list-lost"
+            },
+            {
+              "title": "Lifecycle",
+              "href": "/actors/docs/lifecycle"
+            }
+          ]
         }
       ]
     },

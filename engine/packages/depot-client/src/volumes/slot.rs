@@ -603,12 +603,8 @@ impl Slot {
 				if !guard() {
 					return Err(Error::Closed);
 				}
-				// The creation covers exactly the initial writes it carried. Writes over the
-				// creating open's budget are not sent, and the volume is created empty.
-				let created_with_initial = initial_count > 0
-					&& handle
-						.created()
-						.is_some_and(|created| created.volume_seq == initial_count);
+				let initial_committed = initial_count > 0
+					&& handle.initial_writes_committed_through() == Some(initial_count);
 				let journal = Arc::new(VolumeJournal::new(
 					handle.clone(),
 					guard.clone(),
@@ -632,9 +628,8 @@ impl Slot {
 				.await
 				.map_err(|error| {
 					tracing::warn!(?error, "filesystem opening failed");
-					// The volume's creation already carried this open's first writes, so a
-					// refused read after it cannot report the open as not run.
-					if created_with_initial && error == crate::filesystem::Error::ColdReadRefused {
+					// The first writes can be durable before this refused read.
+					if initial_committed && error == crate::filesystem::Error::ColdReadRefused {
 						return Error::Filesystem(crate::filesystem::Error::Unavailable);
 					}
 					Error::Filesystem(error)
@@ -658,7 +653,7 @@ impl Slot {
 						completion,
 					});
 				}
-				Ok(Response::Opened(opened, created_with_initial))
+				Ok(Response::Opened(opened, initial_committed))
 			}
 			.await;
 			if result.is_err() {

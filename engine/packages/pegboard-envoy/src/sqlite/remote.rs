@@ -1,7 +1,9 @@
 //! Remote SQL runs on the actor VFS. Its pages go through the lane's page protocol state in
 //! process, so remote SQL and the Envoy page path share one database view and one commit path.
-use super::{IndeterminateResult, Lane, Pages, lane_transport::LaneTransport};
-use anyhow::{Result, ensure};
+use super::{
+	IndeterminateResult, Lane, Pages, UnconfirmedDepotOperation, lane_transport::LaneTransport,
+};
+use anyhow::Result;
 use rivet_envoy_protocol as p;
 use sqlite_embedded::{
 	database::{NativeDatabaseHandle, open_database_from_transport_with_guard},
@@ -10,15 +12,12 @@ use sqlite_embedded::{
 	vfs::SqliteTransactionTooLargeError,
 	worker::SqlitePool,
 };
-use std::sync::{
-	Arc, Weak,
-	atomic::{AtomicBool, Ordering},
-};
+use std::sync::{Arc, OnceLock, Weak};
 use tokio::sync::Mutex;
 
 pub(super) struct Session {
 	database: NativeDatabaseHandle,
-	unknown_commit: Arc<AtomicBool>,
+	unconfirmed_operation: Arc<OnceLock<UnconfirmedDepotOperation>>,
 }
 
 impl Drop for Session {
@@ -43,14 +42,14 @@ pub(super) async fn open_session(
 	pool: &SqlitePool,
 	guard: ConnectionGuard,
 ) -> Result<Session> {
-	let unknown_commit = Arc::new(AtomicBool::new(false));
+	let unconfirmed_operation = Arc::new(OnceLock::new());
 	let transport = Arc::new(LaneTransport::new(
 		env,
 		pages,
 		filesystem,
 		lane,
 		epoch,
-		unknown_commit.clone(),
+		unconfirmed_operation.clone(),
 	));
 	// The actor VFS is a storage adapter: its SQLite worker threads drive the in-process
 	// transport through a runtime handle, as the actor-side VFS does.
@@ -72,11 +71,11 @@ pub(super) async fn open_session(
 	.await?;
 	Ok(Session {
 		database,
-		unknown_commit,
+		unconfirmed_operation,
 	})
 }
 
-/// Runs one remote SQL request. A fenced filesystem or undecided page commit makes the
+/// Runs one remote SQL request. A fenced filesystem or unconfirmed Depot page operation makes the
 /// result indeterminate, so the caller discards the session. Responses above
 /// `max_response_bytes` logical bytes fail the request with `sqlite.response_too_large`. The
 /// session's connection guard stops each statement as soon as its own result passes that cap,
@@ -88,11 +87,15 @@ pub(super) async fn execute(
 	request: RemoteRequest,
 ) -> Result<p::ToEnvoy> {
 	let reply = dispatch(&session.database, max_response_bytes, request).await?;
-	ensure!(
-		!fenced() && !session.unknown_commit.load(Ordering::Acquire),
-		IndeterminateResult
-	);
-	Ok(reply)
+	let cause = match (fenced(), session.unconfirmed_operation.get().copied()) {
+		(filesystem_fenced, Some(unconfirmed)) => IndeterminateResult::DepotUnconfirmed {
+			unconfirmed,
+			filesystem_fenced,
+		},
+		(true, None) => IndeterminateResult::FilesystemFenced,
+		(false, None) => return Ok(reply),
+	};
+	Err(cause.into())
 }
 
 pub(super) fn in_transaction(session: &Option<Session>) -> bool {

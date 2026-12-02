@@ -10,6 +10,16 @@ export class CriticalError extends Error {
 }
 
 /**
+ * Thrown when a replay request does not apply to the workflow's current history.
+ */
+export class WorkflowReplayError extends Error {
+	constructor(message: string) {
+		super(message);
+		this.name = "WorkflowReplayError";
+	}
+}
+
+/**
  * Thrown from steps to force rollback without retry.
  */
 export class RollbackError extends Error {

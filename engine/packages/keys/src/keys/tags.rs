@@ -202,6 +202,8 @@ pub mod partition {
 		(123, POOL_RECORD, "pool-record"),
 		(124, POOL_NAME_VERSION, "pool-name-version"),
 		(125, POOL_VERSION, "pool-version"),
+		(126, LOST_ACTOR_INDEX, "lost-actor-index"),
+		(127, LOST_ACTOR, "lost-actor"),
 	}
 }
 
@@ -267,5 +269,8 @@ pub mod depot_command {
 		(126, PEGBOARD_POOL_HEARTBEATS, "pegboard.pool.heartbeats"),
 		(127, PEGBOARD_POOL_PICK_ENVOY, "pegboard.pool.pick-envoy"),
 		(128, PEGBOARD_POOL_ADMIN, "pegboard.pool.admin"),
+		(129, PEGBOARD_INDEX_INSERT_LOST_ACTOR, "pegboard.index.insert-lost-actor"),
+		(130, PEGBOARD_INDEX_DELETE_LOST_ACTOR, "pegboard.index.delete-lost-actor"),
+		(131, PEGBOARD_INDEX_LIST_LOST_ACTORS, "pegboard.index.list-lost-actors"),
 	}
 }

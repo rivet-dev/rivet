@@ -301,7 +301,6 @@ struct SleepGraceState {
 
 struct PersistedStartup {
 	actor: PersistedActor,
-	last_pushed_alarm: Option<i64>,
 	run_wake_at: Option<i64>,
 	/// The stored inspector token, so the start need not read it again.
 	inspector_token: Option<String>,
@@ -1398,7 +1397,6 @@ impl ActorTask {
 		let core_init_started_at = Instant::now();
 		let core_init_result: Result<()> = async {
 			self.ctx.load_persisted_actor(persisted.actor);
-			self.ctx.load_last_pushed_alarm(persisted.last_pushed_alarm);
 			self.ctx.load_run_wake_at(persisted.run_wake_at);
 			// New manual-startup runtimes must not persist initialization until the
 			// runtime startup_ready handshake completes. The runtime preamble owns
@@ -1788,7 +1786,6 @@ impl ActorTask {
 		if let Some(snapshot) = read.snapshot {
 			return Ok(PersistedStartup {
 				actor: snapshot.actor,
-				last_pushed_alarm: snapshot.last_pushed_alarm,
 				run_wake_at: snapshot.run_wake_at,
 				inspector_token: read.inspector_token,
 				fork,
@@ -1807,7 +1804,6 @@ impl ActorTask {
 				input: self.start_input.clone().map(Into::into),
 				..PersistedActor::default()
 			},
-			last_pushed_alarm: None,
 			run_wake_at: None,
 			inspector_token: None,
 			fork: crate::actor::fork::empty_state(),
@@ -2311,7 +2307,9 @@ impl ActorTask {
 	}
 
 	async fn finish_failed_startup(&mut self) {
+		// Failed startup has no grace period. Revoke action execution before cleanup.
 		self.ctx.cancel_actor_abort_signal();
+		self.ctx.revoke_action_execution();
 		self.ctx.cancel_sleep_timer();
 		self.ctx.suspend_alarm_dispatch();
 		self.ctx.cancel_local_alarm_timeouts();
@@ -2322,12 +2320,11 @@ impl ActorTask {
 			run_handle.abort();
 		}
 		self.join_aborted_run_handle().await;
-		// Failed startup has no grace period. Treat it as an elapsed shutdown
-		// deadline so abortable waitUntil/registered work cannot hold teardown.
+		// Abortable waitUntil/registered work cannot hold teardown.
 		self.ctx.mark_shutdown_deadline_reached();
 		self.ctx.teardown_sleep_state().await;
 		self.wait_for_failed_startup_state_writes().await;
-		self.ctx.abandon_pending_alarm_writes();
+		self.ctx.abandon_pending_alarm_pushes();
 		// A statement the failed hooks left running would hold every SQLite command queued
 		// behind it, including the discard below and the coordinator's rollback, for as long
 		// as it runs. Nothing wants its outcome, so interrupt it first. The interrupt does not
@@ -2378,6 +2375,16 @@ impl ActorTask {
 	async fn wait_for_failed_startup_state_writes(&mut self) {
 		let cap = self.shutdown_serialize_cap();
 		let started_at = Instant::now();
+		let rollback_cap = cap / FAILED_START_ROLLBACK_CAP_DIVISOR;
+		if self.ctx.migration_stopped().is_some() {
+			// The abandoned hook can still hold the save lock through a state transaction.
+			self.ctx.sql().interrupt();
+			if self.ctx.close_state_transactions_within(rollback_cap).await
+				== StateTransactionClose::RollbackTimedOut
+			{
+				return;
+			}
+		}
 		if timeout(cap, self.ctx.wait_for_pending_state_writes())
 			.await
 			.is_ok()
@@ -2385,7 +2392,6 @@ impl ActorTask {
 			return;
 		}
 
-		let rollback_cap = cap / FAILED_START_ROLLBACK_CAP_DIVISOR;
 		let closed = self.ctx.close_state_transactions_within(rollback_cap).await;
 		let elapsed_ms = duration_ms_f64(started_at.elapsed());
 		let cap_ms = duration_ms_f64(cap);
@@ -2484,8 +2490,8 @@ impl ActorTask {
 			"actor shutdown cleanup step completed"
 		);
 		// Sleep resyncs the engine alarm so it can wake the actor. Destroy cancels it instead,
-		// with no resync first, so the persist it spawns is awaited by
-		// `wait_for_pending_alarm_writes` below and cannot race the SQLite teardown.
+		// with no resync first. Either push must be ordered ahead of the stop report, which
+		// `wait_for_pending_alarm_pushes` below ensures.
 		match reason {
 			ShutdownKind::Sleep => {
 				ctx.sync_alarm_before_sleep_logged().await;
@@ -2506,11 +2512,11 @@ impl ActorTask {
 				);
 			}
 		}
-		ctx.wait_for_pending_alarm_writes().await;
+		ctx.wait_for_pending_alarm_pushes().await;
 		tracing::debug!(
 			actor_id = %actor_id,
 			reason = reason_label,
-			step = "wait_for_pending_alarm_writes",
+			step = "wait_for_pending_alarm_pushes",
 			"actor shutdown cleanup step completed"
 		);
 		ctx.sql()

@@ -240,6 +240,7 @@ impl EphemeralStateMachine for VolumeClientMachine {
 			close_acknowledged: state.close_acknowledged,
 			opened_empty: state.opened_empty,
 			created: state.created.clone(),
+			recovered_initial_writes_through: state.recovered_initial_writes_through,
 			read_back: state.read_back.clone(),
 			last_client_seq: state.last_client_seq,
 			history_blocked: pipeline::wedged(state).map(|(volume_seq, refusal)| {

@@ -25,9 +25,11 @@ pub const WORKFLOW_PREFIX: [u8; 1] = [6];
 // Trace storage lives under [7, ...].
 pub const TRACES_PREFIX: [u8; 1] = [7];
 
-// This exact key does not collide with workflow storage because workflows use
-// the versioned [6, 1] prefix.
-pub const LAST_PUSHED_ALARM_KEY: &[u8] = &[6];
+/// Legacy: the KV key of the last alarm an actor pushed to the engine, written by actors that
+/// stored their runtime state in KV. Current actors keep that alarm only in memory, so the
+/// SQLite import skips this key and never copies its value. This exact key does not collide
+/// with workflow storage because workflows use the versioned [6, 1] prefix.
+pub const LEGACY_LAST_PUSHED_ALARM_KEY: &[u8] = &[6];
 
 // Queue version 1 storage lives under [5, 1, ...].
 pub const QUEUE_STORAGE_VERSION: u8 = 1;

@@ -1,5 +1,6 @@
+use crate::envoy_protocol::ALARM_ACK_PROTOCOL_VERSION;
 use crate::wire;
-use anyhow::{Context, Result};
+use anyhow::Result;
 use rivet_data::families::VersionFamily;
 use rivet_env::Clocks;
 use rivet_state_machine::{Entropy, NoSlot};
@@ -13,7 +14,8 @@ const EFFECT_TIMEOUT_MS: u64 = 15 * 1000;
 const EFFECT_MAX_ATTEMPTS: u32 = 10;
 /// How long a stop command goes unanswered before it is sent again. It is resent until the
 /// envoy reports the epoch stopped, the executor proves the envoy gone, or the stop deadline
-/// passes. The interval bounds how late after the envoy's lost threshold the proof comes.
+/// passes, even after the envoy acknowledged it. The interval bounds how late after the envoy's
+/// lost threshold the proof comes.
 const STOP_RESEND_MS: u64 = 5 * 1000;
 /// How far past the stop threshold an unanswered stop ends its epoch as lost. The margin covers
 /// the stop's delivery and the node's own grace, which RivetKit counts from when it receives
@@ -56,6 +58,28 @@ const ENVOY_CHECK_TIMER_VERSION: u16 = 2;
 const ALLOCATION_RETRY_VERSION: u16 = 3;
 /// The `pegboard.actor` version whose timers carry the stop deadline.
 const STOP_THRESHOLD_TIMER_VERSION: u16 = 3;
+/// The `pegboard.actor` version whose state tracks alarm acks and failed-start streaks, and
+/// whose timers carry the ack deadline and the failure retry.
+const ALARM_ACK_VERSION: u16 = 8;
+/// The `pegboard.actor` version that carries the envoy's command acks and whether a starting or
+/// stopping epoch's command was acknowledged. pegboard-envoy delivers acks only once every storage
+/// worker reads it.
+pub const COMMAND_ACK_VERSION: u16 = 8;
+/// The first wait before a wake is retried after a counted start failure. It doubles with each
+/// failure in the streak.
+const FAILURE_RETRY_BASE_MS: u64 = 1000;
+/// The longest wait between two retries of a failed wake.
+const FAILURE_RETRY_MAX_MS: u64 = 30 * 1000;
+/// The most a failure retry is delayed past its wait, drawn per retry, so actors that failed
+/// together do not retry in lockstep.
+const FAILURE_RETRY_JITTER_MS: u64 = 2 * 1000;
+/// How long after the last counted failure the next one starts a new streak at one. It must
+/// exceed the longest retry wait, its jitter and the start threshold together, or a crash loop
+/// would start its streak over every round and never reach the cap.
+const FAILURE_RETRY_RESET_MS: u64 = 5 * 60 * 1000;
+/// Counted failures in one streak after which the actor stays asleep and is recorded lost
+/// instead of being retried again.
+const FAILURE_RETRY_MAX: u32 = 10;
 
 pub struct ActorStateMachine;
 
@@ -93,8 +117,10 @@ impl DurableStateMachine for ActorStateMachine {
 			allocation: prepared_allocation,
 			start_threshold_ms,
 			stop_threshold_ms,
+			lost_threshold_ms,
 			start_waiters_capacity,
 			envoy_lost_threshold_ms,
+			alarm_ack_timeout_ms,
 			write_version,
 			create_placement,
 			fork_reset,
@@ -103,8 +129,19 @@ impl DurableStateMachine for ActorStateMachine {
 		let now_unix_ms = raw_event.now.unix_ms;
 		let stop_deadline = StopDeadline {
 			wait_ms: stop_threshold_ms.max(envoy_lost_threshold_ms),
+			lost_threshold_ms,
 			write_version,
 			now_unix_ms,
+		};
+		let ack_wait = AckWait {
+			alarm_ack_timeout_ms,
+			envoy_lost_threshold_ms,
+			write_version,
+		};
+		let failure = FailureInputs {
+			write_version,
+			now_unix_ms,
+			entropy: raw_event.entropy.clone(),
 		};
 		let entropy = raw_event.entropy.clone();
 		let event = match raw_event.body {
@@ -181,8 +218,19 @@ impl DurableStateMachine for ActorStateMachine {
 						now_unix_ms,
 					);
 				}
-				RuntimeEvent::Timer(wire::ActorTimer::AlarmTimeout) => {
+				RuntimeEvent::Timer(wire::ActorTimer::AlarmTimeout(alarm)) => {
 					alarm_fired(
+						state,
+						effects,
+						alarm.alarm_unix_ms,
+						prepared_allocation,
+						start_threshold_ms,
+						start_dispatched,
+						now_unix_ms,
+					);
+				}
+				RuntimeEvent::Timer(wire::ActorTimer::FailureRetry) => {
+					wake(
 						state,
 						effects,
 						prepared_allocation,
@@ -397,8 +445,19 @@ impl DurableStateMachine for ActorStateMachine {
 						now_unix_ms,
 					);
 				}
-				RuntimeEvent::Timer(wire::ActorTimer::AlarmTimeout) => {
+				RuntimeEvent::Timer(wire::ActorTimer::AlarmTimeout(alarm)) => {
 					alarm_fired(
+						state,
+						effects,
+						alarm.alarm_unix_ms,
+						prepared_allocation,
+						start_threshold_ms,
+						start_dispatched,
+						now_unix_ms,
+					);
+				}
+				RuntimeEvent::Timer(wire::ActorTimer::FailureRetry) => {
+					wake(
 						state,
 						effects,
 						prepared_allocation,
@@ -411,9 +470,9 @@ impl DurableStateMachine for ActorStateMachine {
 				// running. Either way the envoy may hold the epoch, so it is only stopped, like
 				// a lost report: the epoch ends on the stopped report, once the envoy is
 				// proven gone, or at the stop deadline, so the next start never runs beside
-				// this one. The stop ends in a sleep, so the alarm is armed again: an alarm
-				// whose start failed, as on an envoy whose record still says connected though
-				// its node is gone, is retried instead of lost.
+				// this one. The failure is counted and the wake retried after the stop, so a
+				// start that failed on an envoy whose record still says connected though its
+				// node is gone is tried again instead of lost.
 				RuntimeEvent::Input(wire::ActorEvent::StartFailed(res)) => {
 					if res.epoch == state.epoch {
 						let allocation = phase.allocation.clone();
@@ -422,23 +481,31 @@ impl DurableStateMachine for ActorStateMachine {
 						}));
 						stop_actor(state, effects, allocation, stop_deadline);
 						if !pending_destroy(state) {
-							arm_failed_start_alarm_retry(effects, "start_failed", entropy);
+							count_failure(state, effects, "start_failed", failure);
 						}
 					}
 				}
+				// The envoy never acknowledged the start within the start threshold, or acknowledged
+				// it but never reported running within the actor lost threshold. The first points at
+				// delivery or the envoy, the second at the actor's own startup, so they count under
+				// separate reasons.
 				RuntimeEvent::Timer(wire::ActorTimer::StartTimeout(timeout)) => {
 					if timeout.epoch == state.epoch {
 						let allocation = phase.allocation.clone();
+						let reason = match phase.delivery {
+							wire::CommandDelivery::Sent => "start_timeout",
+							wire::CommandDelivery::Acknowledged => "start_lost",
+						};
 						stop_actor(state, effects, allocation, stop_deadline);
 						if !pending_destroy(state) {
-							arm_failed_start_alarm_retry(effects, "start_timeout", entropy);
+							count_failure(state, effects, reason, failure);
 						}
 					}
 				}
 				RuntimeEvent::Input(wire::ActorEvent::ToEnvoyEvent(event)) => {
 					if event.epoch == state.epoch {
 						match event.kind {
-							wire::ToEnvoyEventKind::ToEnvoyEventKindRunning => {
+							wire::ToEnvoyEventKind::ToEnvoyEventKindRunning(running) => {
 								let allocation = phase.allocation.clone();
 								effects.cancel_timer(wire::ActorTimer::StartTimeout(
 									wire::StartTimeout { epoch: state.epoch },
@@ -465,6 +532,8 @@ impl DurableStateMachine for ActorStateMachine {
 									allocation: allocation.clone(),
 									connectable_unix_ms: Some(now_unix_ms),
 								});
+								state.envoy_protocol_version = running.envoy_protocol_version;
+								begin_ack_wait(state, effects, ack_wait);
 
 								match &state.pending_action {
 									wire::PendingAction::PendingNone => {}
@@ -475,15 +544,21 @@ impl DurableStateMachine for ActorStateMachine {
 									}
 								}
 							}
-							wire::ToEnvoyEventKind::ToEnvoyEventKindStopped(_) => {
+							// A stop reported with an error before the epoch ever ran is a failed
+							// start, counted like one the envoy never answered.
+							wire::ToEnvoyEventKind::ToEnvoyEventKindStopped(stopped) => {
 								handle_stopped(
 									state,
 									effects,
 									prepared_allocation,
 									start_threshold_ms,
-									now_unix_ms,
-									write_version,
-									entropy,
+									match stopped.ok {
+										true => EpochEndReason::StoppedClean,
+										false => EpochEndReason::StoppedWithError {
+											before_running: true,
+										},
+									},
+									failure,
 								);
 							}
 							wire::ToEnvoyEventKind::ToEnvoyEventKindSleepIntent => {
@@ -500,6 +575,26 @@ impl DurableStateMachine for ActorStateMachine {
 							}
 							wire::ToEnvoyEventKind::ToEnvoyEventKindSetAlarm(alarm) => {
 								set_alarm(effects, alarm.alarm_unix_ms, now_unix_ms);
+							}
+							// The running report comes first, so nothing is pending yet.
+							wire::ToEnvoyEventKind::ToEnvoyEventKindAckAlarm(_)
+							| wire::ToEnvoyEventKind::ToEnvoyEventKindAlarmProgress => {}
+							// The envoy received the start, so only the actor's own startup is left.
+							// The start timer moves to the actor lost threshold, counted from the
+							// first ack: a repeated one finds the start acknowledged and changes
+							// nothing.
+							wire::ToEnvoyEventKind::ToEnvoyEventKindCommandAck(ack) => {
+								if phase.delivery == wire::CommandDelivery::Sent
+									&& ack.command_index >= state.command_index
+								{
+									phase.delivery = wire::CommandDelivery::Acknowledged;
+									effects.arm_timer_after(
+										wire::ActorTimer::StartTimeout(wire::StartTimeout {
+											epoch: state.epoch,
+										}),
+										lost_threshold_ms,
+									);
+								}
 							}
 						}
 					}
@@ -602,9 +697,15 @@ impl DurableStateMachine for ActorStateMachine {
 				// no request, so the check stands in for one. Legacy: an actor the backfill is
 				// moving also keeps the alarm in its mark, since a lost envoy's reallocation starts
 				// nothing under the mark and the move carries only the mark's alarm.
-				RuntimeEvent::Timer(wire::ActorTimer::AlarmTimeout) => {
+				RuntimeEvent::Timer(wire::ActorTimer::AlarmTimeout(alarm)) => {
 					let allocation = phase.allocation.clone();
 					legacy_defer_alarm(state, now_unix_ms);
+					// An envoy that acknowledges alarms is waited on for the ack; one that does
+					// not consumes the fire, as it did before acks, and only the check guards it.
+					if acks_supported(state) && acks_stored(ack_wait.write_version) {
+						state.pending_ack = Some(alarm.alarm_unix_ms.unwrap_or(now_unix_ms));
+						arm_ack_timeout(state, effects, ack_wait);
+					}
 					check_envoy(
 						state,
 						effects,
@@ -613,29 +714,62 @@ impl DurableStateMachine for ActorStateMachine {
 						write_version,
 					);
 				}
+				// A wake retry finds the actor already running: nothing to do.
+				RuntimeEvent::Timer(wire::ActorTimer::FailureRetry) => {}
 				// The re-drive of an alarm's check. Past the envoy's lost threshold the record
-				// decides on its own, so this check needs no re-drive of its own.
+				// decides on its own, so this check needs no re-drive of its own, unless an ack is
+				// still awaited: the envoy is then checked again every lost threshold until the
+				// ack arrives or the ack deadline stops the actor.
 				RuntimeEvent::Timer(wire::ActorTimer::EnvoyCheckTimeout(timeout)) => {
 					if timeout.epoch == state.epoch {
 						effects.nondurable_execute(Effect::CheckEnvoy {
 							epoch: state.epoch,
 							allocation: phase.allocation.clone(),
 						});
+						if awaiting_ack(state) {
+							arm_envoy_check(state, effects, ack_wait);
+						}
+					}
+				}
+				// The runtime sent neither an ack nor progress for the fired alarm within the
+				// ack timeout. The actor is stopped and recorded lost: the stop ends in a sleep,
+				// its user alarm stays armed, and an operator or any later wake clears the mark.
+				RuntimeEvent::Timer(wire::ActorTimer::AlarmAckTimeout(deadline)) => {
+					let allocation = phase.allocation.clone();
+					if deadline.epoch == state.epoch && awaiting_ack(state) {
+						tracing::warn!(
+							epoch = state.epoch,
+							pending_ack = ?state.pending_ack,
+							"actor alarm went unacknowledged past the ack deadline; stopping the actor and recording it lost"
+						);
+						crate::metrics::ACTOR_WAKE_FAILURES
+							.with_label_values(&["ack_timeout"])
+							.inc();
+						state.pending_ack = None;
+						effects.cancel_timer(wire::ActorTimer::EnvoyCheckTimeout(
+							wire::EnvoyCheckTimeout { epoch: state.epoch },
+						));
+						mark_lost(state, effects, now_unix_ms);
+						stop_actor(state, effects, allocation, stop_deadline);
 					}
 				}
 				RuntimeEvent::Input(wire::ActorEvent::ToEnvoyEvent(event)) => {
 					if event.epoch == state.epoch {
 						match event.kind {
-							wire::ToEnvoyEventKind::ToEnvoyEventKindRunning => {}
-							wire::ToEnvoyEventKind::ToEnvoyEventKindStopped(_) => {
+							wire::ToEnvoyEventKind::ToEnvoyEventKindRunning(_) => {}
+							wire::ToEnvoyEventKind::ToEnvoyEventKindStopped(stopped) => {
 								handle_stopped(
 									state,
 									effects,
 									prepared_allocation,
 									start_threshold_ms,
-									now_unix_ms,
-									write_version,
-									entropy,
+									match stopped.ok {
+										true => EpochEndReason::StoppedClean,
+										false => EpochEndReason::StoppedWithError {
+											before_running: false,
+										},
+									},
+									failure,
 								);
 							}
 							wire::ToEnvoyEventKind::ToEnvoyEventKindSleepIntent => {
@@ -654,6 +788,17 @@ impl DurableStateMachine for ActorStateMachine {
 							wire::ToEnvoyEventKind::ToEnvoyEventKindSetAlarm(alarm) => {
 								set_alarm(effects, alarm.alarm_unix_ms, now_unix_ms);
 							}
+							wire::ToEnvoyEventKind::ToEnvoyEventKindAckAlarm(ack) => {
+								ack_alarm(state, effects, ack.through_unix_ms);
+							}
+							wire::ToEnvoyEventKind::ToEnvoyEventKindAlarmProgress => {
+								if awaiting_ack(state) {
+									arm_ack_timeout(state, effects, ack_wait);
+								}
+							}
+							// The start's ack arrived after the running report, which already
+							// cleared its deadline.
+							wire::ToEnvoyEventKind::ToEnvoyEventKindCommandAck(_) => {}
 						}
 					}
 				}
@@ -744,8 +889,19 @@ impl DurableStateMachine for ActorStateMachine {
 						now_unix_ms,
 					);
 				}
-				RuntimeEvent::Timer(wire::ActorTimer::AlarmTimeout) => {
+				RuntimeEvent::Timer(wire::ActorTimer::AlarmTimeout(alarm)) => {
 					alarm_fired(
+						state,
+						effects,
+						alarm.alarm_unix_ms,
+						prepared_allocation,
+						start_threshold_ms,
+						start_dispatched,
+						now_unix_ms,
+					);
+				}
+				RuntimeEvent::Timer(wire::ActorTimer::FailureRetry) => {
+					wake(
 						state,
 						effects,
 						prepared_allocation,
@@ -756,35 +912,48 @@ impl DurableStateMachine for ActorStateMachine {
 				}
 				// The stop is still unanswered. It may have been lost with a connection the
 				// envoy has since replaced while it keeps the epoch running, so short silence
-				// proves nothing: the same stop is sent again and the timer re-armed.
-				RuntimeEvent::Timer(wire::ActorTimer::StopTimeout(timeout)) => {
+				// proves nothing: the same stop is sent again and the timer re-armed. It is
+				// resent even once acknowledged, because a resend that reaches no connection is
+				// how a gone envoy is found; an envoy hosting the epoch drops the copy.
+				RuntimeEvent::Timer(wire::ActorTimer::StopResendTimeout(timeout)) => {
 					if timeout.epoch == state.epoch {
 						let allocation = phase.allocation.clone();
 						let jitter_ms = entropy.rng().gen_range(0..STOP_RESEND_JITTER_MS);
 						resend_stop(state, effects, allocation, jitter_ms);
 					}
 				}
-				// The stop went unanswered past the stop threshold and its margin. A node that
-				// received any of the stops has stopped the epoch within its grace, and one that
+				// The stop went unanswered past its deadline and margin. Unacknowledged, the
+				// deadline is the longer of the stop and envoy lost thresholds: a node that received
+				// any of the resent stops has stopped the epoch within its grace, and one cut off
+				// from the engine has stopped every actor past its lost threshold. Acknowledged, it
+				// is the actor lost threshold, which bounds the actor's own shutdown. A node that
 				// never answers, such as one that never received the epoch, would otherwise hold
 				// the actor in `Stopping` forever. The epoch ends as lost, as for a gone envoy. A
 				// deadline of an earlier epoch is ignored.
-				RuntimeEvent::Timer(wire::ActorTimer::StopThresholdTimeout(timeout)) => {
+				RuntimeEvent::Timer(wire::ActorTimer::StopTimeout(timeout)) => {
 					if timeout.epoch == state.epoch {
-						tracing::warn!(
-							epoch = timeout.epoch,
-							waited_ms = now_unix_ms.saturating_sub(timeout.stop_unix_ms),
-							stop_threshold_ms,
-							"actor stop went unanswered past the stop threshold, ending the epoch as lost; the node may not hold the epoch or may be unresponsive"
-						);
+						let waited_ms = now_unix_ms.saturating_sub(timeout.stop_unix_ms);
+						match phase.delivery {
+							wire::CommandDelivery::Sent => tracing::warn!(
+								epoch = timeout.epoch,
+								waited_ms,
+								stop_threshold_ms,
+								"actor stop went unacknowledged past the stop threshold, ending the epoch as lost; the node may not hold the epoch or may be unresponsive"
+							),
+							wire::CommandDelivery::Acknowledged => tracing::warn!(
+								epoch = timeout.epoch,
+								waited_ms,
+								lost_threshold_ms,
+								"actor acknowledged its stop but never reported stopped within the actor lost threshold, ending the epoch as lost; the actor's shutdown may be hung"
+							),
+						}
 						handle_stopped(
 							state,
 							effects,
 							prepared_allocation,
 							start_threshold_ms,
-							now_unix_ms,
-							write_version,
-							entropy,
+							EpochEndReason::Gone,
+							failure,
 						);
 					}
 				}
@@ -798,25 +967,28 @@ impl DurableStateMachine for ActorStateMachine {
 							effects,
 							prepared_allocation,
 							start_threshold_ms,
-							now_unix_ms,
-							write_version,
-							entropy,
+							EpochEndReason::Gone,
+							failure,
 						);
 					}
 				}
 				RuntimeEvent::Input(wire::ActorEvent::ToEnvoyEvent(event)) => {
 					if event.epoch == state.epoch {
 						match event.kind {
-							wire::ToEnvoyEventKind::ToEnvoyEventKindRunning => {}
-							wire::ToEnvoyEventKind::ToEnvoyEventKindStopped(_) => {
+							wire::ToEnvoyEventKind::ToEnvoyEventKindRunning(_) => {}
+							wire::ToEnvoyEventKind::ToEnvoyEventKindStopped(stopped) => {
 								handle_stopped(
 									state,
 									effects,
 									prepared_allocation,
 									start_threshold_ms,
-									now_unix_ms,
-									write_version,
-									entropy,
+									match stopped.ok {
+										true => EpochEndReason::StoppedClean,
+										false => EpochEndReason::StoppedWithError {
+											before_running: false,
+										},
+									},
+									failure,
 								);
 							}
 							wire::ToEnvoyEventKind::ToEnvoyEventKindSleepIntent => {
@@ -833,6 +1005,30 @@ impl DurableStateMachine for ActorStateMachine {
 							}
 							wire::ToEnvoyEventKind::ToEnvoyEventKindSetAlarm(alarm) => {
 								set_alarm(effects, alarm.alarm_unix_ms, now_unix_ms);
+							}
+							// A pass that finished while the stop was in flight still clears the
+							// ack, so the stop that follows is not counted as a failure.
+							wire::ToEnvoyEventKind::ToEnvoyEventKindAckAlarm(ack) => {
+								ack_alarm(state, effects, ack.through_unix_ms);
+							}
+							wire::ToEnvoyEventKind::ToEnvoyEventKindAlarmProgress => {}
+							// The envoy received the stop, so only the actor's own shutdown is left
+							// and the deadline moves to the actor lost threshold. The resends go on,
+							// since they also find a gone envoy. A repeated ack, such as the one each
+							// resend draws, finds the stop acknowledged and changes nothing. An ack
+							// of the epoch's start, below the stop's index, is ignored.
+							wire::ToEnvoyEventKind::ToEnvoyEventKindCommandAck(ack) => {
+								if phase.delivery == wire::CommandDelivery::Sent
+									&& ack.command_index >= state.command_index
+								{
+									phase.delivery = wire::CommandDelivery::Acknowledged;
+									arm_stop_deadline(
+										effects,
+										state.epoch,
+										stop_deadline.lost_threshold_ms,
+										stop_deadline,
+									);
+								}
 							}
 						}
 					}
@@ -924,9 +1120,33 @@ impl DurableStateMachine for ActorStateMachine {
 				// envoys reconnect, the alarm is armed again so the wake is not lost. Legacy: an
 				// actor the backfill is moving selects no envoy, and `alarm_fired` keeps the
 				// alarm in its mark for the move to carry instead.
-				RuntimeEvent::Timer(wire::ActorTimer::AlarmTimeout) => {
+				RuntimeEvent::Timer(wire::ActorTimer::AlarmTimeout(alarm)) => {
 					if prepared_allocation.is_some() || legacy_moving(state) {
 						alarm_fired(
+							state,
+							effects,
+							alarm.alarm_unix_ms,
+							prepared_allocation,
+							start_threshold_ms,
+							start_dispatched,
+							now_unix_ms,
+						);
+					} else {
+						arm_retry_for_no_envoys(
+							state,
+							effects,
+							wire::ActorTimer::AlarmTimeout(wire::AlarmTimeout {
+								alarm_unix_ms: alarm.alarm_unix_ms,
+							}),
+							entropy,
+						);
+					}
+				}
+				// A wake retry with no envoy to start on waits the no-envoy backoff under its own
+				// identity, so it never replaces the user's alarm.
+				RuntimeEvent::Timer(wire::ActorTimer::FailureRetry) => {
+					if prepared_allocation.is_some() {
+						wake(
 							state,
 							effects,
 							prepared_allocation,
@@ -935,7 +1155,12 @@ impl DurableStateMachine for ActorStateMachine {
 							now_unix_ms,
 						);
 					} else {
-						rearm_alarm(state, effects, entropy);
+						arm_retry_for_no_envoys(
+							state,
+							effects,
+							wire::ActorTimer::FailureRetry,
+							entropy,
+						);
 					}
 				}
 				RuntimeEvent::Input(wire::ActorEvent::Reallocate(event)) => {
@@ -1022,7 +1247,8 @@ impl DurableStateMachine for ActorStateMachine {
 				// waiter and the command reports the destroy, and the alarm was cancelled.
 				RuntimeEvent::Input(wire::ActorEvent::TryStart(_))
 				| RuntimeEvent::Input(wire::ActorEvent::Create(_))
-				| RuntimeEvent::Timer(wire::ActorTimer::AlarmTimeout) => {}
+				| RuntimeEvent::Timer(wire::ActorTimer::AlarmTimeout(_))
+				| RuntimeEvent::Timer(wire::ActorTimer::FailureRetry) => {}
 				RuntimeEvent::Input(wire::ActorEvent::DestroyState(effect_state)) => {
 					walk_destroy(
 						&mut phase.destroy,
@@ -1084,7 +1310,8 @@ impl DurableStateMachine for ActorStateMachine {
 				}
 				// A try start stores no waiter; the command reports the actor destroyed.
 				RuntimeEvent::Input(wire::ActorEvent::TryStart(_))
-				| RuntimeEvent::Timer(wire::ActorTimer::AlarmTimeout) => {}
+				| RuntimeEvent::Timer(wire::ActorTimer::AlarmTimeout(_))
+				| RuntimeEvent::Timer(wire::ActorTimer::FailureRetry) => {}
 				RuntimeEvent::Input(wire::ActorEvent::MigrateFromV2(
 					wire::MigrateFromV2::MigrateFromV2Begin(begin),
 				)) => {
@@ -1101,9 +1328,10 @@ impl DurableStateMachine for ActorStateMachine {
 				| RuntimeEvent::Input(wire::ActorEvent::Create(_)) => {}
 				// A recalled actor keeps its alarm, but nothing starts a held actor. The fire is
 				// remembered so an activation that keeps the alarm wakes the actor at once.
-				RuntimeEvent::Timer(wire::ActorTimer::AlarmTimeout) => {
+				RuntimeEvent::Timer(wire::ActorTimer::AlarmTimeout(_)) => {
 					held.alarm_due = true;
 				}
+				RuntimeEvent::Timer(wire::ActorTimer::FailureRetry) => {}
 				RuntimeEvent::Input(wire::ActorEvent::ReserveEpoxyState(effect_state)) => {
 					if let Some(reserve_epoxy) = &mut held.reserve_epoxy {
 						walk_reserve_epoxy(
@@ -1278,23 +1506,6 @@ impl DurableStateMachine for ActorStateMachine {
 		rivet_data::versioned::ActorTimer::serialize_with_embedded_version(timer, version)
 	}
 
-	fn serialize_rearmed_timer(
-		timer: &Self::Timer,
-		version: u16,
-		fired_payload: &[u8],
-	) -> Result<Vec<u8>> {
-		let version = if matches!(timer, wire::ActorTimer::AllocationRetry(_)) {
-			// Discovery may fall back to v2 while a committed v3 retry is firing.
-			let header = fired_payload
-				.first_chunk::<2>()
-				.context("missing actor timer version")?;
-			version.max(u16::from_le_bytes(*header))
-		} else {
-			version
-		};
-		Self::serialize_timer(timer, version)
-	}
-
 	fn deserialize_timer(bytes: &[u8]) -> Result<Self::Timer> {
 		rivet_data::versioned::ActorTimer::deserialize_with_embedded_version(bytes)
 	}
@@ -1309,18 +1520,24 @@ pub struct Preparation {
 	/// The envoy a start this event causes goes to. `None` when the event starts nothing or
 	/// the pool has no envoy, in which case the actor sleeps.
 	pub allocation: Option<wire::ActorAllocation>,
-	/// How long a start waits for the envoy's running report before the epoch is stopped;
+	/// How long a start waits for the envoy's ack before the epoch is stopped;
 	/// `pegboard.actor_start_threshold`.
 	pub start_threshold_ms: u64,
 	/// How long a stop goes unanswered, past the stop's margin, before the epoch ends as lost;
 	/// `pegboard.actor_stop_threshold`.
 	pub stop_threshold_ms: u64,
+	/// How long an acknowledged start waits for the running report, or an acknowledged stop,
+	/// past the stop's margin, for the stopped report; `pegboard.actor_lost_threshold`.
+	pub lost_threshold_ms: u64,
 	/// Most start waiters the actor keeps for its next start; a waiter past it is left out and
 	/// reported as such. `pegboard.actor_start_waiters_capacity`.
 	pub start_waiters_capacity: u32,
 	/// How long an envoy may go without the engine before it stops every actor it holds, and
 	/// so how long the engine waits before judging its record; `pegboard.envoy_lost_threshold`.
 	pub envoy_lost_threshold_ms: u64,
+	/// How long the engine waits for the runtime's ack or progress after an alarm fired before
+	/// it gives the alarm up; `pegboard.alarm_ack_timeout_ms`.
+	pub alarm_ack_timeout_ms: u64,
 	/// The `pegboard.actor` version the actor's volume writes: the highest every live storage
 	/// worker reads. A timer that version cannot carry is not armed.
 	pub write_version: u16,
@@ -1343,8 +1560,10 @@ impl Default for Preparation {
 			allocation: None,
 			start_threshold_ms: defaults.actor_start_threshold(),
 			stop_threshold_ms: defaults.actor_stop_threshold(),
+			lost_threshold_ms: defaults.actor_lost_threshold(),
 			start_waiters_capacity: defaults.actor_start_waiters_capacity(),
 			envoy_lost_threshold_ms: defaults.envoy_lost_threshold(),
+			alarm_ack_timeout_ms: defaults.alarm_ack_timeout_ms(),
 			write_version: rivet_data::generated::PEGBOARD_ACTOR_VERSION,
 			create_placement: CreatePlacement::Standard,
 			fork_reset: None,
@@ -1551,6 +1770,8 @@ fn initialize(
 	state.start_waiters = waiter.into_iter().collect();
 	state.legacy_move = None;
 	state.legacy_namespace = init.legacy_namespace.clone();
+	state.failed_start_count = 0;
+	state.last_failed_start_unix_ms = None;
 
 	state.write_index = wire::WriteIndexEffectData {
 		name: init.name.clone(),
@@ -2288,7 +2509,8 @@ fn walk_destroy(
 
 /// Arms the actor's alarm at `alarm_unix_ms`, replacing any earlier alarm, or cancels it for
 /// `None`. The timer runs on boot time, so the unix deadline becomes a delay from the event's
-/// clock; a deadline already in the past fires on the next delivery.
+/// clock; a deadline already in the past fires on the next delivery. The timer carries the
+/// deadline as the runtime set it, so a fired alarm's ack compares in the runtime's clock.
 fn set_alarm(
 	effects: &mut Effects<Effect, wire::ActorTimer, WriteEffect>,
 	alarm_unix_ms: Option<i64>,
@@ -2297,10 +2519,243 @@ fn set_alarm(
 	match alarm_unix_ms {
 		Some(alarm_unix_ms) => {
 			let delay_ms = alarm_unix_ms.saturating_sub(now_unix_ms).max(0) as u64;
-			effects.arm_timer_after(wire::ActorTimer::AlarmTimeout, delay_ms);
+			effects.arm_timer_after(
+				wire::ActorTimer::AlarmTimeout(wire::AlarmTimeout {
+					alarm_unix_ms: Some(alarm_unix_ms),
+				}),
+				delay_ms,
+			);
 		}
-		None => effects.cancel_timer(wire::ActorTimer::AlarmTimeout),
+		// The runner names the timer by its variant alone, so the cancel carries no deadline.
+		None => effects.cancel_timer(wire::ActorTimer::AlarmTimeout(wire::AlarmTimeout {
+			alarm_unix_ms: None,
+		})),
 	}
+}
+
+/// Whether the envoy hosting the current epoch acknowledges fired alarms, by the protocol
+/// version its running report carried.
+fn acks_supported(state: &wire::ActorState) -> bool {
+	state.envoy_protocol_version >= ALARM_ACK_PROTOCOL_VERSION
+}
+
+/// Whether the fleet's write version `write_version` stores a pending ack and its deadline.
+/// Below it a fired alarm is consumed as it was before acks.
+fn acks_stored(write_version: u16) -> bool {
+	write_version >= ALARM_ACK_VERSION
+}
+
+/// What a transition that waits for an alarm's ack needs: the ack timeout, the envoy lost
+/// threshold for the envoy check's period, and the version the actor's volume writes.
+#[derive(Clone, Copy, Debug)]
+struct AckWait {
+	alarm_ack_timeout_ms: u64,
+	envoy_lost_threshold_ms: u64,
+	write_version: u16,
+}
+
+/// Whether a fired alarm is waiting for the runtime's ack on the running epoch: the ack is
+/// pending and the hosting envoy's protocol sends acks.
+fn awaiting_ack(state: &wire::ActorState) -> bool {
+	state.pending_ack.is_some() && acks_supported(state)
+}
+
+/// Starts waiting for the ack of a fired alarm once the epoch reports running. An envoy whose
+/// protocol sends acks gets the ack deadline and a periodic envoy check; one that does not has
+/// consumed the fire by running, as it did before acks, so the ack is cleared.
+fn begin_ack_wait(
+	state: &mut wire::ActorState,
+	effects: &mut Effects<Effect, wire::ActorTimer, WriteEffect>,
+	ack_wait: AckWait,
+) {
+	if state.pending_ack.is_none() {
+		return;
+	}
+	if acks_supported(state) && acks_stored(ack_wait.write_version) {
+		arm_ack_timeout(state, effects, ack_wait);
+		arm_envoy_check(state, effects, ack_wait);
+	} else {
+		state.pending_ack = None;
+	}
+}
+
+/// Arms, or re-arms, the ack deadline of the running epoch. Progress re-arms it, so a pass of
+/// many actions is given the timeout per action, not per pass.
+fn arm_ack_timeout(
+	state: &wire::ActorState,
+	effects: &mut Effects<Effect, wire::ActorTimer, WriteEffect>,
+	ack_wait: AckWait,
+) {
+	if !acks_stored(ack_wait.write_version) {
+		return;
+	}
+	effects.arm_timer_after(
+		wire::ActorTimer::AlarmAckTimeout(wire::AlarmAckTimeout { epoch: state.epoch }),
+		ack_wait.alarm_ack_timeout_ms,
+	);
+}
+
+/// Arms the running epoch's envoy check one lost threshold and its margin out, so an envoy that
+/// dies while an ack is awaited is found without waiting for the ack deadline.
+fn arm_envoy_check(
+	state: &wire::ActorState,
+	effects: &mut Effects<Effect, wire::ActorTimer, WriteEffect>,
+	ack_wait: AckWait,
+) {
+	if ack_wait.write_version < ENVOY_CHECK_TIMER_VERSION {
+		return;
+	}
+	effects.arm_timer_after(
+		wire::ActorTimer::EnvoyCheckTimeout(wire::EnvoyCheckTimeout { epoch: state.epoch }),
+		ack_wait
+			.envoy_lost_threshold_ms
+			.saturating_add(ENVOY_GONE_MARGIN_MS),
+	);
+}
+
+/// The runtime finished every schedule entry due through `through_unix_ms`. A pending ack at
+/// or before it is cleared with its deadline and envoy check; an older ack, from a pass that
+/// scanned before a later fire, or one with nothing pending changes nothing.
+fn ack_alarm(
+	state: &mut wire::ActorState,
+	effects: &mut Effects<Effect, wire::ActorTimer, WriteEffect>,
+	through_unix_ms: i64,
+) {
+	let Some(pending_ack) = state.pending_ack else {
+		return;
+	};
+	if through_unix_ms < pending_ack {
+		return;
+	}
+	state.pending_ack = None;
+	cancel_ack_wait(state, effects);
+}
+
+/// Cancels the running epoch's ack deadline and envoy check.
+fn cancel_ack_wait(
+	state: &wire::ActorState,
+	effects: &mut Effects<Effect, wire::ActorTimer, WriteEffect>,
+) {
+	effects.cancel_timer(wire::ActorTimer::AlarmAckTimeout(wire::AlarmAckTimeout {
+		epoch: state.epoch,
+	}));
+	effects.cancel_timer(wire::ActorTimer::EnvoyCheckTimeout(
+		wire::EnvoyCheckTimeout { epoch: state.epoch },
+	));
+}
+
+/// Records the actor in its namespace's lost actor index at `now_unix_ms`, after an entry it
+/// already holds is removed. The next wake removes the entry and clears the mark; the user's
+/// alarm, if any, stays armed.
+fn mark_lost(
+	state: &mut wire::ActorState,
+	effects: &mut Effects<Effect, wire::ActorTimer, WriteEffect>,
+	now_unix_ms: i64,
+) {
+	if let Some(lost_unix_ms) = state.lost_unix_ms.take() {
+		effects.execute(Effect::DeleteLostIndex { lost_unix_ms });
+	}
+	state.lost_unix_ms = Some(now_unix_ms);
+	effects.execute(Effect::WriteLostIndex {
+		lost_unix_ms: now_unix_ms,
+	});
+}
+
+/// Removes the actor from the lost actor index when a wake found it there. The streak counter
+/// is not reset; it decays through `FAILURE_RETRY_RESET_MS` instead.
+fn clear_lost(
+	state: &mut wire::ActorState,
+	effects: &mut Effects<Effect, wire::ActorTimer, WriteEffect>,
+) {
+	if let Some(lost_unix_ms) = state.lost_unix_ms.take() {
+		effects.execute(Effect::DeleteLostIndex { lost_unix_ms });
+	}
+}
+
+/// What a counted start failure needs: the version the actor's volume writes, the transition's
+/// clock, and the entropy its retry's jitter is drawn from.
+#[derive(Clone, Debug)]
+struct FailureInputs {
+	write_version: u16,
+	now_unix_ms: i64,
+	entropy: Entropy,
+}
+
+/// Counts a failed start under `reason` and decides the retry. A failure more than
+/// `FAILURE_RETRY_RESET_MS` after the last one starts a new streak. At `FAILURE_RETRY_MAX` the
+/// actor is recorded lost and no retry is armed; otherwise `FailureRetry` is armed with a backoff
+/// that doubles with the streak, capped and jittered, under its own identity so the user's alarm
+/// is kept. The actor is left to sleep by the stop or the caller. Until every live storage worker
+/// reads the version that stores the streak, the retry falls back to the alarm itself at the
+/// backoff's ceiling, as it did before acks.
+fn count_failure(
+	state: &mut wire::ActorState,
+	effects: &mut Effects<Effect, wire::ActorTimer, WriteEffect>,
+	reason: &'static str,
+	failure: FailureInputs,
+) {
+	crate::metrics::ACTOR_WAKE_FAILURES
+		.with_label_values(&[reason])
+		.inc();
+	if failure.write_version < ALARM_ACK_VERSION {
+		let jitter_ms = failure.entropy.rng().gen_range(0..FAILURE_RETRY_JITTER_MS);
+		effects.arm_timer_after(
+			wire::ActorTimer::AlarmTimeout(wire::AlarmTimeout {
+				alarm_unix_ms: None,
+			}),
+			FAILURE_RETRY_MAX_MS.saturating_add(jitter_ms),
+		);
+		return;
+	}
+
+	let streak_reset = state
+		.last_failed_start_unix_ms
+		.is_none_or(|last_failed_start_unix_ms| {
+			failure
+				.now_unix_ms
+				.saturating_sub(last_failed_start_unix_ms)
+				.unsigned_abs()
+				> FAILURE_RETRY_RESET_MS
+		});
+	state.failed_start_count = if streak_reset {
+		1
+	} else {
+		state.failed_start_count.saturating_add(1)
+	};
+	state.last_failed_start_unix_ms = Some(failure.now_unix_ms);
+
+	if state.failed_start_count >= FAILURE_RETRY_MAX {
+		tracing::warn!(
+			reason,
+			failed_start_count = state.failed_start_count,
+			"actor start failed as many times in a row as it is retried; leaving it asleep and recording it lost"
+		);
+		effects.cancel_timer(wire::ActorTimer::FailureRetry);
+		mark_lost(state, effects, failure.now_unix_ms);
+		return;
+	}
+	arm_retry_for_failure(state, effects, failure.entropy);
+}
+
+/// Arms the failed start retry for the current streak: the base doubled per earlier failure,
+/// capped and jittered.
+fn arm_retry_for_failure(
+	state: &wire::ActorState,
+	effects: &mut Effects<Effect, wire::ActorTimer, WriteEffect>,
+	entropy: Entropy,
+) {
+	let doublings = state.failed_start_count.saturating_sub(1);
+	let wait_ms = 1u64
+		.checked_shl(doublings)
+		.map_or(u64::MAX, |multiplier| {
+			FAILURE_RETRY_BASE_MS.saturating_mul(multiplier)
+		})
+		.min(FAILURE_RETRY_MAX_MS);
+	let jitter_ms = entropy.rng().gen_range(0..FAILURE_RETRY_JITTER_MS);
+	effects.arm_timer_after(
+		wire::ActorTimer::FailureRetry,
+		wait_ms.saturating_add(jitter_ms),
+	);
 }
 
 /// Checks the running epoch's envoy, as a gateway request would, and arms the check's
@@ -2347,6 +2802,7 @@ fn wake(
 	if legacy_moving(state) {
 		return;
 	}
+	clear_lost(state, effects);
 	match &state.phase {
 		wire::ActorPhase::Sleeping(_) => {
 			allocate_actor(
@@ -2370,6 +2826,7 @@ fn wake(
 			if let wire::PendingAction::PendingSleep = state.pending_action {
 				state.pending_action = wire::PendingAction::PendingNone;
 			}
+
 			// An actor initializing with no envoy chosen, such as one the backfill moves, takes
 			// the envoy this wake selected, so it starts once its initialization ends instead of
 			// leaving the waiter asleep. It only stores the envoy: a moved actor still waits for
@@ -2381,6 +2838,7 @@ fn wake(
 				init.allocation = hint;
 				return;
 			}
+
 			if let wire::ActorPhase::Starting(phase) = &state.phase
 				&& !start_dispatched
 			{
@@ -2403,12 +2861,17 @@ fn wake(
 	}
 }
 
-/// The actor's alarm fired: it wakes the actor. Legacy: an actor the backfill is moving keeps the
-/// alarm in its mark instead, so the move carries it to the moved copy and the old actor never
-/// wakes for it, and it fires when the mark ends without a destroy.
+/// The actor's alarm fired: it wakes the actor, and the alarm's deadline, or the delivery time
+/// for an alarm armed without one, is kept as the pending ack until the runtime acknowledges
+/// its pass, replacing an earlier pending deadline. Whether
+/// the ack is waited for is decided when the epoch reports running, since only then is the
+/// hosting envoy's protocol known. Legacy: an actor the backfill is moving keeps the alarm in
+/// its mark instead, so the move carries it to the moved copy and the old actor never wakes for
+/// it, and it fires when the mark ends without a destroy.
 fn alarm_fired(
 	state: &mut wire::ActorState,
 	effects: &mut Effects<Effect, wire::ActorTimer, WriteEffect>,
+	alarm_unix_ms: Option<i64>,
 	hint: Option<wire::ActorAllocation>,
 	start_threshold_ms: u64,
 	start_dispatched: bool,
@@ -2417,6 +2880,7 @@ fn alarm_fired(
 	if legacy_defer_alarm(state, now_unix_ms) {
 		return;
 	}
+	state.pending_ack = Some(alarm_unix_ms.unwrap_or(now_unix_ms));
 	wake(
 		state,
 		effects,
@@ -2718,11 +3182,19 @@ fn legacy_end_mark(
 	if moving.deferred_alarm_unix_ms.is_some() {
 		let sleeping = matches!(state.phase, wire::ActorPhase::Sleeping(_));
 		if allocation.is_none() && sleeping {
-			rearm_alarm(state, effects, entropy);
+			arm_retry_for_no_envoys(
+				state,
+				effects,
+				wire::ActorTimer::AlarmTimeout(wire::AlarmTimeout {
+					alarm_unix_ms: None,
+				}),
+				entropy,
+			);
 		} else {
 			alarm_fired(
 				state,
 				effects,
+				None,
 				allocation,
 				start_threshold_ms,
 				false,
@@ -2752,8 +3224,8 @@ fn legacy_end_mark_starts(state: &wire::ActorState, mover: u64) -> bool {
 
 /// Resets a state inherited through a group fork for the child volume's `incarnation`: a
 /// sleeping actor that keeps its identity, data, epoch, command index and scheduled alarm,
-/// and drops the parent's allocation, start waiters, pending action and in-flight effect
-/// timers. The parent's envoy never hears of the child. A destroy in flight continues in the
+/// and drops the parent's allocation, start waiters, pending action, pending alarm ack, failure
+/// streak, lost mark and in-flight effect timers. The parent's envoy never hears of the child. A destroy in flight continues in the
 /// child, and an index write that had not succeeded is re-driven, which lands in the child's
 /// bucket. An actor whose database fork had not finished is destroyed instead, since its create
 /// never completed. The reset emits no start or stop, since no allocation is left to address. A
@@ -2779,16 +3251,25 @@ pub fn reset_for_fork(
 	effects.cancel_timer(wire::ActorTimer::EnvoyCheckTimeout(
 		wire::EnvoyCheckTimeout { epoch: state.epoch },
 	));
-	effects.cancel_timer(wire::ActorTimer::StopThresholdTimeout(
-		wire::StopThresholdTimeout {
-			epoch: state.epoch,
-			stop_unix_ms: 0,
-		},
-	));
+	effects.cancel_timer(wire::ActorTimer::StopTimeout(wire::StopTimeout {
+		epoch: state.epoch,
+		stop_unix_ms: 0,
+	}));
 	effects.cancel_timer(wire::ActorTimer::AllocationRetry(wire::AllocationRetry {
 		epoch: state.epoch,
 		attempt: 0,
 	}));
+	effects.cancel_timer(wire::ActorTimer::AlarmAckTimeout(wire::AlarmAckTimeout {
+		epoch: state.epoch,
+	}));
+	effects.cancel_timer(wire::ActorTimer::FailureRetry);
+	// The parent's fired alarm, failure streak and lost mark are the parent's: the child's
+	// index holds no entry for it, so the mark is dropped without a delete.
+	state.pending_ack = None;
+	state.envoy_protocol_version = 0;
+	state.failed_start_count = 0;
+	state.last_failed_start_unix_ms = None;
+	state.lost_unix_ms = None;
 	match inherited {
 		wire::ActorPhase::Initializing(init) => {
 			effects.cancel_timer(wire::ActorTimer::ReserveEpoxyTimeout(
@@ -2853,9 +3334,9 @@ pub fn reset_for_fork(
 			}));
 		}
 		wire::ActorPhase::Stopping(_) => {
-			effects.cancel_timer(wire::ActorTimer::StopTimeout(wire::StopTimeout {
-				epoch: state.epoch,
-			}));
+			effects.cancel_timer(wire::ActorTimer::StopResendTimeout(
+				wire::StopResendTimeout { epoch: state.epoch },
+			));
 		}
 		wire::ActorPhase::Running(_) | wire::ActorPhase::Sleeping(_) => {}
 		wire::ActorPhase::Destroying(mut destroying) => {
@@ -3032,19 +3513,20 @@ pub(crate) fn needs_allocation_at_version(
 			),
 		},
 		RuntimeEvent::Timer(timer) => match timer {
-			wire::ActorTimer::AlarmTimeout => sleeping,
+			wire::ActorTimer::AlarmTimeout(_) | wire::ActorTimer::FailureRetry => sleeping,
 			wire::ActorTimer::AllocationRetry(retry) => {
 				sleeping && reallocation_pending && retry.epoch == state.epoch
 			}
-			wire::ActorTimer::StopThresholdTimeout(timeout) if timeout.epoch == state.epoch => {
+			wire::ActorTimer::StopTimeout(timeout) if timeout.epoch == state.epoch => {
 				write_version < ALLOCATION_RETRY_VERSION
 					&& reallocation_pending
 					&& matches!(state.phase, wire::ActorPhase::Stopping(_))
 			}
-			wire::ActorTimer::StopThresholdTimeout(_)
+			wire::ActorTimer::StopTimeout(_)
 			| wire::ActorTimer::StartTimeout(_)
-			| wire::ActorTimer::StopTimeout(_)
+			| wire::ActorTimer::StopResendTimeout(_)
 			| wire::ActorTimer::EnvoyCheckTimeout(_)
+			| wire::ActorTimer::AlarmAckTimeout(_)
 			| wire::ActorTimer::ReserveEpoxyTimeout(_)
 			| wire::ActorTimer::WriteIndexTimeout(_)
 			| wire::ActorTimer::DestroyTimeout(_)
@@ -3074,11 +3556,15 @@ fn set_pending_action(
 	}
 }
 
-/// Arms the alarm again for a wake that found no envoy to start the sleeping actor on. Each
-/// retry waits longer, up to a limit, and there is no limit on the retries themselves.
-fn rearm_alarm(
+/// Arms `timer` again for a wake that found no envoy to start the sleeping actor on: the
+/// actor's alarm, carrying its deadline, or the failed start retry under its own identity, so
+/// neither replaces the other. Each wait is longer than the last, up to a limit, and there is no
+/// limit on the waits themselves; a missing envoy is a fleet condition and never counts as a
+/// failed start.
+fn arm_retry_for_no_envoys(
 	state: &mut wire::ActorState,
 	effects: &mut Effects<Effect, wire::ActorTimer, WriteEffect>,
+	timer: wire::ActorTimer,
 	entropy: Entropy,
 ) {
 	let wire::ActorPhase::Sleeping(sleeping) = &mut state.phase else {
@@ -3093,7 +3579,7 @@ fn rearm_alarm(
 	sleeping.wake_retries = sleeping.wake_retries.saturating_add(1);
 
 	let jitter_ms = entropy.rng().gen_range(0..ALARM_NO_ENVOY_RETRY_JITTER_MS);
-	effects.arm_timer_after(wire::ActorTimer::AlarmTimeout, wait_ms + jitter_ms);
+	effects.arm_timer_after(timer, wait_ms + jitter_ms);
 }
 
 /// Whether a destroy waits for the current stop, which ends the actor's alarm with it.
@@ -3104,27 +3590,6 @@ fn pending_destroy(state: &wire::ActorState) -> bool {
 		| wire::PendingAction::PendingSleep
 		| wire::PendingAction::PendingReallocate => false,
 	}
-}
-
-/// Arms the actor's alarm again after a start that did not complete, counted under `reason`.
-/// The start's envoy took the epoch and never ran it, so it is likely slow or gone: the retry
-/// waits the no-envoy backoff's ceiling, plus its jitter, rather than its first step, and a
-/// start that keeps failing retries at that pace. It replaces any alarm armed earlier; a
-/// runtime that starts on the retry pushes its own next alarm. A start that completes arms
-/// nothing, so a one-shot alarm that already ran does not wake the actor again.
-fn arm_failed_start_alarm_retry(
-	effects: &mut Effects<Effect, wire::ActorTimer, WriteEffect>,
-	reason: &'static str,
-	entropy: Entropy,
-) {
-	crate::metrics::ACTOR_ALARM_RETRIES
-		.with_label_values(&[reason])
-		.inc();
-	let jitter_ms = entropy.rng().gen_range(0..ALARM_NO_ENVOY_RETRY_JITTER_MS);
-	effects.arm_timer_after(
-		wire::ActorTimer::AlarmTimeout,
-		ALARM_NO_ENVOY_RETRY_MAX_MS.saturating_add(jitter_ms),
-	);
 }
 
 /// Retry only replacement allocation: this identity never replaces the actor's user alarm.
@@ -3171,61 +3636,154 @@ fn enter_sleeping(state: &mut wire::ActorState, now_unix_ms: i64) {
 	}
 }
 
+/// Why the current epoch ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum EpochEndReason {
+	/// The envoy reported the epoch stopped cleanly.
+	StoppedClean,
+	/// The envoy reported the epoch stopped with an error: a crash while running, or, before
+	/// it ever reported running, a failed start whatever the actor was woken for.
+	StoppedWithError { before_running: bool },
+	/// The epoch's envoy was proven gone, or its stop went unanswered past the stop deadline.
+	Gone,
+}
+
+/// What an epoch's end says about the work it owed, decided from how it ended and whether a
+/// fired alarm was still awaiting the runtime's ack.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StopVerdict {
+	/// The epoch ended with nothing outstanding.
+	Clean,
+	/// The epoch ended with an error before it ever reported running.
+	FailedStart,
+	/// A fired alarm was still awaiting its ack, so the runtime did not finish the alarm's
+	/// pass: it crashed, its envoy was lost, the stop went unanswered, or it stopped with the
+	/// pass unfinished. `reported_ok` tells a stop the envoy answered from one it did not.
+	UnackedAlarm { reported_ok: bool },
+}
+
+impl StopVerdict {
+	fn new(state: &wire::ActorState, reason: EpochEndReason) -> Self {
+		let reported_ok = match reason {
+			EpochEndReason::StoppedClean => true,
+			EpochEndReason::StoppedWithError {
+				before_running: true,
+			} => return Self::FailedStart,
+			EpochEndReason::StoppedWithError {
+				before_running: false,
+			}
+			| EpochEndReason::Gone => false,
+		};
+		if awaiting_ack(state) {
+			Self::UnackedAlarm { reported_ok }
+		} else {
+			Self::Clean
+		}
+	}
+}
+
 /// Ends the current epoch: its timers are cancelled, the epoch moves on, and the pending action
-/// decides whether the actor sleeps, starts again or is destroyed. `hint` is the envoy a
-/// command pre-selected for a start this stop leads to.
+/// together with the epoch's verdict decides whether the actor sleeps, starts again, is retried
+/// or is destroyed. `hint` is the envoy a command pre-selected for a start this stop leads to.
+///
+/// A destroy always wins. A reallocation the engine asked for, as a drain does, moves the actor
+/// at once when the envoy stopped it cleanly, even with an alarm unacked: the engine interrupted
+/// the pass, so the ack stays pending for the next epoch instead of counting. Every other
+/// failed start or unacked alarm counts as a failure, and the actor sleeps and is woken again by
+/// the failure retry rather than its pending action.
 fn handle_stopped(
 	state: &mut wire::ActorState,
 	effects: &mut Effects<Effect, wire::ActorTimer, WriteEffect>,
 	hint: Option<wire::ActorAllocation>,
 	start_threshold_ms: u64,
-	now_unix_ms: i64,
-	write_version: u16,
-	entropy: Entropy,
+	reason: EpochEndReason,
+	failure: FailureInputs,
 ) {
+	let now_unix_ms = failure.now_unix_ms;
 	effects.cancel_timer(wire::ActorTimer::StartTimeout(wire::StartTimeout {
 		epoch: state.epoch,
 	}));
-	effects.cancel_timer(wire::ActorTimer::StopTimeout(wire::StopTimeout {
-		epoch: state.epoch,
-	}));
-	effects.cancel_timer(wire::ActorTimer::EnvoyCheckTimeout(
-		wire::EnvoyCheckTimeout { epoch: state.epoch },
+	effects.cancel_timer(wire::ActorTimer::StopResendTimeout(
+		wire::StopResendTimeout { epoch: state.epoch },
 	));
+	cancel_ack_wait(state, effects);
 	cancel_stop_deadline(effects, state.epoch);
 
 	// The command index runs on across epochs: envoys deduplicate per epoch, and a stop for an
 	// epoch that already ended still needs an index above that epoch's start command.
 	state.epoch = state.epoch.wrapping_add(1);
 
-	// Legacy: an actor the backfill is moving starts nothing, so its reallocation is kept in the
-	// mark as a due alarm, which the move carries, before the retry is armed or the allocation
-	// sleeps.
-	if state.pending_action == wire::PendingAction::PendingReallocate {
-		legacy_defer_alarm(state, now_unix_ms);
-	}
-
-	match &state.pending_action {
-		wire::PendingAction::PendingNone | wire::PendingAction::PendingSleep => {
+	let verdict = StopVerdict::new(state, reason);
+	match (&state.pending_action, verdict) {
+		(wire::PendingAction::PendingDestroy, _) => {
+			destroy_actor(state, effects, None, now_unix_ms);
+		}
+		(
+			wire::PendingAction::PendingReallocate,
+			StopVerdict::Clean | StopVerdict::UnackedAlarm { reported_ok: true },
+		) => {
+			reallocate_after_stop(state, effects, hint, start_threshold_ms, failure);
+		}
+		(_, StopVerdict::FailedStart) => {
+			fail_and_retry_after_stop(state, effects, "start_error", failure);
+		}
+		(_, StopVerdict::UnackedAlarm { reported_ok: true }) => {
+			fail_and_retry_after_stop(state, effects, "stopped_before_ack", failure);
+		}
+		(_, StopVerdict::UnackedAlarm { reported_ok: false }) => {
+			fail_and_retry_after_stop(state, effects, "lost_before_ack", failure);
+		}
+		(
+			wire::PendingAction::PendingNone | wire::PendingAction::PendingSleep,
+			StopVerdict::Clean,
+		) => {
 			enter_sleeping(state, now_unix_ms);
 			set_pending_action(&mut state.pending_action, wire::PendingAction::PendingNone);
 		}
-		wire::PendingAction::PendingReallocate if write_version >= ALLOCATION_RETRY_VERSION => {
-			enter_sleeping(state, now_unix_ms);
-			arm_allocation_retry(state, effects, 0, entropy);
-		}
-		wire::PendingAction::PendingReallocate => {
-			allocate_actor(
-				state,
-				effects,
-				hint,
-				Dispatch::Durable,
-				start_threshold_ms,
-				now_unix_ms,
-			);
-		}
-		wire::PendingAction::PendingDestroy => destroy_actor(state, effects, None, now_unix_ms),
 	}
+}
+
+/// Starts the actor again after its epoch ended with a reallocation pending: it sleeps and the
+/// replacement is selected on the allocation retry, or at once on `hint` until every live
+/// storage worker reads the version that carries the retry. Legacy: an actor the backfill is
+/// moving starts nothing, so its reallocation is kept in the mark as a due alarm, which the
+/// move carries, before the retry is armed or the allocation sleeps.
+fn reallocate_after_stop(
+	state: &mut wire::ActorState,
+	effects: &mut Effects<Effect, wire::ActorTimer, WriteEffect>,
+	hint: Option<wire::ActorAllocation>,
+	start_threshold_ms: u64,
+	failure: FailureInputs,
+) {
+	let now_unix_ms = failure.now_unix_ms;
+	legacy_defer_alarm(state, now_unix_ms);
+	if failure.write_version >= ALLOCATION_RETRY_VERSION {
+		enter_sleeping(state, now_unix_ms);
+		arm_allocation_retry(state, effects, 0, failure.entropy);
+	} else {
+		allocate_actor(
+			state,
+			effects,
+			hint,
+			Dispatch::Durable,
+			start_threshold_ms,
+			now_unix_ms,
+		);
+	}
+}
+
+/// Ends a failed epoch under `reason`: the pending action is dropped in favor of the failure
+/// retry mechanism, the actor sleeps, and the failure is counted.
+fn fail_and_retry_after_stop(
+	state: &mut wire::ActorState,
+	effects: &mut Effects<Effect, wire::ActorTimer, WriteEffect>,
+	reason: &'static str,
+	failure: FailureInputs,
+) {
+	set_pending_action(&mut state.pending_action, wire::PendingAction::PendingNone);
+	cancel_allocation_retry(state, effects);
+	enter_sleeping(state, failure.now_unix_ms);
+	count_failure(state, effects, reason, failure);
 }
 
 /// Whether a start command and its starting notice are dispatched after their transition
@@ -3288,8 +3846,9 @@ fn allocate_actor(
 }
 
 /// Sends the start command for the current epoch to `allocation` and waits for the envoy to
-/// report running. The start timer bounds that wait to `start_threshold_ms`. The waiters are told
-/// where the actor is starting and kept for the running notice.
+/// report running. The start timer bounds the wait for the envoy's ack to `start_threshold_ms`;
+/// the ack moves it to the actor lost threshold. The waiters are told where the actor is starting
+/// and kept for the running notice.
 fn start_actor(
 	state: &mut wire::ActorState,
 	effects: &mut Effects<Effect, wire::ActorTimer, WriteEffect>,
@@ -3299,6 +3858,9 @@ fn start_actor(
 	now_unix_ms: i64,
 ) {
 	cancel_allocation_retry(state, effects);
+	clear_lost(state, effects);
+	effects.cancel_timer(wire::ActorTimer::FailureRetry);
+
 	state.command_index += 1;
 
 	let start = Effect::Start {
@@ -3338,7 +3900,10 @@ fn start_actor(
 		}
 	}
 
-	state.phase = wire::ActorPhase::Starting(wire::Starting { allocation });
+	state.phase = wire::ActorPhase::Starting(wire::Starting {
+		allocation,
+		delivery: wire::CommandDelivery::Sent,
+	});
 }
 
 /// Whether the current start is the incarnation's first over storage it created empty. Every
@@ -3387,17 +3952,18 @@ struct StopDeadline {
 	/// engine keeps running its actors until its lost threshold passes, so ending the epoch any
 	/// sooner could start the next epoch while the old one still runs.
 	wait_ms: u64,
+	/// How long an acknowledged stop waits for the stopped report; `pegboard.actor_lost_threshold`.
+	lost_threshold_ms: u64,
 	write_version: u16,
 	now_unix_ms: i64,
 }
 
-/// Moves the actor to `Stopping`: the stop command goes to its allocation, the stop timer
-/// resends it until the envoy reports stopped or is proven gone, and the stop deadline ends
+/// Moves the actor to `Stopping`: the stop command goes to its allocation, the resend timer
+/// sends it again until the envoy reports stopped or is proven gone, and the stop deadline ends
 /// the epoch as lost once the longer of the stop and envoy lost thresholds, plus its margin,
-/// passes unanswered. Every path into
-/// `Stopping` comes through here, so the deadline is armed once per epoch and counted from its
-/// first stop. It is armed only where the actor's volume can store it: until every live storage
-/// worker reads the version that carries it, the stop waits as before.
+/// passes unanswered. The envoy's ack moves the deadline to the actor lost threshold. Every path
+/// into `Stopping` comes through here, so the deadline is first armed once per epoch, from its
+/// first stop.
 fn stop_actor(
 	state: &mut wire::ActorState,
 	effects: &mut Effects<Effect, wire::ActorTimer, WriteEffect>,
@@ -3412,31 +3978,47 @@ fn stop_actor(
 		stop_command_action(state),
 	);
 	effects.arm_timer_after(
-		wire::ActorTimer::StopTimeout(wire::StopTimeout { epoch: state.epoch }),
+		wire::ActorTimer::StopResendTimeout(wire::StopResendTimeout { epoch: state.epoch }),
 		STOP_RESEND_MS,
 	);
-	if deadline.write_version >= STOP_THRESHOLD_TIMER_VERSION {
-		effects.arm_timer_after(
-			wire::ActorTimer::StopThresholdTimeout(wire::StopThresholdTimeout {
-				epoch: state.epoch,
-				stop_unix_ms: deadline.now_unix_ms,
-			}),
-			deadline.wait_ms.saturating_add(STOP_LOST_MARGIN_MS),
-		);
+	arm_stop_deadline(effects, state.epoch, deadline.wait_ms, deadline);
+
+	state.phase = wire::ActorPhase::Stopping(wire::Stopping {
+		allocation,
+		delivery: wire::CommandDelivery::Sent,
+	});
+}
+
+/// Arms `epoch`'s stop deadline `wait_ms` plus its margin from the event's time, replacing any
+/// earlier one, and records that time on the timer for the warning it logs. It is armed only
+/// where the actor's volume can store it: until every live storage worker reads the version that
+/// carries it, the stop waits as before.
+fn arm_stop_deadline(
+	effects: &mut Effects<Effect, wire::ActorTimer, WriteEffect>,
+	epoch: u32,
+	wait_ms: u64,
+	deadline: StopDeadline,
+) {
+	if deadline.write_version < STOP_THRESHOLD_TIMER_VERSION {
+		return;
 	}
 
-	state.phase = wire::ActorPhase::Stopping(wire::Stopping { allocation });
+	effects.arm_timer_after(
+		wire::ActorTimer::StopTimeout(wire::StopTimeout {
+			epoch,
+			stop_unix_ms: deadline.now_unix_ms,
+		}),
+		wait_ms.saturating_add(STOP_LOST_MARGIN_MS),
+	);
 }
 
 /// Cancels `epoch`'s stop deadline. The runner names an actor timer by its variant alone, so
 /// the cancel does not need the time the stop began.
 fn cancel_stop_deadline(effects: &mut Effects<Effect, wire::ActorTimer, WriteEffect>, epoch: u32) {
-	effects.cancel_timer(wire::ActorTimer::StopThresholdTimeout(
-		wire::StopThresholdTimeout {
-			epoch,
-			stop_unix_ms: 0,
-		},
-	));
+	effects.cancel_timer(wire::ActorTimer::StopTimeout(wire::StopTimeout {
+		epoch,
+		stop_unix_ms: 0,
+	}));
 }
 
 /// Sends the current epoch's stop again under its own command index and re-arms the stop
@@ -3457,7 +4039,7 @@ fn resend_stop(
 		pending_action: stop_command_action(state),
 	});
 	effects.arm_timer_after(
-		wire::ActorTimer::StopTimeout(wire::StopTimeout { epoch: state.epoch }),
+		wire::ActorTimer::StopResendTimeout(wire::StopResendTimeout { epoch: state.epoch }),
 		STOP_RESEND_MS + jitter_ms,
 	);
 }
@@ -3589,9 +4171,17 @@ fn destroy_actor(
 			kind: wire::ActorStartNoticeKind::ActorStartNoticeDestroyed,
 		});
 	}
+
 	cancel_allocation_retry(state, effects);
-	// The alarm belongs to this incarnation and must never wake the next one.
-	effects.cancel_timer(wire::ActorTimer::AlarmTimeout);
+	// The alarm belongs to this incarnation and must never wake the next one, nor may a pending
+	// ack, a wake retry or a lost mark outlive it.
+	effects.cancel_timer(wire::ActorTimer::AlarmTimeout(wire::AlarmTimeout {
+		alarm_unix_ms: None,
+	}));
+	effects.cancel_timer(wire::ActorTimer::FailureRetry);
+	cancel_ack_wait(state, effects);
+	clear_lost(state, effects);
+	state.pending_ack = None;
 
 	let mut destroy_effect_data = wire::DestroyEffectData {
 		create_unix_ms: state.create_unix_ms,
@@ -3891,6 +4481,31 @@ pub enum Effect {
 	},
 	/// **When**
 	///
+	/// The actor was recorded lost at `lost_unix_ms`: its wake failed `FAILURE_RETRY_MAX` times
+	/// in a row, or its fired alarm went unacknowledged past the ack deadline.
+	///
+	/// **Executor**
+	///
+	/// The actor executor inserts the entry keyed by `lost_unix_ms` in the lost actor index of
+	/// the actor's namespace group and counts the actor in `pegboard_actors_lost_total`. The
+	/// write is best effort: a failure is logged, and the mark in the state stays authoritative,
+	/// so the next wake still clears it while the listing misses the actor until then. No
+	/// response. Legacy: an ungrouped actor has no index and only keeps its mark.
+	WriteLostIndex { lost_unix_ms: i64 },
+	/// **When**
+	///
+	/// A wake or a destroy found the actor marked lost at `lost_unix_ms`, or it is recorded lost
+	/// again before a wake cleared it.
+	///
+	/// **Executor**
+	///
+	/// The actor executor deletes the entry keyed by `lost_unix_ms` from the namespace group's
+	/// lost actor index, best effort like the write; an index that was never created counts as
+	/// deleted, and a failed delete leaves a stale entry a later wake of the page tolerates. No
+	/// response.
+	DeleteLostIndex { lost_unix_ms: i64 },
+	/// **When**
+	///
 	/// The state machine accepted a step result or a refusal of the current fork attempt, so a
 	/// stale or duplicate report, which changes nothing, is never counted.
 	///
@@ -3938,6 +4553,8 @@ impl rivet_state_machine::Effect for Effect {
 			Effect::NotifyStartWaiters { .. } => "notify_start_waiters",
 			Effect::Destroy { .. } => "destroy",
 			Effect::ForkDatabase { .. } => "fork_database",
+			Effect::WriteLostIndex { .. } => "write_lost_index",
+			Effect::DeleteLostIndex { .. } => "delete_lost_index",
 			Effect::ObserveForkStep { .. } => "observe_fork_step",
 		}
 	}
@@ -4011,10 +4628,12 @@ enum TimerId {
 	DestroyTimeout = 3,
 	StartTimeout = 4,
 	AlarmTimeout = 5,
-	StopTimeout = 6,
+	StopResendTimeout = 6,
 	EnvoyCheckTimeout = 7,
-	StopThresholdTimeout = 8,
+	StopTimeout = 8,
 	AllocationRetry = 9,
+	AlarmAckTimeout = 10,
+	FailureRetry = 11,
 	ForkDatabaseTimeout = 100,
 	ForkDatabaseRetry = 101,
 	LegacyMovingTimeout = 102,
@@ -4027,11 +4646,13 @@ impl TimerId {
 			wire::ActorTimer::WriteIndexTimeout(_) => Self::WriteIndexTimeout,
 			wire::ActorTimer::DestroyTimeout(_) => Self::DestroyTimeout,
 			wire::ActorTimer::StartTimeout(_) => Self::StartTimeout,
-			wire::ActorTimer::AlarmTimeout => Self::AlarmTimeout,
-			wire::ActorTimer::StopTimeout(_) => Self::StopTimeout,
+			wire::ActorTimer::AlarmTimeout(_) => Self::AlarmTimeout,
+			wire::ActorTimer::StopResendTimeout(_) => Self::StopResendTimeout,
 			wire::ActorTimer::EnvoyCheckTimeout(_) => Self::EnvoyCheckTimeout,
-			wire::ActorTimer::StopThresholdTimeout(_) => Self::StopThresholdTimeout,
+			wire::ActorTimer::StopTimeout(_) => Self::StopTimeout,
 			wire::ActorTimer::AllocationRetry(_) => Self::AllocationRetry,
+			wire::ActorTimer::AlarmAckTimeout(_) => Self::AlarmAckTimeout,
+			wire::ActorTimer::FailureRetry => Self::FailureRetry,
 			wire::ActorTimer::ForkDatabaseTimeout(_) => Self::ForkDatabaseTimeout,
 			wire::ActorTimer::ForkDatabaseRetry(_) => Self::ForkDatabaseRetry,
 			wire::ActorTimer::LegacyMovingTimeout(_) => Self::LegacyMovingTimeout,

@@ -81,7 +81,6 @@ where
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct InternalActorSnapshot {
 	pub actor: PersistedActor,
-	pub last_pushed_alarm: Option<i64>,
 	pub run_wake_at: Option<i64>,
 }
 
@@ -118,17 +117,16 @@ pub(crate) async fn load_actor_startup(db: &SqliteDb) -> Result<ActorStartupRead
 		Some(bytes) => Some(String::from_utf8(bytes).context("decode internal meta text")?),
 		None => None,
 	};
-	let inspector_token = read_optional_text(row, 5, "inspector_token")?;
-	let fork_state = read_optional_blob(row, 7, "fork state")?;
+	let inspector_token = read_optional_text(row, 4, "inspector_token")?;
+	let fork_state = read_optional_blob(row, 6, "fork state")?;
 	let snapshot = match row.get(1) {
 		Some(ColumnValue::Null) | None => None,
 		Some(_) => {
 			let has_initialized = read_bool(row, 1, "has_initialized")?;
 			let input = read_optional_blob(row, 2, "input")?;
 			let state = read_blob(row, 3, "state")?;
-			let last_pushed_alarm = read_optional_i64(row, 4, "last_pushed_alarm")?;
 			let run_wake_at =
-				match read_optional_blob(row, 6, "run wake deadline")? {
+				match read_optional_blob(row, 5, "run wake deadline")? {
 					Some(payload) => decode_latest_with_embedded_version::<
 						persist_versioned::RunWakeAt,
 					>(&payload, "run wake deadline")?,
@@ -141,7 +139,6 @@ pub(crate) async fn load_actor_startup(db: &SqliteDb) -> Result<ActorStartupRead
 					state: state.into(),
 					scheduled_events: Vec::new(),
 				},
-				last_pushed_alarm,
 				run_wake_at,
 			})
 		}
@@ -1087,20 +1084,6 @@ fn push_delete_connection_statements(statements: &mut Vec<SqliteBatchStatement>,
 	});
 }
 
-pub(crate) async fn persist_last_pushed_alarm(db: &SqliteDb, alarm_ts: Option<i64>) -> Result<()> {
-	db.execute(
-		UPSERT_LAST_PUSHED_ALARM_SQL,
-		Some(vec![
-			optional_i64_param(alarm_ts),
-			BindParam::Null,
-			BindParam::Integer(1),
-		]),
-	)
-	.await
-	.context("persist internal last pushed alarm")?;
-	Ok(())
-}
-
 pub(crate) async fn persist_run_wake_at(db: &SqliteDb, wake_at: Option<i64>) -> Result<()> {
 	let payload = encode_latest_with_embedded_version::<persist_versioned::RunWakeAt>(
 		wake_at,
@@ -1371,10 +1354,6 @@ pub(crate) fn optional_owned_text_param(value: Option<String>) -> BindParam {
 
 fn optional_blob_param(value: Option<Vec<u8>>) -> BindParam {
 	value.map(BindParam::Blob).unwrap_or(BindParam::Null)
-}
-
-fn optional_i64_param(value: Option<i64>) -> BindParam {
-	value.map(BindParam::Integer).unwrap_or(BindParam::Null)
 }
 
 fn read_bool(row: &[ColumnValue], index: usize, label: &str) -> Result<bool> {

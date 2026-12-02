@@ -23,7 +23,6 @@ use crate::actor::internal_storage::{
 	optional_owned_text_param, read_trace_context, trace_context_params,
 };
 use crate::error::{ScheduleRuntimeError, client_error_message, client_error_metadata};
-use crate::runtime::RuntimeSpawner;
 use crate::sqlite::{BindParam, ColumnValue, SqliteBatchStatement};
 use crate::telemetry::{ActorInvocationTelemetry, IncomingTraceContext};
 use crate::time::{SystemTime, UNIX_EPOCH, sleep};
@@ -155,6 +154,25 @@ pub(crate) struct DueScheduleDispatch {
 	pub history_id: Option<i64>,
 	pub trace_context: IncomingTraceContext,
 }
+
+/// One claim of the due schedule entries. Every entry due at or before `now_ms` was claimed
+/// in one commit before any of its actions run, so the engine's fired alarm is acknowledged
+/// through `now_ms` once every dispatch finished.
+pub(crate) struct DueSchedulePass {
+	/// The scan time the claim used, or `None` when alarm dispatch is suspended and nothing
+	/// was scanned, in which case the pass must not be acknowledged.
+	pub now_ms: Option<i64>,
+	pub dispatches: Vec<DueScheduleDispatch>,
+}
+
+/// Alarm ack deadline assumed while no engine has advertised one: before the envoy's init
+/// packet arrives, when no envoy is configured, as in the local runtime, or if an engine ever
+/// advertises a deadline that is not positive. It matches the engine's default.
+const DEFAULT_ALARM_ACK_TIMEOUT_MS: i64 = 300_000;
+
+/// Smallest margin a scheduled action's timeout keeps below the engine's alarm ack deadline,
+/// so a timed-out action is recorded and acknowledged before the engine gives up on the alarm.
+const MIN_SCHEDULED_ACTION_TIMEOUT_MARGIN_MS: i64 = 5_000;
 
 #[derive(Clone, Debug)]
 struct StoredSchedule {
@@ -577,13 +595,16 @@ impl ActorContext {
 		Ok(())
 	}
 
-	pub(crate) async fn take_due_schedule_dispatches(&self) -> Result<Vec<DueScheduleDispatch>> {
+	pub(crate) async fn take_due_schedule_dispatches(&self) -> Result<DueSchedulePass> {
 		if !self
 			.0
 			.schedule_alarm_dispatch_enabled
 			.load(Ordering::SeqCst)
 		{
-			return Ok(Vec::new());
+			return Ok(DueSchedulePass {
+				now_ms: None,
+				dispatches: Vec::new(),
+			});
 		}
 		let now_ms = self.schedule_now_timestamp_ms();
 		let _mutation = self.0.schedule_mutation_lock.lock().await;
@@ -723,7 +744,63 @@ impl ActorContext {
 		// The due rows are already claimed/advanced at this point. Alarm resync is
 		// best effort so a transient sync failure cannot discard valid dispatches.
 		self.sync_alarm_logged().await;
-		Ok(dispatches)
+		Ok(DueSchedulePass {
+			now_ms: Some(now_ms),
+			dispatches,
+		})
+	}
+
+	/// Tells the engine every schedule entry due at or before `through_ts` has finished. Goes
+	/// through the same envoy path as `set_alarm`, so it follows every alarm the pass pushed in
+	/// the actor's event stream.
+	pub(crate) fn send_alarm_ack(&self, through_ts: i64) {
+		let Some(envoy_handle) = self.0.schedule_envoy_handle.lock().clone() else {
+			tracing::debug!(
+				actor_id = %self.actor_id(),
+				through_ts,
+				"schedule alarm ack skipped because envoy handle is not configured"
+			);
+			return;
+		};
+		let generation = *self.0.schedule_generation.lock();
+		envoy_handle.ack_alarm(self.actor_id().to_owned(), through_ts, generation);
+	}
+
+	/// Tells the engine a schedule pass with more than one due action is still running so it
+	/// restarts its ack deadline.
+	pub(crate) fn send_alarm_progress(&self) {
+		let Some(envoy_handle) = self.0.schedule_envoy_handle.lock().clone() else {
+			tracing::debug!(
+				actor_id = %self.actor_id(),
+				"schedule alarm progress skipped because envoy handle is not configured"
+			);
+			return;
+		};
+		let generation = *self.0.schedule_generation.lock();
+		envoy_handle.alarm_progress(self.actor_id().to_owned(), generation);
+	}
+
+	/// How long a schedule pass waits for one scheduled action before recording it as timed
+	/// out and moving on. Stays below the engine's alarm ack deadline by a margin of a tenth of
+	/// the deadline and at least `MIN_SCHEDULED_ACTION_TIMEOUT_MARGIN_MS`, and never below half
+	/// the deadline, so a deadline too short to afford the full margin still leaves the action
+	/// some time.
+	pub(crate) async fn scheduled_action_timeout(&self) -> Duration {
+		let envoy_handle = self.0.schedule_envoy_handle.lock().clone();
+		let advertised_ms = match envoy_handle {
+			Some(envoy_handle) => envoy_handle
+				.get_protocol_metadata()
+				.await
+				.map(|metadata| metadata.alarm_ack_timeout),
+			None => None,
+		};
+		let alarm_ack_timeout_ms = match advertised_ms {
+			Some(advertised_ms) if advertised_ms > 0 => advertised_ms,
+			Some(_) | None => DEFAULT_ALARM_ACK_TIMEOUT_MS,
+		};
+		let margin_ms = (alarm_ack_timeout_ms / 10).max(MIN_SCHEDULED_ACTION_TIMEOUT_MARGIN_MS);
+		let timeout_ms = (alarm_ack_timeout_ms - margin_ms).max(alarm_ack_timeout_ms / 2);
+		Duration::from_millis(timeout_ms as u64)
 	}
 
 	pub(crate) async fn finish_schedule_dispatch(
@@ -821,15 +898,12 @@ impl ActorContext {
 			.store(true, Ordering::SeqCst);
 	}
 
-	/// Forgets which alarm the engine is believed to hold, so the next sync pushes the next
-	/// alarm even when it equals the persisted `last_pushed_alarm`.
+	/// Forgets which alarm this generation last pushed, so the next sync pushes the next alarm.
 	///
-	/// A new generation cannot trust that marker. The envoy acknowledges a push as soon as it
-	/// is queued locally, so the marker is persisted whether or not the event ever reaches the
-	/// engine: a runner killed or drained past its deadline before the engine acknowledged the
-	/// event, or an envoy that already lost its actors, leaves a marker the engine never saw.
-	/// Trusting it would leave the schedule with no alarm anywhere, and the actor would never
-	/// wake. The marker still dedupes repeated pushes within one generation.
+	/// Every start calls this. The engine may hold no alarm or a different one than an earlier
+	/// generation pushed: a push is lost with its envoy if the envoy dies or is cut off before
+	/// the engine applies it. The last pushed alarm only dedupes repeated pushes within one
+	/// generation, which is why it is kept in memory and never persisted.
 	pub(crate) fn force_next_alarm_push(&self) {
 		self.mark_schedule_dirty();
 		self.load_last_pushed_alarm(None);
@@ -921,9 +995,8 @@ impl ActorContext {
 	///
 	/// Skipping an unchanged clear is safe. The engine only holds an alarm this actor pushed,
 	/// and its alarm timer is one-shot, so the only way it can hold an alarm the last pushed
-	/// value does not show is a push of an earlier generation or one whose acknowledgement
-	/// was never persisted. That stale alarm wakes the actor once with nothing due; it never
-	/// drops a pending alarm.
+	/// value does not show is a push of an earlier generation. That stale alarm wakes the actor
+	/// once with nothing due; it never drops a pending alarm.
 	fn sync_alarm_timestamp(&self, next_alarm: Option<i64>) -> Result<()> {
 		let should_push = self
 			.0
@@ -1051,9 +1124,17 @@ impl ActorContext {
 		self.set_alarm_tracked(envoy_handle, None, generation);
 	}
 
-	pub(crate) async fn wait_for_pending_alarm_writes(&self) {
+	/// Waits until every alarm this actor pushed is ordered ahead of its stop report.
+	///
+	/// A push reaches the envoy's actor task through the envoy loop, while the stop report
+	/// comes from shutdown completion directly, so without this wait the stop report could be
+	/// sent first and end the epoch before the alarm. Each push's acknowledgement fires once
+	/// the actor task has queued the alarm event. The engine applies an actor's events in
+	/// order, so it holds the alarm before it sees the actor stop. The acknowledgement does not
+	/// mean the engine received the alarm.
+	pub(crate) async fn wait_for_pending_alarm_pushes(&self) {
 		let pending = {
-			let mut guard = self.0.schedule_pending_alarm_writes.lock();
+			let mut guard = self.0.schedule_pending_alarm_pushes.lock();
 			std::mem::take(&mut *guard)
 		};
 		for ack_rx in pending {
@@ -1061,15 +1142,11 @@ impl ActorContext {
 		}
 	}
 
-	pub(crate) fn abandon_pending_alarm_writes(&self) {
-		// Startup runs inside envoy's actor-start callback, so actor-local alarm
-		// acks cannot arrive until that callback returns. Invalidate their
-		// persistence epoch and drop the completion waiters instead of creating a
-		// circular wait during failed-startup cleanup.
-		self.0
-			.schedule_alarm_push_epoch
-			.fetch_add(1, Ordering::SeqCst);
-		self.0.schedule_pending_alarm_writes.lock().clear();
+	/// Drops the waiters of pushes made during a failed startup. Startup runs inside envoy's
+	/// actor-start callback, so their acknowledgements cannot arrive until that callback
+	/// returns, and waiting for them during failed-startup cleanup would never finish.
+	pub(crate) fn abandon_pending_alarm_pushes(&self) {
+		self.0.schedule_pending_alarm_pushes.lock().clear();
 	}
 
 	fn set_alarm_tracked(
@@ -1078,11 +1155,6 @@ impl ActorContext {
 		timestamp_ms: Option<i64>,
 		generation: Option<u32>,
 	) {
-		let push_epoch = self
-			.0
-			.schedule_alarm_push_epoch
-			.fetch_add(1, Ordering::SeqCst)
-			.wrapping_add(1);
 		let (ack_tx, ack_rx) = oneshot::channel();
 		envoy_handle.set_alarm_with_ack(
 			self.actor_id().to_owned(),
@@ -1091,37 +1163,7 @@ impl ActorContext {
 			Some(ack_tx),
 		);
 		self.load_last_pushed_alarm(timestamp_ms);
-		if Handle::try_current().is_ok() {
-			let state_ctx = self.clone();
-			let (persist_done_tx, persist_done_rx) = oneshot::channel();
-			RuntimeSpawner::spawn(
-				async move {
-					let _ = ack_rx.await;
-					// Persists run one at a time and check that their push is still the
-					// latest under the lock, so an older push can never land after a newer one.
-					let _persist = state_ctx.0.schedule_alarm_persist_lock.lock().await;
-					let is_current = state_ctx.0.schedule_alarm_push_epoch.load(Ordering::SeqCst)
-						== push_epoch && state_ctx.last_pushed_alarm() == timestamp_ms;
-					if is_current
-						&& let Err(error) = state_ctx.persist_last_pushed_alarm(timestamp_ms).await
-					{
-						tracing::error!(
-							?error,
-							?timestamp_ms,
-							"failed to persist last pushed actor alarm"
-						);
-					}
-					let _ = persist_done_tx.send(());
-				}
-				.in_current_span(),
-			);
-			self.0
-				.schedule_pending_alarm_writes
-				.lock()
-				.push(persist_done_rx);
-			return;
-		}
-		self.0.schedule_pending_alarm_writes.lock().push(ack_rx);
+		self.0.schedule_pending_alarm_pushes.lock().push(ack_rx);
 	}
 
 	fn arm_local_alarm(&self, next_alarm: Option<i64>) {

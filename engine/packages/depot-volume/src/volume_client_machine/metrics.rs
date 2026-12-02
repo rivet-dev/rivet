@@ -85,10 +85,10 @@ lazy_static::lazy_static! {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn replay_label(start: Option<ReplayStart>) -> &'static str {
+fn replay_label(start: Option<&ReplayStart>) -> &'static str {
 	match start {
 		None => "none",
-		Some(ReplayStart::Applied) => "applied",
+		Some(ReplayStart::Applied | ReplayStart::InitialWrite { .. }) => "applied",
 		Some(ReplayStart::Cold) => "cold",
 	}
 }
@@ -96,7 +96,9 @@ fn replay_label(start: Option<ReplayStart>) -> &'static str {
 /// Counts one open reaching replay; `None` means there was nothing above cold to read.
 #[cfg(not(target_arch = "wasm32"))]
 pub(super) fn replay_started(start: Option<ReplayStart>) {
-	OPEN_REPLAYS.with_label_values(&[replay_label(start)]).inc();
+	OPEN_REPLAYS
+		.with_label_values(&[replay_label(start.as_ref())])
+		.inc();
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -104,7 +106,7 @@ pub(super) fn replay_started(_start: Option<ReplayStart>) {}
 
 /// Counts one accepted replay page.
 #[cfg(not(target_arch = "wasm32"))]
-pub(super) fn replay_page(start: ReplayStart, entries: u64, bytes: u64) {
+pub(super) fn replay_page(start: &ReplayStart, entries: u64, bytes: u64) {
 	let label = replay_label(Some(start));
 	OPEN_REPLAY_ENTRIES
 		.with_label_values(&[label])
@@ -113,7 +115,7 @@ pub(super) fn replay_page(start: ReplayStart, entries: u64, bytes: u64) {
 }
 
 #[cfg(target_arch = "wasm32")]
-pub(super) fn replay_page(_start: ReplayStart, _entries: u64, _bytes: u64) {}
+pub(super) fn replay_page(_start: &ReplayStart, _entries: u64, _bytes: u64) {}
 
 /// Counts one open whose history matched a quorum.
 #[cfg(not(target_arch = "wasm32"))]

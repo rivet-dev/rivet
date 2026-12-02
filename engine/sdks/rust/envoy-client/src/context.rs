@@ -41,7 +41,7 @@ pub struct SharedContext {
 	pub actors_notify: Arc<Notify>,
 	pub live_tunnel_requests: Arc<StdMutex<HashMap<[u8; 8], String>>>,
 	pub pending_hibernation_restores:
-		Arc<StdMutex<HashMap<String, Vec<HibernatingWebSocketMetadata>>>>,
+		Arc<StdMutex<HashMap<(String, Option<u32>), Vec<HibernatingWebSocketMetadata>>>>,
 	pub ws_tx: Arc<Mutex<Option<mpsc::UnboundedSender<WsTxMessage>>>>,
 	pub http_ws_tx: Arc<Mutex<Option<HttpConnectionTx>>>,
 	/// The currently connected WebSocket session, or zero while disconnected.

@@ -141,10 +141,10 @@ pub(crate) async fn request(
 				error.to_string(),
 			))
 		}
-		Err(error) if error.is::<IndeterminateResult>() => {
-			Ok(reply_to.failure("sqlite", "remote_indeterminate_result", error.to_string()))
-		}
 		Err(error) => {
+			if let Some(cause) = error.downcast_ref::<IndeterminateResult>() {
+				return Ok(indeterminate_failure(reply_to, actor_id, epoch, cause));
+			}
 			if let Some(retry_after_ms) = refused_before_dispatch(&error) {
 				prove_inherited_tail(ctx, id, &error).await;
 				return Ok(refused_failure(
@@ -157,6 +157,27 @@ pub(crate) async fn request(
 			Ok(reply_to.failure("sqlite", "storage_error", error.to_string()))
 		}
 	}
+}
+
+fn indeterminate_failure(
+	reply_to: ReplyTo,
+	actor_id: &str,
+	epoch: u32,
+	cause: &IndeterminateResult,
+) -> p::ToEnvoy {
+	let depot_error = match cause {
+		IndeterminateResult::DepotUnconfirmed { unconfirmed, .. } => Some(unconfirmed.error_kind),
+		IndeterminateResult::FilesystemFenced => None,
+	};
+	tracing::warn!(
+		%actor_id,
+		epoch,
+		request_id = reply_to.request_id,
+		reason = %cause.reason(),
+		depot_error,
+		"actor SQLite result is indeterminate"
+	);
+	reply_to.failure("sqlite", "remote_indeterminate_result", cause.to_string())
 }
 
 /// Has the ancestor's tail proven when `error` refused the open of an inherited actor's

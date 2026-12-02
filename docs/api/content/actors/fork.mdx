@@ -72,6 +72,7 @@ The new actor, once its database copy finished. `actor.forked_from` names the so
 | `actor.sleep_ts` | `integer \| null` | When a sleeping actor went to sleep, in Unix milliseconds. `null` while the actor is not asleep, and for an actor that has not slept since the engine began recording it. |
 | `actor.reschedule_ts` | `integer \| null` | When the actor will next try to allocate. Not recorded, so always `null`. Deprecated. |
 | `actor.destroy_ts` | `integer \| null` | When the actor was destroyed, in Unix milliseconds. Only set in listings that include destroyed actors; otherwise `null`. |
+| `actor.lost_ts` | `integer \| null` | When the engine recorded the actor lost, in Unix milliseconds: its wake attempts kept failing, or a fired alarm was never acknowledged by the runtime. `null` while the actor is not lost. A lost actor is listed by [List Lost Actors](/docs/api/actors/list-lost) until a request, a reschedule or [Wake Lost Actors](/docs/api/actors/wake-lost) wakes it. |
 | `actor.forked_from` | `any \| null \| string` | ID of the actor this actor's database was forked from, or `null`. |
 
 ```json
@@ -86,6 +87,7 @@ The new actor, once its database copy finished. `actor.forked_from` names the so
     "connectable_ts": null,
     "sleep_ts": null,
     "destroy_ts": null,
+    "lost_ts": null,
     "forked_from": null
   }
 }

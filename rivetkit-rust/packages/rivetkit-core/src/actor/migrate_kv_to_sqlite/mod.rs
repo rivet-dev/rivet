@@ -7,13 +7,13 @@ use crate::actor::connection::decode_persisted_connection;
 use crate::actor::internal_storage;
 use crate::actor::internal_storage::KV_IMPORT_STATE_META_KEY;
 use crate::actor::keys::{
-	CONN_PREFIX, INSPECTOR_TOKEN_KEY, KV_PREFIX, LAST_PUSHED_ALARM_KEY, PERSIST_DATA_KEY,
+	CONN_PREFIX, INSPECTOR_TOKEN_KEY, KV_PREFIX, LEGACY_LAST_PUSHED_ALARM_KEY, PERSIST_DATA_KEY,
 	QUEUE_MESSAGES_PREFIX, QUEUE_METADATA_KEY, QUEUE_STORAGE_PREFIX, TRACES_PREFIX,
 	TRACES_STORAGE_PREFIX, WORKFLOW_STORAGE_PREFIX, decode_queue_message_key,
 };
 use crate::actor::metrics::startup_phase::StartupPhase;
 use crate::actor::queue::{decode_queue_message, decode_queue_metadata};
-use crate::actor::state::{decode_last_pushed_alarm, decode_persisted_actor};
+use crate::actor::state::decode_persisted_actor;
 use crate::sqlite::{BindParam, SqliteBatchStatement};
 use crate::time::Instant;
 use crate::types::ListOpts;
@@ -261,13 +261,6 @@ async fn import_core_state_if_needed_inner(ctx: &ActorContext) -> Result<()> {
 		.map(|bytes| decode_persisted_actor(&bytes))
 		.transpose()
 		.context("decode legacy persisted actor during sqlite import")?;
-	let last_pushed_alarm = values
-		.next()
-		.flatten()
-		.map(|bytes| decode_last_pushed_alarm(&bytes))
-		.transpose()
-		.context("decode legacy last pushed alarm during sqlite import")?
-		.flatten();
 	let inspector_token = values
 		.next()
 		.flatten()
@@ -281,7 +274,6 @@ async fn import_core_state_if_needed_inner(ctx: &ActorContext) -> Result<()> {
 		.transpose()
 		.context("decode legacy queue metadata during sqlite import")?;
 	let core_record_count = usize::from(actor.is_some())
-		+ usize::from(last_pushed_alarm.is_some())
 		+ usize::from(inspector_token.is_some())
 		+ usize::from(queue_metadata.is_some());
 
@@ -289,11 +281,6 @@ async fn import_core_state_if_needed_inner(ctx: &ActorContext) -> Result<()> {
 		internal_storage::import_legacy_actor_snapshot(ctx.sql(), &actor)
 			.await
 			.context("import legacy actor snapshot into sqlite")?;
-	}
-	if last_pushed_alarm.is_some() {
-		internal_storage::persist_last_pushed_alarm(ctx.sql(), last_pushed_alarm)
-			.await
-			.context("import legacy last pushed alarm into sqlite")?;
 	}
 	if let Some(token) = inspector_token {
 		internal_storage::persist_inspector_token(ctx.sql(), &token)
@@ -468,7 +455,6 @@ async fn import_core_state_if_needed_inner(ctx: &ActorContext) -> Result<()> {
 async fn load_legacy_core_values(ctx: &ActorContext) -> Result<Vec<Option<Vec<u8>>>> {
 	let keys = [
 		PERSIST_DATA_KEY,
-		LAST_PUSHED_ALARM_KEY,
 		INSPECTOR_TOKEN_KEY.as_slice(),
 		QUEUE_METADATA_KEY.as_slice(),
 	];
@@ -614,7 +600,7 @@ impl<'a> LegacyPrefixScan<'a> {
 
 fn should_skip_user_kv_import_key(key: &[u8]) -> bool {
 	key == PERSIST_DATA_KEY
-		|| key == LAST_PUSHED_ALARM_KEY
+		|| key == LEGACY_LAST_PUSHED_ALARM_KEY
 		|| key == INSPECTOR_TOKEN_KEY.as_slice()
 		|| key == QUEUE_METADATA_KEY.as_slice()
 		|| !key.starts_with(&KV_PREFIX)

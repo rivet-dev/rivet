@@ -42,6 +42,7 @@ impl rivet_state_machine::Effect for Effect {
 			Effect::WriteConfigRequest { .. } => "write_config_request",
 			Effect::ApplyConfigRequest { .. } => "apply_config_request",
 			Effect::CancelOperation { .. } => "cancel_operation",
+			Effect::WarnBootstrapFailure { .. } => "warn_bootstrap_failure",
 		}
 	}
 }
@@ -88,7 +89,16 @@ impl EphemeralStateMachine for ClusterConfigStateMachine {
 			.operation_deadline_boot_ms
 			.is_some_and(|deadline| now >= deadline)
 		{
-			finish(state, Err("config operation timed out; a sent write may still commit; inspect configuration before resubmitting".into()), out);
+			let mut error = String::from(
+				"config operation timed out; a sent write may still commit; inspect configuration before resubmitting",
+			);
+			if state.purpose == Purpose::Bootstrap
+				&& let Some(diagnostic) = &state.diagnostic
+			{
+				error.push_str("; last error: ");
+				error.push_str(diagnostic);
+			}
+			finish(state, Err(error), out);
 			return;
 		}
 		match event.body {
@@ -134,13 +144,23 @@ impl EphemeralStateMachine for ClusterConfigStateMachine {
 				);
 			}
 			RuntimeEvent::Timer(Timer::Publication(timer)) => {
+				if state.purpose == Purpose::Bootstrap
+					&& let cw::Timer::Io(IoTimer::Io(op)) = timer
+					&& pending_readback(state, op).is_some()
+				{
+					record_failure(state, "config readback timed out", out);
+				}
 				publication(state, RuntimeEvent::Timer(timer), now, out)
 			}
 			RuntimeEvent::Input(Event::ReadConfigResponse { op, result }) => {
-				if let Phase::Publishing(progress) = &state.phase {
-					let request = progress.request();
+				if let Some(request) = pending_readback(state, op) {
 					let result = match result {
-						ReadResult::Unknown(_) => cw::Readback::Unknown,
+						ReadResult::Unknown(error) => {
+							if state.purpose == Purpose::Bootstrap {
+								record_failure(state, &error, out);
+							}
+							cw::Readback::Unknown
+						}
 						ReadResult::Found(ref found) if found.bytes == request.bytes => {
 							cw::Readback::Confirmed(result)
 						}
@@ -282,6 +302,16 @@ fn apply(state: &mut State, snapshot: StoredConfig, now: u64, out: &mut Effects)
 		snapshot,
 	});
 }
+fn pending_readback(state: &State, op: OpId) -> Option<&PreparedConfig> {
+	match &state.phase {
+		Phase::Publishing(progress)
+			if progress.reading() && progress.pending().is_some_and(|call| call.op == op) =>
+		{
+			Some(progress.request())
+		}
+		_ => None,
+	}
+}
 fn read_result(state: &mut State, result: ReadResult, now: u64, out: &mut Effects) {
 	match result {
 		ReadResult::Found(snapshot) => {
@@ -307,8 +337,16 @@ fn read_result(state: &mut State, result: ReadResult, now: u64, out: &mut Effect
 		ReadResult::Invalid(error) => fail(state, error, false, out),
 	}
 }
+fn record_failure(state: &mut State, error: &str, out: &mut Effects) {
+	state.diagnostic = Some(error.into());
+	if state.purpose == Purpose::Bootstrap {
+		out.execute(Effect::WarnBootstrapFailure {
+			error: error.into(),
+		});
+	}
+}
 fn fail(state: &mut State, error: String, transient: bool, out: &mut Effects) {
-	state.diagnostic = Some(error.clone());
+	record_failure(state, &error, out);
 	if state.purpose == Purpose::Follow || transient {
 		state.phase = Phase::Waiting;
 		// A malformed snapshot will not heal through rapid retries; retain last-good settings.

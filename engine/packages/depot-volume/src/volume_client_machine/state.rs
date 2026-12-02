@@ -41,12 +41,13 @@ pub enum VolumeClientPhase {
 	Fenced { error: WriteError },
 }
 
-/// Where an open's replay starts: just above cold, or at the applied position the
-/// maintainer reported.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+/// Where an open's replay starts: above cold, at the maintainer's applied position,
+/// or at one candidate initial write before continuing from the applied position.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum ReplayStart {
 	Cold,
 	Applied,
+	InitialWrite { applied: VolumeLogPosition },
 }
 
 /// A claim round is retried as a whole after contention; prior operation IDs are retired.
@@ -68,7 +69,7 @@ pub enum RecoveryPhase {
 		/// when the replay starts there instead of above cold. A page that disagrees with it
 		/// is evidence of another history, so the open fails.
 		verify: Option<VolumeLogPosition>,
-		/// Where the replay started, for the open replay metrics only.
+		/// Where the replay started, including where to continue after an initial-write read.
 		start: ReplayStart,
 	},
 
@@ -434,8 +435,12 @@ pub struct VolumeClientState {
 	/// answers. The open sends them; on `created` they become the volume's first entries, and
 	/// otherwise they are released and the owner writes them as usual. Empty after that open.
 	pub(crate) initial_writes: Vec<InitialWrite>,
+	/// Proof of initial writes an open did not confirm. Recovery can still commit them.
+	pub(crate) recovering_initial_writes: InitialWriteRecovery,
 	/// The position a creating open committed the initial writes through, once accepted.
 	pub(crate) created: Option<VolumeLogPosition>,
+	/// A normal open recovered the captured initial writes as committed through this sequence.
+	pub(crate) recovered_initial_writes_through: Option<u64>,
 	/// Keys the creating open asks the maintainer to read back; see `VolumeCreateOptions.read`.
 	pub(crate) read_keys: Option<rivet_data::generated::depot_client_protocol_v2::VolumeReadKeys>,
 	/// The values the open read back, when the maintainer could answer them.
@@ -450,6 +455,53 @@ pub struct InitialWrite {
 	pub payload: PayloadId,
 	pub encoded_bytes: u32,
 	pub identity: super::types::MutationIdentity,
+}
+
+/// Initial writes have unique retry identities and append as one ordered batch on an empty
+/// replica. The final identity proves the entire batch at its original position, even when
+/// the cold receipt window has discarded earlier identities.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub(crate) struct InitialWriteRecovery {
+	tail: Option<super::types::MutationIdentity>,
+	matched: Option<bool>,
+}
+
+impl InitialWriteRecovery {
+	pub(super) fn new(writes: &[InitialWrite]) -> Self {
+		Self {
+			tail: writes.last().map(|write| write.identity.clone()),
+			matched: None,
+		}
+	}
+
+	pub(super) fn reset(&mut self) {
+		self.matched = None;
+	}
+
+	pub(super) fn observe(&mut self, identity: &super::types::MutationIdentity, volume_seq: u64) {
+		if let Some(tail) = self
+			.tail
+			.as_ref()
+			.filter(|tail| tail.client_seq == volume_seq)
+		{
+			self.matched = Some(tail == identity);
+		}
+	}
+
+	/// A candidate entry the applied anchor would skip and its receipt window cannot resolve.
+	pub(super) fn probe_before_applied(&self, cold: u64, applied: u64) -> Option<u64> {
+		self.tail
+			.as_ref()
+			.map(|tail| tail.client_seq)
+			.filter(|seq| self.matched.is_none() && cold < *seq && *seq < applied)
+	}
+
+	pub(super) fn recovered_through(&self) -> Option<u64> {
+		self.tail
+			.as_ref()
+			.filter(|_| self.matched == Some(true))
+			.map(|tail| tail.client_seq)
+	}
 }
 
 /// The claim entry this opening appended. Its client epoch is the client's own.
@@ -620,7 +672,9 @@ impl VolumeClientState {
 			close_acknowledged: false,
 			opened_empty: false,
 			initial_writes: Vec::new(),
+			recovering_initial_writes: InitialWriteRecovery::default(),
 			created: None,
+			recovered_initial_writes_through: None,
 			read_keys: None,
 			read_back: None,
 		})

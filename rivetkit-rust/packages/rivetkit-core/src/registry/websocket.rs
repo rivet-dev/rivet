@@ -364,6 +364,8 @@ impl RegistryDispatcher {
 							let actor_id = ctx.actor_id().to_owned();
 							RuntimeSpawner::spawn(
 								async move {
+									// Defer only before dispatch. Once sent, an action
+									// may have made changes even if it returns an error.
 									if conn.is_hibernatable() && ctx.sleep_requested() {
 										tracing::debug!(
 											conn_id = conn.id(),
@@ -374,35 +376,33 @@ impl RegistryDispatcher {
 										return;
 									}
 
-									let response = match dispatch_action_through_task(
+									let reply = submit_action(
 										&dispatch,
 										conn.clone(),
 										request.name.clone(),
 										request.args.into_vec(),
 										IncomingInvocationContext::default(),
-									)
-									.await
+									);
+									// A refused send proves the action was never queued.
+									if reply.is_err()
+										&& conn.is_hibernatable() && ctx.sleep_requested()
 									{
+										return;
+									}
+									let result = match reply {
+										Ok(reply) => receive_action_reply(&ctx, reply).await,
+										Err(error) => Err(ActionDispatchError::from_anyhow(error)),
+									};
+									let response = match result {
 										Ok(output) => ActorConnectToClient::ActionResponse(
 											ActorConnectActionResponse {
 												id: request.id,
 												output: ByteBuf::from(output),
 											},
 										),
-										Err(error) => {
-											if conn.is_hibernatable() && ctx.sleep_requested() {
-												tracing::debug!(
-													conn_id = conn.id(),
-													message_index,
-													action_name = request.name,
-													"deferring hibernatable actor websocket action while actor is entering sleep"
-												);
-												return;
-											}
-											ActorConnectToClient::Error(
-												action_dispatch_error_response(error, request.id),
-											)
-										}
+										Err(error) => ActorConnectToClient::Error(
+											action_dispatch_error_response(error, request.id),
+										),
 									};
 
 									if conn.is_hibernatable()

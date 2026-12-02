@@ -6,8 +6,8 @@ use super::{
 	MaintainerPhase, MaintainerState, Operation, fence, store::StoreWork, volume_keys::KeyId,
 };
 use crate::tablet_maintainer_machine::types::{
-	COLD_BATCH_DELAY_MS, MAX_COLD_BYTES, OPEN_APPLY_LAG_BYTES, OPEN_APPLY_LAG_ENTRIES,
-	OPEN_APPLY_STALL_MS,
+	CLOSE_NOTICE_WAIT_MS, COLD_BATCH_DELAY_MS, MAX_COLD_BYTES, OPEN_APPLY_LAG_BYTES,
+	OPEN_APPLY_LAG_ENTRIES, OPEN_APPLY_STALL_MS,
 };
 use crate::tablet_maintainer_machine::{
 	Effects,
@@ -19,7 +19,9 @@ use depot_types::VolumeLogKey;
 use rivet_data::generated::{
 	depot_log_shard_v1::{VolumeLogEntry, VolumeLogEntryBody, VolumeLogReplicaState},
 	depot_storage_worker_protocol_v1::{self as wire, StorageWorkerRequest, StorageWorkerResponse},
-	shared_depot_types_v1::{ClientIdentity, VolumeLogPosition, VolumeLogReplicaStatus},
+	shared_depot_types_v1::{
+		ClientIdentity, TabletPhase, VolumeLogPosition, VolumeLogReplicaStatus,
+	},
 };
 use rivet_state_machine::IndexedDeadlineQueue;
 use rivet_topology::worker::WorkerId;
@@ -176,6 +178,7 @@ pub struct Filesystem {
 	/// A throttled flush was requested since `drive` last ran, so `drive` schedules a
 	/// flush within `memtable_flush_throttle_ms`.
 	throttled_flush_wanted: bool,
+	release_flush_wanted: bool,
 	/// A prompt flush was requested since the last flush dispatched, so a flush that
 	/// finishes with requests left runs the next one at once. Without one, the remaining
 	/// throttled requests wait for their window.
@@ -321,6 +324,7 @@ pub(crate) fn same_ignoring_marks(a: &Filesystem, b: &Filesystem) -> bool {
 		&& a.carried_bytes == b.carried_bytes
 		&& a.flush_scheduled == b.flush_scheduled
 		&& a.throttled_flush_wanted == b.throttled_flush_wanted
+		&& a.release_flush_wanted == b.release_flush_wanted
 		&& a.prompt_flush_wanted == b.prompt_flush_wanted
 		&& a.read_after == b.read_after
 		&& a.retention == b.retention
@@ -372,10 +376,28 @@ pub(crate) fn load(state: &mut MaintainerState, key: VolumeLogKey) {
 	load_for(state, key, LoadPurpose::Register);
 }
 
-/// Reads the durable record of a recovered volume that lacks an in-sync quorum. The
-/// result supplies metadata only; later status barriers still own every stop proof.
+/// Reads the durable record of a recovered volume that lacks an in-sync quorum.
+/// Replicas can trim to that cold position. Later status barriers own every stop proof.
 pub(crate) fn load_stop_record(state: &mut MaintainerState, key: VolumeLogKey) {
 	load_for(state, key, LoadPurpose::StopProof);
+}
+
+fn needs_record_for_trim(state: &MaintainerState, key: &VolumeLogKey) -> bool {
+	let set = &state.tablet.replica_set;
+	state.phase == MaintainerPhase::Serving
+		&& matches!(set.phase, TabletPhase::Stable)
+		&& set.members.len() > 1
+		&& state.loaded_volumes.get(key).is_some_and(|volume| {
+			// A delayed status can put an absent peer back in the cache. Reading
+			// the durable trim position needs no new proof of peer absence.
+			volume.stored_row.is_none()
+				&& volume.members.iter().any(|(worker, replica)| {
+					set.members.contains(worker.as_bytes())
+						&& replica.status == VolumeLogReplicaStatus::InSync
+						&& !replica.lost_entries
+						&& replica.cold.volume_seq < replica.appended.volume_seq
+				})
+		})
 }
 
 fn load_for(state: &mut MaintainerState, key: VolumeLogKey, purpose: LoadPurpose) {
@@ -746,11 +768,15 @@ pub(crate) fn loaded(
 		return;
 	}
 	if purpose == LoadPurpose::StopProof && !matches!(&result, Ok(Some(_))) {
-		// A stop lookup cannot synthesize a cold-zero row from creation evidence. A lost
-		// durable record retains the usual quarantine; transient read failure only blocks
-		// this stop and leaves the next fresh barrier to retry, without fencing the grant.
+		// Absence gives no authority to synthesize a row. A failed read for a hot leftover
+		// can be retried after startup has released its readiness goal.
 		if matches!(&result, Ok(None)) && record_lost(state, &key) {
 			mark_record_missing(state, &key, fx);
+		} else if result.is_err() && needs_record_for_trim(state, &key) {
+			fx.arm_timer_after(
+				MaintainerTimer::FilesystemRetry(key),
+				state.config.tuning().retry_ms,
+			);
 		}
 		return;
 	}
@@ -835,6 +861,9 @@ pub(crate) fn loaded(
 	let queue =
 		!persisted && !state.pending_rows.contains(&key) && !state.deleting.contains_key(&key);
 	register(state, key.clone(), record, persisted);
+	if purpose == LoadPurpose::StopProof {
+		super::cold::queue_lagging_trims(state, &key);
+	}
 	if state.filesystem.volumes.contains_key(&key) {
 		// A stored record whose `fork_pinned_through` lags a pin this load deleted is stored
 		// again by the next ordinary pass, so a later load does not rebuild a lower value.
@@ -860,6 +889,7 @@ pub(crate) fn loaded(
 /// ordinary pass. The record is durable in the replicas' creation evidence and the logs, so
 /// it waits for the queue's age timer like any other first record.
 pub(crate) fn unrecorded(state: &mut MaintainerState, key: VolumeLogKey, fx: &mut Effects) {
+	offer_release_flush(state, &key);
 	if state.pending_rows.push_back(key) {
 		super::cold_pass::row_queued(state, fx);
 	}
@@ -911,6 +941,7 @@ fn register(
 	wake_lagging_opens(state, &key, cold_seq);
 	schedule_retention(state, &key);
 	mark_candidate(state, &key);
+	offer_release_flush(state, &key);
 }
 
 /// A lifecycle lookup can recover a newer durable floor than replica observations.
@@ -1143,6 +1174,11 @@ pub(crate) fn drive(state: &mut MaintainerState, fx: &mut Effects) {
 	}
 	if std::mem::take(&mut state.filesystem.throttled_flush_wanted) {
 		schedule_flush_within(state, state.config.memtable_flush_throttle_ms, fx);
+	}
+	if std::mem::take(&mut state.filesystem.release_flush_wanted)
+		&& !state.store_queue.contains(&StoreWork::FilesystemFlush)
+	{
+		schedule_flush_within(state, release_flush_delay(state), fx);
 	}
 	apply_carried(state, fx);
 	if state.filesystem.candidates.is_empty() {
@@ -1771,6 +1807,8 @@ pub(crate) fn source_observed(state: &mut MaintainerState, key: &VolumeLogKey, w
 pub(crate) fn retry_ready(state: &mut MaintainerState, key: &VolumeLogKey) {
 	if let Some(v) = state.filesystem.volumes.get_mut(key) {
 		v.retry_wait = false;
+	} else if needs_record_for_trim(state, key) {
+		load_stop_record(state, key.clone());
 	}
 	mark_candidate(state, key);
 }
@@ -2059,14 +2097,16 @@ pub(crate) fn applied(
 		|| pressure
 	{
 		request_flush(state, &key, fx);
-	} else if volume
-		.due_boot_ms
-		.is_some_and(|due| due <= fx.clocks().boot_ms)
-	{
-		// A volume past its batching age owes a pass nobody waits on, as when its due timer
-		// fires. With steady writers some due volume writes again every few seconds, so a
-		// prompt pass here would flush the tablet that often instead of once per window.
-		request_due_flush(state, &key, fx);
+	} else {
+		let due = volume
+			.due_boot_ms
+			.is_some_and(|due| due <= fx.now_boot_ms());
+		if !offer_release_flush(state, &key) && due {
+			// A volume past its batching age owes a pass nobody waits on, as when its due timer
+			// fires. With steady writers some due volume writes again every few seconds, so a
+			// prompt pass here would flush the tablet that often instead of once per window.
+			request_due_flush(state, &key, fx);
+		}
 	}
 }
 
@@ -2202,6 +2242,28 @@ pub(crate) fn request_flush(state: &mut MaintainerState, key: &VolumeLogKey, fx:
 	state.filesystem.request_flush(key);
 	state.filesystem.prompt_flush_wanted = true;
 	schedule_flush_within(state, COLD_BATCH_DELAY_MS, fx);
+}
+
+fn release_flush_delay(state: &MaintainerState) -> u64 {
+	state
+		.config
+		.memtable_flush_throttle_ms
+		.min(CLOSE_NOTICE_WAIT_MS)
+}
+
+/// A released filesystem can join the next release batch as soon as it has something to
+/// publish. The unload still waits for its final appends and the covering durable row.
+pub(crate) fn offer_release_flush(state: &mut MaintainerState, key: &VolumeLogKey) -> bool {
+	if !super::unload::released(state, key)
+		|| retiring(state, key)
+		|| !state.filesystem.volumes.get(key).is_some_and(|volume| {
+			!volume.record_persisted || volume.applied.volume_seq > volume.record.cold.volume_seq
+		}) {
+		return false;
+	}
+	state.filesystem.request_flush(key);
+	state.filesystem.release_flush_wanted = true;
+	true
 }
 
 /// Requests the pass a volume owes because its oldest applied entry reached the batching
@@ -2642,6 +2704,7 @@ pub(crate) fn flushed(
 		}
 	}
 	let mut more = false;
+	let mut released = false;
 	for key in &state.filesystem.flush_candidates {
 		count_flush_visit();
 		let Some(v) = state.filesystem.volumes.get(key) else {
@@ -2651,6 +2714,7 @@ pub(crate) fn flushed(
 			&& (v.applied.volume_seq > v.record.cold.volume_seq || !v.record_persisted);
 		if leftover {
 			more = true;
+			released |= super::unload::released(state, key);
 		}
 	}
 	if more {
@@ -2659,7 +2723,12 @@ pub(crate) fn flushed(
 		if state.filesystem.prompt_flush_wanted {
 			queue_flush(state);
 		} else {
-			schedule_flush_within(state, state.config.memtable_flush_throttle_ms, fx);
+			let delay = if released {
+				release_flush_delay(state)
+			} else {
+				state.config.memtable_flush_throttle_ms
+			};
+			schedule_flush_within(state, delay, fx);
 		}
 	}
 	super::operator_repair::calls::check_persisted(state, fx);
@@ -2719,6 +2788,22 @@ pub(crate) fn committed_on(
 		committed = committed.max(committed_floor.volume_seq);
 	}
 	committed
+}
+
+/// A reopened writer may leave the old tail under newer claims. The applied position
+/// still proves the prefix for catch-up after apply has released the remembered floor.
+pub(super) fn committed_for_catch_up(
+	state: &MaintainerState,
+	key: &VolumeLogKey,
+	replica: &VolumeLogReplicaState,
+) -> u64 {
+	let applied = state
+		.filesystem
+		.volumes
+		.get(key)
+		.filter(|volume| reaches_committed(replica, &volume.applied))
+		.map_or(0, |volume| volume.applied.volume_seq);
+	committed_on(state, key, replica).max(applied)
 }
 
 /// Whether `replica` holds the committed entry at `through`. An in-sync replica's log is a

@@ -2114,6 +2114,323 @@
         ]
       }
     },
+    "/actors/lost": {
+      "get": {
+        "tags": [
+          "actors::lost"
+        ],
+        "summary": "Lists the namespace's lost actors, newest first: actors whose wake retries ran out or whose fired alarm the runtime never acknowledged, so the engine stopped retrying until they are woken.",
+        "operationId": "actors_list_lost",
+        "parameters": [
+          {
+            "name": "namespace",
+            "in": "query",
+            "required": false,
+            "description": "Name of the namespace to operate in. Defaults to `default`.",
+            "schema": {
+              "type": "string",
+              "default": "default",
+              "pattern": "^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$",
+              "maxLength": 63
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "description": "Maximum number of actors to return, from 1 to 100. Defaults to 100. A page can hold fewer actors even when more remain.",
+            "schema": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 100,
+              "default": 100
+            }
+          },
+          {
+            "name": "cursor",
+            "in": "query",
+            "required": false,
+            "description": "Opaque cursor from the previous response's `pagination.cursor`.",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The lost actors, newest first.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ActorsListLostResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "`actor.invalid_limit`, `actor.invalid_cursor`: the parameter is malformed. `envoy.invalid_namespace_name`: the `namespace` value is not a DNS label of 1 to 63 lowercase letters, digits and hyphens.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse",
+                  "example": {
+                    "group": "actor",
+                    "code": "invalid_cursor",
+                    "message": "The actor listing cursor is malformed."
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "`auth.invalid_token`: the request carries no token, or the token is not valid. `auth.token_expired`: the token has expired.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse",
+                  "example": {
+                    "group": "auth",
+                    "code": "invalid_token",
+                    "message": "Authentication token is invalid."
+                  }
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "`auth.insufficient_permissions`: the token's grants do not cover this request.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse",
+                  "example": {
+                    "group": "auth",
+                    "code": "insufficient_permissions",
+                    "message": "Insufficient permissions to access this resource."
+                  }
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "`namespace.not_found`: the namespace does not exist.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse",
+                  "example": {
+                    "group": "namespace",
+                    "code": "not_found",
+                    "message": "The namespace does not exist."
+                  }
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "`core.internal_error`: an unexpected failure. Details are only logged on the server.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse",
+                  "example": {
+                    "group": "core",
+                    "code": "internal_error",
+                    "message": "An internal error occurred"
+                  }
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "`auth.verification_unavailable`: token verification keys are temporarily unavailable. Retry the request.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse",
+                  "example": {
+                    "group": "auth",
+                    "code": "verification_unavailable",
+                    "message": "The server could not verify the authentication token because verification keys are temporarily unavailable. Retry the request."
+                  }
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          },
+          {
+            "rivet_token_header": []
+          }
+        ]
+      }
+    },
+    "/actors/lost/wake": {
+      "post": {
+        "tags": [
+          "actors::wake_lost"
+        ],
+        "summary": "Wakes one page of the namespace's lost actor index, selected by `limit` and `cursor`. Each actor is sent a start attempt and leaves the index when it wakes; an actor the namespace no longer holds is reported as skipped. Wake a single actor through its reschedule endpoint instead.",
+        "operationId": "actors_wake_lost",
+        "parameters": [
+          {
+            "name": "namespace",
+            "in": "query",
+            "required": false,
+            "description": "Name of the namespace to operate in. Defaults to `default`.",
+            "schema": {
+              "type": "string",
+              "default": "default",
+              "pattern": "^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$",
+              "maxLength": 63
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ActorsWakeLostRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Which actors were woken and which were skipped.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ActorsWakeLostResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "`actor.invalid_limit`, `actor.invalid_cursor`: the page selector is malformed. `envoy.invalid_namespace_name`: the `namespace` value is not a DNS label of 1 to 63 lowercase letters, digits and hyphens.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse",
+                  "example": {
+                    "group": "actor",
+                    "code": "invalid_lost_wake",
+                    "message": "A lost actor wake names either 1 to 100 actor IDs or one page by limit and cursor, not both."
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "`auth.invalid_token`: the request carries no token, or the token is not valid. `auth.token_expired`: the token has expired.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse",
+                  "example": {
+                    "group": "auth",
+                    "code": "invalid_token",
+                    "message": "Authentication token is invalid."
+                  }
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "`auth.insufficient_permissions`: the token's grants do not cover this request. A wake needs `update` on every actor (`any`) in the namespace, since a page wake names no actor up front.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse",
+                  "example": {
+                    "group": "auth",
+                    "code": "insufficient_permissions",
+                    "message": "Insufficient permissions to access this resource."
+                  }
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "`namespace.not_found`: the namespace does not exist.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse",
+                  "example": {
+                    "group": "namespace",
+                    "code": "not_found",
+                    "message": "The namespace does not exist."
+                  }
+                }
+              }
+            }
+          },
+          "415": {
+            "description": "The request is missing the `Content-Type: application/json` header. Returned as plain text.",
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "The JSON body does not match the request schema, for example a missing required field, a wrong type or an unknown field where unknown fields are rejected. Returned as plain text.",
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "`core.internal_error`: an unexpected failure, including an actor ID that is not a valid Rivet ID.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse",
+                  "example": {
+                    "group": "core",
+                    "code": "internal_error",
+                    "message": "An internal error occurred"
+                  }
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "`auth.verification_unavailable`: token verification keys are temporarily unavailable. Retry the request.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse",
+                  "example": {
+                    "group": "auth",
+                    "code": "verification_unavailable",
+                    "message": "The server could not verify the authentication token because verification keys are temporarily unavailable. Retry the request."
+                  }
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          },
+          {
+            "rivet_token_header": []
+          }
+        ]
+      }
+    },
     "/actors/{actor_id}": {
       "get": {
         "tags": [
@@ -2997,6 +3314,7 @@
           "sleep_ts",
           "reschedule_ts",
           "destroy_ts",
+          "lost_ts",
           "forked_from"
         ],
         "properties": {
@@ -3074,6 +3392,14 @@
             ],
             "format": "int64",
             "description": "When the actor was destroyed, in Unix milliseconds. Only set in listings that include destroyed actors; otherwise `null`."
+          },
+          "lost_ts": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "When the engine recorded the actor lost, in Unix milliseconds: its wake attempts kept failing, or a fired alarm was never acknowledged by the runtime. `null` while the actor is not lost. A lost actor is listed by [List Lost Actors](/docs/api/actors/list-lost) until a request, a reschedule or [Wake Lost Actors](/docs/api/actors/wake-lost) wakes it."
           },
           "forked_from": {
             "oneOf": [
@@ -3967,6 +4293,77 @@
         "properties": {
           "actor": {
             "$ref": "#/components/schemas/Actor"
+          }
+        },
+        "additionalProperties": false
+      },
+      "ActorsListLostResponse": {
+        "type": "object",
+        "required": [
+          "actors",
+          "pagination"
+        ],
+        "properties": {
+          "actors": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Actor"
+            }
+          },
+          "pagination": {
+            "$ref": "#/components/schemas/Pagination"
+          }
+        },
+        "additionalProperties": false
+      },
+      "ActorsWakeLostRequest": {
+        "type": "object",
+        "description": "One page of the lost actor index to wake, selected by `limit` and `cursor`. An empty body wakes the first page with the default limit.",
+        "properties": {
+          "limit": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": 1,
+            "maximum": 100,
+            "default": 100,
+            "description": "Maximum number of lost actors to wake from the page, from 1 to 100. Defaults to 100."
+          },
+          "cursor": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Opaque cursor from a previous [List Lost Actors](/docs/api/actors/list-lost) or wake response's `pagination.cursor`, to continue from that page."
+          }
+        },
+        "additionalProperties": false
+      },
+      "ActorsWakeLostResponse": {
+        "type": "object",
+        "required": [
+          "woken",
+          "skipped",
+          "pagination"
+        ],
+        "properties": {
+          "woken": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/RivetId"
+            },
+            "description": "IDs of the actors sent a start attempt."
+          },
+          "skipped": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/RivetId"
+            },
+            "description": "IDs of listed actors the namespace no longer holds, for example actors destroyed since they were listed; they were not woken."
+          },
+          "pagination": {
+            "$ref": "#/components/schemas/Pagination"
           }
         },
         "additionalProperties": false
