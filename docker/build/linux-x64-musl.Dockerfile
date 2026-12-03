@@ -7,6 +7,7 @@ FROM ghcr.io/rivet-dev/rivet/builder-base-linux-musl:0e33ceb98
 
 ARG BUILD_TARGET=engine
 ARG BUILD_MODE=release
+ARG CARGO_BUILD_JOBS
 
 ENV OPENSSL_DIR=/musl-x86_64 \
     OPENSSL_INCLUDE_DIR=/musl-x86_64/include \
@@ -15,7 +16,7 @@ ENV OPENSSL_DIR=/musl-x86_64 \
 
 
 ENV RUSTC_WRAPPER=sccache \
-    SCCACHE_WEBDAV_ENDPOINT=https://cache.depot.dev \
+    SCCACHE_DIR=/root/.cache/sccache \
     SCCACHE_IDLE_TIMEOUT=0
 
 WORKDIR /build
@@ -37,16 +38,14 @@ RUN if [ "$BUILD_TARGET" = "rivetkit-napi" ]; then \
 RUN --mount=type=cache,id=cargo-registry-linux-x64-musl,target=/usr/local/cargo/registry,sharing=locked \
     --mount=type=cache,id=cargo-git-linux-x64-musl,target=/usr/local/cargo/git,sharing=locked \
     --mount=type=cache,id=cargo-target-linux-x64-musl,target=/build/target,sharing=locked \
-    --mount=type=secret,id=DEPOT_TOKEN,env=SCCACHE_WEBDAV_TOKEN \
+    --mount=type=cache,id=sccache-linux-x64-musl,target=/root/.cache/sccache,sharing=locked \
     set -e && \
-    if [ -z "${SCCACHE_WEBDAV_TOKEN:-}" ]; then \
-        echo "[sccache] no DEPOT_TOKEN, disabling"; unset RUSTC_WRAPPER; \
-    elif ! (sccache --start-server 2>/tmp/sccache-start.err && sccache --show-stats >/dev/null 2>&1); then \
+    if ! (sccache --start-server 2>/tmp/sccache-start.err && sccache --show-stats >/dev/null 2>&1); then \
         echo "[sccache] backend health check failed, disabling:"; cat /tmp/sccache-start.err 2>/dev/null || true; \
         sccache --stop-server >/dev/null 2>&1 || true; \
-        unset RUSTC_WRAPPER SCCACHE_WEBDAV_ENDPOINT SCCACHE_WEBDAV_TOKEN; \
+        unset RUSTC_WRAPPER; \
     else \
-        echo "[sccache] enabled via ${SCCACHE_WEBDAV_ENDPOINT}"; \
+        echo "[sccache] enabled at $SCCACHE_DIR"; \
     fi && \
     if [ "$BUILD_MODE" = "release" ]; then \
         CARGO_FLAG="--release"; \

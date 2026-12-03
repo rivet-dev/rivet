@@ -8,6 +8,7 @@ FROM ghcr.io/rivet-dev/rivet/engine-base-builder:a36b881 AS builder
 ARG TARGETARCH
 
 ARG CARGO_BUILD_MODE=debug
+ARG CARGO_BUILD_JOBS
 ARG STRIP_BINARY=false
 ARG OVERRIDE_GIT_SHA
 

@@ -61,10 +61,6 @@ on:
         type: boolean
         default: false
 
-env:
-  # Depot project ID (rivet-dev/rivet-engine).
-  DEPOT_PROJECT_ID: 1rcpv5rn8n
-
 jobs:
   # ---------------------------------------------------------------------------
   # context — resolve PublishContext once, pin as job outputs
@@ -205,10 +201,9 @@ jobs:
             artifact: rivet-aarch64-apple-darwin
             upload_prefix: cli
             platform: darwin-arm64
-    runs-on: depot-ubuntu-24.04-8
+    runs-on: ${{ github.repository_id == '654560183' && github.ref == 'refs/heads/main' && needs.context.outputs.trigger == 'release' && fromJSON('["self-hosted","incus-heavy"]') || 'ubuntu-24.04' }}
     permissions:
       contents: read
-      id-token: write # required for depot OIDC trust
       packages: read
     steps:
       - name: Skip out-of-scope targets
@@ -225,8 +220,11 @@ jobs:
         if: steps.gate.outputs.skip != 'true'
         with:
           lfs: ${{ needs.context.outputs.trigger == 'release' }}
-      - uses: depot/setup-action@v1
-        if: steps.gate.outputs.skip != 'true'
+      - name: Attach persistent Incus caches
+        if: steps.gate.outputs.skip != 'true' && startsWith(runner.name, 'ci-0')
+        run: bash scripts/ci/incus-cache.sh docker
+      - uses: docker/setup-buildx-action@v3
+        if: steps.gate.outputs.skip != 'true' && !startsWith(runner.name, 'ci-0')
       - name: Log in to ghcr.io
         if: steps.gate.outputs.skip != 'true'
         run: echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u ${{ github.actor }} --password-stdin
@@ -239,24 +237,24 @@ jobs:
           else
             echo "build_mode=debug" >> $GITHUB_OUTPUT
           fi
-      - name: Build via depot
+      - name: Build native artifacts
         if: steps.gate.outputs.skip != 'true'
-        env:
-          DEPOT_TOKEN: ${{ secrets.DEPOT_TOKEN }}
         run: |
-          depot build \
-            --project ${{ env.DEPOT_PROJECT_ID }} \
-            --secret id=DEPOT_TOKEN,env=DEPOT_TOKEN \
+          tag="builder-${{ matrix.build_target }}-${{ matrix.platform }}-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          CONTAINER_ID=""
+          trap 'test -z "$CONTAINER_ID" || docker rm -f "$CONTAINER_ID" >/dev/null 2>&1; docker image rm "$tag" >/dev/null 2>&1 || true' EXIT
+          docker buildx build \
+            --build-arg "BUILDKIT_CACHE_MOUNT_NS=${CI_BUILD_SCOPE:-hosted}-${{ matrix.build_target }}-${{ matrix.platform }}-${{ steps.mode.outputs.build_mode }}" \
+            --build-arg CARGO_BUILD_JOBS \
             --build-arg BUILD_TARGET=${{ matrix.build_target }} \
             --build-arg BUILD_MODE=${{ steps.mode.outputs.build_mode }} \
             -f ${{ matrix.docker }} \
-            -t builder-${{ matrix.build_target }}-${{ matrix.platform }} \
+            -t "$tag" \
             --load \
             .
-          CONTAINER_ID=$(docker create builder-${{ matrix.build_target }}-${{ matrix.platform }})
+          CONTAINER_ID=$(docker create --label rivet.ci.extraction=true "$tag")
           mkdir -p artifacts
           docker cp "$CONTAINER_ID:/artifacts/${{ matrix.artifact }}" artifacts/
-          docker rm "$CONTAINER_ID"
       - name: Upload artifact
         if: steps.gate.outputs.skip != 'true'
         uses: actions/upload-artifact@v4
@@ -272,23 +270,29 @@ jobs:
     needs: [context]
     if: needs.context.outputs.build_wasm == 'true'
     name: "Build rivetkit-wasm"
-    runs-on: depot-ubuntu-24.04-8
+    runs-on: ${{ github.repository_id == '654560183' && github.ref == 'refs/heads/main' && needs.context.outputs.trigger == 'release' && fromJSON('["self-hosted","incus-heavy"]') || 'ubuntu-24.04' }}
     permissions:
       contents: read
     steps:
       - uses: actions/checkout@v4
         with:
           lfs: ${{ needs.context.outputs.trigger == 'release' }}
-      - run: corepack enable
+      - name: Attach persistent Incus caches
+        if: startsWith(runner.name, 'ci-0')
+        run: bash scripts/ci/incus-cache.sh raw
+      - if: ${{ !startsWith(runner.name, 'ci-0') }}
+        run: corepack enable
       - uses: actions/setup-node@v4
         with:
           node-version: "24"
           cache: pnpm
       - uses: actions-rust-lang/setup-rust-toolchain@v1
         with:
+          cache: ${{ !startsWith(runner.name, 'ci-0') }}
           target: wasm32-unknown-unknown
           rustflags: ""
       - uses: Swatinem/rust-cache@v2
+        if: ${{ !startsWith(runner.name, 'ci-0') }}
         with:
           shared-key: "rivetkit-wasm-publish"
           cache-on-failure: true
@@ -316,16 +320,19 @@ jobs:
       matrix:
         include:
           - platform: linux/arm64
-            runner: depot-ubuntu-24.04-arm-8
+            runner: ubuntu-24.04-arm
             arch_suffix: -arm64
           - platform: linux/x86_64
-            runner: depot-ubuntu-24.04-8
+            runner: ubuntu-24.04
             arch_suffix: -amd64
-    runs-on: ${{ matrix.runner }}
+    runs-on: ${{ github.repository_id == '654560183' && github.ref == 'refs/heads/main' && needs.context.outputs.trigger == 'release' && matrix.arch_suffix == '-amd64' && fromJSON('["self-hosted","incus-heavy"]') || matrix.runner }}
     steps:
       - uses: actions/checkout@v4
         with:
           lfs: ${{ needs.context.outputs.trigger == 'release' }}
+      - name: Attach persistent Incus caches
+        if: startsWith(runner.name, 'ci-0')
+        run: bash scripts/ci/incus-cache.sh docker
       - name: Compute build mode
         id: mode
         run: |
@@ -340,8 +347,9 @@ jobs:
           docker_password: ${{ secrets.DOCKER_CI_ACCESS_TOKEN }}
           github_token: ${{ secrets.GITHUB_TOKEN }}
       - name: Build & Push (rivetdev/engine:full)
-        uses: docker/build-push-action@v4
+        uses: docker/build-push-action@v6
         with:
+          builder: ${{ env.BUILDX_BUILDER || '' }}
           context: .
           push: true
           tags: rivetdev/engine:full-${{ needs.context.outputs.sha }}${{ matrix.arch_suffix }}
@@ -349,10 +357,13 @@ jobs:
           target: engine-full
           platforms: ${{ matrix.platform }}
           build-args: |
+            BUILDKIT_CACHE_MOUNT_NS=${{ env.CI_BUILD_SCOPE }}
+            CARGO_BUILD_JOBS
             CARGO_BUILD_MODE=${{ steps.mode.outputs.cargo_build_mode }}
       - name: Build & Push (rivetdev/engine:slim)
-        uses: docker/build-push-action@v4
+        uses: docker/build-push-action@v6
         with:
+          builder: ${{ env.BUILDX_BUILDER || '' }}
           context: .
           push: true
           tags: rivetdev/engine:slim-${{ needs.context.outputs.sha }}${{ matrix.arch_suffix }}
@@ -360,6 +371,8 @@ jobs:
           target: engine-slim
           platforms: ${{ matrix.platform }}
           build-args: |
+            BUILDKIT_CACHE_MOUNT_NS=${{ env.CI_BUILD_SCOPE }}
+            CARGO_BUILD_JOBS
             CARGO_BUILD_MODE=${{ steps.mode.outputs.cargo_build_mode }}
 
   # ---------------------------------------------------------------------------
