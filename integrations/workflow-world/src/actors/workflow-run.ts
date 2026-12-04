@@ -1380,11 +1380,12 @@ export const workflowRun = actor({
 			assertRunKey(c, params.runId);
 			const limit = params.pagination?.limit ?? 100;
 			const cursor = params.pagination?.cursor;
+			const desc = params.pagination?.sortOrder === "desc";
 			const rows = await c.db.execute(
 				`
 				SELECT * FROM workflow_events
-				WHERE run_id = ? AND correlation_id = ? AND (? IS NULL OR event_id > ?)
-				ORDER BY event_id ASC
+				WHERE run_id = ? AND correlation_id = ? AND (? IS NULL OR event_id ${desc ? "<" : ">"} ?)
+				ORDER BY event_id ${desc ? "DESC" : "ASC"}
 				LIMIT ?
 				`,
 				params.runId,
@@ -1423,11 +1424,12 @@ export const workflowRun = actor({
 			assertRunKey(c, params.runId);
 			const limit = params.pagination?.limit ?? 20;
 			const cursor = params.pagination?.cursor;
+			const asc = params.pagination?.sortOrder === "asc";
 			const rows = await c.db.execute(
 				`
 				SELECT * FROM workflow_steps
-				WHERE run_id = ? AND (? IS NULL OR step_id < ?)
-				ORDER BY step_id DESC
+				WHERE run_id = ? AND (? IS NULL OR step_id ${asc ? ">" : "<"} ?)
+				ORDER BY step_id ${asc ? "ASC" : "DESC"}
 				LIMIT ?
 				`,
 				params.runId,
@@ -1474,11 +1476,12 @@ export const workflowRun = actor({
 			if (params.runId) assertRunKey(c, params.runId);
 			const limit = params.pagination?.limit ?? 100;
 			const cursor = params.pagination?.cursor;
+			const desc = params.pagination?.sortOrder === "desc";
 			const rows = await c.db.execute(
 				`
 				SELECT * FROM workflow_hooks
-				WHERE (? IS NULL OR run_id = ?) AND (? IS NULL OR hook_id > ?)
-				ORDER BY hook_id ASC
+				WHERE (? IS NULL OR run_id = ?) AND (? IS NULL OR hook_id ${desc ? "<" : ">"} ?)
+				ORDER BY hook_id ${desc ? "DESC" : "ASC"}
 				LIMIT ?
 				`,
 				params.runId ?? null,
