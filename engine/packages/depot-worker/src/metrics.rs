@@ -1637,10 +1637,11 @@ pub(crate) struct TabletLoadSample {
 	pub(crate) cold_get_seconds: f64,
 	pub(crate) oldest_waiting_open_seconds: f64,
 	pub(crate) apply_lag_seconds: f64,
+	pub(crate) apply_wait_seconds: f64,
 }
 
 /// Signal order shared by the worst values and their tablet identities.
-const TABLET_LOAD_SIGNALS: [&str; 8] = [
+const TABLET_LOAD_SIGNALS: [&str; 9] = [
 	"upload",
 	"l0_stall",
 	"runner",
@@ -1649,10 +1650,11 @@ const TABLET_LOAD_SIGNALS: [&str; 8] = [
 	"cold_get",
 	"oldest_waiting_open",
 	"apply_lag",
+	"apply_wait",
 ];
 
 impl TabletLoadSample {
-	fn values(self) -> [f64; 8] {
+	fn values(self) -> [f64; TABLET_LOAD_SIGNALS.len()] {
 		[
 			self.upload_ratio,
 			self.l0_stall_ratio,
@@ -1662,6 +1664,7 @@ impl TabletLoadSample {
 			self.cold_get_seconds,
 			self.oldest_waiting_open_seconds,
 			self.apply_lag_seconds,
+			self.apply_wait_seconds,
 		]
 	}
 }
@@ -1871,14 +1874,13 @@ impl TabletLoad {
 		let oldest_waiting_open_seconds = waits.opens.first().map_or(0.0, |(started, _)| {
 			elapsed.saturating_sub(*started).as_secs_f64()
 		});
-		let apply_lag_seconds = waits
-			.applies
-			.values()
-			.map(|(started, lag)| {
-				lag.saturating_add(elapsed.saturating_sub(*started))
-					.as_secs_f64()
-			})
-			.fold(0.0, f64::max);
+		let mut apply_lag = std::time::Duration::ZERO;
+		let mut apply_wait = std::time::Duration::ZERO;
+		for (started, lag) in waits.applies.values() {
+			let wait = elapsed.saturating_sub(*started);
+			apply_lag = apply_lag.max(lag.saturating_add(wait));
+			apply_wait = apply_wait.max(wait);
+		}
 		let window = TABLET_LOAD_WINDOW.as_secs_f64();
 		let ratio = |busy: std::time::Duration| (busy.as_secs_f64() / window).min(1.0);
 		let cold_get_seconds = if complete.cold_gets == 0 {
@@ -1894,7 +1896,8 @@ impl TabletLoad {
 			apply_rate: complete.applies as f64 / window,
 			cold_get_seconds,
 			oldest_waiting_open_seconds,
-			apply_lag_seconds,
+			apply_lag_seconds: apply_lag.as_secs_f64(),
+			apply_wait_seconds: apply_wait.as_secs_f64(),
 		}
 	}
 
@@ -2054,7 +2057,7 @@ impl Drop for TabletLoadHandle {
 #[derive(Default)]
 struct BusiestTabletLoad {
 	sample: TabletLoadSample,
-	tablets: [Option<String>; 8],
+	tablets: [Option<String>; TABLET_LOAD_SIGNALS.len()],
 }
 
 impl BusiestTabletLoad {
@@ -2080,6 +2083,7 @@ impl BusiestTabletLoad {
 			cold_get_seconds: values[5],
 			oldest_waiting_open_seconds: values[6],
 			apply_lag_seconds: values[7],
+			apply_wait_seconds: values[8],
 		};
 	}
 }
@@ -2116,6 +2120,7 @@ struct BusiestTabletCollector {
 	info: IntGaugeVec,
 	oldest_waiting_open_seconds: Gauge,
 	apply_lag_seconds: Gauge,
+	apply_wait_seconds: Gauge,
 	upload_busy_ratio: GaugeVec,
 	runner_busy_ratio: Gauge,
 	store_busy_ratio: Gauge,
@@ -2136,6 +2141,11 @@ impl BusiestTabletCollector {
 			apply_lag_seconds: Gauge::new(
 				"depot_busiest_tablet_apply_lag_seconds",
 				"Largest age of an outstanding apply's oldest inline entry on any local tablet, or its wait age when entries must be read. Writer clock skew shifts entry ages.",
+			)
+			.expect("valid gauge"),
+			apply_wait_seconds: Gauge::new(
+				"depot_busiest_tablet_apply_wait_seconds",
+				"Longest time a filesystem apply has been outstanding on any local tablet, measured from when the store loop takes it for execution. Zero when no apply is outstanding.",
 			)
 			.expect("valid gauge"),
 			upload_busy_ratio: GaugeVec::new(
@@ -2176,6 +2186,7 @@ impl core::Collector for BusiestTabletCollector {
 		descs.extend(self.info.desc());
 		descs.extend(self.oldest_waiting_open_seconds.desc());
 		descs.extend(self.apply_lag_seconds.desc());
+		descs.extend(self.apply_wait_seconds.desc());
 		descs.extend(self.runner_busy_ratio.desc());
 		descs.extend(self.store_busy_ratio.desc());
 		descs.extend(self.apply_rate.desc());
@@ -2211,6 +2222,7 @@ impl BusiestTabletCollector {
 		self.oldest_waiting_open_seconds
 			.set(sample.oldest_waiting_open_seconds);
 		self.apply_lag_seconds.set(sample.apply_lag_seconds);
+		self.apply_wait_seconds.set(sample.apply_wait_seconds);
 		self.upload_busy_ratio
 			.with_label_values(&["upload"])
 			.set(sample.upload_ratio);
@@ -2225,6 +2237,7 @@ impl BusiestTabletCollector {
 		families.extend(info.collect());
 		families.extend(self.oldest_waiting_open_seconds.collect());
 		families.extend(self.apply_lag_seconds.collect());
+		families.extend(self.apply_wait_seconds.collect());
 		families.extend(self.runner_busy_ratio.collect());
 		families.extend(self.store_busy_ratio.collect());
 		families.extend(self.apply_rate.collect());

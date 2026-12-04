@@ -12,6 +12,7 @@ pub(crate) mod drivers;
 pub mod handle;
 pub mod protocol;
 mod remote_manager;
+mod tls;
 
 pub use client::{
 	Client, ClientConfig, CreateOptions, GetOptions, GetOrCreateOptions, GetWithIdOptions,

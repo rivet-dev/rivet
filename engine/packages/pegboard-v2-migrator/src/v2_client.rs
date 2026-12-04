@@ -122,9 +122,9 @@ impl V2Client {
 		if let Some(token) = &self.token {
 			builder = builder.header("authorization", format!("Bearer {token}"));
 		}
-		let body: HttpBody =
-			futures_util::stream::once(async move { Ok(Bytes::from(body)) }).boxed();
-		builder.body(body).context("build V2 migration request")
+		builder
+			.body(request_body(body))
+			.context("build V2 migration request")
 	}
 
 	/// Sends one request and returns the whole reply body, failing on a non-success status with
@@ -382,4 +382,15 @@ async fn collect(mut body: HttpBody, max_bytes: usize) -> Result<Vec<u8>> {
 fn base64_url(bytes: &[u8]) -> String {
 	use base64::Engine;
 	base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes)
+}
+
+/// The body of a migration request. An empty payload yields no chunk at all: over HTTP/2 an
+/// empty chunk becomes a zero-length DATA frame without END_STREAM, and V2's Envoy ingress
+/// closes the whole connection, failing every request on it, when two such frames arrive in a
+/// row from requests that start together.
+fn request_body(body: Vec<u8>) -> HttpBody {
+	if body.is_empty() {
+		return futures_util::stream::empty().boxed();
+	}
+	futures_util::stream::once(async move { Ok(Bytes::from(body)) }).boxed()
 }

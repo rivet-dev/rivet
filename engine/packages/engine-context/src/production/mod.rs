@@ -23,6 +23,8 @@ pub async fn storage_adapters(
 	object_stores: ObjectStores,
 	disk_cache: Option<&depot_worker::disk_budget::DiskCacheBudget>,
 ) -> Result<EngineAdapters> {
+	// Temporary until Engine swaps to aws-lc-rs; rustls 0.23.48 deprecated ring::default_provider.
+	#[allow(deprecated)]
 	let provider = rustls::crypto::ring::default_provider();
 	if provider.install_default().is_err() {
 		tracing::debug!("crypto provider already installed in this process");

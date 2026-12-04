@@ -17,7 +17,9 @@ use serde::{Deserialize, Serialize};
 use serde_cbor;
 use std::{collections::HashMap, str::FromStr, sync::Arc};
 use tokio::sync::OnceCell;
-use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+use tokio_tungstenite::{
+	connect_async_tls_with_config, tungstenite::client::IntoClientRequest, Connector,
+};
 use tracing_opentelemetry::OpenTelemetrySpanExt as _;
 
 use crate::{
@@ -29,6 +31,7 @@ use crate::{
 		WS_PROTOCOL_TOKEN,
 	},
 	protocol::query::ActorQuery,
+	tls,
 };
 
 #[derive(Clone)]
@@ -45,6 +48,7 @@ pub struct RemoteManager {
 	/// returns it, because `Client::new` cannot fail.
 	connection_error: Option<String>,
 	client: reqwest::Client,
+	websocket_tls: Arc<rustls::ClientConfig>,
 }
 
 #[derive(Clone)]
@@ -142,6 +146,7 @@ impl RemoteManager {
 		max_input_size: Option<usize>,
 		disable_metadata_lookup: bool,
 	) -> Self {
+		let tls_config = tls::client_config();
 		Self {
 			endpoint,
 			token,
@@ -152,7 +157,8 @@ impl RemoteManager {
 			disable_metadata_lookup,
 			resolved_config: Arc::new(OnceCell::new()),
 			connection_error: None,
-			client: reqwest::Client::new(),
+			client: tls::http_client(&tls_config),
+			websocket_tls: tls_config,
 		}
 	}
 
@@ -720,8 +726,6 @@ impl RemoteManager {
 		conn_id: Option<String>,
 		conn_token: Option<String>,
 	) -> Result<RawWebSocket> {
-		use tokio_tungstenite::connect_async;
-
 		let config = self.resolved_config().await?;
 		let ws_url = self.websocket_url(&self.build_gateway_url(
 			&config,
@@ -765,7 +769,9 @@ impl RemoteManager {
 			.insert("Sec-WebSocket-Protocol", protocols.join(", ").parse()?);
 		self.apply_websocket_headers(request.headers_mut())?;
 
-		let (ws_stream, _) = connect_async(request).await?;
+		let connector = Connector::Rustls(self.websocket_tls.clone());
+		let (ws_stream, _) =
+			connect_async_tls_with_config(request, None, false, Some(connector)).await?;
 		Ok(ws_stream)
 	}
 
@@ -776,8 +782,6 @@ impl RemoteManager {
 		params: Option<serde_json::Value>,
 		protocols: Option<Vec<String>>,
 	) -> Result<RawWebSocket> {
-		use tokio_tungstenite::connect_async;
-
 		let gateway_path = normalize_raw_websocket_path(path);
 		let config = self.resolved_config().await?;
 		let ws_url =
@@ -809,7 +813,9 @@ impl RemoteManager {
 			.insert("Sec-WebSocket-Protocol", all_protocols.join(", ").parse()?);
 		self.apply_websocket_headers(request.headers_mut())?;
 
-		let (ws_stream, _) = connect_async(request).await?;
+		let connector = Connector::Rustls(self.websocket_tls.clone());
+		let (ws_stream, _) =
+			connect_async_tls_with_config(request, None, false, Some(connector)).await?;
 		Ok(ws_stream)
 	}
 

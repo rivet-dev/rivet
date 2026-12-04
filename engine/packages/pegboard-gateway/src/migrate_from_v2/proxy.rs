@@ -1,5 +1,6 @@
 //! Forwarding to the V2 deployment a migration takes over: gateway requests and WebSockets
-//! proxied unchanged apart from their credentials. V2 cannot verify this cluster's tokens, so the
+//! proxied unchanged apart from their credentials and the reserved `rvt-*` query parameters,
+//! which are shaped the way V2's gateway reads them. V2 cannot verify this cluster's tokens, so the
 //! gateway authorizes the client here, removes its token, and reaches V2 with the migration's
 //! token instead. A token this cluster cannot authenticate, which may be one of V2's own, is
 //! forwarded as the client sent it while the migration only passes through, and V2 authorizes it.
@@ -46,11 +47,10 @@ const HOP_BY_HOP_HEADERS: [&str; 9] = [
 /// The prefix of a gateway path whose first segment selects the actor.
 const GATEWAY_PATH_PREFIX: &str = "/gateway/";
 
-/// The V2 gateway URI for a request this gateway received as `original`. The path and query
-/// are kept byte for byte, except that `rvt-namespace` names the V2 namespace and, when
-/// `credentials` replace the client's token, that token is removed from both: from `rvt-token`,
-/// and from a direct selector's `{actor_id}@{token}`. A keyed request gets `rvt-namespace` even
-/// when the client left it out, because V2 requires it.
+/// The V2 gateway URI for a request this gateway received as `original`. The path is kept byte
+/// for byte and the query is rewritten by [`rewrite_query`]. When `credentials` replace the
+/// client's token, a direct selector's `{actor_id}@{token}` loses its token too, so only the
+/// actor id remains.
 pub fn gateway_uri(
 	config: &MigrateFromV2,
 	original: &Uri,
@@ -94,36 +94,55 @@ fn without_selector_token(path: &str, keyed: bool) -> String {
 	format!("{GATEWAY_PATH_PREFIX}{actor}{tail}")
 }
 
-/// `query` with `rvt-namespace` set to `namespace`, and without `rvt-token` when `strip_token`.
-/// Every other parameter is kept as it was.
+/// The prefix V2's gateway reserves for its own query parameters.
+const RESERVED_QUERY_PREFIX: &str = "rvt-";
+
+/// The query a request proxied to V2 carries. Parameters without the `rvt-` prefix belong to the
+/// actor and are kept byte for byte and in order.
+///
+/// A keyed request names its namespace in `rvt-namespace`, which is set to `namespace` and added
+/// when the client left it out, because V2 requires it. Its other `rvt-*` parameters are kept,
+/// except `rvt-token` when `strip_token`.
+///
+/// A request by actor id carries no `rvt-*` parameter at all. V2 reads any of them as a keyed
+/// request and refuses it without `rvt-method`, and the actor id already names its namespace.
+/// The token such a client may send rides in its selector or its transport instead.
 pub fn rewrite_query(
 	query: Option<&str>,
 	namespace: &str,
-	ensure: bool,
+	keyed: bool,
 	strip_token: bool,
 ) -> Option<String> {
-	let encoded = serde_html_form::to_string([("rvt-namespace", namespace)]).ok()?;
-	let mut found = false;
+	let encoded_namespace = serde_html_form::to_string([("rvt-namespace", namespace)]).ok()?;
+	let mut found_namespace = false;
 	let mut parts = Vec::new();
-	for part in query
+	let params = query
 		.unwrap_or("")
 		.split('&')
-		.filter(|part| !part.is_empty())
-	{
+		.filter(|part| !part.is_empty());
+	for part in params {
 		let name = part.split('=').next().unwrap_or("");
+		if !name.starts_with(RESERVED_QUERY_PREFIX) {
+			parts.push(part.to_owned());
+			continue;
+		}
+		if !keyed {
+			continue;
+		}
 		if strip_token && name == "rvt-token" {
 			continue;
 		}
 		if name == "rvt-namespace" {
-			found = true;
-			parts.push(encoded.clone());
+			found_namespace = true;
+			parts.push(encoded_namespace.clone());
 		} else {
 			parts.push(part.to_owned());
 		}
 	}
-	if !found && ensure {
-		parts.push(encoded);
+	if keyed && !found_namespace {
+		parts.push(encoded_namespace);
 	}
+
 	if parts.is_empty() {
 		None
 	} else {

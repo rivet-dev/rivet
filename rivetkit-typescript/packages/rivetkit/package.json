@@ -184,7 +184,7 @@
 		}
 	},
 	"engines": {
-		"node": ">=22.0.0"
+		"node": "^22.20.0 || >=24.5.0"
 	},
 	"sideEffects": [
 		"./dist/tsup/chunk-*.js",

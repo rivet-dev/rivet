@@ -171,7 +171,9 @@ fn server_connection(response: &tungstenite::handshake::client::Response) -> Opt
 async fn single_connection(shared: &Arc<SharedContext>) -> anyhow::Result<(u64, SessionEnd)> {
 	let url = super::ws_url(shared);
 
-	// Initialize with a default CryptoProvider for rustls
+	// Initialize with a default CryptoProvider for rustls.
+	// Temporary until envoy-client swaps to aws-lc-rs; rustls 0.23.48 deprecated ring::default_provider.
+	#[allow(deprecated)]
 	let provider = rustls::crypto::ring::default_provider();
 	if provider.install_default().is_err() {
 		tracing::debug!("crypto provider already installed in this process");

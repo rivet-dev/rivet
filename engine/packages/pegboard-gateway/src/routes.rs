@@ -1208,10 +1208,10 @@ fn refused_route(error: &anyhow::Error) -> Option<&'static str> {
 	}
 }
 
-/// Proxies a request to V2's gateway, path, query, headers and body unchanged except for the
-/// namespace. When V2 does not hold the actor, this cluster's state is read again: an actor
-/// still held, or one activated meanwhile, is refused as the retryable
-/// `actor.migrating_from_v2`; anything else is `actor.not_found`.
+/// Proxies a request to V2's gateway. Its URI is rewritten by [`proxy::gateway_uri`], its headers
+/// by [`proxy::forward_headers`], and its body is unchanged. When V2 does not hold the actor, this
+/// cluster's state is read again: an actor still held, or one activated meanwhile, is refused as
+/// the retryable `actor.migrating_from_v2`; anything else is `actor.not_found`.
 async fn proxy_to_v2(
 	ctx: &EngineContext,
 	migration: &migrate_from_v2::Active<'_>,

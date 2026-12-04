@@ -26,7 +26,7 @@ use rivet_engine_context::EngineContext;
 use rivet_guard_core::auth;
 use rivet_util::{Id, rng::RngStreamIdExt};
 use rivetkit_shared_types::actor_key;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{sync::Arc, time::Duration};
 
@@ -840,7 +840,7 @@ async fn create_or_proxy(
 			(ctx.env().rng("migrate_from_v2.create").next_u64() >> 11) as f64 / (1u64 << 53) as f64;
 		let create_ratio = migrate_from_v2::create_ratio(config, headers)?;
 		if decision::keyless_create(draw, create_ratio) == decision::Route::V2 {
-			return proxy_create(ctx, config, get_or_create, raw).await;
+			return proxy_create(ctx, config, get_or_create, &raw).await;
 		}
 	}
 
@@ -866,7 +866,7 @@ async fn create_or_proxy(
 	match create_result(progress, result)? {
 		Created::Actor(json) => Ok(json.into_response()),
 		Created::DelegatedToV2 => match migration {
-			Some(config) => proxy_create(ctx, config, get_or_create, raw).await,
+			Some(config) => proxy_create(ctx, config, get_or_create, &raw).await,
 			// A key is only delegated to V2 while its namespace migrates in, so a create that
 			// raced the migration's end is refused and its retry creates the actor here.
 			None => Err(ActorMigratingFromV2::error()),
@@ -987,20 +987,67 @@ async fn keyed_create_held_here(ctx: &EngineContext, namespace: &str, raw: &Byte
 	Ok(existing.is_some())
 }
 
-/// Sends the create to V2's public API in the migrated V2 namespace.
+/// The crash policy every create forwarded to V2 asks for. Actors here only sleep after a crash,
+/// so an actor created in V2 keeps the behavior it will have once it moves here.
+const V2_CRASH_POLICY: &str = "sleep";
+
+/// A create in the request shape of V2's public API, whose `POST /actors` and `PUT /actors`
+/// refuse unknown fields and require `runner_name_selector` and `crash_policy`.
+#[derive(Debug, PartialEq, Serialize)]
+struct V2CreateRequest {
+	name: String,
+	key: Option<String>,
+	input: Option<String>,
+	runner_name_selector: String,
+	crash_policy: &'static str,
+}
+
+/// The V2 create for `body`, a create this API accepted. The pool defaults to `default` as it does
+/// here, and the key keeps the slash form both public APIs speak: it is the slash form of the
+/// canonical key, which the migrator maps a V2 key to with [`actor_key::from_slash`].
+fn v2_create_request(body: CreateActorRequest) -> Result<V2CreateRequest> {
+	let key = match body.key.as_deref() {
+		Some(key) => Some(actor_key::to_slash(&canonical_key(key)?)),
+		None => None,
+	};
+	let runner_name_selector = body
+		.runner_name_selector
+		.unwrap_or_else(|| pegboard::DEFAULT_POOL.to_owned());
+	Ok(V2CreateRequest {
+		name: body.name,
+		key,
+		input: body.input,
+		runner_name_selector,
+		crash_policy: V2_CRASH_POLICY,
+	})
+}
+
+/// The V2 public API call that serves a create. V2's getOrCreate requires a key, and a keyless
+/// getOrCreate always creates, so V2 serves one as a create.
+fn v2_create_method(get_or_create: bool, request: &V2CreateRequest) -> Method {
+	if get_or_create && request.key.is_some() {
+		Method::PUT
+	} else {
+		Method::POST
+	}
+}
+
+/// Sends the create in `raw`, which this API already parsed once, to V2's public API in the
+/// migrated V2 namespace, translated into V2's request shape.
 async fn proxy_create(
 	ctx: &EngineContext,
 	config: &MigrateFromV2,
 	get_or_create: bool,
-	raw: Bytes,
+	raw: &Bytes,
 ) -> Result<Response> {
-	let method = if get_or_create {
-		Method::PUT
-	} else {
-		Method::POST
-	};
+	let body =
+		serde_json::from_slice::<CreateActorRequest>(raw).context("invalid actor create body")?;
+	let request = v2_create_request(body)?;
+	let method = v2_create_method(get_or_create, &request);
+	let v2_body = Bytes::from(serde_json::to_vec(&request)?);
 	let path = format!("/actors?{}", v2_namespace_query(config)?);
-	let response = pegboard::migrate_from_v2::api(ctx, config, method, &path, Some(raw)).await?;
+	let response =
+		pegboard::migrate_from_v2::api(ctx, config, method, &path, Some(v2_body)).await?;
 	Ok(proxy::api_response(response))
 }
 

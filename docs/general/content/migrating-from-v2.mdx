@@ -66,6 +66,13 @@ migrate_from_v2:
   migrate_ratio: 0.0
 ```
 
+The Rivet 2 token in `migrate_from_v2.token` needs these permissions on every actor in the migrating namespace:
+
+- `actor`: list, read, create and update, to find, create, sleep and move actors.
+- `actor_kv`: read, to copy actor state.
+- `actor_gateway`: every operation, because Rivet 3 reaches actors still on Rivet 2 with this token.
+- `actor`: delete, for `migrate-from-v2 delete-parked` and for destroying an actor still on Rivet 2 through Rivet 3.
+
 To keep the Rivet 2 token hidden, pass it through the environment as `RIVET__MIGRATE_FROM_V2__TOKEN` instead of writing it into the file.
 
 </Step>
@@ -87,6 +94,8 @@ Switch your clients and backend to the Rivet 3 endpoint. Every request now goes 
 You can point your existing hostname at Rivet 3 without changing client tokens first. While both ratios are 0, Rivet 3 forwards a gateway or actor API request whose token it does not accept to Rivet 2 unchanged, and Rivet 2 checks the token itself. Clients that still hold Rivet 2 tokens keep working during and after the DNS change.
 
 After DNS points at Rivet 3, switch every client to a Rivet 3 token. Rivet 3 checks a Rivet 3 token itself and reaches actors still on Rivet 2 with the migration's Rivet 2 token, so one Rivet 3 token works for every actor throughout the migration. A token scoped to particular actor IDs reaches an actor on Rivet 2 by its ID, but a lookup by key of an actor still on Rivet 2 needs a token with access to every actor in the namespace.
+
+Clients on RivetKit 2.x do not name their namespace when they address an actor by ID, for example with `getForId()` or through a handle returned by `create()`. Rivet 3 then takes the namespace from the token, which only a namespace-scoped JWT names. With an ACL token, those requests resolve in the `default` namespace and fail. If your 2.x clients address actors by ID, give them a namespace-scoped JWT, or upgrade them to RivetKit 3.1 or later, which names the namespace on every request, before you switch them to a Rivet 3 token. Lookups by key are not affected.
 
 **Finish switching tokens before you raise `create_ratio` or `migrate_ratio` above 0, or move actors by hand.** Once either ratio is above 0, Rivet 3 refuses Rivet 2 tokens, because it cannot authorize them for the actors it holds or decide where the keys they create belong. For the same reason, a request with a Rivet 2 token that sends `x-rivet-actor-version: 3`, or creates a key Rivet 3 already holds, is refused. Wait until `rivet_gateway_migrate_from_v2_requests_total{route="v2_token"}` stays flat. Short-lived JWTs drain on their own as they expire. ACL tokens may never expire, so issue Rivet 3 tokens for them, or register each one on Rivet 3 with the same secret, passed in the `token` field of the token create API, so clients need no change.
 
