@@ -10,6 +10,7 @@ import type {
 	GatewayRequestOptions,
 	GatewayTarget,
 } from "@/engine-client/driver";
+import type { ActorFetchInit } from "./actor-common";
 import { ActorError } from "./errors";
 import { logger } from "./log";
 import { addOutboundTelemetryHeaders } from "./outbound-telemetry";
@@ -36,14 +37,14 @@ export async function rawHttpFetch(
 	target: GatewayTarget,
 	params: unknown,
 	input: string | URL | Request,
-	init?: RequestInit,
+	init?: ActorFetchInit,
 	options: GatewayRequestOptions = {},
 	telemetryHeaders: Record<string, string> = {},
 ): Promise<Response> {
 	// Extract path and merge init options
 	let path: string;
 	let originalUrl: string | undefined;
-	let mergedInit: RequestInit = init || {};
+	let mergedInit: ActorFetchInit = init || {};
 
 	if (typeof input === "string") {
 		path = input;
@@ -82,6 +83,7 @@ export async function rawHttpFetch(
 			keepalive: input.keepalive,
 			signal: input.signal,
 			...mergedInit, // init overrides Request properties
+			cache: init?.cache ?? input.cache,
 			headers: mergedHeaders, // headers must be set after spread to ensure proper merge
 		};
 		// Add duplex if body is present
