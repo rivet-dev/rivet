@@ -8,18 +8,17 @@ skill: false
 
 <Diagram
   id="jazz"
-  label="Clients sync with the /jazz route of your Node.js backend over WebSocket. The backend's rivet() store opens the jazz Actor for the app key and forwards each session to it. The jazz Actor runs the Jazz core and stores app data in its SQLite database. The Actor can store large values in an S3 bucket or a Vercel Blob store. The numbers show the call order. Each app key has one jazz Actor."
+  label="Clients sync with the /jazz route of your Node.js backend over WebSocket. The backend's rivet() store opens the jazz Actor for the app key and forwards each session to it. The jazz Actor runs the Jazz core and stores app data in its SQLite database. The Actor can store large values in an S3 bucket or a Vercel Blob store. Each app key has one jazz Actor."
   stackLabel="One per app key"
   nodes={[
     { id: "client", x: 20, y: 40, w: 110, title: "Clients", subtitle: "browser, mobile" },
-    { id: "backend", kind: "group", x: 210, y: 18, w: 180, h: 104, title: "Your Node.js backend" },
-    { id: "route", kind: "slot", x: 222, y: 52, w: 156, h: 36, title: "`/jazz`, `rivet()` store" },
+    { id: "backend", x: 210, y: 40, w: 180, title: "Your Node.js backend", subtitle: "`/jazz`, `rivet()` store" },
     { id: "core", x: 470, y: 40, w: 180, product: "actors", stack: true, title: "`jazz` Actor", subtitle: "Jazz core and SQLite" },
     { id: "blobs", x: 700, y: 40, w: 130, optional: true, title: "Blob store", subtitle: "S3 or Vercel Blob" },
   ]}
   edges={[
-    { from: "client", to: "route", label: "sync", step: 1, both: true },
-    { from: "route", to: "core", label: "sessions", step: 2, both: true },
+    { from: "client", to: "backend", label: "sync", both: true },
+    { from: "backend", to: "core", label: "sessions", both: true },
     { from: "core", to: "blobs", kind: "optional" },
   ]}
 />
