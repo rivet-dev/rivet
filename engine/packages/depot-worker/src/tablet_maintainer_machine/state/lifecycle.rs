@@ -1622,6 +1622,14 @@ pub(crate) fn loaded(
 					})
 				}
 				ReplicaOpenStep::Load => {
+					// A stale member reloaded at cold may lack an acknowledged suffix that another
+					// member holds, so it loads `Repairing`. A member `promote_caught_up` proved
+					// caught up does not: its proof shows that any such suffix was never acknowledged.
+					let in_sync = promoted_claim.is_some()
+						|| !state.loaded_volumes[&key]
+							.members
+							.values()
+							.any(|r| r.appended.volume_seq > row.cold.volume_seq);
 					let mut load = wire::LoadVolumeRequest {
 						creation: state.loaded_volumes.get(&key).and_then(|volume| {
 							volume.creation_evidence(state.config.write_versions.maintainer_log)
@@ -1643,14 +1651,10 @@ pub(crate) fn loaded(
 							.as_ref()
 							.and_then(|(client, _)| client.clone()),
 						claimed_holder: promoted_claim.and_then(|(_, holder)| holder),
-						status: if state.loaded_volumes[&key]
-							.members
-							.values()
-							.any(|r| r.appended.volume_seq > row.cold.volume_seq)
-						{
-							VolumeLogReplicaStatus::Repairing
-						} else {
+						status: if in_sync {
 							VolumeLogReplicaStatus::InSync
+						} else {
+							VolumeLogReplicaStatus::Repairing
 						},
 						initial_entries: Vec::new(),
 					};
@@ -1926,12 +1930,20 @@ pub(super) fn assignment_updated(state: &mut MaintainerState, effects: &mut Effe
 /// recovery empties a replica on the same disk, but marks it `lost_entries` until a client
 /// repairs it, so a marked answer proves nothing and is never counted or promoted. A member
 /// that was absent, and is now a fresh replica at cold, was therefore not in that quorum. So
-/// when a quorum of this attempt's answers ends at or below the row's cold position, and no
-/// observed member holds a suffix above it, every acknowledged entry is in the cold store. A
-/// member whose appended and cold positions both equal the row's cold position then holds all
-/// of them, and only its `Repairing` status keeps it from voting. Nothing promotes such a
-/// member otherwise: client repair needs a client, and a client needs an in-sync quorum to
-/// open.
+/// when a quorum of this attempt's answers ends at or below the row's cold position, every
+/// acknowledged entry is in the cold store: every quorum that acknowledged an entry shares a
+/// member with this one. A member whose appended and cold positions both equal the row's cold
+/// position then holds all of them, and only its `Repairing` status keeps it from voting.
+/// Nothing promotes such a member otherwise: client repair needs a client, and a client needs
+/// an in-sync quorum to open.
+///
+/// A suffix that a member outside that quorum holds above cold was therefore never
+/// acknowledged. It is what a create or a write leaves when it reached fewer members than a
+/// quorum, such as a create whose creating maintainer and own shard failed after one other
+/// member applied it with the opener's initial entries. It does not stop the promotion: the
+/// opener's recovery keeps or discards it like any unacknowledged suffix, choosing its source
+/// by client epoch before sequence and matching the other members to it. Waiting for that
+/// member instead would wait forever, since no client can open to repair it.
 ///
 /// Each such member is forgotten at exactly that position, so a member that gained an entry
 /// meanwhile refuses, and loaded again in sync. The reload carries the newest claim seen on
@@ -1994,8 +2006,8 @@ fn promote_caught_up(
 	};
 	let cold = loading.row.cold.clone();
 
-	// The proof: a quorum of this attempt's answers holds nothing above cold, and neither
-	// does any member observed in another way. A replica emptied by corruption recovery
+	// The proof: a quorum of this attempt's answers holds nothing above cold. A suffix on
+	// any other member is then unacknowledged. A replica emptied by corruption recovery
 	// may have lost acknowledged entries, so its answer is no evidence either way.
 	// While other loads remain, this same quorum must have installed the exact issued
 	// claim: a Load can return unchanged without accepting its requested claim.
@@ -2014,12 +2026,7 @@ fn promote_caught_up(
 						.is_some_and(|open| replica.claimed_client.as_ref() == Some(&open.client)))
 		})
 	});
-	let observed_suffix = volume
-		.members
-		.values()
-		.chain(loading.states.values())
-		.any(|replica| !no_suffix(replica));
-	if !answered_without_suffix || observed_suffix {
+	if !answered_without_suffix {
 		return false;
 	}
 
@@ -2487,3 +2494,6 @@ fn arm_open_timer(
 	}
 	budget_ms
 }
+
+#[cfg(test)]
+mod tests;
