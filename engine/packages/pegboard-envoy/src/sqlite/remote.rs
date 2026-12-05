@@ -229,15 +229,29 @@ async fn execute_batch(
 		match result {
 			Ok(result) => results.push(result),
 			Err(error) => {
-				database
+				let rollback = database
 					.exec("ROLLBACK TO rivet_batch; RELEASE rivet_batch".into())
-					.await?;
-				return Err(error);
+					.await
+					.map(|_| ());
+				return Err(batch_failure(error, rollback));
 			}
 		}
 	}
 	database.exec("RELEASE rivet_batch".into()).await?;
 	Ok(results)
+}
+
+// SQLite can roll a failed transaction back itself, removing the savepoint. Keep
+// the original refusal (including its typed error) when explicit cleanup fails.
+fn batch_failure(error: anyhow::Error, rollback: Result<()>) -> anyhow::Error {
+	match rollback {
+		Ok(()) => error,
+		Err(rollback) => {
+			let message =
+				format!("remote SQLite batch failed: {error}; rollback also failed: {rollback}");
+			error.context(message)
+		}
+	}
 }
 
 async fn execute_one(
