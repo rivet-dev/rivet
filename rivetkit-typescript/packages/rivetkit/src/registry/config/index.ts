@@ -54,6 +54,12 @@ export type TestConfig = z.infer<typeof TestConfigSchema>;
 export const WasmRuntimeConfigSchema = z.object({
 	bindings: z.custom<WasmRuntimeBindings>().optional(),
 	initInput: z.custom<WasmRuntimeInitInput>().optional(),
+	/** Persistent WASM Envoy socket transport; application global overrides remain independent. */
+	webSocketFactory: z
+		.custom<(url: string, protocols: string[]) => object>(
+			(value) => typeof value === "function",
+		)
+		.optional(),
 });
 export type WasmRuntimeConfig = z.infer<typeof WasmRuntimeConfigSchema>;
 

@@ -39,6 +39,8 @@ pub(crate) mod pool_metrics;
 pub(crate) mod profiling;
 mod sync;
 mod tx;
+#[cfg(any(test, all(target_arch = "wasm32", feature = "wasm-runtime")))]
+mod wasm_progress;
 
 pub(crate) use tx::HostThreadLease;
 pub use tx::{
@@ -378,14 +380,11 @@ impl SqliteDb {
 		})
 	}
 
-	/// Opts the database into deferred commits. Fails unless the backend is local native SQLite,
-	/// because only the native VFS can commit locally.
-	pub fn with_deferred_commits(mut self, enabled: bool) -> Result<Self> {
-		if enabled && self.backend != SqliteBackend::LocalNative {
-			return Err(SqliteRuntimeError::DeferredCommitsUnsupported.build());
-		}
+	/// Opts the database into deferred commits. Only local native SQLite commits locally; a
+	/// remote commit is already durable when it returns, so the opt-in changes nothing there.
+	pub fn with_deferred_commits(mut self, enabled: bool) -> Self {
 		self.deferred_commits = enabled;
-		Ok(self)
+		self
 	}
 
 	#[cfg(feature = "sqlite-local")]
@@ -421,6 +420,31 @@ impl SqliteDb {
 		self
 	}
 
+	/// Retain only Rust SQL work for inline progress on an opt-in synchronous
+	/// WASM transport. Ordinary browser scheduling stays unchanged.
+	#[cfg(all(target_arch = "wasm32", feature = "wasm-runtime"))]
+	async fn coordinated_sql<T: 'static>(
+		&self,
+		future: impl Future<Output = Result<T>> + 'static,
+	) -> Result<T> {
+		if self.handle()?.supports_synchronous_sqlite() {
+			let owner = Arc::as_ptr(&self.transaction_coordinator) as usize;
+			if wasm_progress::is_synchronous(owner) {
+				return tokio::task::unconstrained(future).await;
+			}
+			let result = wasm_progress::register(owner, future)?;
+			let driver = result.attach_driver();
+			let coordinator = Arc::clone(&self.transaction_coordinator);
+			wasm_bindgen_futures::spawn_local(async move {
+				driver.await;
+				// Keep the pointer identity alive until registry membership retires.
+				drop(coordinator);
+			});
+			return result.await;
+		}
+		future.await
+	}
+
 	/// Runs one SQLite operation inside a `rivet.sqlite.*` span when the
 	/// current invocation is traced.
 	pub(super) async fn traced<T>(
@@ -428,6 +452,16 @@ impl SqliteDb {
 		operation: SqliteOperation,
 		future: impl Future<Output = Result<T>>,
 	) -> Result<T> {
+		#[cfg(all(target_arch = "wasm32", feature = "wasm-runtime"))]
+		let future = async {
+			if self.handle()?.supports_synchronous_sqlite() {
+				// Keep admission and the atomic remote request in one poll. A real
+				// coordinator wait still suspends; no application tasks are pumped.
+				tokio::task::unconstrained(future).await
+			} else {
+				future.await
+			}
+		};
 		let Some(mut span) = self
 			.invocation_telemetry
 			.as_ref()
@@ -702,8 +736,14 @@ impl SqliteDb {
 
 	pub async fn exec(&self, sql: impl Into<String>) -> Result<QueryResult> {
 		let sql = sql.into();
-		self.traced(SqliteOperation::Exec, self.exec_untraced(sql))
-			.await
+		#[cfg(all(target_arch = "wasm32", feature = "wasm-runtime"))]
+		let task = {
+			let db = self.clone();
+			self.coordinated_sql(async move { db.exec_untraced(sql).await })
+		};
+		#[cfg(not(all(target_arch = "wasm32", feature = "wasm-runtime")))]
+		let task = self.exec_untraced(sql);
+		self.traced(SqliteOperation::Exec, task).await
 	}
 
 	async fn exec_untraced(&self, sql: String) -> Result<QueryResult> {
@@ -756,8 +796,14 @@ impl SqliteDb {
 		params: Option<Vec<BindParam>>,
 	) -> Result<QueryResult> {
 		let sql = sql.into();
-		self.traced(SqliteOperation::Query, self.query_untraced(sql, params))
-			.await
+		#[cfg(all(target_arch = "wasm32", feature = "wasm-runtime"))]
+		let task = {
+			let db = self.clone();
+			self.coordinated_sql(async move { db.query_untraced(sql, params).await })
+		};
+		#[cfg(not(all(target_arch = "wasm32", feature = "wasm-runtime")))]
+		let task = self.query_untraced(sql, params);
+		self.traced(SqliteOperation::Query, task).await
 	}
 
 	async fn query_untraced(
@@ -825,8 +871,14 @@ impl SqliteDb {
 		params: Option<Vec<BindParam>>,
 	) -> Result<ExecResult> {
 		let sql = sql.into();
-		self.traced(SqliteOperation::Run, self.run_untraced(sql, params))
-			.await
+		#[cfg(all(target_arch = "wasm32", feature = "wasm-runtime"))]
+		let task = {
+			let db = self.clone();
+			self.coordinated_sql(async move { db.run_untraced(sql, params).await })
+		};
+		#[cfg(not(all(target_arch = "wasm32", feature = "wasm-runtime")))]
+		let task = self.run_untraced(sql, params);
+		self.traced(SqliteOperation::Run, task).await
 	}
 
 	async fn run_untraced(
@@ -889,8 +941,14 @@ impl SqliteDb {
 		params: Option<Vec<BindParam>>,
 	) -> Result<ExecuteResult> {
 		let sql = sql.into();
-		self.traced(SqliteOperation::Execute, self.execute_untraced(sql, params))
-			.await
+		#[cfg(all(target_arch = "wasm32", feature = "wasm-runtime"))]
+		let task = {
+			let db = self.clone();
+			self.coordinated_sql(async move { db.execute_untraced(sql, params).await })
+		};
+		#[cfg(not(all(target_arch = "wasm32", feature = "wasm-runtime")))]
+		let task = self.execute_untraced(sql, params);
+		self.traced(SqliteOperation::Execute, task).await
 	}
 
 	async fn execute_untraced(
@@ -954,11 +1012,14 @@ impl SqliteDb {
 		&self,
 		statements: Vec<SqliteBatchStatement>,
 	) -> Result<Vec<ExecuteResult>> {
-		self.traced(
-			SqliteOperation::ExecuteBatch,
-			self.execute_batch_untraced(statements),
-		)
-		.await
+		#[cfg(all(target_arch = "wasm32", feature = "wasm-runtime"))]
+		let task = {
+			let db = self.clone();
+			self.coordinated_sql(async move { db.execute_batch_untraced(statements).await })
+		};
+		#[cfg(not(all(target_arch = "wasm32", feature = "wasm-runtime")))]
+		let task = self.execute_batch_untraced(statements);
+		self.traced(SqliteOperation::ExecuteBatch, task).await
 	}
 
 	async fn execute_batch_untraced(
@@ -1004,7 +1065,7 @@ impl SqliteDb {
 					.context("commit sqlite batch transaction")?;
 				Ok(results)
 			};
-			run_detached_transaction_task(batch, "sqlite batch transaction task failed").await
+			run_detached_transaction_task(self, batch, "sqlite batch transaction task failed").await
 		};
 
 		match result {
@@ -1112,6 +1173,7 @@ impl SqliteDb {
 	pub async fn close(&self) -> Result<()> {
 		let db = self.clone();
 		run_detached_transaction_task(
+			self,
 			async move {
 				let _gate = db.shutdown_transaction_coordinator().await;
 				db.close_backend(NativeClose::Bounded).await
@@ -1388,7 +1450,87 @@ impl SqliteDb {
 		}
 	}
 
+	/// Runs the existing coordinator inline only when the guest transport can
+	/// complete remote I/O synchronously. No executor or application callbacks
+	/// are pumped, and a suspended operation is never credited as completed.
+	#[cfg(all(target_arch = "wasm32", feature = "wasm-runtime"))]
+	/// `refuse_behind_pending` is false only for `ROLLBACK`, which is never refused: it waits for
+	/// the actor's earlier request on the same connection instead.
+	pub(super) fn run_synchronous<T>(
+		&self,
+		future: impl std::future::Future<Output = Result<T>>,
+		refuse_behind_pending: bool,
+	) -> Result<T> {
+		use std::{
+			future::Future,
+			task::{Context, Poll, Waker},
+		};
+		if self.backend() != SqliteBackend::RemoteEnvoy {
+			anyhow::bail!("WASM synchronous SQL requires the remote backend");
+		}
+		let config = self.runtime_config()?;
+		let scope = config.handle.enter_synchronous_sqlite()?;
+		let _owner_scope =
+			wasm_progress::enter_synchronous(Arc::as_ptr(&self.transaction_coordinator) as usize);
+		let owner = Arc::as_ptr(&self.transaction_coordinator) as usize;
+
+		// Like a native synchronous call, fail fast with the retryable `sqlite.writer_busy`
+		// instead of waiting behind work that waits on the network. Earlier work is not driven
+		// here: polling it could send it from this blocked stack.
+		if refuse_behind_pending && scope.has_pending(self.actor_id.as_deref()) {
+			return Err(SqliteRuntimeError::WriterBusy.build());
+		}
+
+		// A synchronous stack polls only registered Rust SQL and its protocol
+		// ACKs. Application futures remain on the normal guest task queue.
+		let mut future = std::pin::pin!(tokio::task::unconstrained(future));
+		let mut submitted_current = 0u32;
+		let mut attempts = 0usize;
+		let result = loop {
+			let before = scope.sent();
+			let polled = future
+				.as_mut()
+				.poll(&mut Context::from_waker(Waker::noop()));
+			submitted_current =
+				submitted_current.saturating_add(scope.sent().saturating_sub(before));
+			if let Poll::Ready(result) = polled {
+				break result;
+			}
+
+			// The coordinator holds this call behind earlier work. Nothing was sent yet, so
+			// refuse and let the caller retry.
+			if submitted_current == 0 {
+				break Err(SqliteRuntimeError::WriterBusy.build());
+			}
+
+			// This call already sent work, so it must finish: settle the earlier Rust SQL it
+			// waits on and poll again.
+			if attempts < TRANSACTION_COORDINATOR_QUEUE_CAPACITY {
+				attempts += 1;
+				wasm_progress::advance_ready(owner);
+				continue;
+			}
+			tracing::error!(
+				actor_id = self.actor_id.as_deref().unwrap_or("<unknown>"),
+				sent_requests = submitted_current,
+				"synchronous WASM SQLite operation suspended after submitting remote work"
+			);
+			// Its outcome is unknown, so the generation cannot continue.
+			self.abort_generation("synchronous SQL suspended after submitting remote work");
+			break Err(SqliteRuntimeError::Closed.build());
+		};
+		if scope.failed() {
+			self.abort_generation("synchronous remote SQL transport failed");
+		}
+		result
+	}
+
 	pub fn runtime_config(&self) -> Result<SqliteRuntimeConfig> {
+		#[cfg(all(target_arch = "wasm32", feature = "wasm-runtime"))]
+		if self.worker_fatal_reported.load(Ordering::Acquire) {
+			return Err(SqliteRuntimeError::Closed.build());
+		}
+
 		Ok(SqliteRuntimeConfig {
 			handle: self.handle()?,
 			actor_id: self
@@ -1477,6 +1619,22 @@ impl SqliteDb {
 		}
 	}
 
+	/// Preserve the protocol error for normal mapping, while preventing a WASM
+	/// generation with an unconfirmed sent request from continuing after reconnect.
+	fn retire_on_remote_request_error(&self, error: anyhow::Error) -> anyhow::Error {
+		#[cfg(all(target_arch = "wasm32", feature = "wasm-runtime"))]
+		if error
+			.downcast_ref::<RemoteSqliteIndeterminateResultError>()
+			.is_some()
+			|| error
+				.downcast_ref::<rivet_envoy_client::utils::SqliteRequestTimeoutError>()
+				.is_some_and(|timeout| timeout.sent)
+		{
+			self.abort_generation("remote SQL request failed after submission");
+		}
+		error
+	}
+
 	fn remote_config(&self) -> Result<RemoteSqliteConfig> {
 		let config = self.runtime_config()?;
 		let generation = config
@@ -1501,7 +1659,7 @@ impl SqliteDb {
 				sql: sql.into(),
 			})
 			.await
-			.map_err(remote_request_error)?;
+			.map_err(|error| remote_request_error(self.retire_on_remote_request_error(error)))?;
 
 		match response {
 			protocol::SqliteExecResponse::SqliteExecOk(ok) => {
@@ -1530,7 +1688,8 @@ impl SqliteDb {
 				},
 				expected_session,
 			)
-			.await?;
+			.await
+			.map_err(|error| self.retire_on_remote_request_error(error))?;
 
 		match response {
 			protocol::SqliteExecResponse::SqliteExecOk(ok) => {
@@ -1558,7 +1717,7 @@ impl SqliteDb {
 				params: params.map(protocol_bind_params),
 			})
 			.await
-			.map_err(remote_request_error)?;
+			.map_err(|error| remote_request_error(self.retire_on_remote_request_error(error)))?;
 
 		match response {
 			protocol::SqliteExecuteResponse::SqliteExecuteOk(ok) => {
@@ -1590,7 +1749,7 @@ impl SqliteDb {
 					.collect(),
 			})
 			.await
-			.map_err(remote_request_error)?;
+			.map_err(|error| remote_request_error(self.retire_on_remote_request_error(error)))?;
 
 		match response {
 			protocol::SqliteExecuteBatchResponse::SqliteExecuteBatchOk(ok) => Ok(ok
@@ -1623,7 +1782,8 @@ impl SqliteDb {
 				},
 				expected_session,
 			)
-			.await?;
+			.await
+			.map_err(|error| self.retire_on_remote_request_error(error))?;
 
 		match response {
 			protocol::SqliteExecuteResponse::SqliteExecuteOk(ok) => {

@@ -1,3 +1,5 @@
+#[cfg(all(target_arch = "wasm32", feature = "wasm-runtime"))]
+pub use rivet_envoy_client::config::WasmWebSocketFactory;
 use std::collections::HashMap;
 use std::env;
 use std::io::Cursor;
@@ -315,6 +317,8 @@ pub struct ServeConfig {
 	pub serverless_validate_endpoint: bool,
 	pub serverless_max_start_payload_bytes: usize,
 	pub serverless_cache_envoy: bool,
+	#[cfg(all(target_arch = "wasm32", feature = "wasm-runtime"))]
+	pub websocket_factory: Option<Arc<rivet_envoy_client::config::WasmWebSocketFactory>>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -688,6 +692,8 @@ impl CoreRegistry {
 						rivet_envoy_client::config::DEFAULT_STOPPED_GENERATION_FLOOR_CAPACITY,
 					callbacks: callbacks.clone(),
 					connector: None,
+					#[cfg(all(target_arch = "wasm32", feature = "wasm-runtime"))]
+					websocket_factory: config.websocket_factory.clone(),
 				})
 			}
 		};
@@ -1483,7 +1489,7 @@ impl RegistryDispatcher {
 			factory.config().has_database,
 			factory.config().remote_sqlite,
 		)?
-		.with_deferred_commits(factory.config().sqlite_deferred_commits)?;
+		.with_deferred_commits(factory.config().sqlite_deferred_commits);
 		#[cfg(feature = "sqlite-local")]
 		sql.set_worker_pool(self.sqlite_pool.clone());
 		let ctx = ActorContext::build(

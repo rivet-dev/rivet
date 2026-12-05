@@ -1210,6 +1210,12 @@ impl Sessions {
 							&self.remote.pool,
 							sqlite_embedded::guard::ConnectionGuard {
 								max_result_bytes: self.remote.max_response_bytes as u64,
+								// A larger configured response must also be a valid SQLite row.
+								// Preserve the default input limit for smaller response budgets.
+								max_length_bytes: sqlite_embedded::guard::ConnectionGuard::default(
+								)
+								.max_length_bytes
+								.max(self.remote.max_response_bytes.min(i32::MAX as usize) as i32),
 								..Default::default()
 							},
 						)

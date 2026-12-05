@@ -1,28 +1,28 @@
 #[cfg(target_arch = "wasm32")]
 mod imp {
 	use std::sync::Arc;
-	use std::sync::atomic::Ordering;
+	use std::sync::atomic::{AtomicU64, Ordering};
 	use std::time::Duration;
 
-	use js_sys::{Array, Function, Promise, Reflect, Uint8Array};
+	use js_sys::{Array, Uint8Array};
 	use rivet_envoy_protocol as protocol;
 	use tokio::sync::{Semaphore, mpsc, oneshot};
 	use tracing::Instrument;
 	use vbare::Versioned;
 	use wasm_bindgen::{JsCast, JsValue, closure::Closure};
-	use wasm_bindgen_futures::JsFuture;
 	use web_sys::{BinaryType, CloseEvent, ErrorEvent, Event, MessageEvent, WebSocket};
 
 	use crate::context::{HttpWsTxMessage, SharedContext, WsTxMessage};
 	use crate::envoy::ToEnvoyMessage;
-	use crate::utils::{parse_ws_close_reason, reconnect_delay};
+	use crate::utils::{parse_ws_close_reason, reconnect_delay, sleep};
 
 	const STABLE_CONNECTION_MS: u64 = 60_000;
 	const NORMAL_CLOSE_CODE: u16 = 1000;
 
-	enum ConnectionEvent {
+	pub(crate) enum ConnectionEvent {
 		Open,
 		Message(Vec<u8>),
+		Deferred(protocol::ToEnvoy),
 		Close { code: u16, reason: String },
 		Error(String),
 		WriteFailed,
@@ -94,8 +94,11 @@ mod imp {
 	) -> anyhow::Result<(u64, Option<crate::utils::ParsedCloseReason>)> {
 		let url = super::super::ws_url(shared);
 		let protocols = protocols(&shared.config.token);
-		let ws = WebSocket::new_with_str_sequence(&url, protocols.as_ref())
-			.map_err(|error| anyhow::anyhow!("failed to create websocket: {}", js_error(error)))?;
+		let ws = match &shared.config.websocket_factory {
+			Some(factory) => factory.create(&url, protocols.as_ref()),
+			None => WebSocket::new_with_str_sequence(&url, protocols.as_ref()),
+		}
+		.map_err(|error| anyhow::anyhow!("failed to create websocket: {}", js_error(error)))?;
 		ws.set_binary_type(BinaryType::Arraybuffer);
 
 		let (event_tx, mut event_rx) = mpsc::unbounded_channel::<ConnectionEvent>();
@@ -108,7 +111,10 @@ mod imp {
 		};
 		ws.set_onopen(Some(onopen.as_ref().unchecked_ref()));
 
+		let message_session = Arc::new(AtomicU64::new(0));
 		let onmessage = {
+			let shared = Arc::clone(shared);
+			let message_session = Arc::clone(&message_session);
 			let event_tx = event_tx.clone();
 			let envoy_key = shared.envoy_key.clone();
 			Closure::<dyn FnMut(MessageEvent)>::wrap(Box::new(move |event: MessageEvent| {
@@ -117,6 +123,13 @@ mod imp {
 					tracing::warn!(%envoy_key, "received non-binary websocket message");
 					return;
 				};
+				if super::super::wasm_sync::try_complete_async_bytes(
+					&shared,
+					message_session.load(Ordering::Acquire),
+					&bytes,
+				) {
+					return;
+				}
 				let _ = event_tx.send(ConnectionEvent::Message(bytes));
 			}))
 		};
@@ -156,7 +169,9 @@ mod imp {
 			ConnectionEvent::Error(message) => {
 				anyhow::bail!("websocket failed to open: {message}");
 			}
-			ConnectionEvent::Message(_) | ConnectionEvent::WriteFailed => {
+			ConnectionEvent::Message(_)
+			| ConnectionEvent::Deferred(_)
+			| ConnectionEvent::WriteFailed => {
 				anyhow::bail!("websocket produced an unexpected event before opening");
 			}
 		}
@@ -181,6 +196,8 @@ mod imp {
 			));
 		}
 
+		super::super::wasm_sync::install(shared, &ws, session, event_tx.clone());
+		message_session.store(session, Ordering::Release);
 		tracing::info!(
 			endpoint = %shared.config.endpoint,
 			namespace = %shared.config.namespace,
@@ -214,6 +231,12 @@ mod imp {
 										tracing::error!(error = %js_error(error), "failed to send ws message");
 										let _ = event_tx.send(ConnectionEvent::WriteFailed);
 										break;
+									}
+									// Storage frames use the same backpressure as HTTP frames.
+									// Keep room for control traffic instead of filling the
+									// JavaScript transport with an entire storage backlog.
+									while ws.buffered_amount() > 1024 * 1024 {
+										sleep(Duration::from_millis(5)).await;
 									}
 								}
 								EitherWrite::Legacy(WsTxMessage::Close) => {
@@ -272,7 +295,26 @@ mod imp {
 						protocol::PROTOCOL_VERSION,
 					)?;
 
-					super::super::forward_to_envoy(shared, session, decoded).await;
+					match decoded {
+						protocol::ToEnvoy::ToEnvoyPing(ping) => {
+							// As on the native transport, pongs bypass queued data.
+							// send() still uses the configured WebSocket and runtime
+							// network policy; no deadline or admission is relaxed.
+							if let Some(pong) = super::super::encode_pong(shared, ping) {
+								let pong = Uint8Array::from(pong.as_slice());
+								if let Err(error) = ws.send_with_array_buffer(&pong.buffer()) {
+									tracing::error!(error = %js_error(error), "failed to send websocket pong");
+									break;
+								}
+							}
+						}
+						other => super::super::forward_to_envoy(shared, session, other).await,
+					}
+				}
+				ConnectionEvent::Deferred(message) => {
+					// Synchronous reads append here, behind bytes already captured by
+					// onmessage. Bypassing this queue can put HTTP bodies before heads.
+					super::super::forward_to_envoy(shared, session, message).await;
 				}
 				ConnectionEvent::Close { code, reason } => {
 					tracing::info!(code, reason = %reason, "websocket closed");
@@ -341,24 +383,6 @@ mod imp {
 		}
 	}
 
-	async fn sleep(delay: Duration) {
-		let delay_ms = delay.as_millis().min(u32::MAX as u128) as f64;
-		let promise = Promise::new(&mut |resolve, _reject| {
-			let global = js_sys::global();
-			let set_timeout = Reflect::get(&global, &JsValue::from_str("setTimeout"))
-				.ok()
-				.and_then(|value| value.dyn_into::<Function>().ok());
-
-			if let Some(set_timeout) = set_timeout {
-				let _ = set_timeout.call2(&global, &resolve, &JsValue::from_f64(delay_ms));
-			} else {
-				let _ = resolve.call0(&JsValue::UNDEFINED);
-			}
-		});
-
-		let _ = JsFuture::from(promise).await;
-	}
-
 	fn js_error(error: JsValue) -> String {
 		error
 			.as_string()
@@ -393,3 +417,6 @@ mod imp {
 }
 
 pub use imp::start_connection;
+
+#[cfg(target_arch = "wasm32")]
+pub(crate) use imp::ConnectionEvent;

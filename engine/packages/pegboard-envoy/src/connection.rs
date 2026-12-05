@@ -1143,6 +1143,7 @@ async fn handle_sub_stream(
 			let reply_version =
 				pegboard::envoy_protocol::reply_version(&ctx, &peer, request_version);
 			let mut stream_finalized_by_reply = false;
+			let mut client_close_forwarded = false;
 			let handler = async {
 				let actor_handle = Box::pin(actor_handle(&conn, &tasks, &actor_id)).await?;
 
@@ -1189,7 +1190,7 @@ async fn handle_sub_stream(
 								break;
 							};
 
-							let (message_id, tunnel_msg) =
+							let (message_id, tunnel_msg, client_close) =
 								gateway_tunnel_message(payload, message_key, conn.version)?;
 							last_message_id = message_id;
 							match tunnel_msg {
@@ -1200,6 +1201,7 @@ async fn handle_sub_stream(
 									Box::pin(actor_handle.recv_tunnel_msg(tunnel_msg)).await?;
 								}
 							}
+							client_close_forwarded |= is_websocket && client_close;
 						},
 						reply = to_recipient_rx.recv() => {
 							let Some(reply) = reply else {
@@ -1259,8 +1261,10 @@ async fn handle_sub_stream(
 			.await;
 			conn.tunnel_removed.notify_waiters();
 
-			// Handle ungraceful termination with best effort closure
-			if !stream_finalized_by_reply && !connection_ended {
+			// A gateway finishes input after sending its client's Close. That accepted
+			// Close stays on the actor lane; a direct fallback could overtake it and
+			// replace its code/reason. Only an ungraceful end needs a fallback.
+			if !stream_finalized_by_reply && !connection_ended && !client_close_forwarded {
 				last_message_id.message_index = last_message_id.message_index.wrapping_add(1);
 
 				let message_kind = if is_websocket {
@@ -3220,7 +3224,7 @@ fn gateway_tunnel_message(
 	payload: Bytes,
 	message_key: ([u8; 4], [u8; 4]),
 	envoy_version: u16,
-) -> Result<(p::MessageId, GatewayTunnelMessage)> {
+) -> Result<(p::MessageId, GatewayTunnelMessage, bool)> {
 	let view = p::versioned::ToEnvoy::open(payload)?;
 	let p::ToEnvoyRef::ToEnvoyTunnelMessage(tunnel_msg) = view.get() else {
 		bail!("unexpected envoy msg in tunnel");
@@ -3231,13 +3235,25 @@ fn gateway_tunnel_message(
 		"tunnel identity changed",
 	);
 	let message_id = message_id.to_owned();
+	let client_close = matches!(
+		tunnel_msg.message_kind(),
+		p::ToEnvoyTunnelMessageKindRef::ToEnvoyWebSocketClose(_)
+	);
 	if envoy_version == p::PROTOCOL_VERSION {
-		return Ok((message_id, GatewayTunnelMessage::Encoded(view.into_bytes())));
+		return Ok((
+			message_id,
+			GatewayTunnelMessage::Encoded(view.into_bytes()),
+			client_close,
+		));
 	}
 	let p::ToEnvoy::ToEnvoyTunnelMessage(tunnel_msg) = view.to_owned() else {
 		bail!("unexpected envoy msg in tunnel");
 	};
-	Ok((message_id, GatewayTunnelMessage::Message(tunnel_msg)))
+	Ok((
+		message_id,
+		GatewayTunnelMessage::Message(tunnel_msg),
+		client_close,
+	))
 }
 
 /// The version header of a payload encoded with its embedded version.

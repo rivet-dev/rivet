@@ -34,6 +34,8 @@ pub enum StopStatus {
 }
 
 pub struct SharedContext {
+	#[cfg(all(feature = "wasm-transport", target_arch = "wasm32"))]
+	pub(crate) wasm_sync: crate::connection::wasm_sync::State,
 	pub config: EnvoyConfig,
 	pub envoy_key: String,
 	pub envoy_tx: mpsc::UnboundedSender<ToEnvoyMessage>,

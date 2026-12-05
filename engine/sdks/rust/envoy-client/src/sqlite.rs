@@ -190,8 +190,28 @@ pub async fn handle_remote_sqlite_request(
 	expected_session: Option<u64>,
 	response_tx: oneshot::Sender<anyhow::Result<RemoteSqliteResponseEnvelope>>,
 ) {
-	let request_id = ctx.next_remote_sqlite_request_id;
-	ctx.next_remote_sqlite_request_id += 1;
+	#[cfg(all(feature = "wasm-transport", target_arch = "wasm32"))]
+	let request_id = ctx.shared.wasm_sync.next_request.try_update(
+		std::sync::atomic::Ordering::AcqRel,
+		std::sync::atomic::Ordering::Acquire,
+		|id| id.checked_add(1),
+	);
+	#[cfg(all(feature = "wasm-transport", target_arch = "wasm32"))]
+	let request_id = match request_id {
+		Ok(id) => id,
+		Err(_) => {
+			let _ = response_tx.send(Err(anyhow::anyhow!(
+				"remote SQLite request identifiers exhausted"
+			)));
+			return;
+		}
+	};
+	#[cfg(not(all(feature = "wasm-transport", target_arch = "wasm32")))]
+	let request_id = {
+		let id = ctx.next_remote_sqlite_request_id;
+		ctx.next_remote_sqlite_request_id += 1;
+		id
+	};
 
 	let entry = RemoteSqliteRequestEntry {
 		request,
@@ -383,7 +403,9 @@ fn handle_remote_sqlite_response(
 /// Returns the engine's reply when it answered that it cannot say if the request took effect.
 /// The caller handles this exactly like a response lost to a disconnect, because in both cases a
 /// write may have landed.
-fn indeterminate_reply(response: &RemoteSqliteResponse) -> Option<&protocol::SqliteErrorResponse> {
+pub(crate) fn indeterminate_reply(
+	response: &RemoteSqliteResponse,
+) -> Option<&protocol::SqliteErrorResponse> {
 	let error = match response {
 		RemoteSqliteResponse::Exec(protocol::SqliteExecResponse::SqliteErrorResponse(error))
 		| RemoteSqliteResponse::Execute(protocol::SqliteExecuteResponse::SqliteErrorResponse(
@@ -659,9 +681,13 @@ pub(crate) fn expire_remote_sqlite_request(
 		age_ms = now.duration_since(request.timestamp).as_millis() as u64,
 		"remote sqlite request expired at its deadline; if was_sent=true this indicates an abandoned in-flight request"
 	);
+	// Typed like the page path, so a sent request's unknown outcome retires its generation.
 	let _ = request
 		.response_tx
-		.send(Err(anyhow::anyhow!("remote sqlite request timed out")));
+		.send(Err(anyhow::anyhow!(SqliteRequestTimeoutError {
+			operation: kind,
+			sent: request.sent,
+		})));
 }
 
 pub fn fail_sqlite_requests_with_shutdown(ctx: &mut EnvoyContext) {
