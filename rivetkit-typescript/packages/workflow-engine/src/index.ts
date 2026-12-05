@@ -836,10 +836,14 @@ export async function replayWorkflowFromStep(
 	if (entryId !== undefined) {
 		const target = entries.find(({ entry }) => entry.id === entryId);
 		if (!target) {
-			throw new WorkflowReplayError(`Workflow step not found: ${entryId}`);
+			throw new WorkflowReplayError(
+				`Workflow step not found: ${entryId}`,
+			);
 		}
 		if (target.entry.kind.type !== "step") {
-			throw new WorkflowReplayError("Workflow replay target must be a step");
+			throw new WorkflowReplayError(
+				"Workflow replay target must be a step",
+			);
 		}
 
 		const replayBoundary = findReplayBoundaryEntry(entries, target);

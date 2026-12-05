@@ -93,10 +93,15 @@ function workflowReplayInFlightError(): RivetError {
 function workflowReplayUnavailableError(
 	error: WorkflowReplayError,
 ): RivetError {
-	return new RivetError("actor", "workflow_replay_unavailable", error.message, {
-		public: true,
-		statusCode: 409,
-	});
+	return new RivetError(
+		"actor",
+		"workflow_replay_unavailable",
+		error.message,
+		{
+			public: true,
+			statusCode: 409,
+		},
+	);
 }
 
 function isWorkflowReplayBlockedByRunningEntry(error: unknown): boolean {

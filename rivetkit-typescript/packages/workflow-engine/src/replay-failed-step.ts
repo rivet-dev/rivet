@@ -75,7 +75,11 @@ export async function replayFailedStep(
 			target.location[ancestor.location.length];
 		switch (ancestor.kind.type) {
 			case "loop": {
-				const metadata = await loadMetadata(storage, driver, ancestor.id);
+				const metadata = await loadMetadata(
+					storage,
+					driver,
+					ancestor.id,
+				);
 				// A loop stores only its latest checkpoint, so it can resume only
 				// at the iteration that failed.
 				if (
@@ -278,7 +282,8 @@ function enclosingBranches(storage: Storage, entry: Entry) {
 	return Array.from(storage.history.entries.values())
 		.filter(
 			(ancestor) =>
-				(ancestor.kind.type === "join" || ancestor.kind.type === "race") &&
+				(ancestor.kind.type === "join" ||
+					ancestor.kind.type === "race") &&
 				ancestor.location.length < entry.location.length &&
 				isLocationPrefix(ancestor.location, entry.location),
 		)
@@ -286,7 +291,9 @@ function enclosingBranches(storage: Storage, entry: Entry) {
 		.map((ancestor) => {
 			const segment = entry.location[ancestor.location.length];
 			const name =
-				typeof segment === "number" ? storage.nameRegistry[segment] : undefined;
+				typeof segment === "number"
+					? storage.nameRegistry[segment]
+					: undefined;
 			const branches =
 				ancestor.kind.type === "join" || ancestor.kind.type === "race"
 					? ancestor.kind.data.branches

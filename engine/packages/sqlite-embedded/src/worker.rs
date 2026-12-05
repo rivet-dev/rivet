@@ -3,6 +3,8 @@
 //! Every database is a serial queue: at most one pool thread holds its connection at a time,
 //! runs one command, and requeues the database if more work is waiting. A connection with an
 //! open explicit transaction stays with its database between commands and holds no thread.
+//! A caller that blocks on its command anyway may run it on its own thread instead, but only
+//! while the database is idle; it then holds the connection exactly as a pool thread would.
 //! Pool threads must be plain OS threads, never Tokio workers, because VFS callbacks block on
 //! the Tokio runtime with `block_on` and sleep with `std::thread::sleep`.
 
@@ -940,7 +942,52 @@ impl DatabaseSlot {
 			self.finish_idle();
 			return;
 		};
+		self.run_action(action);
+	}
 
+	/// Takes the parked connection for one statement on the calling thread instead of a pool
+	/// thread. Only an idle database gives it up: running, no thread holds or awaits it, no
+	/// command is queued, no close is pending, and no uncork waits to run after the next command.
+	fn try_take_for_inline(self: &Arc<Self>) -> Option<InlineReservation> {
+		let mut work = self.work.lock();
+		// Read under the lock: a close marks the state before it takes this lock to request the
+		// close, so a close that began is seen here or finds the connection taken, and then
+		// waits for the statement like a close waits for a pool thread's command.
+		if self.inner.state.load(Ordering::Acquire) != STATE_RUNNING
+			|| work.scheduled
+			|| !work.commands.is_empty()
+			|| work.close_requested_at.is_some()
+		{
+			return None;
+		}
+		// The statement counts as a command that may wait from the moment it holds the
+		// connection, as a queued one counts before it queues. An uncork queued meanwhile then
+		// sees it ahead and keeps counting itself. Counted before the connection is taken so
+		// nothing fallible follows the take.
+		let (reply, result) = Reply::new(&self.inner, true);
+		match std::mem::replace(&mut work.connection, ConnectionSlot::Running) {
+			// A pending uncork runs after the command that ends its transaction and may wait
+			// on storage, so that command stays on a pool thread.
+			ConnectionSlot::Parked(open) if open.pending_uncork.is_none() => {
+				// Marked scheduled like a database a pool thread took, so no thread takes it
+				// until the statement parks the connection again.
+				work.scheduled = true;
+				Some(InlineReservation {
+					open,
+					reply,
+					result,
+				})
+			}
+			other => {
+				work.connection = other;
+				None
+			}
+		}
+	}
+
+	/// Runs one action on the calling thread, then parks what it leaves in the slot. A panic
+	/// marks the database dead instead of unwinding into the caller.
+	fn run_action(self: &Arc<Self>, action: Action) {
 		let ran_command = matches!(action, Action::Run(..));
 		let released = matches!(action, Action::Release(_));
 		let outcome =
@@ -959,6 +1006,12 @@ impl DatabaseSlot {
 				ConnectionSlot::Gone
 			}
 		};
+		self.park(next, ran_command, released);
+	}
+
+	/// Puts `next` back in the slot after an action, then requeues the database if more work
+	/// arrived meanwhile or clears its scheduled mark.
+	fn park(self: &Arc<Self>, next: ConnectionSlot, ran_command: bool, released: bool) {
 		let gone = matches!(next, ConnectionSlot::Gone);
 
 		let requeue = {
@@ -1163,6 +1216,75 @@ pub struct SqliteWorkerHandle {
 	_pool: SqlitePool,
 	/// What the commits of `execute` and `exec` through this handle do when storage is behind.
 	admission: CommitAdmission,
+}
+
+/// What [`DatabaseSlot::try_take_for_inline`] hands the calling thread: the connection and the
+/// counted reply of the statement it will run.
+struct InlineReservation {
+	open: OpenConnection,
+	reply: Reply<Result<SqliteWorkerResult<ExecuteResult>>>,
+	result: oneshot::Receiver<Result<SqliteWorkerResult<ExecuteResult>>>,
+}
+
+/// A database's connection, taken by the calling thread for one statement; see
+/// [`SqliteWorkerHandle::try_begin_inline`]. Dropping it unused, including while a panic
+/// unwinds, parks the connection again.
+pub(crate) struct SqliteInlineTurn {
+	slot: Arc<DatabaseSlot>,
+	/// Present until the statement runs or the turn drops.
+	open: Option<OpenConnection>,
+	/// Present until the statement's command is built.
+	reply: Option<Reply<Result<SqliteWorkerResult<ExecuteResult>>>>,
+	result: oneshot::Receiver<Result<SqliteWorkerResult<ExecuteResult>>>,
+	admission: CommitAdmission,
+}
+
+impl SqliteInlineTurn {
+	/// Runs one statement on the calling thread through the same action a pool thread runs, so
+	/// it behaves as if it had queued on an idle database: the same commit admission,
+	/// interrupt, metrics, panic handling and idle release.
+	pub(crate) fn execute_profiled(
+		mut self,
+		sql: String,
+		params: Option<Vec<BindParam>>,
+	) -> Result<SqliteWorkerResult<ExecuteResult>> {
+		// The whole command is built while the turn still owns the connection, so a panic here
+		// parks it again through `Drop`. From the take on, nothing can fail before the action's
+		// panic boundary.
+		let Some(reply) = self.reply.take() else {
+			return Err(sqlite_worker_dead_error());
+		};
+		let command = QueuedCommand {
+			command: SqliteCommand::Execute {
+				sql,
+				params,
+				enqueued_at: Some(Instant::now()),
+				admission: self.admission,
+				reply,
+			},
+			trace: WorkerTrace::capture(),
+		};
+		let Some(open) = self.open.take() else {
+			return Err(sqlite_worker_dead_error());
+		};
+		self.slot.run_action(Action::Run(open, command));
+
+		// The action sent the reply before returning. It drops the reply unsent only when the
+		// command panicked, which left the database dead.
+		self.result
+			.try_recv()
+			.map_err(|_| sqlite_worker_dead_error())?
+	}
+}
+
+impl Drop for SqliteInlineTurn {
+	fn drop(&mut self) {
+		// The unrun statement stops counting before the connection is free again.
+		drop(self.reply.take());
+		if let Some(open) = self.open.take() {
+			self.slot.park(ConnectionSlot::Parked(open), false, false);
+		}
+	}
 }
 
 struct SqliteWorkerInner {
@@ -1546,6 +1668,24 @@ impl SqliteWorkerHandle {
 			reply,
 		})?;
 		result.await.map_err(|_| sqlite_worker_dead_error())?
+	}
+
+	/// Takes the database's connection for one command on the calling thread, which saves a
+	/// caller that blocks anyway the two thread handoffs of the pool. Returns `None` while a pool
+	/// thread holds or awaits the connection, a command is queued, or a close is pending; the
+	/// caller then queues the command as usual.
+	///
+	/// The caller must be a plain thread, never a Tokio worker or a thread inside `block_on`,
+	/// because VFS callbacks block on the runtime as they do on a pool thread.
+	pub(crate) fn try_begin_inline(&self) -> Option<SqliteInlineTurn> {
+		let reservation = self.slot.try_take_for_inline()?;
+		Some(SqliteInlineTurn {
+			slot: Arc::clone(&self.slot),
+			open: Some(reservation.open),
+			reply: Some(reservation.reply),
+			result: reservation.result,
+			admission: self.admission,
+		})
 	}
 
 	/// Runs `statements` in order as one command, so they take one turn on the pool instead of
