@@ -420,10 +420,11 @@ pub fn exec_statements(
 		let rc = unsafe { sqlite3_prepare_v2(db, remaining, -1, &mut stmt, &mut tail) };
 		let _stmt = FinalizeOnDrop(stmt);
 		if rc != SQLITE_OK {
-			return Err(sqlite_error(
+			return Err(sqlite_error_at(
 				db,
 				statement_index,
 				"failed to prepare sqlite exec statement",
+				(remaining as usize).saturating_sub(c_sql.as_ptr() as usize),
 			));
 		}
 
@@ -454,10 +455,11 @@ pub fn exec_statements(
 				break;
 			}
 			if step_rc != SQLITE_ROW {
-				return Err(sqlite_error(
+				return Err(sqlite_error_at(
 					db,
 					statement_index,
 					"failed to step sqlite exec statement",
+					(remaining as usize).saturating_sub(c_sql.as_ptr() as usize),
 				));
 			}
 
@@ -499,10 +501,11 @@ pub fn exec_statements_profiled(
 		let rc = unsafe { sqlite3_prepare_v2(db, remaining, -1, &mut stmt, &mut tail) };
 		let _stmt = FinalizeOnDrop(stmt);
 		if rc != SQLITE_OK {
-			return Err(sqlite_error(
+			return Err(sqlite_error_at(
 				db,
 				statement_index,
 				"failed to prepare sqlite exec statement",
+				(remaining as usize).saturating_sub(c_sql.as_ptr() as usize),
 			));
 		}
 
@@ -537,10 +540,11 @@ pub fn exec_statements_profiled(
 				break;
 			}
 			if step_rc != SQLITE_ROW {
-				return Err(sqlite_error(
+				return Err(sqlite_error_at(
 					db,
 					statement_index,
 					"failed to step sqlite exec statement",
+					(remaining as usize).saturating_sub(c_sql.as_ptr() as usize),
 				));
 			}
 
@@ -893,6 +897,15 @@ unsafe extern "C" {
 }
 
 fn sqlite_error(db: *mut sqlite3, statement_index: u32, context: &str) -> anyhow::Error {
+	sqlite_error_at(db, statement_index, context, 0)
+}
+
+fn sqlite_error_at(
+	db: *mut sqlite3,
+	statement_index: u32,
+	context: &str,
+	statement_offset: usize,
+) -> anyhow::Error {
 	let (code, detail, offset) = unsafe {
 		if db.is_null() {
 			(-1, "unknown sqlite error".to_string(), -1)
@@ -911,7 +924,10 @@ fn sqlite_error(db: *mut sqlite3, statement_index: u32, context: &str) -> anyhow
 		statement_index,
 		message: format!("{context}: {detail}"),
 		detail,
-		offset: u32::try_from(offset).ok(),
+		// SQLite reports the offset within the statement; callers expect it within their SQL.
+		offset: u32::try_from(offset)
+			.ok()
+			.and_then(|offset| offset.checked_add(u32::try_from(statement_offset).ok()?)),
 	}
 	.into()
 }
