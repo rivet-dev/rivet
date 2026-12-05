@@ -114,7 +114,6 @@ const RESPONSE_TOO_LARGE_CODE: &str = "response_too_large";
 fn error(error: anyhow::Error) -> p::SqliteErrorResponse {
 	if error.is::<SqliteResultTooLargeError>() {
 		return p::SqliteErrorResponse {
-			statement: None,
 			group: RESPONSE_TOO_LARGE_GROUP.into(),
 			code: RESPONSE_TOO_LARGE_CODE.into(),
 			message: error.to_string().into(),
@@ -123,7 +122,6 @@ fn error(error: anyhow::Error) -> p::SqliteErrorResponse {
 
 	if error.is::<SqliteTransactionTooLargeError>() {
 		return p::SqliteErrorResponse {
-			statement: None,
 			group: sqlite_types::TRANSACTION_TOO_LARGE_GROUP.into(),
 			code: sqlite_types::TRANSACTION_TOO_LARGE_CODE.into(),
 			message: error.to_string().into(),
@@ -131,14 +129,6 @@ fn error(error: anyhow::Error) -> p::SqliteErrorResponse {
 	}
 
 	p::SqliteErrorResponse {
-		statement: error
-			.downcast_ref::<SqliteStatementError>()
-			.map(|statement| p::SqliteStatementError {
-				code: statement.code,
-				statement_index: statement.statement_index,
-				message: statement.detail.clone().into(),
-				offset: statement.offset,
-			}),
 		group: "sqlite".into(),
 		code: "query_error".into(),
 		message: error.to_string().into(),

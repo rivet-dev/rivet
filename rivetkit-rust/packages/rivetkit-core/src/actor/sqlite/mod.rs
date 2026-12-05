@@ -1870,26 +1870,7 @@ impl SqliteDb {
 			.build();
 		}
 
-		let mapped = remote_sqlite_error_response(&error.group, &error.code, &error.message);
-		let Some(statement) = error.statement else {
-			return mapped;
-		};
-		// Keep the released public code and message, and add the statement details the engine
-		// reported for SQLite-compatible bindings.
-		let mut structured = rivet_error::RivetError::extract(&mapped);
-		let mut metadata = structured
-			.metadata()
-			.unwrap_or_else(|| serde_json::json!({}));
-		metadata["statement"] = serde_json::json!({
-			"code": statement.code,
-			"statementIndex": statement.statement_index,
-			"message": statement.message.to_string(),
-			"offset": statement.offset,
-		});
-		if let Ok(metadata) = serde_json::value::to_raw_value(&metadata) {
-			structured.meta = Some(metadata);
-		}
-		structured.into()
+		remote_sqlite_error_response(&error.group, &error.code, &error.message)
 	}
 }
 

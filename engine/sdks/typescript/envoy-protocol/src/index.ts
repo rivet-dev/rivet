@@ -4,7 +4,6 @@ import * as bare from "@rivetkit/bare-ts"
 
 const DEFAULT_CONFIG = /* @__PURE__ */ bare.Config({})
 
-export type i32 = number
 export type i64 = bigint
 export type u16 = number
 export type u32 = number
@@ -695,75 +694,10 @@ export function writeSqliteGetPagesOk(bc: bare.ByteCursor, x: SqliteGetPagesOk):
     write2(bc, x.headTxid)
 }
 
-function read8(bc: bare.ByteCursor): u32 | null {
-    return bare.readBool(bc) ? bare.readU32(bc) : null
-}
-
-function write8(bc: bare.ByteCursor, x: u32 | null): void {
-    bare.writeBool(bc, x != null)
-    if (x != null) {
-        bare.writeU32(bc, x)
-    }
-}
-
-/**
- * The SQL statement that failed, for an error SQLite raised while running the actor's own SQL.
- * Added in v12.
- */
-export type SqliteStatementError = {
-    /**
-     * SQLite's extended result code.
-     */
-    readonly code: i32
-    /**
-     * Which statement of the request failed, counting from 0.
-     */
-    readonly statementIndex: u32
-    /**
-     * SQLite's own message, without the operation that failed.
-     */
-    readonly message: string
-    /**
-     * Byte offset into the request's SQL of the token SQLite blamed, when it named one.
-     */
-    readonly offset: u32 | null
-}
-
-export function readSqliteStatementError(bc: bare.ByteCursor): SqliteStatementError {
-    return {
-        code: bare.readI32(bc),
-        statementIndex: bare.readU32(bc),
-        message: bare.readString(bc),
-        offset: read8(bc),
-    }
-}
-
-export function writeSqliteStatementError(bc: bare.ByteCursor, x: SqliteStatementError): void {
-    bare.writeI32(bc, x.code)
-    bare.writeU32(bc, x.statementIndex)
-    bare.writeString(bc, x.message)
-    write8(bc, x.offset)
-}
-
-function read9(bc: bare.ByteCursor): SqliteStatementError | null {
-    return bare.readBool(bc) ? readSqliteStatementError(bc) : null
-}
-
-function write9(bc: bare.ByteCursor, x: SqliteStatementError | null): void {
-    bare.writeBool(bc, x != null)
-    if (x != null) {
-        writeSqliteStatementError(bc, x)
-    }
-}
-
 export type SqliteErrorResponse = {
     readonly group: string
     readonly code: string
     readonly message: string
-    /**
-     * Set when SQLite rejected the statement itself. Added in v12.
-     */
-    readonly statement: SqliteStatementError | null
 }
 
 export function readSqliteErrorResponse(bc: bare.ByteCursor): SqliteErrorResponse {
@@ -771,7 +705,6 @@ export function readSqliteErrorResponse(bc: bare.ByteCursor): SqliteErrorRespons
         group: bare.readString(bc),
         code: bare.readString(bc),
         message: bare.readString(bc),
-        statement: read9(bc),
     }
 }
 
@@ -779,7 +712,6 @@ export function writeSqliteErrorResponse(bc: bare.ByteCursor, x: SqliteErrorResp
     bare.writeString(bc, x.group)
     bare.writeString(bc, x.code)
     bare.writeString(bc, x.message)
-    write9(bc, x.statement)
 }
 
 export type SqliteGetPagesResponse =
@@ -816,7 +748,7 @@ export function writeSqliteGetPagesResponse(bc: bare.ByteCursor, x: SqliteGetPag
     }
 }
 
-function read10(bc: bare.ByteCursor): readonly SqliteDirtyPage[] {
+function read8(bc: bare.ByteCursor): readonly SqliteDirtyPage[] {
     const len = bare.readUintSafe(bc)
     if (len === 0) {
         return []
@@ -828,7 +760,7 @@ function read10(bc: bare.ByteCursor): readonly SqliteDirtyPage[] {
     return result
 }
 
-function write10(bc: bare.ByteCursor, x: readonly SqliteDirtyPage[]): void {
+function write8(bc: bare.ByteCursor, x: readonly SqliteDirtyPage[]): void {
     bare.writeUintSafe(bc, x.length)
     for (let i = 0; i < x.length; i++) {
         writeSqliteDirtyPage(bc, x[i])
@@ -847,7 +779,7 @@ export type SqliteCommitRequest = {
 export function readSqliteCommitRequest(bc: bare.ByteCursor): SqliteCommitRequest {
     return {
         actorId: readId(bc),
-        dirtyPages: read10(bc),
+        dirtyPages: read8(bc),
         dbSizePages: bare.readU32(bc),
         nowMs: bare.readI64(bc),
         expectedGeneration: read2(bc),
@@ -857,7 +789,7 @@ export function readSqliteCommitRequest(bc: bare.ByteCursor): SqliteCommitReques
 
 export function writeSqliteCommitRequest(bc: bare.ByteCursor, x: SqliteCommitRequest): void {
     writeId(bc, x.actorId)
-    write10(bc, x.dirtyPages)
+    write8(bc, x.dirtyPages)
     bare.writeU32(bc, x.dbSizePages)
     bare.writeI64(bc, x.nowMs)
     write2(bc, x.expectedGeneration)
@@ -1014,7 +946,7 @@ export function readSqliteCommitStageSegmentRequest(bc: bare.ByteCursor): Sqlite
         expectedGeneration: read2(bc),
         txid: bare.readU64(bc),
         firstPgno: bare.readU32(bc),
-        dirtyPages: read10(bc),
+        dirtyPages: read8(bc),
     }
 }
 
@@ -1023,7 +955,7 @@ export function writeSqliteCommitStageSegmentRequest(bc: bare.ByteCursor, x: Sql
     write2(bc, x.expectedGeneration)
     bare.writeU64(bc, x.txid)
     bare.writeU32(bc, x.firstPgno)
-    write10(bc, x.dirtyPages)
+    write8(bc, x.dirtyPages)
 }
 
 export type SqliteCommitStageSegmentOk = {
@@ -1336,7 +1268,7 @@ export function writeSqliteColumnValue(bc: bare.ByteCursor, x: SqliteColumnValue
     }
 }
 
-function read11(bc: bare.ByteCursor): readonly string[] {
+function read9(bc: bare.ByteCursor): readonly string[] {
     const len = bare.readUintSafe(bc)
     if (len === 0) {
         return []
@@ -1348,14 +1280,14 @@ function read11(bc: bare.ByteCursor): readonly string[] {
     return result
 }
 
-function write11(bc: bare.ByteCursor, x: readonly string[]): void {
+function write9(bc: bare.ByteCursor, x: readonly string[]): void {
     bare.writeUintSafe(bc, x.length)
     for (let i = 0; i < x.length; i++) {
         bare.writeString(bc, x[i])
     }
 }
 
-function read12(bc: bare.ByteCursor): readonly SqliteColumnValue[] {
+function read10(bc: bare.ByteCursor): readonly SqliteColumnValue[] {
     const len = bare.readUintSafe(bc)
     if (len === 0) {
         return []
@@ -1367,29 +1299,29 @@ function read12(bc: bare.ByteCursor): readonly SqliteColumnValue[] {
     return result
 }
 
-function write12(bc: bare.ByteCursor, x: readonly SqliteColumnValue[]): void {
+function write10(bc: bare.ByteCursor, x: readonly SqliteColumnValue[]): void {
     bare.writeUintSafe(bc, x.length)
     for (let i = 0; i < x.length; i++) {
         writeSqliteColumnValue(bc, x[i])
     }
 }
 
-function read13(bc: bare.ByteCursor): readonly (readonly SqliteColumnValue[])[] {
+function read11(bc: bare.ByteCursor): readonly (readonly SqliteColumnValue[])[] {
     const len = bare.readUintSafe(bc)
     if (len === 0) {
         return []
     }
-    const result = [read12(bc)]
+    const result = [read10(bc)]
     for (let i = 1; i < len; i++) {
-        result[i] = read12(bc)
+        result[i] = read10(bc)
     }
     return result
 }
 
-function write13(bc: bare.ByteCursor, x: readonly (readonly SqliteColumnValue[])[]): void {
+function write11(bc: bare.ByteCursor, x: readonly (readonly SqliteColumnValue[])[]): void {
     bare.writeUintSafe(bc, x.length)
     for (let i = 0; i < x.length; i++) {
-        write12(bc, x[i])
+        write10(bc, x[i])
     }
 }
 
@@ -1400,21 +1332,21 @@ export type SqliteQueryResult = {
 
 export function readSqliteQueryResult(bc: bare.ByteCursor): SqliteQueryResult {
     return {
-        columns: read11(bc),
-        rows: read13(bc),
+        columns: read9(bc),
+        rows: read11(bc),
     }
 }
 
 export function writeSqliteQueryResult(bc: bare.ByteCursor, x: SqliteQueryResult): void {
-    write11(bc, x.columns)
-    write13(bc, x.rows)
+    write9(bc, x.columns)
+    write11(bc, x.rows)
 }
 
-function read14(bc: bare.ByteCursor): i64 | null {
+function read12(bc: bare.ByteCursor): i64 | null {
     return bare.readBool(bc) ? bare.readI64(bc) : null
 }
 
-function write14(bc: bare.ByteCursor, x: i64 | null): void {
+function write12(bc: bare.ByteCursor, x: i64 | null): void {
     bare.writeBool(bc, x != null)
     if (x != null) {
         bare.writeI64(bc, x)
@@ -1430,18 +1362,18 @@ export type SqliteExecuteResult = {
 
 export function readSqliteExecuteResult(bc: bare.ByteCursor): SqliteExecuteResult {
     return {
-        columns: read11(bc),
-        rows: read13(bc),
+        columns: read9(bc),
+        rows: read11(bc),
         changes: bare.readI64(bc),
-        lastInsertRowId: read14(bc),
+        lastInsertRowId: read12(bc),
     }
 }
 
 export function writeSqliteExecuteResult(bc: bare.ByteCursor, x: SqliteExecuteResult): void {
-    write11(bc, x.columns)
-    write13(bc, x.rows)
+    write9(bc, x.columns)
+    write11(bc, x.rows)
     bare.writeI64(bc, x.changes)
-    write14(bc, x.lastInsertRowId)
+    write12(bc, x.lastInsertRowId)
 }
 
 export type SqliteExecRequest = {
@@ -1467,7 +1399,7 @@ export function writeSqliteExecRequest(bc: bare.ByteCursor, x: SqliteExecRequest
     bare.writeString(bc, x.sql)
 }
 
-function read15(bc: bare.ByteCursor): readonly SqliteBindParam[] {
+function read13(bc: bare.ByteCursor): readonly SqliteBindParam[] {
     const len = bare.readUintSafe(bc)
     if (len === 0) {
         return []
@@ -1479,21 +1411,21 @@ function read15(bc: bare.ByteCursor): readonly SqliteBindParam[] {
     return result
 }
 
-function write15(bc: bare.ByteCursor, x: readonly SqliteBindParam[]): void {
+function write13(bc: bare.ByteCursor, x: readonly SqliteBindParam[]): void {
     bare.writeUintSafe(bc, x.length)
     for (let i = 0; i < x.length; i++) {
         writeSqliteBindParam(bc, x[i])
     }
 }
 
-function read16(bc: bare.ByteCursor): readonly SqliteBindParam[] | null {
-    return bare.readBool(bc) ? read15(bc) : null
+function read14(bc: bare.ByteCursor): readonly SqliteBindParam[] | null {
+    return bare.readBool(bc) ? read13(bc) : null
 }
 
-function write16(bc: bare.ByteCursor, x: readonly SqliteBindParam[] | null): void {
+function write14(bc: bare.ByteCursor, x: readonly SqliteBindParam[] | null): void {
     bare.writeBool(bc, x != null)
     if (x != null) {
-        write15(bc, x)
+        write13(bc, x)
     }
 }
 
@@ -1511,7 +1443,7 @@ export function readSqliteExecuteRequest(bc: bare.ByteCursor): SqliteExecuteRequ
         actorId: readId(bc),
         generation: readSqliteGeneration(bc),
         sql: bare.readString(bc),
-        params: read16(bc),
+        params: read14(bc),
     }
 }
 
@@ -1520,7 +1452,7 @@ export function writeSqliteExecuteRequest(bc: bare.ByteCursor, x: SqliteExecuteR
     writeId(bc, x.actorId)
     writeSqliteGeneration(bc, x.generation)
     bare.writeString(bc, x.sql)
-    write16(bc, x.params)
+    write14(bc, x.params)
 }
 
 export type SqliteBatchStatement = {
@@ -1531,16 +1463,16 @@ export type SqliteBatchStatement = {
 export function readSqliteBatchStatement(bc: bare.ByteCursor): SqliteBatchStatement {
     return {
         sql: bare.readString(bc),
-        params: read16(bc),
+        params: read14(bc),
     }
 }
 
 export function writeSqliteBatchStatement(bc: bare.ByteCursor, x: SqliteBatchStatement): void {
     bare.writeString(bc, x.sql)
-    write16(bc, x.params)
+    write14(bc, x.params)
 }
 
-function read17(bc: bare.ByteCursor): readonly SqliteBatchStatement[] {
+function read15(bc: bare.ByteCursor): readonly SqliteBatchStatement[] {
     const len = bare.readUintSafe(bc)
     if (len === 0) {
         return []
@@ -1552,7 +1484,7 @@ function read17(bc: bare.ByteCursor): readonly SqliteBatchStatement[] {
     return result
 }
 
-function write17(bc: bare.ByteCursor, x: readonly SqliteBatchStatement[]): void {
+function write15(bc: bare.ByteCursor, x: readonly SqliteBatchStatement[]): void {
     bare.writeUintSafe(bc, x.length)
     for (let i = 0; i < x.length; i++) {
         writeSqliteBatchStatement(bc, x[i])
@@ -1571,7 +1503,7 @@ export function readSqliteExecuteBatchRequest(bc: bare.ByteCursor): SqliteExecut
         namespaceId: readId(bc),
         actorId: readId(bc),
         generation: readSqliteGeneration(bc),
-        statements: read17(bc),
+        statements: read15(bc),
     }
 }
 
@@ -1579,7 +1511,7 @@ export function writeSqliteExecuteBatchRequest(bc: bare.ByteCursor, x: SqliteExe
     writeId(bc, x.namespaceId)
     writeId(bc, x.actorId)
     writeSqliteGeneration(bc, x.generation)
-    write17(bc, x.statements)
+    write15(bc, x.statements)
 }
 
 export type SqliteExecOk = {
@@ -1610,7 +1542,7 @@ export function writeSqliteExecuteOk(bc: bare.ByteCursor, x: SqliteExecuteOk): v
     writeSqliteExecuteResult(bc, x.result)
 }
 
-function read18(bc: bare.ByteCursor): readonly SqliteExecuteResult[] {
+function read16(bc: bare.ByteCursor): readonly SqliteExecuteResult[] {
     const len = bare.readUintSafe(bc)
     if (len === 0) {
         return []
@@ -1622,7 +1554,7 @@ function read18(bc: bare.ByteCursor): readonly SqliteExecuteResult[] {
     return result
 }
 
-function write18(bc: bare.ByteCursor, x: readonly SqliteExecuteResult[]): void {
+function write16(bc: bare.ByteCursor, x: readonly SqliteExecuteResult[]): void {
     bare.writeUintSafe(bc, x.length)
     for (let i = 0; i < x.length; i++) {
         writeSqliteExecuteResult(bc, x[i])
@@ -1635,12 +1567,12 @@ export type SqliteExecuteBatchOk = {
 
 export function readSqliteExecuteBatchOk(bc: bare.ByteCursor): SqliteExecuteBatchOk {
     return {
-        results: read18(bc),
+        results: read16(bc),
     }
 }
 
 export function writeSqliteExecuteBatchOk(bc: bare.ByteCursor, x: SqliteExecuteBatchOk): void {
-    write18(bc, x.results)
+    write16(bc, x.results)
 }
 
 export type SqliteExecResponse =
@@ -1795,22 +1727,22 @@ export function writeActorName(bc: bare.ByteCursor, x: ActorName): void {
     writeJson(bc, x.metadata)
 }
 
-function read19(bc: bare.ByteCursor): string | null {
+function read17(bc: bare.ByteCursor): string | null {
     return bare.readBool(bc) ? bare.readString(bc) : null
 }
 
-function write19(bc: bare.ByteCursor, x: string | null): void {
+function write17(bc: bare.ByteCursor, x: string | null): void {
     bare.writeBool(bc, x != null)
     if (x != null) {
         bare.writeString(bc, x)
     }
 }
 
-function read20(bc: bare.ByteCursor): ArrayBuffer | null {
+function read18(bc: bare.ByteCursor): ArrayBuffer | null {
     return bare.readBool(bc) ? bare.readData(bc) : null
 }
 
-function write20(bc: bare.ByteCursor, x: ArrayBuffer | null): void {
+function write18(bc: bare.ByteCursor, x: ArrayBuffer | null): void {
     bare.writeBool(bc, x != null)
     if (x != null) {
         bare.writeData(bc, x)
@@ -1827,17 +1759,17 @@ export type ActorConfig = {
 export function readActorConfig(bc: bare.ByteCursor): ActorConfig {
     return {
         name: bare.readString(bc),
-        key: read19(bc),
+        key: read17(bc),
         createTs: bare.readI64(bc),
-        input: read20(bc),
+        input: read18(bc),
     }
 }
 
 export function writeActorConfig(bc: bare.ByteCursor, x: ActorConfig): void {
     bare.writeString(bc, x.name)
-    write19(bc, x.key)
+    write17(bc, x.key)
     bare.writeI64(bc, x.createTs)
-    write20(bc, x.input)
+    write18(bc, x.input)
 }
 
 export type ActorCheckpoint = {
@@ -1912,13 +1844,13 @@ export type ActorStateStopped = {
 export function readActorStateStopped(bc: bare.ByteCursor): ActorStateStopped {
     return {
         code: readStopCode(bc),
-        message: read19(bc),
+        message: read17(bc),
     }
 }
 
 export function writeActorStateStopped(bc: bare.ByteCursor, x: ActorStateStopped): void {
     writeStopCode(bc, x.code)
-    write19(bc, x.message)
+    write17(bc, x.message)
 }
 
 export type ActorState =
@@ -1991,12 +1923,12 @@ export type EventActorSetAlarm = {
 
 export function readEventActorSetAlarm(bc: bare.ByteCursor): EventActorSetAlarm {
     return {
-        alarmTs: read14(bc),
+        alarmTs: read12(bc),
     }
 }
 
 export function writeEventActorSetAlarm(bc: bare.ByteCursor, x: EventActorSetAlarm): void {
-    write14(bc, x.alarmTs)
+    write12(bc, x.alarmTs)
 }
 
 /**
@@ -2119,7 +2051,7 @@ export function writePreloadedKvEntry(bc: bare.ByteCursor, x: PreloadedKvEntry):
     writeKvMetadata(bc, x.metadata)
 }
 
-function read21(bc: bare.ByteCursor): readonly PreloadedKvEntry[] {
+function read19(bc: bare.ByteCursor): readonly PreloadedKvEntry[] {
     const len = bare.readUintSafe(bc)
     if (len === 0) {
         return []
@@ -2131,7 +2063,7 @@ function read21(bc: bare.ByteCursor): readonly PreloadedKvEntry[] {
     return result
 }
 
-function write21(bc: bare.ByteCursor, x: readonly PreloadedKvEntry[]): void {
+function write19(bc: bare.ByteCursor, x: readonly PreloadedKvEntry[]): void {
     bare.writeUintSafe(bc, x.length)
     for (let i = 0; i < x.length; i++) {
         writePreloadedKvEntry(bc, x[i])
@@ -2146,14 +2078,14 @@ export type PreloadedKv = {
 
 export function readPreloadedKv(bc: bare.ByteCursor): PreloadedKv {
     return {
-        entries: read21(bc),
+        entries: read19(bc),
         requestedGetKeys: read0(bc),
         requestedPrefixes: read0(bc),
     }
 }
 
 export function writePreloadedKv(bc: bare.ByteCursor, x: PreloadedKv): void {
-    write21(bc, x.entries)
+    write19(bc, x.entries)
     write0(bc, x.requestedGetKeys)
     write0(bc, x.requestedPrefixes)
 }
@@ -2188,18 +2120,18 @@ export type ActorForkLink = {
 export function readActorForkLink(bc: bare.ByteCursor): ActorForkLink {
     return {
         actorId: readId(bc),
-        key: read19(bc),
+        key: read17(bc),
         forkedAt: bare.readI64(bc),
     }
 }
 
 export function writeActorForkLink(bc: bare.ByteCursor, x: ActorForkLink): void {
     writeId(bc, x.actorId)
-    write19(bc, x.key)
+    write17(bc, x.key)
     bare.writeI64(bc, x.forkedAt)
 }
 
-function read22(bc: bare.ByteCursor): readonly ActorForkLink[] {
+function read20(bc: bare.ByteCursor): readonly ActorForkLink[] {
     const len = bare.readUintSafe(bc)
     if (len === 0) {
         return []
@@ -2211,7 +2143,7 @@ function read22(bc: bare.ByteCursor): readonly ActorForkLink[] {
     return result
 }
 
-function write22(bc: bare.ByteCursor, x: readonly ActorForkLink[]): void {
+function write20(bc: bare.ByteCursor, x: readonly ActorForkLink[]): void {
     bare.writeUintSafe(bc, x.length)
     for (let i = 0; i < x.length; i++) {
         writeActorForkLink(bc, x[i])
@@ -2253,21 +2185,21 @@ export function readActorFork(bc: bare.ByteCursor): ActorFork {
     return {
         forkId: bare.readData(bc),
         actorId: readId(bc),
-        key: read19(bc),
+        key: read17(bc),
         forkedAt: bare.readI64(bc),
-        chain: read22(bc),
+        chain: read20(bc),
     }
 }
 
 export function writeActorFork(bc: bare.ByteCursor, x: ActorFork): void {
     bare.writeData(bc, x.forkId)
     writeId(bc, x.actorId)
-    write19(bc, x.key)
+    write17(bc, x.key)
     bare.writeI64(bc, x.forkedAt)
-    write22(bc, x.chain)
+    write20(bc, x.chain)
 }
 
-function read23(bc: bare.ByteCursor): readonly HibernatingRequest[] {
+function read21(bc: bare.ByteCursor): readonly HibernatingRequest[] {
     const len = bare.readUintSafe(bc)
     if (len === 0) {
         return []
@@ -2279,29 +2211,29 @@ function read23(bc: bare.ByteCursor): readonly HibernatingRequest[] {
     return result
 }
 
-function write23(bc: bare.ByteCursor, x: readonly HibernatingRequest[]): void {
+function write21(bc: bare.ByteCursor, x: readonly HibernatingRequest[]): void {
     bare.writeUintSafe(bc, x.length)
     for (let i = 0; i < x.length; i++) {
         writeHibernatingRequest(bc, x[i])
     }
 }
 
-function read24(bc: bare.ByteCursor): PreloadedKv | null {
+function read22(bc: bare.ByteCursor): PreloadedKv | null {
     return bare.readBool(bc) ? readPreloadedKv(bc) : null
 }
 
-function write24(bc: bare.ByteCursor, x: PreloadedKv | null): void {
+function write22(bc: bare.ByteCursor, x: PreloadedKv | null): void {
     bare.writeBool(bc, x != null)
     if (x != null) {
         writePreloadedKv(bc, x)
     }
 }
 
-function read25(bc: bare.ByteCursor): ActorFork | null {
+function read23(bc: bare.ByteCursor): ActorFork | null {
     return bare.readBool(bc) ? readActorFork(bc) : null
 }
 
-function write25(bc: bare.ByteCursor, x: ActorFork | null): void {
+function write23(bc: bare.ByteCursor, x: ActorFork | null): void {
     bare.writeBool(bc, x != null)
     if (x != null) {
         writeActorFork(bc, x)
@@ -2321,17 +2253,17 @@ export type CommandStartActor = {
 export function readCommandStartActor(bc: bare.ByteCursor): CommandStartActor {
     return {
         config: readActorConfig(bc),
-        hibernatingRequests: read23(bc),
-        preloadedKv: read24(bc),
-        fork: read25(bc),
+        hibernatingRequests: read21(bc),
+        preloadedKv: read22(bc),
+        fork: read23(bc),
     }
 }
 
 export function writeCommandStartActor(bc: bare.ByteCursor, x: CommandStartActor): void {
     writeActorConfig(bc, x.config)
-    write23(bc, x.hibernatingRequests)
-    write24(bc, x.preloadedKv)
-    write25(bc, x.fork)
+    write21(bc, x.hibernatingRequests)
+    write22(bc, x.preloadedKv)
+    write23(bc, x.fork)
 }
 
 export enum StopActorReason {
@@ -2452,14 +2384,14 @@ export function readCommandWrapper(bc: bare.ByteCursor): CommandWrapper {
     return {
         checkpoint: readActorCheckpoint(bc),
         inner: readCommand(bc),
-        group: read20(bc),
+        group: read18(bc),
     }
 }
 
 export function writeCommandWrapper(bc: bare.ByteCursor, x: CommandWrapper): void {
     writeActorCheckpoint(bc, x.checkpoint)
     writeCommand(bc, x.inner)
-    write20(bc, x.group)
+    write18(bc, x.group)
 }
 
 /**
@@ -2547,7 +2479,18 @@ export function writeMessageId(bc: bare.ByteCursor, x: MessageId): void {
     writeMessageIndex(bc, x.messageIndex)
 }
 
-function read26(bc: bare.ByteCursor): ReadonlyMap<string, string> {
+function read24(bc: bare.ByteCursor): u32 | null {
+    return bare.readBool(bc) ? bare.readU32(bc) : null
+}
+
+function write24(bc: bare.ByteCursor, x: u32 | null): void {
+    bare.writeBool(bc, x != null)
+    if (x != null) {
+        bare.writeU32(bc, x)
+    }
+}
+
+function read25(bc: bare.ByteCursor): ReadonlyMap<string, string> {
     const len = bare.readUintSafe(bc)
     const result = new Map<string, string>()
     for (let i = 0; i < len; i++) {
@@ -2562,7 +2505,7 @@ function read26(bc: bare.ByteCursor): ReadonlyMap<string, string> {
     return result
 }
 
-function write26(bc: bare.ByteCursor, x: ReadonlyMap<string, string>): void {
+function write25(bc: bare.ByteCursor, x: ReadonlyMap<string, string>): void {
     bare.writeUintSafe(bc, x.size)
     for (const kv of x) {
         bare.writeString(bc, kv[0])
@@ -2601,27 +2544,27 @@ export type ToEnvoyRequestStart = {
 export function readToEnvoyRequestStart(bc: bare.ByteCursor): ToEnvoyRequestStart {
     return {
         actorId: readId(bc),
-        actorGeneration: read8(bc),
+        actorGeneration: read24(bc),
         method: bare.readString(bc),
         path: bare.readString(bc),
-        headers: read26(bc),
-        body: read20(bc),
+        headers: read25(bc),
+        body: read18(bc),
         stream: bare.readBool(bc),
         responseStream: bare.readBool(bc),
-        group: read20(bc),
+        group: read18(bc),
     }
 }
 
 export function writeToEnvoyRequestStart(bc: bare.ByteCursor, x: ToEnvoyRequestStart): void {
     writeId(bc, x.actorId)
-    write8(bc, x.actorGeneration)
+    write24(bc, x.actorGeneration)
     bare.writeString(bc, x.method)
     bare.writeString(bc, x.path)
-    write26(bc, x.headers)
-    write20(bc, x.body)
+    write25(bc, x.headers)
+    write18(bc, x.body)
     bare.writeBool(bc, x.stream)
     bare.writeBool(bc, x.responseStream)
-    write20(bc, x.group)
+    write18(bc, x.group)
 }
 
 export type ToEnvoyRequestChunk = {
@@ -2720,20 +2663,20 @@ export type HttpStreamAbortReason = {
 export function readHttpStreamAbortReason(bc: bare.ByteCursor): HttpStreamAbortReason {
     return {
         kind: readHttpStreamAbortReasonKind(bc),
-        detail: read19(bc),
+        detail: read17(bc),
     }
 }
 
 export function writeHttpStreamAbortReason(bc: bare.ByteCursor, x: HttpStreamAbortReason): void {
     writeHttpStreamAbortReasonKind(bc, x.kind)
-    write19(bc, x.detail)
+    write17(bc, x.detail)
 }
 
-function read27(bc: bare.ByteCursor): Id | null {
+function read26(bc: bare.ByteCursor): Id | null {
     return bare.readBool(bc) ? readId(bc) : null
 }
 
-function write27(bc: bare.ByteCursor, x: Id | null): void {
+function write26(bc: bare.ByteCursor, x: Id | null): void {
     bare.writeBool(bc, x != null)
     if (x != null) {
         writeId(bc, x)
@@ -2752,15 +2695,15 @@ export type ToEnvoyRequestAbort = {
 
 export function readToEnvoyRequestAbort(bc: bare.ByteCursor): ToEnvoyRequestAbort {
     return {
-        actorId: read27(bc),
-        actorGeneration: read8(bc),
+        actorId: read26(bc),
+        actorGeneration: read24(bc),
         reason: readHttpStreamAbortReason(bc),
     }
 }
 
 export function writeToEnvoyRequestAbort(bc: bare.ByteCursor, x: ToEnvoyRequestAbort): void {
-    write27(bc, x.actorId)
-    write8(bc, x.actorGeneration)
+    write26(bc, x.actorId)
+    write24(bc, x.actorGeneration)
     writeHttpStreamAbortReason(bc, x.reason)
 }
 
@@ -2779,16 +2722,16 @@ export type ToRivetResponseStart = {
 export function readToRivetResponseStart(bc: bare.ByteCursor): ToRivetResponseStart {
     return {
         status: bare.readU16(bc),
-        headers: read26(bc),
-        body: read20(bc),
+        headers: read25(bc),
+        body: read18(bc),
         stream: bare.readBool(bc),
     }
 }
 
 export function writeToRivetResponseStart(bc: bare.ByteCursor, x: ToRivetResponseStart): void {
     bare.writeU16(bc, x.status)
-    write26(bc, x.headers)
-    write20(bc, x.body)
+    write25(bc, x.headers)
+    write18(bc, x.body)
     bare.writeBool(bc, x.stream)
 }
 
@@ -2865,19 +2808,19 @@ export type ToEnvoyWebSocketOpen = {
 export function readToEnvoyWebSocketOpen(bc: bare.ByteCursor): ToEnvoyWebSocketOpen {
     return {
         actorId: readId(bc),
-        actorGeneration: read8(bc),
+        actorGeneration: read24(bc),
         path: bare.readString(bc),
-        headers: read26(bc),
-        group: read20(bc),
+        headers: read25(bc),
+        group: read18(bc),
     }
 }
 
 export function writeToEnvoyWebSocketOpen(bc: bare.ByteCursor, x: ToEnvoyWebSocketOpen): void {
     writeId(bc, x.actorId)
-    write8(bc, x.actorGeneration)
+    write24(bc, x.actorGeneration)
     bare.writeString(bc, x.path)
-    write26(bc, x.headers)
-    write20(bc, x.group)
+    write25(bc, x.headers)
+    write18(bc, x.group)
 }
 
 export type ToEnvoyWebSocketMessage = {
@@ -2897,11 +2840,11 @@ export function writeToEnvoyWebSocketMessage(bc: bare.ByteCursor, x: ToEnvoyWebS
     bare.writeBool(bc, x.binary)
 }
 
-function read28(bc: bare.ByteCursor): u16 | null {
+function read27(bc: bare.ByteCursor): u16 | null {
     return bare.readBool(bc) ? bare.readU16(bc) : null
 }
 
-function write28(bc: bare.ByteCursor, x: u16 | null): void {
+function write27(bc: bare.ByteCursor, x: u16 | null): void {
     bare.writeBool(bc, x != null)
     if (x != null) {
         bare.writeU16(bc, x)
@@ -2915,14 +2858,14 @@ export type ToEnvoyWebSocketClose = {
 
 export function readToEnvoyWebSocketClose(bc: bare.ByteCursor): ToEnvoyWebSocketClose {
     return {
-        code: read28(bc),
-        reason: read19(bc),
+        code: read27(bc),
+        reason: read17(bc),
     }
 }
 
 export function writeToEnvoyWebSocketClose(bc: bare.ByteCursor, x: ToEnvoyWebSocketClose): void {
-    write28(bc, x.code)
-    write19(bc, x.reason)
+    write27(bc, x.code)
+    write17(bc, x.reason)
 }
 
 export type ToRivetWebSocketOpen = {
@@ -2978,15 +2921,15 @@ export type ToRivetWebSocketClose = {
 
 export function readToRivetWebSocketClose(bc: bare.ByteCursor): ToRivetWebSocketClose {
     return {
-        code: read28(bc),
-        reason: read19(bc),
+        code: read27(bc),
+        reason: read17(bc),
         hibernate: bare.readBool(bc),
     }
 }
 
 export function writeToRivetWebSocketClose(bc: bare.ByteCursor, x: ToRivetWebSocketClose): void {
-    write28(bc, x.code)
-    write19(bc, x.reason)
+    write27(bc, x.code)
+    write17(bc, x.reason)
     bare.writeBool(bc, x.hibernate)
 }
 
@@ -3226,7 +3169,7 @@ export function writeToEnvoyPing(bc: bare.ByteCursor, x: ToEnvoyPing): void {
     bare.writeI64(bc, x.ts)
 }
 
-function read29(bc: bare.ByteCursor): ReadonlyMap<string, ActorName> {
+function read28(bc: bare.ByteCursor): ReadonlyMap<string, ActorName> {
     const len = bare.readUintSafe(bc)
     const result = new Map<string, ActorName>()
     for (let i = 0; i < len; i++) {
@@ -3241,7 +3184,7 @@ function read29(bc: bare.ByteCursor): ReadonlyMap<string, ActorName> {
     return result
 }
 
-function write29(bc: bare.ByteCursor, x: ReadonlyMap<string, ActorName>): void {
+function write28(bc: bare.ByteCursor, x: ReadonlyMap<string, ActorName>): void {
     bare.writeUintSafe(bc, x.size)
     for (const kv of x) {
         bare.writeString(bc, kv[0])
@@ -3249,22 +3192,22 @@ function write29(bc: bare.ByteCursor, x: ReadonlyMap<string, ActorName>): void {
     }
 }
 
-function read30(bc: bare.ByteCursor): ReadonlyMap<string, ActorName> | null {
-    return bare.readBool(bc) ? read29(bc) : null
+function read29(bc: bare.ByteCursor): ReadonlyMap<string, ActorName> | null {
+    return bare.readBool(bc) ? read28(bc) : null
 }
 
-function write30(bc: bare.ByteCursor, x: ReadonlyMap<string, ActorName> | null): void {
+function write29(bc: bare.ByteCursor, x: ReadonlyMap<string, ActorName> | null): void {
     bare.writeBool(bc, x != null)
     if (x != null) {
-        write29(bc, x)
+        write28(bc, x)
     }
 }
 
-function read31(bc: bare.ByteCursor): Json | null {
+function read30(bc: bare.ByteCursor): Json | null {
     return bare.readBool(bc) ? readJson(bc) : null
 }
 
-function write31(bc: bare.ByteCursor, x: Json | null): void {
+function write30(bc: bare.ByteCursor, x: Json | null): void {
     bare.writeBool(bc, x != null)
     if (x != null) {
         writeJson(bc, x)
@@ -3281,14 +3224,14 @@ export type ToRivetMetadata = {
 
 export function readToRivetMetadata(bc: bare.ByteCursor): ToRivetMetadata {
     return {
-        prepopulateActorNames: read30(bc),
-        metadata: read31(bc),
+        prepopulateActorNames: read29(bc),
+        metadata: read30(bc),
     }
 }
 
 export function writeToRivetMetadata(bc: bare.ByteCursor, x: ToRivetMetadata): void {
-    write30(bc, x.prepopulateActorNames)
-    write31(bc, x.metadata)
+    write29(bc, x.prepopulateActorNames)
+    write30(bc, x.metadata)
 }
 
 export type ToRivetEvents = readonly EventWrapper[]
@@ -3312,7 +3255,7 @@ export function writeToRivetEvents(bc: bare.ByteCursor, x: ToRivetEvents): void 
     }
 }
 
-function read32(bc: bare.ByteCursor): readonly ActorCheckpoint[] {
+function read31(bc: bare.ByteCursor): readonly ActorCheckpoint[] {
     const len = bare.readUintSafe(bc)
     if (len === 0) {
         return []
@@ -3324,7 +3267,7 @@ function read32(bc: bare.ByteCursor): readonly ActorCheckpoint[] {
     return result
 }
 
-function write32(bc: bare.ByteCursor, x: readonly ActorCheckpoint[]): void {
+function write31(bc: bare.ByteCursor, x: readonly ActorCheckpoint[]): void {
     bare.writeUintSafe(bc, x.length)
     for (let i = 0; i < x.length; i++) {
         writeActorCheckpoint(bc, x[i])
@@ -3337,12 +3280,12 @@ export type ToRivetAckCommands = {
 
 export function readToRivetAckCommands(bc: bare.ByteCursor): ToRivetAckCommands {
     return {
-        lastCommandCheckpoints: read32(bc),
+        lastCommandCheckpoints: read31(bc),
     }
 }
 
 export function writeToRivetAckCommands(bc: bare.ByteCursor, x: ToRivetAckCommands): void {
-    write32(bc, x.lastCommandCheckpoints)
+    write31(bc, x.lastCommandCheckpoints)
 }
 
 export type ToRivetStopping = null
@@ -3752,12 +3695,12 @@ export type ToEnvoyAckEvents = {
 
 export function readToEnvoyAckEvents(bc: bare.ByteCursor): ToEnvoyAckEvents {
     return {
-        lastEventCheckpoints: read32(bc),
+        lastEventCheckpoints: read31(bc),
     }
 }
 
 export function writeToEnvoyAckEvents(bc: bare.ByteCursor, x: ToEnvoyAckEvents): void {
-    write32(bc, x.lastEventCheckpoints)
+    write31(bc, x.lastEventCheckpoints)
 }
 
 export type ToEnvoyKvResponse = {
@@ -4385,4 +4328,4 @@ function assert(condition: boolean, message?: string): asserts condition {
     if (!condition) throw new Error(message ?? "Assertion failed")
 }
 
-export const VERSION = 12;
+export const VERSION = 11;

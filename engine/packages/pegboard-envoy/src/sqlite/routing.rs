@@ -430,7 +430,6 @@ impl ReplyTo {
 	/// The request-scoped error reply.
 	fn failure(self, group: &str, code: &str, message: String) -> p::ToEnvoy {
 		let error = p::SqliteErrorResponse {
-			statement: None,
 			group: group.to_string().into(),
 			code: code.to_string().into(),
 			message: message.into(),

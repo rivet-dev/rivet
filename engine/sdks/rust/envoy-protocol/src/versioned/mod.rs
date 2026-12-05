@@ -1,10 +1,9 @@
 use anyhow::Result;
 use vbare::{Bytes, DecodeError, DecodeErrorKind, Encode, EncodeError, Sink, Versioned};
 
-use crate::generated::{v8, v9, v10, v11, v12};
+use crate::generated::{v8, v9, v10, v11};
 
 mod v10_v11;
-mod v11_v12;
 mod v8_v9;
 mod v9_v10;
 
@@ -23,11 +22,11 @@ fn unsupported(version: u16) -> DecodeError {
 }
 
 /// Implements [`Versioned`] for an envelope `enum $name { V8(v8::$name), V9(v9::$name),
-/// V10(v10::$name), V11(v11::$name), V12(v12::$name) }` with the converters between adjacent
-/// versions. Versions below v8 have converter slots that refuse, since nothing below
-/// [`MIN_PROTOCOL_VERSION`] is ever decoded or encoded.
+/// V10(v10::$name), V11(v11::$name) }` with the converters between adjacent versions. Versions
+/// below v8 have converter slots that refuse, since nothing below [`MIN_PROTOCOL_VERSION`] is
+/// ever decoded or encoded.
 macro_rules! impl_versioned {
-	($name:ident, $up8:path, $down9:path, $up9:path, $down10:path, $up10:path, $down11:path, $up11:path, $down12:path) => {
+	($name:ident, $up8:path, $down9:path, $up9:path, $down10:path, $up10:path, $down11:path) => {
 		impl $name {
 			fn refuse(self) -> Result<Self> {
 				anyhow::bail!(
@@ -38,7 +37,7 @@ macro_rules! impl_versioned {
 			fn v8_to_v9(self) -> Result<Self> {
 				match self {
 					Self::V8(x) => Ok(Self::V9($up8(x)?)),
-					Self::V9(_) | Self::V10(_) | Self::V11(_) | Self::V12(_) => {
+					Self::V9(_) | Self::V10(_) | Self::V11(_) => {
 						anyhow::bail!("expected envoy protocol v8")
 					}
 				}
@@ -47,7 +46,7 @@ macro_rules! impl_versioned {
 			fn v9_to_v10(self) -> Result<Self> {
 				match self {
 					Self::V9(x) => Ok(Self::V10($up9(x)?)),
-					Self::V8(_) | Self::V10(_) | Self::V11(_) | Self::V12(_) => {
+					Self::V8(_) | Self::V10(_) | Self::V11(_) => {
 						anyhow::bail!("expected envoy protocol v9")
 					}
 				}
@@ -56,26 +55,8 @@ macro_rules! impl_versioned {
 			fn v10_to_v11(self) -> Result<Self> {
 				match self {
 					Self::V10(x) => Ok(Self::V11($up10(x)?)),
-					Self::V8(_) | Self::V9(_) | Self::V11(_) | Self::V12(_) => {
+					Self::V8(_) | Self::V9(_) | Self::V11(_) => {
 						anyhow::bail!("expected envoy protocol v10")
-					}
-				}
-			}
-
-			fn v11_to_v12(self) -> Result<Self> {
-				match self {
-					Self::V11(x) => Ok(Self::V12($up11(x)?)),
-					Self::V8(_) | Self::V9(_) | Self::V10(_) | Self::V12(_) => {
-						anyhow::bail!("expected envoy protocol v11")
-					}
-				}
-			}
-
-			fn v12_to_v11(self) -> Result<Self> {
-				match self {
-					Self::V12(x) => Ok(Self::V11($down12(x)?)),
-					Self::V8(_) | Self::V9(_) | Self::V10(_) | Self::V11(_) => {
-						anyhow::bail!("expected envoy protocol v12")
 					}
 				}
 			}
@@ -83,7 +64,7 @@ macro_rules! impl_versioned {
 			fn v11_to_v10(self) -> Result<Self> {
 				match self {
 					Self::V11(x) => Ok(Self::V10($down11(x)?)),
-					Self::V8(_) | Self::V9(_) | Self::V10(_) | Self::V12(_) => {
+					Self::V8(_) | Self::V9(_) | Self::V10(_) => {
 						anyhow::bail!("expected envoy protocol v11")
 					}
 				}
@@ -92,7 +73,7 @@ macro_rules! impl_versioned {
 			fn v10_to_v9(self) -> Result<Self> {
 				match self {
 					Self::V10(x) => Ok(Self::V9($down10(x)?)),
-					Self::V8(_) | Self::V9(_) | Self::V11(_) | Self::V12(_) => {
+					Self::V8(_) | Self::V9(_) | Self::V11(_) => {
 						anyhow::bail!("expected envoy protocol v10")
 					}
 				}
@@ -101,7 +82,7 @@ macro_rules! impl_versioned {
 			fn v9_to_v8(self) -> Result<Self> {
 				match self {
 					Self::V9(x) => Ok(Self::V8($down9(x)?)),
-					Self::V8(_) | Self::V10(_) | Self::V11(_) | Self::V12(_) => {
+					Self::V8(_) | Self::V10(_) | Self::V11(_) => {
 						anyhow::bail!("expected envoy protocol v9")
 					}
 				}
@@ -109,9 +90,9 @@ macro_rules! impl_versioned {
 		}
 
 		impl Versioned for $name {
-			type Latest = v12::$name;
+			type Latest = v11::$name;
 
-			const LATEST: u16 = 12;
+			const LATEST: u16 = 11;
 
 			const UPGRADES: &'static [vbare::Converter<Self>] = &[
 				Self::refuse,
@@ -124,25 +105,20 @@ macro_rules! impl_versioned {
 				Self::v8_to_v9,
 				Self::v9_to_v10,
 				Self::v10_to_v11,
-				Self::v11_to_v12,
 			];
 
-			const DOWNGRADES: &'static [vbare::Converter<Self>] = &[
-				Self::v12_to_v11,
-				Self::v11_to_v10,
-				Self::v10_to_v9,
-				Self::v9_to_v8,
-			];
+			const DOWNGRADES: &'static [vbare::Converter<Self>] =
+				&[Self::v11_to_v10, Self::v10_to_v9, Self::v9_to_v8];
 
 			fn wrap_latest(latest: Self::Latest) -> Self {
-				Self::V12(latest)
+				Self::V11(latest)
 			}
 
 			fn unwrap_latest(self) -> Result<Self::Latest> {
 				match self {
-					Self::V12(x) => Ok(x),
-					Self::V8(_) | Self::V9(_) | Self::V10(_) | Self::V11(_) => {
-						anyhow::bail!("expected envoy protocol v12")
+					Self::V11(x) => Ok(x),
+					Self::V8(_) | Self::V9(_) | Self::V10(_) => {
+						anyhow::bail!("expected envoy protocol v11")
 					}
 				}
 			}
@@ -152,7 +128,6 @@ macro_rules! impl_versioned {
 					8 => Ok(Self::V8(<v8::$name as vbare::Body>::from_body(body)?)),
 					9 => Ok(Self::V9(<v9::$name as vbare::Body>::from_body(body)?)),
 					10 => Ok(Self::V10(<v10::$name as vbare::Body>::from_body(body)?)),
-					11 => Ok(Self::V11(<v11::$name as vbare::Body>::from_body(body)?)),
 					_ => Err(unsupported(version)),
 				}
 			}
@@ -167,8 +142,7 @@ macro_rules! impl_versioned {
 					(Self::V9(x), 9) => x.encode(out),
 					(Self::V10(x), 10) => x.encode(out),
 					(Self::V11(x), 11) => x.encode(out),
-					(Self::V12(x), 12) => x.encode(out),
-					(Self::V8(_) | Self::V9(_) | Self::V10(_) | Self::V11(_) | Self::V12(_), _) => {
+					(Self::V8(_) | Self::V9(_) | Self::V10(_) | Self::V11(_), _) => {
 						return Err(EncodeError::UnsupportedVersion(version));
 					}
 				}
@@ -185,7 +159,6 @@ pub enum ToEnvoy {
 	V9(v9::ToEnvoy),
 	V10(v10::ToEnvoy),
 	V11(v11::ToEnvoy),
-	V12(v12::ToEnvoy),
 }
 
 impl_versioned!(
@@ -195,9 +168,7 @@ impl_versioned!(
 	v9_v10::convert_to_envoy_v9_to_v10,
 	v9_v10::convert_to_envoy_v10_to_v9,
 	v10_v11::convert_to_envoy_v10_to_v11,
-	v10_v11::convert_to_envoy_v11_to_v10,
-	v11_v12::convert_to_envoy_v11_to_v12,
-	v11_v12::convert_to_envoy_v12_to_v11
+	v10_v11::convert_to_envoy_v11_to_v10
 );
 
 // MARK: ToRivet
@@ -207,7 +178,6 @@ pub enum ToRivet {
 	V9(v9::ToRivet),
 	V10(v10::ToRivet),
 	V11(v11::ToRivet),
-	V12(v12::ToRivet),
 }
 
 impl_versioned!(
@@ -217,9 +187,7 @@ impl_versioned!(
 	v9_v10::convert_to_rivet_v9_to_v10,
 	v9_v10::convert_to_rivet_v10_to_v9,
 	v10_v11::convert_to_rivet_v10_to_v11,
-	v10_v11::convert_to_rivet_v11_to_v10,
-	v11_v12::convert_to_rivet_v11_to_v12,
-	v11_v12::convert_to_rivet_v12_to_v11
+	v10_v11::convert_to_rivet_v11_to_v10
 );
 
 // MARK: ToEnvoyConn
@@ -229,7 +197,6 @@ pub enum ToEnvoyConn {
 	V9(v9::ToEnvoyConn),
 	V10(v10::ToEnvoyConn),
 	V11(v11::ToEnvoyConn),
-	V12(v12::ToEnvoyConn),
 }
 
 impl_versioned!(
@@ -239,9 +206,7 @@ impl_versioned!(
 	v9_v10::convert_to_envoy_conn_v9_to_v10,
 	v9_v10::convert_to_envoy_conn_v10_to_v9,
 	v10_v11::convert_to_envoy_conn_v10_to_v11,
-	v10_v11::convert_to_envoy_conn_v11_to_v10,
-	v11_v12::convert_to_envoy_conn_v11_to_v12,
-	v11_v12::convert_to_envoy_conn_v12_to_v11
+	v10_v11::convert_to_envoy_conn_v11_to_v10
 );
 
 // MARK: ToGateway
@@ -251,7 +216,6 @@ pub enum ToGateway {
 	V9(v9::ToGateway),
 	V10(v10::ToGateway),
 	V11(v11::ToGateway),
-	V12(v12::ToGateway),
 }
 
 impl_versioned!(
@@ -261,9 +225,7 @@ impl_versioned!(
 	v9_v10::convert_to_gateway_v9_to_v10,
 	v9_v10::convert_to_gateway_v10_to_v9,
 	v10_v11::convert_to_gateway_v10_to_v11,
-	v10_v11::convert_to_gateway_v11_to_v10,
-	v11_v12::convert_to_gateway_v11_to_v12,
-	v11_v12::convert_to_gateway_v12_to_v11
+	v10_v11::convert_to_gateway_v11_to_v10
 );
 
 // MARK: ToOutbound
@@ -273,7 +235,6 @@ pub enum ToOutbound {
 	V9(v9::ToOutbound),
 	V10(v10::ToOutbound),
 	V11(v11::ToOutbound),
-	V12(v12::ToOutbound),
 }
 
 impl_versioned!(
@@ -283,9 +244,7 @@ impl_versioned!(
 	v9_v10::convert_to_outbound_v9_to_v10,
 	v9_v10::convert_to_outbound_v10_to_v9,
 	v10_v11::convert_to_outbound_v10_to_v11,
-	v10_v11::convert_to_outbound_v11_to_v10,
-	v11_v12::convert_to_outbound_v11_to_v12,
-	v11_v12::convert_to_outbound_v12_to_v11
+	v10_v11::convert_to_outbound_v11_to_v10
 );
 
 // MARK: ActorCommandKeyData
@@ -295,7 +254,6 @@ pub enum ActorCommandKeyData {
 	V9(v9::ActorCommandKeyData),
 	V10(v10::ActorCommandKeyData),
 	V11(v11::ActorCommandKeyData),
-	V12(v12::ActorCommandKeyData),
 }
 
 impl_versioned!(
@@ -305,9 +263,7 @@ impl_versioned!(
 	v9_v10::convert_actor_command_key_data_v9_to_v10,
 	v9_v10::convert_actor_command_key_data_v10_to_v9,
 	v10_v11::convert_actor_command_key_data_v10_to_v11,
-	v10_v11::convert_actor_command_key_data_v11_to_v10,
-	v11_v12::convert_actor_command_key_data_v11_to_v12,
-	v11_v12::convert_actor_command_key_data_v12_to_v11
+	v10_v11::convert_actor_command_key_data_v11_to_v10
 );
 
 // MARK: Tests
