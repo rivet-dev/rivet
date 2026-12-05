@@ -27,6 +27,14 @@ pub struct NativeDatabaseHandle {
 	worker: SqliteWorkerHandle,
 }
 
+/// What [`NativeDatabaseHandle::try_execute_inline`] did with a statement.
+pub enum InlineExecution {
+	/// The statement ran on the calling thread, or failed as `execute_profiled` fails it.
+	Done(Result<SqliteWorkerResult<ExecuteResult>>),
+	/// The database was busy, so nothing ran and the statement must queue.
+	Queue(String, Option<Vec<BindParam>>),
+}
+
 pub fn vfs_name_for_actor_database(actor_id: &str, generation: u64) -> String {
 	format!("envoy-sqlite-{actor_id}-g{generation}")
 }
@@ -490,6 +498,26 @@ impl NativeDatabaseHandle {
 	) -> Result<SqliteWorkerResult<ExecuteResult>> {
 		self.check_fatal_error()?;
 		self.map_worker_result(self.worker.execute_profiled(sql, params).await)
+	}
+
+	/// Like [`Self::execute_profiled`], run on the calling thread when the database is idle, for
+	/// a caller that blocks until the statement returns anyway. The connection is held only
+	/// inside this call. Returns the statement to queue when the database is busy.
+	///
+	/// The caller must be a plain thread, never a Tokio worker or a thread inside `block_on`,
+	/// because VFS callbacks block on the runtime as they do on a pool thread.
+	pub fn try_execute_inline(
+		&self,
+		sql: String,
+		params: Option<Vec<BindParam>>,
+	) -> InlineExecution {
+		if let Err(error) = self.check_fatal_error() {
+			return InlineExecution::Done(Err(error));
+		}
+		let Some(turn) = self.worker.try_begin_inline() else {
+			return InlineExecution::Queue(sql, params);
+		};
+		InlineExecution::Done(self.map_worker_result(turn.execute_profiled(sql, params)))
 	}
 
 	/// Marks this database's later work as background work; see

@@ -356,11 +356,7 @@ impl SqliteDb {
 		let epoch = self.transaction_coordinator.epoch.load(Ordering::Acquire);
 		let permit = self.try_transaction_admission()?;
 		let gate = if self.sync_call {
-			// A transaction holds the gate for as long as its statements and commit take, which
-			// is unbounded while storage is behind, so a synchronous call never waits for it.
-			Arc::clone(&self.transaction_coordinator.gate)
-				.try_read_owned()
-				.map_err(|_| crate::error::SqliteRuntimeError::WriterBusy.build())?
+			self.try_read_gate_now()?
 		} else {
 			let wait = CoordinatorWaitGuard::new(self);
 			let gate = Arc::clone(&self.transaction_coordinator.gate)
@@ -370,6 +366,47 @@ impl SqliteDb {
 			gate
 		};
 		let state = self.transaction_coordinator.state.lock().await;
+		self.check_admitted_epoch(&state, epoch)?;
+		drop(state);
+		Ok(RegularOperationGuard {
+			_gate: gate,
+			_permit: permit,
+		})
+	}
+
+	/// Admits a synchronous call's statement outside a transaction without waiting. It refuses
+	/// exactly as [`Self::begin_admitted_operation`] does, and returns `None` only while another
+	/// task briefly holds the coordinator's state lock; the caller then takes the queued path.
+	/// The caller commits any staged bootstrap first.
+	#[cfg(feature = "sqlite-local")]
+	pub(super) fn try_begin_admitted_operation_now(&self) -> Result<Option<RegularOperationGuard>> {
+		let epoch = self.transaction_coordinator.epoch.load(Ordering::Acquire);
+		let permit = self.try_transaction_admission()?;
+		let gate = self.try_read_gate_now()?;
+		let Ok(state) = self.transaction_coordinator.state.try_lock() else {
+			return Ok(None);
+		};
+		self.check_admitted_epoch(&state, epoch)?;
+		drop(state);
+		Ok(Some(RegularOperationGuard {
+			_gate: gate,
+			_permit: permit,
+		}))
+	}
+
+	/// Takes the writer gate's read side for a synchronous call, or refuses with
+	/// `sqlite.writer_busy`. A transaction holds the gate for as long as its statements and
+	/// commit take, which is unbounded while storage is behind, so a synchronous call never
+	/// waits for it.
+	fn try_read_gate_now(&self) -> Result<OwnedRwLockReadGuard<()>> {
+		Arc::clone(&self.transaction_coordinator.gate)
+			.try_read_owned()
+			.map_err(|_| crate::error::SqliteRuntimeError::WriterBusy.build())
+	}
+
+	/// Fails an admission when the coordinator closed or a transaction expired since `epoch`
+	/// was read.
+	fn check_admitted_epoch(&self, state: &TransactionCoordinatorState, epoch: u64) -> Result<()> {
 		if state.closed {
 			return Err(transaction_coordinator_closed_error());
 		}
@@ -380,11 +417,7 @@ impl SqliteDb {
 					.unwrap_or(DEFAULT_TRANSACTION_TIMEOUT),
 			));
 		}
-		drop(state);
-		Ok(RegularOperationGuard {
-			_gate: gate,
-			_permit: permit,
-		})
+		Ok(())
 	}
 
 	pub fn begin_transaction(
