@@ -506,6 +506,7 @@ impl SqliteDb {
 
 		let db = self.clone();
 		let task = run_detached_transaction_task(
+			self,
 			async move {
 				db.begin_transaction_profiled_inner(
 					key,
@@ -778,6 +779,7 @@ impl SqliteDb {
 		let db = self.clone();
 		let key = key.to_owned();
 		let task = run_detached_transaction_task(
+			self,
 			async move { db.transaction_exec_inner(&key, sql).await },
 			"sqlite transaction exec task failed",
 		);
@@ -829,6 +831,7 @@ impl SqliteDb {
 		let db = self.clone();
 		let key = key.to_owned();
 		let task = run_detached_transaction_task(
+			self,
 			async move { db.transaction_execute_inner(&key, sql, params).await },
 			"sqlite transaction execute task failed",
 		);
@@ -927,6 +930,7 @@ impl SqliteDb {
 			SqliteOperation::TransactionRollback
 		};
 		let task = run_detached_transaction_task(
+			self,
 			async move { db.finish_transaction_inner(&key, commit).await },
 			"sqlite transaction finish task failed",
 		);
@@ -1050,6 +1054,7 @@ impl SqliteDb {
 		let db = self.clone();
 		let key = key.to_owned();
 		run_detached_transaction_task(
+			self,
 			async move { db.expire_transaction_inner(&key).await },
 			"sqlite transaction expiry task failed",
 		)
@@ -1677,6 +1682,7 @@ fn spawn_transaction_timeout(
 
 #[cfg(not(target_arch = "wasm32"))]
 pub(super) async fn run_detached_transaction_task<F, T>(
+	_db: &SqliteDb,
 	future: F,
 	context: &'static str,
 ) -> Result<T>
@@ -1689,6 +1695,7 @@ where
 
 #[cfg(target_arch = "wasm32")]
 pub(super) async fn run_detached_transaction_task<F, T>(
+	_db: &SqliteDb,
 	future: F,
 	context: &'static str,
 ) -> Result<T>
@@ -1696,6 +1703,12 @@ where
 	F: Future<Output = Result<T>> + 'static,
 	T: 'static,
 {
+	// A synchronous guest stack cannot yield to spawn_local. Keep the same
+	// coordinator and ownership checks, but poll its operation in the caller.
+	#[cfg(feature = "wasm-runtime")]
+	if _db.handle()?.supports_synchronous_sqlite() {
+		return _db.coordinated_sql(future).await;
+	}
 	let (response_tx, response_rx) = oneshot::channel();
 	wasm_bindgen_futures::spawn_local(async move {
 		let _ = response_tx.send(future.await);
@@ -1790,7 +1803,7 @@ fn is_database_closed_error(error: &anyhow::Error) -> bool {
 	structured.group() == "sqlite" && structured.code() == "closed"
 }
 
-fn transaction_queue_full_error() -> anyhow::Error {
+pub(super) fn transaction_queue_full_error() -> anyhow::Error {
 	TransactionQueueFullError
 		.build()
 		.context(TransactionQueueFullError)

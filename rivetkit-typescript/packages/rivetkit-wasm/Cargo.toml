@@ -24,3 +24,5 @@ tokio-util.workspace = true
 tokio = { version = "1.44.0", default-features = false, features = ["rt"] }
 wasm-bindgen = "0.2"
 wasm-bindgen-futures = "0.4"
+tracing-logfmt.workspace = true
+tracing-subscriber.workspace = true

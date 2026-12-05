@@ -36,10 +36,6 @@ pub(crate) mod time {
 
 	#[cfg(target_arch = "wasm32")]
 	use futures::FutureExt;
-	#[cfg(target_arch = "wasm32")]
-	use wasm_bindgen::{JsCast, JsValue};
-	#[cfg(target_arch = "wasm32")]
-	use wasm_bindgen_futures::JsFuture;
 
 	#[cfg(not(target_arch = "wasm32"))]
 	pub use std::time::{Instant, SystemTime, UNIX_EPOCH};
@@ -64,21 +60,7 @@ pub(crate) mod time {
 
 	#[cfg(target_arch = "wasm32")]
 	pub async fn sleep(duration: Duration) {
-		let delay_ms = duration.as_millis().min(u32::MAX as u128) as f64;
-		let promise = js_sys::Promise::new(&mut |resolve, _reject| {
-			let global = js_sys::global();
-			let set_timeout = js_sys::Reflect::get(&global, &JsValue::from_str("setTimeout"))
-				.ok()
-				.and_then(|value| value.dyn_into::<js_sys::Function>().ok());
-
-			if let Some(set_timeout) = set_timeout {
-				let _ = set_timeout.call2(&global, &resolve, &JsValue::from_f64(delay_ms));
-			} else {
-				let _ = resolve.call0(&JsValue::UNDEFINED);
-			}
-		});
-
-		let _ = JsFuture::from(promise).await;
+		rivet_envoy_client::utils::sleep(duration).await;
 	}
 
 	#[cfg(not(target_arch = "wasm32"))]

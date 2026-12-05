@@ -4,7 +4,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::rc::Rc;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::{Result, anyhow};
@@ -15,6 +15,7 @@ use rivet_error::{
 };
 use rivetkit_core::error::public_error_status_code;
 use rivetkit_core::inspector::InspectorAuth;
+use rivetkit_core::registry::CoreEnvoyHandle;
 use rivetkit_core::{
 	ActorConfig, ActorConfigInput, ActorEvent, ActorFactory as CoreActorFactory, ActorHttpResponse,
 	ActorStart, ActorWorkKind, BindParam, ColumnValue, CoreRegistry as NativeCoreRegistry,
@@ -24,13 +25,17 @@ use rivetkit_core::{
 	ServeConfig, ServerlessRequest, SqliteBatchStatement, SqliteProfilingConfigInput, StateDelta,
 	WebSocket, WebSocketCallbackRegion, WorkflowKvWrite, WsMessage,
 };
-use tokio::sync::oneshot;
+use tokio::sync::{Notify, oneshot};
 use tokio_util::sync::CancellationToken as CoreCancellationToken;
 use wasm_bindgen::prelude::*;
 use wasm_bindgen::{JsCast, UnwrapThrowExt};
 use wasm_bindgen_futures::{JsFuture, spawn_local};
 
 const BRIDGE_RIVET_ERROR_PREFIX: &str = "__RIVET_ERROR_JSON__:";
+
+mod http;
+mod tracing;
+use self::http::{WasmHttpRequestBodyStream, WasmHttpResponseBodyStream};
 
 #[derive(rivet_error::RivetError, serde::Serialize)]
 #[error(
@@ -167,6 +172,7 @@ impl From<WasmServeConfig> for ServeConfig {
 			serverless_validate_endpoint: config.serverless_validate_endpoint,
 			serverless_max_start_payload_bytes: config.serverless_max_start_payload_bytes as usize,
 			serverless_cache_envoy: false,
+			websocket_factory: None,
 		}
 	}
 }
@@ -205,6 +211,7 @@ pub struct WasmActorConfig {
 	pub icon: Option<String>,
 	pub has_database: Option<bool>,
 	pub remote_sqlite: Option<bool>,
+	pub sqlite_deferred_commits: Option<bool>,
 	pub sqlite_profiling: Option<WasmSqliteProfilingConfig>,
 	pub has_state: Option<bool>,
 	pub can_hibernate_websocket: Option<bool>,
@@ -240,7 +247,7 @@ impl From<WasmActorConfig> for ActorConfigInput {
 			icon: config.icon,
 			has_database: config.has_database,
 			remote_sqlite: config.remote_sqlite,
-			sqlite_deferred_commits: None,
+			sqlite_deferred_commits: config.sqlite_deferred_commits,
 			sqlite_profiling: config.sqlite_profiling.map(Into::into),
 			tracing: None,
 			has_state: config.has_state,
@@ -316,6 +323,10 @@ pub struct WasmCoreRegistry {
 	state: Rc<RefCell<RegistryState>>,
 	shutdown_token: CoreCancellationToken,
 	build_waiters: Rc<RefCell<Vec<oneshot::Sender<()>>>>,
+	// This observed handle does not grant readiness: waitReady awaits the
+	// Engine's initialization acknowledgement on the handle, as NAPI does.
+	serving_envoy: Arc<Mutex<Option<CoreEnvoyHandle>>>,
+	serving_envoy_ready: Arc<Notify>,
 }
 
 #[wasm_bindgen(js_class = CoreRegistry)]
@@ -328,6 +339,8 @@ impl WasmCoreRegistry {
 			)))),
 			shutdown_token: CoreCancellationToken::new(),
 			build_waiters: Rc::new(RefCell::new(Vec::new())),
+			serving_envoy: Arc::new(Mutex::new(None)),
+			serving_envoy_ready: Arc::new(Notify::new()),
 		}
 	}
 
@@ -359,6 +372,18 @@ impl WasmCoreRegistry {
 
 	#[wasm_bindgen]
 	pub async fn serve(&self, config: JsValue) -> Result<(), JsValue> {
+		let factory = Reflect::get(&config, &JsValue::from_str("webSocketFactory"))?;
+		let factory = if factory.is_null() || factory.is_undefined() {
+			None
+		} else {
+			Some(Arc::new(
+				rivetkit_core::registry::WasmWebSocketFactory::new(
+					factory
+						.dyn_into::<Function>()
+						.map_err(|_| js_error("webSocketFactory must be a function"))?,
+				),
+			))
+		};
 		let config: WasmServeConfig = serde_wasm_bindgen::from_value(config)?;
 		validate_wasm_serve_config(&config).map_err(anyhow_to_js_error)?;
 		rivetkit_core::inspector::set_test_inspector_token_override(
@@ -382,11 +407,53 @@ impl WasmCoreRegistry {
 			}
 		};
 
+		let mut config: ServeConfig = config.into();
+		config.websocket_factory = factory;
+		let envoy = Arc::clone(&self.serving_envoy);
+		let ready = Arc::clone(&self.serving_envoy_ready);
 		let local = tokio::task::LocalSet::new();
-		local
-			.run_until(registry.serve_with_config(config.into(), self.shutdown_token.clone()))
-			.await
-			.map_err(anyhow_to_js_error)
+		let result = local
+			.run_until(registry.serve_with_config_and_handle_observer(
+				config,
+				self.shutdown_token.clone(),
+				move |handle| {
+					*envoy.lock().expect("WASM envoy handle mutex") = Some(handle);
+					ready.notify_waiters();
+				},
+			))
+			.await;
+		*self.serving_envoy.lock().expect("WASM envoy handle mutex") = None;
+		*self.state.borrow_mut() = RegistryState::ShutDown;
+		self.serving_envoy_ready.notify_waiters();
+		result.map_err(anyhow_to_js_error)
+	}
+
+	/// Resolve only after the Engine acknowledges this runner registration.
+	#[wasm_bindgen(js_name = waitReady)]
+	pub async fn wait_ready(&self) -> Result<(), JsValue> {
+		loop {
+			let notified = self.serving_envoy_ready.notified();
+			tokio::pin!(notified);
+			notified.as_mut().enable();
+			match &*self.state.borrow() {
+				RegistryState::Registering(_) | RegistryState::Serving => {}
+				RegistryState::BuildingServerless | RegistryState::Serverless(_) => {
+					return Err(registry_wrong_mode_error());
+				}
+				RegistryState::ShuttingDown | RegistryState::ShutDown => {
+					return Err(registry_shut_down_error());
+				}
+			}
+			let envoy = self
+				.serving_envoy
+				.lock()
+				.expect("WASM envoy handle mutex")
+				.clone();
+			if let Some(envoy) = envoy {
+				return envoy.started().await.map_err(anyhow_to_js_error);
+			}
+			notified.await;
+		}
 	}
 
 	#[wasm_bindgen]
@@ -408,11 +475,33 @@ impl WasmCoreRegistry {
 			}
 		};
 		self.notify_serverless_build_complete();
+		self.serving_envoy_ready.notify_waiters();
 		if let Some(serverless) = serverless {
 			serverless.shutdown().await;
 			*self.state.borrow_mut() = RegistryState::ShutDown;
 		}
 		Ok(())
+	}
+
+	#[wasm_bindgen]
+	pub fn metrics(&self) -> Result<JsValue, JsValue> {
+		let metrics =
+			rivetkit_core::metrics::render_prometheus_metrics().map_err(anyhow_to_js_error)?;
+		let response = js_sys::Object::new();
+		let headers = js_sys::Object::new();
+		js_sys::Reflect::set(
+			&headers,
+			&"content-type".into(),
+			&metrics.content_type.into(),
+		)?;
+		js_sys::Reflect::set(&response, &"status".into(), &200.into())?;
+		js_sys::Reflect::set(&response, &"headers".into(), &headers)?;
+		js_sys::Reflect::set(
+			&response,
+			&"body".into(),
+			&js_sys::Uint8Array::from(metrics.body.as_slice()),
+		)?;
+		Ok(response.into())
 	}
 
 	#[wasm_bindgen(js_name = handleServerlessRequest)]
@@ -534,7 +623,8 @@ impl WasmActorFactory {
 		let factory = CoreActorFactory::new_with_manual_startup_ready(config, move |start| {
 			let callbacks = callbacks.clone();
 			Box::pin(async move { run_actor_adapter(callbacks, start).await })
-		});
+		})
+		.with_streaming_request_body();
 		Ok(WasmActorFactory {
 			inner: Arc::new(factory),
 		})
@@ -621,6 +711,7 @@ async fn run_actor_adapter(callbacks: WasmCallbacks, start: ActorStart) -> Resul
 			.run_destroy_after_migration_abort(call_cleanup_callback(callback, &ctx))
 			.await;
 	}
+
 	if let Some(reply) = startup_ready {
 		let _ = reply.send(
 			preamble
@@ -960,8 +1051,25 @@ async fn dispatch_event(
 						}),
 					)?;
 					set_anyhow(&payload, "request", request_to_js(request)?)?;
+					let (body_tx, body_rx) = tokio::sync::mpsc::channel(
+						rivetkit_core::HTTP_BODY_STREAM_CHANNEL_CAPACITY,
+					);
+					set_anyhow(
+						&payload,
+						"responseBodyStream",
+						JsValue::from(WasmHttpResponseBodyStream::new(body_tx)),
+					)?;
 					let value = call_callback(callback, &payload.into()).await?;
-					response_from_js(value).map(ActorHttpResponse::from)
+					if js_bool_property(&value, "stream")?.unwrap_or(false) {
+						rivetkit_core::StreamingResponse::from_parts(
+							js_number_property(&value, "status")?.unwrap_or(200.0) as u16,
+							js_string_map_property(&value, "headers")?,
+							body_rx,
+						)
+						.map(ActorHttpResponse::Stream)
+					} else {
+						response_from_js(value).map(ActorHttpResponse::Buffered)
+					}
 				}
 				.await;
 				if let Err(error) = &result {
@@ -1378,8 +1486,11 @@ impl WasmActorContext {
 
 	#[wasm_bindgen]
 	pub fn sql(&self) -> WasmSqliteDb {
+		// As on NAPI, JavaScript runs on the host thread: its transactions count as host-thread
+		// transactions from the call that begins them, so a synchronous call fails fast instead of
+		// waiting on a begin only this thread could drive.
 		WasmSqliteDb {
-			inner: self.inner.sql().clone(),
+			inner: self.inner.invocation_sql().for_host_thread(),
 		}
 	}
 
@@ -1494,18 +1605,22 @@ impl WasmActorContext {
 			.map_err(anyhow_to_js_error)
 	}
 
+	/// Starts the begin during this call, so the transaction counts as the JavaScript thread's
+	/// even before it opens, as on NAPI.
 	#[wasm_bindgen(js_name = beginStateTransaction)]
-	pub async fn begin_state_transaction(
+	pub fn begin_state_transaction(
 		&self,
 		timeout_ms: Option<f64>,
 		name: Option<String>,
-	) -> Result<WasmActorStateTransaction, JsValue> {
+	) -> Result<Promise, JsValue> {
 		let timeout = timeout_ms.map(transaction_timeout).transpose()?;
-		self.inner
-			.begin_named_state_transaction(name.as_deref(), timeout)
-			.await
-			.map(|inner| WasmActorStateTransaction { inner })
-			.map_err(anyhow_to_js_error)
+		let begin = self
+			.inner
+			.begin_host_thread_state_transaction(name.as_deref(), timeout);
+		Ok(wasm_bindgen_futures::future_to_promise(async move {
+			let inner = begin.await.map_err(anyhow_to_js_error)?;
+			Ok(JsValue::from(WasmActorStateTransaction { inner }))
+		}))
 	}
 
 	#[wasm_bindgen(js_name = saveStateAndWorkflowBatch)]
@@ -2350,6 +2465,60 @@ pub struct WasmSqliteDb {
 
 #[wasm_bindgen(js_class = SqliteDb)]
 impl WasmSqliteDb {
+	#[wasm_bindgen(js_name=execSync)]
+	pub fn exec_sync(&self, sql: String) -> Result<JsValue, JsValue> {
+		self.inner
+			.exec_sync(sql)
+			.map(query_result_to_js)
+			.map_err(anyhow_to_js_error)
+	}
+
+	#[wasm_bindgen(js_name=executeSync)]
+	pub fn execute_sync(&self, sql: String, params: JsValue) -> Result<JsValue, JsValue> {
+		self.inner
+			.execute_sync(sql, bind_params_from_js(params)?)
+			.map(execute_result_to_js)
+			.map_err(anyhow_to_js_error)
+	}
+
+	#[wasm_bindgen(js_name=beginTransactionSync)]
+	pub fn begin_transaction_sync(
+		&self,
+		timeout_ms: Option<f64>,
+		name: Option<String>,
+	) -> Result<WasmSqliteTransaction, JsValue> {
+		let timeout = timeout_ms.map(transaction_timeout).transpose()?;
+		self.inner
+			.begin_transaction_sync(name, timeout)
+			.map(|inner| WasmSqliteTransaction { inner })
+			.map_err(anyhow_to_js_error)
+	}
+
+	#[wasm_bindgen(js_name=commitTicket)]
+	pub fn commit_ticket(&self) -> f64 {
+		self.inner.commit_ticket() as f64
+	}
+
+	#[wasm_bindgen(js_name=whenDurable)]
+	pub async fn when_durable(&self, ticket: f64) -> Result<(), JsValue> {
+		if !ticket.is_finite()
+			|| ticket < 0.0
+			|| ticket.fract() != 0.0
+			|| ticket > 9007199254740991.0
+		{
+			return Err(js_error("invalid SQLite commit ticket"));
+		}
+		self.inner
+			.when_durable(ticket as u64)
+			.await
+			.map_err(anyhow_to_js_error)
+	}
+
+	#[wasm_bindgen(js_name=abortGeneration)]
+	pub fn abort_generation(&self, reason: String) {
+		self.inner.abort_generation(reason);
+	}
+
 	#[wasm_bindgen]
 	pub async fn exec(&self, sql: String) -> Result<JsValue, JsValue> {
 		self.inner
@@ -2426,18 +2595,20 @@ impl WasmSqliteDb {
 		self.inner.close().await.map_err(anyhow_to_js_error)
 	}
 
+	/// Starts the begin during this call, so the transaction counts as the JavaScript thread's
+	/// even before it opens. A synchronous call made before the promise settles then fails fast.
 	#[wasm_bindgen(js_name = beginTransaction)]
-	pub async fn begin_transaction(
+	pub fn begin_transaction(
 		&self,
 		timeout_ms: Option<f64>,
 		name: Option<String>,
-	) -> Result<WasmSqliteTransaction, JsValue> {
+	) -> Result<Promise, JsValue> {
 		let timeout = timeout_ms.map(transaction_timeout).transpose()?;
-		self.inner
-			.begin_named_transaction(name.as_deref(), timeout)
-			.await
-			.map(|inner| WasmSqliteTransaction { inner })
-			.map_err(anyhow_to_js_error)
+		let begin = self.inner.begin_named_transaction(name.as_deref(), timeout);
+		Ok(wasm_bindgen_futures::future_to_promise(async move {
+			let inner = begin.await.map_err(anyhow_to_js_error)?;
+			Ok(JsValue::from(WasmSqliteTransaction { inner }))
+		}))
 	}
 }
 
@@ -2448,6 +2619,29 @@ pub struct WasmSqliteTransaction {
 
 #[wasm_bindgen(js_class = SqliteTransaction)]
 impl WasmSqliteTransaction {
+	#[wasm_bindgen(js_name=execSync)]
+	pub fn exec_sync(&self, sql: String) -> Result<JsValue, JsValue> {
+		self.inner
+			.exec_sync(sql)
+			.map(query_result_to_js)
+			.map_err(anyhow_to_js_error)
+	}
+	#[wasm_bindgen(js_name=executeSync)]
+	pub fn execute_sync(&self, sql: String, params: JsValue) -> Result<JsValue, JsValue> {
+		self.inner
+			.execute_sync(sql, bind_params_from_js(params)?)
+			.map(execute_result_to_js)
+			.map_err(anyhow_to_js_error)
+	}
+	#[wasm_bindgen(js_name=commitSync)]
+	pub fn commit_sync(&self) -> Result<(), JsValue> {
+		self.inner.commit_sync().map_err(anyhow_to_js_error)
+	}
+	#[wasm_bindgen(js_name=rollbackSync)]
+	pub fn rollback_sync(&self) -> Result<(), JsValue> {
+		self.inner.rollback_sync().map_err(anyhow_to_js_error)
+	}
+
 	#[wasm_bindgen]
 	pub async fn exec(&self, sql: String) -> Result<JsValue, JsValue> {
 		self.inner
@@ -2730,7 +2924,15 @@ fn request_to_js(request: Request) -> Result<JsValue> {
 		set_anyhow(&headers_object, &name, JsValue::from_str(&value))?;
 	}
 	set_anyhow(&request_object, "headers", headers_object.into())?;
-	set_anyhow(&request_object, "body", bytes_to_js(&body))?;
+	if let Some(stream) = request.take_body_stream() {
+		set_anyhow(
+			&request_object,
+			"bodyStream",
+			JsValue::from(WasmHttpRequestBodyStream::new(body, stream)),
+		)?;
+	} else {
+		set_anyhow(&request_object, "body", bytes_to_js(&body))?;
+	}
 	Ok(request_object.into())
 }
 

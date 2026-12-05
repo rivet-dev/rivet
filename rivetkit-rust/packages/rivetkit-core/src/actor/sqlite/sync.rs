@@ -13,6 +13,12 @@
 //!   the blocked thread. A `ROLLBACK` is never refused, because it cannot wait on storage.
 //! - A synchronous statement on an idle database runs SQLite on the calling thread. Otherwise it
 //!   queues for a pool thread like an asynchronous one and the caller blocks until it finishes.
+//!
+//! On wasm the database is remote. A synchronous call there sends its request on the guest's
+//! synchronous socket and polls only Rust SQL until the reply arrives. A remote commit is durable
+//! when its reply arrives, so its commit ticket is always 0. A call refused with
+//! `sqlite.writer_busy` there succeeds only after the caller yields to the event loop, because
+//! only the event loop delivers the earlier reply it waited behind.
 
 use std::future::Future;
 use std::time::Duration;
@@ -79,13 +85,13 @@ impl SqliteDb {
 				match db.try_execute_inline(sql, params) {
 					InlineExecute::Done(result) => result.map_err(super::map_local_worker_error),
 					InlineExecute::Queue(sql, params) => {
-						wait_on_runtime(async { db.execute_untraced(sql, params).await })
+						self.wait_sync(async { db.execute_untraced(sql, params).await })
 					}
 				}
 			});
 		}
 		#[cfg(not(feature = "sqlite-local"))]
-		wait_on_runtime(async move { db.execute(sql, params).await })
+		self.wait_sync(async move { db.execute(sql, params).await })
 	}
 
 	/// Runs a synchronous statement on the calling thread when nothing it would wait for is in
@@ -161,7 +167,7 @@ impl SqliteDb {
 		self.ensure_no_host_thread_transaction()?;
 		let db = self.for_sync_call();
 		let sql = sql.into();
-		wait_on_runtime(async move { db.exec(sql).await })
+		self.wait_sync(async move { db.exec(sql).await })
 	}
 
 	/// Begins a host-thread transaction. The caller must finish it with `commit_sync` or
@@ -174,7 +180,7 @@ impl SqliteDb {
 		self.ensure_sync_supported()?;
 		self.ensure_no_host_thread_transaction()?;
 		let db = self.for_host_thread().for_sync_call();
-		wait_on_runtime(async move { db.begin_named_transaction(name.as_deref(), timeout).await })
+		self.wait_sync(async move { db.begin_named_transaction(name.as_deref(), timeout).await })
 	}
 
 	/// Returns the ticket of the latest local commit in this generation. Pass it to
@@ -200,6 +206,9 @@ impl SqliteDb {
 	/// `sqlite.durability_failed` once the generation's database broke, even for a ticket that
 	/// was already durable, because the generation is stopping.
 	pub async fn when_durable(&self, ticket: u64) -> Result<()> {
+		if self.backend() == super::SqliteBackend::RemoteEnvoy {
+			return self.remote_when_durable(ticket);
+		}
 		#[cfg(feature = "sqlite-local")]
 		{
 			use sqlite_embedded::vfs::FlushError;
@@ -232,6 +241,21 @@ impl SqliteDb {
 			let _ = ticket;
 			Err(sync_unsupported("this build has no local SQLite"))
 		}
+	}
+
+	/// Every remote commit was durable when its reply arrived, so the only ticket is 0. It still
+	/// rejects once the generation was aborted, because the actor is restarting.
+	fn remote_when_durable(&self, ticket: u64) -> Result<()> {
+		if ticket != 0 {
+			return Err(SqliteRuntimeError::InvalidCommitTicket { ticket, current: 0 }.build());
+		}
+		if self.generation_failed() {
+			return Err(SqliteRuntimeError::DurabilityFailed {
+				message: "the actor's generation was aborted".to_owned(),
+			}
+			.build());
+		}
+		Ok(())
 	}
 
 	/// Answers for a ticket once the database closed, from how the close ended.
@@ -278,7 +302,26 @@ impl SqliteDb {
 			}
 			Ok(())
 		}
-		#[cfg(not(feature = "sqlite-local"))]
+		#[cfg(all(target_arch = "wasm32", feature = "wasm-runtime"))]
+		{
+			// As natively, only an embedder that holds output on `when_durable` gets
+			// synchronous calls.
+			if !self.deferred_commits {
+				return Err(sync_unsupported(
+					"the actor did not opt into deferred commits",
+				));
+			}
+			if !self.handle()?.supports_synchronous_sqlite() {
+				return Err(sync_unsupported(
+					"the wasm socket to the engine cannot send synchronously",
+				));
+			}
+			Ok(())
+		}
+		#[cfg(not(any(
+			feature = "sqlite-local",
+			all(target_arch = "wasm32", feature = "wasm-runtime")
+		)))]
 		{
 			Err(sync_unsupported("this build has no local SQLite"))
 		}
@@ -301,43 +344,85 @@ impl SqliteTransaction {
 		self.db.ensure_sync_supported()?;
 		let transaction = self.clone();
 		let sql = sql.into();
-		wait_on_runtime(async move { transaction.execute(sql, params).await })
+		self.db
+			.wait_sync(async move { transaction.execute(sql, params).await })
 	}
 
 	pub fn exec_sync(&self, sql: impl Into<String>) -> Result<QueryResult> {
 		self.db.ensure_sync_supported()?;
 		let transaction = self.clone();
 		let sql = sql.into();
-		wait_on_runtime(async move { transaction.exec(sql).await })
+		self.db
+			.wait_sync(async move { transaction.exec(sql).await })
 	}
 
 	pub fn commit_sync(&self) -> Result<()> {
 		self.db.ensure_sync_supported()?;
 		let transaction = self.clone();
-		wait_on_runtime(async move { transaction.commit().await })
+		self.db.wait_sync(async move { transaction.commit().await })
 	}
 
 	pub fn rollback_sync(&self) -> Result<()> {
 		self.db.ensure_sync_supported()?;
 		let transaction = self.clone();
-		wait_on_runtime(async move { transaction.rollback().await })
+		self.db
+			.wait_sync_rollback(async move { transaction.rollback().await })
 	}
 }
 
-/// Drives `future` to completion on the calling thread. The caller must be a thread that entered
-/// the runtime, not one of its tasks, because blocking a runtime task could stall the work the
-/// future waits on.
-#[cfg(feature = "sqlite-local")]
-fn wait_on_runtime<T, F>(future: F) -> Result<T>
-where
-	F: Future<Output = Result<T>>,
-{
-	let runtime = sync_caller_runtime()?;
-	// The profiled statement path leaves worker errors raw; a synchronous caller gets the typed
-	// error, such as the retryable `sqlite.storage_overloaded`.
-	runtime
-		.block_on(future)
-		.map_err(super::map_local_worker_error)
+impl SqliteDb {
+	/// Drives `future` to completion on the calling thread. Natively the caller must be a thread
+	/// that entered the runtime, not one of its tasks, because blocking a runtime task could stall
+	/// the work the future waits on.
+	#[cfg(feature = "sqlite-local")]
+	fn wait_sync<T, F>(&self, future: F) -> Result<T>
+	where
+		F: Future<Output = Result<T>>,
+	{
+		let runtime = sync_caller_runtime()?;
+		// The profiled statement path leaves worker errors raw; a synchronous caller gets the
+		// typed error, such as the retryable `sqlite.storage_overloaded`.
+		runtime
+			.block_on(future)
+			.map_err(super::map_local_worker_error)
+	}
+
+	#[cfg(all(target_arch = "wasm32", feature = "wasm-runtime"))]
+	fn wait_sync<T, F>(&self, future: F) -> Result<T>
+	where
+		F: Future<Output = Result<T>>,
+	{
+		self.run_synchronous(future, true)
+	}
+
+	/// Like `wait_sync`, but never refused for work ahead, because a `ROLLBACK` cannot wait on
+	/// storage.
+	#[cfg(all(target_arch = "wasm32", feature = "wasm-runtime"))]
+	fn wait_sync_rollback<T, F>(&self, future: F) -> Result<T>
+	where
+		F: Future<Output = Result<T>>,
+	{
+		self.run_synchronous(future, false)
+	}
+
+	#[cfg(not(all(target_arch = "wasm32", feature = "wasm-runtime")))]
+	fn wait_sync_rollback<T, F>(&self, future: F) -> Result<T>
+	where
+		F: Future<Output = Result<T>>,
+	{
+		self.wait_sync(future)
+	}
+
+	#[cfg(not(any(
+		feature = "sqlite-local",
+		all(target_arch = "wasm32", feature = "wasm-runtime")
+	)))]
+	fn wait_sync<T, F>(&self, _future: F) -> Result<T>
+	where
+		F: Future<Output = Result<T>>,
+	{
+		Err(sync_unsupported("this build has no local SQLite"))
+	}
 }
 
 /// Checks that the calling thread may block on a synchronous call and returns the runtime it
@@ -352,14 +437,6 @@ fn sync_caller_runtime() -> Result<tokio::runtime::Handle> {
 	}
 	tokio::runtime::Handle::try_current()
 		.map_err(|_| sync_unsupported("the calling thread has no runtime"))
-}
-
-#[cfg(not(feature = "sqlite-local"))]
-fn wait_on_runtime<T, F>(_future: F) -> Result<T>
-where
-	F: Future<Output = Result<T>>,
-{
-	Err(sync_unsupported("this build has no local SQLite"))
 }
 
 fn sync_unsupported(reason: &str) -> anyhow::Error {

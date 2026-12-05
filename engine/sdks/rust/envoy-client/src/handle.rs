@@ -28,6 +28,17 @@ pub struct ServerlessActorStart {
 }
 
 impl EnvoyHandle {
+	#[cfg(all(feature = "wasm-transport", target_arch = "wasm32"))]
+	pub fn enter_synchronous_sqlite(
+		&self,
+	) -> anyhow::Result<crate::connection::wasm_sync::Scope<'_>> {
+		crate::connection::wasm_sync::enter(&self.shared)
+	}
+	/// True only for a supplied WASM transport with synchronous protocol hooks.
+	#[cfg(all(feature = "wasm-transport", target_arch = "wasm32"))]
+	pub fn supports_synchronous_sqlite(&self) -> bool {
+		crate::connection::wasm_sync::supported(&self.shared)
+	}
 	#[doc(hidden)]
 	pub fn from_shared(shared: Arc<SharedContext>) -> Self {
 		// A handle built from an existing shared context describes an envoy
@@ -992,6 +1003,21 @@ impl EnvoyHandle {
 		request: RemoteSqliteRequest,
 		expected_session: Option<u64>,
 	) -> anyhow::Result<crate::sqlite::RemoteSqliteResponseEnvelope> {
+		#[cfg(all(feature = "wasm-transport", target_arch = "wasm32"))]
+		if self.shared.wasm_sync.active.load(Ordering::Acquire) {
+			return crate::connection::wasm_sync::request(&self.shared, request, expected_session);
+		}
+		// SQL task ownership is retained in Rust. Promise calls yield while
+		// waiting for replies; a synchronous stack can demultiplex only SQL ACKs.
+		#[cfg(all(feature = "wasm-transport", target_arch = "wasm32"))]
+		if self.supports_synchronous_sqlite() {
+			return crate::connection::wasm_sync::request_async(
+				&self.shared,
+				request,
+				expected_session,
+			)
+			.await;
+		}
 		let kind = request.kind();
 		let total_start = crate::time::Instant::now();
 		let submit_start = crate::time::Instant::now();

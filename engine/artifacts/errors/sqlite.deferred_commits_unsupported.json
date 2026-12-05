@@ -1,5 +1,0 @@
-{
-  "code": "deferred_commits_unsupported",
-  "group": "sqlite",
-  "message": "SQLite deferred commits are unavailable."
-}

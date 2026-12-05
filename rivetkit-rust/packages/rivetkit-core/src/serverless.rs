@@ -720,6 +720,8 @@ impl CoreServerlessRuntime {
 				rivet_envoy_client::config::DEFAULT_STOPPED_GENERATION_FLOOR_CAPACITY,
 			callbacks,
 			connector: None,
+			#[cfg(all(target_arch = "wasm32", feature = "wasm-runtime"))]
+			websocket_factory: None,
 		}
 	}
 }
