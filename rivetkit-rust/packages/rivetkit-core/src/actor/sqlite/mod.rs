@@ -440,6 +440,25 @@ impl SqliteDb {
 		result
 	}
 
+	/// Like [`Self::traced`], for an operation that runs to completion on the calling thread.
+	#[cfg(feature = "sqlite-local")]
+	fn traced_sync<T>(
+		&self,
+		operation: SqliteOperation,
+		run: impl FnOnce() -> Result<T>,
+	) -> Result<T> {
+		let Some(mut span) = self
+			.invocation_telemetry
+			.as_ref()
+			.and_then(|telemetry| telemetry.start_sqlite(operation))
+		else {
+			return run();
+		};
+		let result = span.span().in_scope(run);
+		span.finish(result.as_ref().err());
+		result
+	}
+
 	pub async fn get_pages(
 		&self,
 		request: protocol::SqliteGetPagesRequest,
@@ -570,12 +589,23 @@ impl SqliteDb {
 		params: Option<Vec<BindParam>>,
 	) -> Result<SqliteWorkerResult<ExecuteResult>> {
 		self.open().await?;
-		self.map_local_worker_result(
+		self.map_local_worker_profiled(
 			self.statement_db_handle()?
 				.execute_profiled(sql, params)
 				.await,
 		)
-		.map(|reply| self.map_local_worker_reply(reply))
+	}
+
+	/// Maps a profiled worker call's errors: worker failures through
+	/// [`Self::map_local_worker_result`] and the statement's own through
+	/// [`Self::map_local_worker_reply`].
+	#[cfg(feature = "sqlite-local")]
+	fn map_local_worker_profiled<T>(
+		&self,
+		result: Result<SqliteWorkerResult<T>>,
+	) -> Result<SqliteWorkerResult<T>> {
+		self.map_local_worker_result(result)
+			.map(|reply| self.map_local_worker_reply(reply))
 	}
 
 	#[cfg(not(feature = "sqlite-local"))]
@@ -902,14 +932,22 @@ impl SqliteDb {
 				"autocommit",
 			);
 		}
-		match result {
-			Ok(result) => Ok(result),
-			Err(error) => {
-				let error = self.attach_actor(error);
-				self.log_operation_error("execute", &sql_for_log, binding_count, &error);
-				Err(error)
-			}
-		}
+		self.finish_operation("execute", &sql_for_log, binding_count, result)
+	}
+
+	/// Attaches the actor to a failed operation's error and logs it at its source.
+	fn finish_operation<T>(
+		&self,
+		operation: &'static str,
+		sql: &str,
+		binding_count: usize,
+		result: Result<T>,
+	) -> Result<T> {
+		result.map_err(|error| {
+			let error = self.attach_actor(error);
+			self.log_operation_error(operation, sql, binding_count, &error);
+			error
+		})
 	}
 
 	pub async fn execute_batch(

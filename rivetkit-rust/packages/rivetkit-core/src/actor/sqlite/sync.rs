@@ -11,6 +11,8 @@
 //!   is itself waiting for earlier commits to flush, the call fails with
 //!   `sqlite.storage_overloaded` instead. A host-thread transaction also could only finish on
 //!   the blocked thread. A `ROLLBACK` is never refused, because it cannot wait on storage.
+//! - A synchronous statement on an idle database runs SQLite on the calling thread. Otherwise it
+//!   queues for a pool thread like an asynchronous one and the caller blocks until it finishes.
 
 use std::future::Future;
 use std::time::Duration;
@@ -19,6 +21,19 @@ use anyhow::Result;
 
 use super::{BindParam, ExecuteResult, QueryResult, SqliteDb, SqliteTransaction};
 use crate::error::SqliteRuntimeError;
+#[cfg(feature = "sqlite-local")]
+use crate::telemetry::SqliteOperation;
+#[cfg(feature = "sqlite-local")]
+use sqlite_embedded::{database::InlineExecution, vfs::SqliteOperationProfile};
+
+/// What [`SqliteDb::try_execute_inline`] did with a synchronous statement.
+#[cfg(feature = "sqlite-local")]
+enum InlineExecute {
+	/// It ran on the calling thread, or was refused as the queued path refuses it.
+	Done(Result<ExecuteResult>),
+	/// It must queue for a pool thread.
+	Queue(String, Option<Vec<BindParam>>),
+}
 
 /// How a native database ended. A ticket at or below `commit_seq` was durable when it closed,
 /// unless the close left `flush_error`.
@@ -54,7 +69,91 @@ impl SqliteDb {
 		self.ensure_no_host_thread_transaction()?;
 		let db = self.for_sync_call();
 		let sql = sql.into();
+		#[cfg(feature = "sqlite-local")]
+		{
+			// The queued path's caller checks run first, so a statement runs here only where it
+			// could also queue.
+			sync_caller_runtime()?;
+			// One span covers the statement wherever it runs.
+			return db.traced_sync(SqliteOperation::Execute, || {
+				match db.try_execute_inline(sql, params) {
+					InlineExecute::Done(result) => result.map_err(super::map_local_worker_error),
+					InlineExecute::Queue(sql, params) => {
+						wait_on_runtime(async { db.execute_untraced(sql, params).await })
+					}
+				}
+			});
+		}
+		#[cfg(not(feature = "sqlite-local"))]
 		wait_on_runtime(async move { db.execute(sql, params).await })
+	}
+
+	/// Runs a synchronous statement on the calling thread when nothing it would wait for is in
+	/// the way: no staged bootstrap to commit, no transaction holding the writer gate, and an idle
+	/// connection. The statement then skips the handoff to a pool thread and back, which the
+	/// blocked caller would only wait on. It is admitted, refused, profiled and logged as on the
+	/// queued path, inside the span the caller opened. Otherwise the statement comes back to
+	/// queue as before.
+	#[cfg(feature = "sqlite-local")]
+	fn try_execute_inline(&self, sql: String, params: Option<Vec<BindParam>>) -> InlineExecute {
+		// The bootstrap commits in a transaction of its own first, which may wait on storage.
+		if self.has_deferred_bootstrap() {
+			return InlineExecute::Queue(sql, params);
+		}
+		let Ok(native_db) = self.statement_db_handle() else {
+			return InlineExecute::Queue(sql, params);
+		};
+
+		let started_at = crate::time::Instant::now();
+		let binding_count = super::bind_param_count(&params);
+		let guard = match self.try_begin_admitted_operation_now() {
+			Ok(Some(guard)) => guard,
+			Ok(None) => return InlineExecute::Queue(sql, params),
+			// Refused without waiting, as the queued path refuses it.
+			Err(error) => {
+				let result = self.finish_inline(&sql, binding_count, started_at, Err(error), None);
+				return InlineExecute::Done(result);
+			}
+		};
+
+		let sql_for_log = sql.clone();
+		let executed = native_db.try_execute_inline(sql, params);
+		drop(guard);
+		match executed {
+			InlineExecution::Done(executed) => {
+				let (result, profile) = match self.map_local_worker_profiled(executed) {
+					Ok(reply) => (reply.result, Some(reply.profile)),
+					Err(error) => (Err(error), None),
+				};
+				let result =
+					self.finish_inline(&sql_for_log, binding_count, started_at, result, profile);
+				InlineExecute::Done(result)
+			}
+			InlineExecution::Queue(sql, params) => InlineExecute::Queue(sql, params),
+		}
+	}
+
+	/// Profiles and logs a statement that ran or was refused on the calling thread, as
+	/// `execute_untraced` does for a queued one.
+	#[cfg(feature = "sqlite-local")]
+	fn finish_inline(
+		&self,
+		sql: &str,
+		binding_count: usize,
+		started_at: crate::time::Instant,
+		result: Result<ExecuteResult>,
+		profile: Option<SqliteOperationProfile>,
+	) -> Result<ExecuteResult> {
+		// Admission never waits here, so the statement's whole time is its own.
+		self.observe_statement_profile(
+			sql,
+			started_at,
+			Duration::ZERO,
+			profile,
+			if result.is_ok() { "success" } else { "error" },
+			"autocommit",
+		);
+		self.finish_operation("execute", sql, binding_count, result)
 	}
 
 	pub fn exec_sync(&self, sql: impl Into<String>) -> Result<QueryResult> {
@@ -233,18 +332,26 @@ fn wait_on_runtime<T, F>(future: F) -> Result<T>
 where
 	F: Future<Output = Result<T>>,
 {
-	if tokio::task::try_id().is_some() {
-		return Err(sync_unsupported(
-			"the caller is an asynchronous runtime task",
-		));
-	}
-	let runtime = tokio::runtime::Handle::try_current()
-		.map_err(|_| sync_unsupported("the calling thread has no runtime"))?;
+	let runtime = sync_caller_runtime()?;
 	// The profiled statement path leaves worker errors raw; a synchronous caller gets the typed
 	// error, such as the retryable `sqlite.storage_overloaded`.
 	runtime
 		.block_on(future)
 		.map_err(super::map_local_worker_error)
+}
+
+/// Checks that the calling thread may block on a synchronous call and returns the runtime it
+/// entered. Tokio's public API cannot tell a thread that only entered the runtime from one inside
+/// a root `block_on`; a synchronous call there is unsupported and fails on either path.
+#[cfg(feature = "sqlite-local")]
+fn sync_caller_runtime() -> Result<tokio::runtime::Handle> {
+	if tokio::task::try_id().is_some() {
+		return Err(sync_unsupported(
+			"the caller is an asynchronous runtime task",
+		));
+	}
+	tokio::runtime::Handle::try_current()
+		.map_err(|_| sync_unsupported("the calling thread has no runtime"))
 }
 
 #[cfg(not(feature = "sqlite-local"))]
