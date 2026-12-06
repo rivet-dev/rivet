@@ -112,6 +112,8 @@ pub(crate) struct EngineContextInner {
 	/// The namespace name behind each volume group id this process has resolved. A group's
 	/// key never changes, so an entry is permanent.
 	group_names: scc::HashMap<[u8; 16], String>,
+	/// See [`crate::EnvoyPickLedger`].
+	envoy_picks: crate::envoy_picks::EnvoyPickLedger,
 	/// Legacy: the namespace and actor name pairs this process recorded for the backfill after a
 	/// legacy fallback read, so each costs one write per process. Bounded by the caller's
 	/// configured capacity.
@@ -462,6 +464,7 @@ impl EngineContext {
 				background_started: AtomicBool::new(false),
 				namespaces: Default::default(),
 				group_names: Default::default(),
+				envoy_picks: Default::default(),
 				legacy_backfill_names: Default::default(),
 				legacy_backfill_name_writes: Default::default(),
 				legacy_backfill_name_writes_warned: CapWarning::default(),
@@ -534,6 +537,10 @@ impl EngineContext {
 			.group_names
 			.read_async(group, |_, name| name.clone())
 			.await
+	}
+
+	pub fn envoy_picks(&self) -> &crate::EnvoyPickLedger {
+		&self.0.envoy_picks
 	}
 
 	pub async fn remember_group_name(&self, group: [u8; 16], name: String) {

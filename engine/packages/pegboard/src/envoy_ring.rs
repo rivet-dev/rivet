@@ -1232,6 +1232,8 @@ const COUNT_JITTER: u32 = 4;
 /// Picks an envoy for an actor of `name` in the pool by power of two choices: the candidate with
 /// the fewest actors, after jitter, of [`PICK_SAMPLES`] random ring positions, ties broken at
 /// random. `None` when no live ring envoy serves the name.
+/// Counts are raised by this process's picks they do not show yet; see
+/// [`rivet_engine_context::EnvoyPickLedger`].
 pub async fn pick_envoy(
 	ctx: &EngineContext,
 	namespace: &str,
@@ -1259,7 +1261,15 @@ pub async fn pick_envoy(
 		Err(error) if crate::index::is_volume_not_found(&error) => return Ok(None),
 		Err(error) => return Err(error),
 	};
-	let chosen = choose_least_loaded(response.candidates, |bound| rng.gen_range(0..bound));
+	let now_boot_ms = ctx.env().clock().boot_ms()?;
+	let chosen = ctx.envoy_picks().pick(
+		response.candidates,
+		|candidate| (candidate.envoy_key.as_str(), candidate.actor_count),
+		COUNT_JITTER,
+		|bound| rng.gen_range(0..bound),
+		now_boot_ms,
+		pick_expiry_ms(ctx),
+	);
 	Ok(chosen.map(|candidate| crate::wire::ActorAllocation {
 		envoy_key: candidate.envoy_key,
 		worker_id: candidate.worker_id,
@@ -1267,24 +1277,10 @@ pub async fn pick_envoy(
 	}))
 }
 
-/// The candidate with the lowest actor count after adding `below(COUNT_JITTER)` to each, ties
-/// broken by `below(ties)`. `below(n)` must return a value in `0..n`.
-pub fn choose_least_loaded(
-	candidates: Vec<pool_wire::PoolCandidate>,
-	mut below: impl FnMut(u32) -> u32,
-) -> Option<pool_wire::PoolCandidate> {
-	let mut scored: Vec<_> = candidates
-		.into_iter()
-		.map(|candidate| {
-			let score = u64::from(candidate.actor_count) + u64::from(below(COUNT_JITTER));
-			(score, candidate)
-		})
-		.collect();
-	let lowest = scored.iter().map(|(score, _)| *score).min()?;
-	scored.retain(|(score, _)| *score == lowest);
-	let ties = u32::try_from(scored.len()).unwrap_or(u32::MAX);
-	let index = usize::try_from(below(ties))
-		.unwrap_or(0)
-		.min(scored.len() - 1);
-	Some(scored.swap_remove(index).1)
+/// How long an unsettled pick counts: three flush intervals.
+fn pick_expiry_ms(ctx: &EngineContext) -> u64 {
+	ctx.config()
+		.pegboard()
+		.envoy_index_flush_interval()
+		.saturating_mul(3)
 }
