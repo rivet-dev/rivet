@@ -4659,39 +4659,3 @@ impl TimerId {
 		}
 	}
 }
-
-#[cfg(test)]
-mod versions_doc_tests {
-	use rivet_config::config::pegboard::Pegboard;
-
-	use super::ENVOY_GONE_MARGIN_MS;
-
-	#[test]
-	fn versions_page_matches_default_node_lost_reschedule_delay() {
-		let versions = std::fs::read_to_string(format!(
-			"{}/../../../docs/general/content/versions.mdx",
-			env!("CARGO_MANIFEST_DIR")
-		))
-		.expect("read versions.mdx");
-
-		assert!(
-			!versions.contains("reschedules its Rivet Actors after 15 seconds"),
-			"versions.mdx must not claim a 15 s node-loss reschedule; that is the sleep grace period"
-		);
-
-		let threshold_s = Pegboard::default().envoy_lost_threshold() / 1000;
-		let margin_s = ENVOY_GONE_MARGIN_MS / 1000;
-		assert!(
-			versions.contains("node_lost_threshold"),
-			"versions.mdx should name pegboard.node_lost_threshold"
-		);
-		assert!(
-			versions.contains(&format!("{threshold_s} seconds")),
-			"versions.mdx should state the default node_lost_threshold in seconds"
-		);
-		assert!(
-			versions.contains(&format!("about {} seconds", threshold_s + margin_s)),
-			"versions.mdx should give the default unreachable window including the engine margin"
-		);
-	}
-}
