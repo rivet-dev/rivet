@@ -72,12 +72,16 @@ pub async fn setup(registry: Registry) -> Result<TestHandle> {
 					.await
 			}
 		});
+		// Cancelling `setup` while this wait is pending drops the guard, which
+		// stops the registry. Dropping the `JoinHandle` alone would detach it.
+		let pending = PendingRegistry::new(shutdown.clone(), serve);
 		if ready_rx.await.is_err() {
 			// Preserve the actual startup error instead of reporting a closed channel.
+			let serve = pending.release();
 			serve.await.context("join registry startup")??;
 			anyhow::bail!("registry stopped before envoy startup");
 		}
-		serve
+		pending.release()
 	};
 
 	let client = Client::new(
@@ -206,4 +210,127 @@ fn unique_suffix() -> u128 {
 		.duration_since(UNIX_EPOCH)
 		.map(|d| d.as_nanos())
 		.unwrap_or_default()
+}
+
+/// The registry task spawned by [`setup`], owned until the registry is ready.
+///
+/// `setup` waits here before it builds a [`TestHandle`]. Dropping that wait
+/// (the caller cancelled `setup`) used to drop the task's [`JoinHandle`], which
+/// detaches the task, and never cancelled its shutdown token, so the registry
+/// kept running with nobody to stop it.
+struct PendingRegistry {
+	shutdown: CancellationToken,
+	serve: Option<JoinHandle<Result<()>>>,
+	/// Cleared once [`release`](Self::release) hands the task to the caller.
+	armed: bool,
+}
+
+impl PendingRegistry {
+	fn new(shutdown: CancellationToken, serve: JoinHandle<Result<()>>) -> Self {
+		Self {
+			shutdown,
+			serve: Some(serve),
+			armed: true,
+		}
+	}
+
+	/// The registry is ready, or startup already failed and the caller will
+	/// join this task for its error. Further drops must not cancel it.
+	fn release(mut self) -> JoinHandle<Result<()>> {
+		self.armed = false;
+		self.serve.take().expect("registry task is still owned")
+	}
+}
+
+impl Drop for PendingRegistry {
+	fn drop(&mut self) {
+		if !self.armed {
+			return;
+		}
+		self.shutdown.cancel();
+		if let Some(serve) = &self.serve {
+			serve.abort();
+		}
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use std::future::pending;
+	use std::sync::{
+		Arc,
+		atomic::{AtomicUsize, Ordering},
+	};
+	use std::time::{Duration, Instant};
+
+	use super::*;
+
+	/// Counts a task until its future is dropped, including by [`JoinHandle::abort`].
+	struct LiveTask(Arc<AtomicUsize>);
+
+	impl Drop for LiveTask {
+		fn drop(&mut self) {
+			self.0.fetch_sub(1, Ordering::SeqCst);
+		}
+	}
+
+	fn spawn_blocked_task(live: &Arc<AtomicUsize>) -> JoinHandle<Result<()>> {
+		let live = live.clone();
+		tokio::spawn(async move {
+			live.fetch_add(1, Ordering::SeqCst);
+			let _live = LiveTask(live);
+			pending().await
+		})
+	}
+
+	async fn wait_until(live: &AtomicUsize, expected: usize) {
+		let deadline = Instant::now() + Duration::from_secs(2);
+		while live.load(Ordering::SeqCst) != expected && Instant::now() < deadline {
+			tokio::task::yield_now().await;
+		}
+	}
+
+	#[tokio::test]
+	async fn dropping_setup_before_readiness_stops_the_registry_task() {
+		let live = Arc::new(AtomicUsize::new(0));
+		let shutdown = CancellationToken::new();
+		let serve = spawn_blocked_task(&live);
+		wait_until(&live, 1).await;
+		assert_eq!(
+			live.load(Ordering::SeqCst),
+			1,
+			"registry task did not start"
+		);
+
+		// `setup` holds this guard across the readiness wait. Dropping `setup`
+		// drops the guard the same way.
+		drop(PendingRegistry::new(shutdown.clone(), serve));
+
+		wait_until(&live, 0).await;
+		assert!(
+			shutdown.is_cancelled(),
+			"cancelling setup did not cancel the registry"
+		);
+		assert_eq!(
+			live.load(Ordering::SeqCst),
+			0,
+			"cancelling setup before readiness left the registry task running"
+		);
+	}
+
+	#[tokio::test]
+	async fn a_ready_setup_does_not_abort_its_registry_task() {
+		let live = Arc::new(AtomicUsize::new(0));
+		let shutdown = CancellationToken::new();
+		let serve = spawn_blocked_task(&live);
+		wait_until(&live, 1).await;
+
+		let serve = PendingRegistry::new(shutdown.clone(), serve).release();
+		tokio::task::yield_now().await;
+
+		assert!(!shutdown.is_cancelled());
+		assert!(!serve.is_finished());
+		assert_eq!(live.load(Ordering::SeqCst), 1);
+		serve.abort();
+	}
 }
