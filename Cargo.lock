@@ -4475,6 +4475,7 @@ dependencies = [
  "epoxy",
  "futures-util",
  "object_store",
+ "parking_lot",
  "reqwest 0.12.28",
  "rivet-auth-jwt",
  "rivet-config",

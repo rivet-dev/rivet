@@ -1,5 +1,6 @@
 pub mod db;
 mod depot;
+mod envoy_picks;
 mod error;
 mod node_id;
 mod services;
@@ -17,6 +18,7 @@ pub use crate::{
 		LegacyNameWrite, NamespaceRefresh, NamespaceRefreshBegin,
 	},
 	db::ups::UpsPool,
+	envoy_picks::EnvoyPickLedger,
 	error::Error,
 	node_id::NodeId,
 	object_storage::{ObjectStores, create_object_stores},
