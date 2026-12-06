@@ -338,6 +338,7 @@ pub async fn list_actor_names(
 #[serde(deny_unknown_fields)]
 pub struct CreateNamespaceRequest {
 	name: String,
+	fork_from: Option<String>,
 }
 
 /// How long a create waits for the namespace to leave `Creating` or `Forking` before answering
@@ -358,10 +359,85 @@ pub async fn create_namespace(
 	Json(body): Json<CreateNamespaceRequest>,
 ) -> Result<Json<Value>, ApiError> {
 	pegboard::validation::namespace_name(&body.name)?;
-	let state = start_namespace(&ctx, &waits, &body.name, None).await?;
+	let parent = match body.fork_from.as_deref() {
+		None => None,
+		Some(parent_name) => {
+			if parent_name == body.name {
+				return Err(pegboard::validation::InvalidNamespaceName {
+					max_bytes: pegboard::validation::MAX_NAMESPACE_NAME_BYTES,
+				}
+				.build()
+				.into());
+			}
+			Some(namespace_fork_parent(&ctx, parent_name).await?)
+		}
+	};
+	let state = start_namespace(&ctx, &waits, &body.name, parent).await?;
 	Ok(Json(
 		json!({ "namespace": namespace_json(&body.name, &state)? }),
 	))
+}
+
+/// Reads `parent_name` and returns the parent record a namespace fork needs.
+async fn namespace_fork_parent(
+	ctx: &EngineContext,
+	parent_name: &str,
+) -> Result<namespace_wire::NamespaceParent, ApiError> {
+	pegboard::validation::namespace_name(parent_name)?;
+	let state = pegboard::catalog::lookup_namespace(ctx, parent_name)
+		.await?
+		.ok_or_else(|| pegboard::validation::NamespaceNotFound.build())?;
+	namespace_fork_parent_from_state(parent_name, &state).map_err(Into::into)
+}
+
+/// Validates that `state` is a fork source and builds the wire parent handle for a create.
+fn namespace_fork_parent_from_state(
+	parent_name: &str,
+	state: &namespace_wire::NamespaceState,
+) -> Result<namespace_wire::NamespaceParent, ApiError> {
+	match &state.phase {
+		namespace_wire::NamespacePhase::NamespaceLive => {}
+		namespace_wire::NamespacePhase::NamespaceCreating(_) => {
+			return Err(pegboard::validation::NamespaceCreating {
+				retry_after_ms: 1_000,
+			}
+			.build()
+			.into());
+		}
+		namespace_wire::NamespacePhase::NamespaceForking(_) => {
+			return Err(pegboard::validation::NamespacePending.build().into());
+		}
+		namespace_wire::NamespacePhase::NamespaceArchiving(_)
+		| namespace_wire::NamespacePhase::NamespaceArchived(_) => {
+			return Err(pegboard::validation::NamespaceArchived.build().into());
+		}
+		namespace_wire::NamespacePhase::NamespaceFailed(_) => {
+			return Err(pegboard::validation::NamespaceFailed.build().into());
+		}
+	}
+	match &state.backfill {
+		namespace_wire::NamespaceBackfill::NamespaceBackfillDone(done)
+			if done.skipped_count > 0 =>
+		{
+			return Err(pegboard::validation::NamespaceBackfillSkipped {
+				skipped_count: done.skipped_count,
+			}
+			.build()
+			.into());
+		}
+		namespace_wire::NamespaceBackfill::NamespaceBackfillDone(_) => {}
+		namespace_wire::NamespaceBackfill::NamespaceBackfillPending(_)
+		| namespace_wire::NamespaceBackfill::NamespaceBackfillRunning(_) => {
+			return Err(pegboard::validation::NamespaceNotForkable.build().into());
+		}
+	}
+	let Some(group) = state.group.clone() else {
+		return Err(pegboard::validation::NamespaceNotForkable.build().into());
+	};
+	Ok(namespace_wire::NamespaceParent {
+		name: parent_name.to_owned().into(),
+		group,
+	})
 }
 
 /// Creates namespace `name`, a fork of `parent` when one is given, and answers with its state
@@ -3036,4 +3112,83 @@ pub fn actor_json(
 		"lost_ts": lost_unix_ms,
 		"forked_from": forked_from_json(actor)?,
 	}))
+}
+
+#[cfg(test)]
+mod create_namespace_tests {
+	use super::*;
+	use depot_types::keys::partition::NamespaceGroupKey;
+	use rivet_error::RivetError;
+
+	fn live_fork_source(name: &str) -> namespace_wire::NamespaceState {
+		let group_id = NamespaceGroupKey::new(name.to_owned()).group_id();
+		namespace_wire::NamespaceState {
+			create_unix_ms: 1,
+			operation_id: [0u8; 16],
+			group: Some(namespace_wire::NamespaceGroup {
+				group: group_id,
+				root: group_id,
+				depth: 0,
+				base: None,
+				index_bucket_count: 1,
+			}),
+			phase: namespace_wire::NamespacePhase::NamespaceLive,
+			index: namespace_wire::NamespaceIndexState::NamespaceIndexWritten,
+			backfill: namespace_wire::NamespaceBackfill::NamespaceBackfillDone(
+				namespace_wire::NamespaceBackfillDone {
+					skipped: Vec::new(),
+					skipped_count: 0,
+				},
+			),
+			start_waiters: Vec::new(),
+		}
+	}
+
+	#[test]
+	fn create_namespace_request_accepts_fork_from() {
+		let body: CreateNamespaceRequest =
+			serde_json::from_str(r#"{"name":"staging-copy","fork_from":"production"}"#).unwrap();
+		assert_eq!(body.name, "staging-copy");
+		assert_eq!(body.fork_from.as_deref(), Some("production"));
+	}
+
+	#[test]
+	fn namespace_fork_parent_from_live_namespace() {
+		let parent =
+			namespace_fork_parent_from_state("production", &live_fork_source("production"));
+		assert!(parent.is_ok());
+		let parent = parent.ok().unwrap();
+		assert_eq!(parent.name.to_string(), "production");
+		assert_eq!(parent.group.depth, 0);
+	}
+
+	#[test]
+	fn namespace_fork_parent_rejects_backfill_pending() {
+		let mut state = live_fork_source("production");
+		state.backfill = namespace_wire::NamespaceBackfill::NamespaceBackfillPending(
+			namespace_wire::NamespaceBackfillPending {
+				fleet_ready_seen: false,
+			},
+		);
+		let crate::ApiError(error) =
+			namespace_fork_parent_from_state("production", &state).unwrap_err();
+		let structured = RivetError::extract(&error);
+		assert_eq!(structured.group(), "namespace");
+		assert_eq!(structured.code(), "not_forkable");
+	}
+
+	#[test]
+	fn namespace_fork_parent_rejects_skipped_backfill_actors() {
+		let mut state = live_fork_source("production");
+		state.backfill = namespace_wire::NamespaceBackfill::NamespaceBackfillDone(
+			namespace_wire::NamespaceBackfillDone {
+				skipped: Vec::new(),
+				skipped_count: 2,
+			},
+		);
+		let crate::ApiError(error) =
+			namespace_fork_parent_from_state("production", &state).unwrap_err();
+		let structured = RivetError::extract(&error);
+		assert_eq!(structured.code(), "backfill_skipped");
+	}
 }
