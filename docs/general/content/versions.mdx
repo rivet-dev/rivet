@@ -44,7 +44,7 @@ For actors using [raw SQLite](/actors/docs/sqlite), use `migrations` to apply nu
 
 ## Stopping a node
 
-When a node receives `SIGTERM`, it puts each of its Rivet Actors to sleep before exiting. Each Rivet Actor gets up to 15 seconds to save its state. If a node disappears without stopping, the control plane reschedules its Rivet Actors after 15 seconds.
+When a node receives `SIGTERM`, it puts each of its Rivet Actors to sleep before exiting. Each Rivet Actor gets up to 15 seconds to save its state. If a node disappears without stopping, the control plane reschedules its Rivet Actors after the node is judged lost. With default settings, `pegboard.node_lost_threshold` is 40 seconds and the engine adds a short margin before ending the node's actors, so an actor can stay unreachable for about 45 seconds after its node vanishes.
 
 ## Related
 
