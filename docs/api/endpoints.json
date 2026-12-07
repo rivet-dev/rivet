@@ -463,6 +463,45 @@
         },
         {
           "spec": "rivetkit",
+          "method": "any",
+          "path": "/gateway/{actor}/request/{path}",
+          "slug": "request",
+          "title": "Raw HTTP Request",
+          "description": "Forward a raw HTTP request to an actor's onRequest handler. The method, headers, body, and the path after /request/ are passed through unchanged.",
+          "notes": "Use this when an actor exposes its own HTTP routes, streams responses (for example Server-Sent Events), or needs to accept non-JSON payloads. The response is whatever the actor's `onRequest` handler returns. While an engine upgrade moves an actor created before the upgrade into its namespace's new storage layout, its requests wait about a second and are retried by the gateway; one that still finds it moving answers 503 `guard.service_unavailable` with `metadata.reason` `actor_moving` and `Retry-After`, so retry after the hinted delay.",
+          "typescript": "examples/docs/api/gateway-request.ts",
+          "parameters": {
+            "path": "Path forwarded to the actor. The actor sees a request whose URL path is `/{path}`."
+          },
+          "examples": {
+            "method": "post",
+            "path": {
+              "actor": "counter",
+              "path": "increment"
+            },
+            "selector": {
+              "rvt-namespace": "$RIVET_NAMESPACE",
+              "rvt-method": "getOrCreate",
+              "rvt-key": "my-counter",
+              "rvt-pool": "default"
+            }
+          },
+          "responses": {
+            "200": "The response returned by the actor's `onRequest` handler."
+          },
+          "related": [
+            {
+              "title": "HTTP & WebSockets",
+              "href": "/docs/actors/request-handler"
+            },
+            {
+              "title": "Raw WebSocket",
+              "href": "/docs/api/websockets"
+            }
+          ]
+        },
+        {
+          "spec": "rivetkit",
           "method": "get",
           "path": "/gateway/{actor}/health",
           "slug": "health",
@@ -681,7 +720,8 @@
         {
           "title": "Raw WebSocket",
           "href": "/docs/api/websockets",
-          "badge": "WS"
+          "badge": "WS",
+          "after": "request"
         }
       ]
     },
