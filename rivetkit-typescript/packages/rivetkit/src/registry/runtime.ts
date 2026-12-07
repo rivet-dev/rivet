@@ -470,6 +470,19 @@ export interface RuntimeRegistryRouteResponse {
 	body: RuntimeBytes;
 }
 
+export interface RuntimeLocalRequest {
+	method: string;
+	path: string;
+	headers: Record<string, string>;
+	body: RuntimeBytes;
+}
+
+export interface RuntimeLocalResponse {
+	status: number;
+	headers: Record<string, string>;
+	body: RuntimeBytes;
+}
+
 export type RuntimeServerlessStreamEvent =
 	| {
 			kind: "chunk";
@@ -555,6 +568,12 @@ export interface CoreRuntime {
 	registryMetrics?(
 		registry: RegistryHandle,
 	): Promise<RuntimeRegistryRouteResponse>;
+	tryLocalFetch?(
+		registry: RegistryHandle,
+		namespace: string,
+		actorId: string,
+		request: RuntimeLocalRequest,
+	): Promise<RuntimeLocalResponse | undefined>;
 	createActorFactory(
 		callbacks: object,
 		config?: RuntimeActorConfig | undefined | null,

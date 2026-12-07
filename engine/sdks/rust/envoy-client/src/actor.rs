@@ -25,6 +25,8 @@ use crate::websocket::{WebSocketHandler, WebSocketMessage, WebSocketSender, WsOu
 
 mod http;
 
+pub use http::fetch_failed_response;
+
 /// HTTP requests admitted to one actor and not yet taken by its task. Shared by the actor's
 /// entry, which admits against the cap, and the requests in its inbox.
 #[derive(Default)]
@@ -98,6 +100,13 @@ pub enum ToActor {
 		/// The request's place in the actor's queued request count, released when the actor
 		/// task takes it, or when the message is dropped with the inbox.
 		queued: Option<QueuedRequest>,
+	},
+	LocalReqStart {
+		request: HttpRequest,
+		/// The request's place in the actor's queued request count, released when the actor
+		/// task takes it, or when the message is dropped with the inbox.
+		queued: Option<QueuedRequest>,
+		reply: oneshot::Sender<crate::local::LocalFetch>,
 	},
 	ConnectionClosed {
 		session: u64,
@@ -214,23 +223,31 @@ async fn reject_queued_requests(
 ) {
 	rx.close();
 	while let Ok(message) = rx.try_recv() {
-		if let ToActor::ReqStart {
-			message_id,
-			req,
-			connection_session,
-			queued,
-		} = message
-		{
-			drop(queued);
-			http::reject_unstarted(
-				shared.clone(),
-				actor_id,
-				generation,
+		match message {
+			ToActor::ReqStart {
 				message_id,
-				&req,
+				req,
 				connection_session,
-			)
-			.await;
+				queued,
+			} => {
+				drop(queued);
+				http::reject_unstarted(
+					shared.clone(),
+					actor_id,
+					generation,
+					message_id,
+					&req,
+					connection_session,
+				)
+				.await;
+			}
+			ToActor::LocalReqStart { queued, reply, .. } => {
+				drop(queued);
+				let _ = reply.send(crate::local::LocalFetch::Miss(
+					crate::local::LocalMissReason::InboxClosed,
+				));
+			}
+			_ => {}
 		}
 	}
 }
@@ -534,6 +551,20 @@ async fn actor_inner(
 							message_id,
 							req,
 							connection_session,
+						);
+					}
+					ToActor::LocalReqStart {
+						request,
+						queued,
+						reply,
+					} => {
+						drop(queued);
+						http::handle_local_req_start(
+							&mut ctx,
+							&handle,
+							&mut http_request_tasks,
+							request,
+							reply,
 						);
 					}
 					ToActor::ConnectionClosed { session } => {

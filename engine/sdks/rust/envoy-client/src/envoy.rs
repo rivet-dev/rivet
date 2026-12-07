@@ -270,6 +270,28 @@ pub enum ToEnvoyMessage {
 		generation: Option<u32>,
 		response_tx: oneshot::Sender<Option<ActorInfo>>,
 	},
+	/// **When**
+	///
+	/// A same-process client attempts to dispatch an action HTTP request directly
+	/// to an actor hosted by this envoy without traversing the Engine gateway.
+	///
+	/// **State**
+	///
+	/// Evaluates namespace, connection health, ping freshness, drain state, actor
+	/// hosting, stop state, and queued request capacity on the envoy loop without
+	/// modifying transport state.
+	///
+	/// **Effects**
+	///
+	/// Replies `LocalFetch::Miss` if any admission check fails; otherwise enqueues
+	/// `ToActor::LocalReqStart` into the actor's inbox so it shares normal fetch
+	/// execution and sleep accounting.
+	LocalRequest {
+		actor_id: String,
+		namespace: String,
+		request: crate::http::HttpRequest,
+		reply: oneshot::Sender<crate::local::LocalFetch>,
+	},
 	WaitForEventsAcked(oneshot::Sender<()>),
 	MarkStopping(oneshot::Sender<bool>),
 	/// **When**
@@ -775,6 +797,14 @@ async fn envoy_loop(
 							}
 						});
 						let _ = response_tx.send(info);
+					}
+					ToEnvoyMessage::LocalRequest {
+						actor_id,
+						namespace,
+						request,
+						reply,
+					} => {
+						crate::local::admit(&mut ctx, &namespace, &actor_id, request, reply).await;
 					}
 					ToEnvoyMessage::WaitForEventsAcked(response_tx) => {
 						if ctx.pending_events.is_empty() {

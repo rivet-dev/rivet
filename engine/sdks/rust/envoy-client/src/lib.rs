@@ -12,6 +12,7 @@ pub mod handle;
 pub mod http;
 pub mod kv;
 pub mod latency_channel;
+pub mod local;
 pub mod metrics;
 #[doc(hidden)]
 pub mod shutdown_machine;

@@ -14,6 +14,8 @@ import { type GatewayRequestOptions, shouldSkipReadyWait } from "./driver";
 
 export interface HttpGatewayRequestOptions extends GatewayRequestOptions {
 	directActorId?: string;
+	/** Pre-buffered body bytes when an earlier dispatch attempt already read `actorRequest`. */
+	preReadBody?: ArrayBuffer;
 }
 
 export async function sendHttpRequestToGateway(
@@ -26,12 +28,17 @@ export async function sendHttpRequestToGateway(
 	const guardHeaders = buildGuardHeaders(runConfig, actorRequest, options);
 
 	if (actorRequest.method !== "GET" && actorRequest.method !== "HEAD") {
-		if (actorRequest.bodyUsed) {
-			throw new Error("Request body has already been consumed");
-		}
+		let bytes: ArrayBuffer;
+		if (options.preReadBody !== undefined) {
+			bytes = options.preReadBody;
+		} else {
+			if (actorRequest.bodyUsed) {
+				throw new Error("Request body has already been consumed");
+			}
 
-		// Browsers reject ReadableStream request bodies, so send bytes.
-		const bytes = await readRequestBody(actorRequest);
+			// Browsers reject ReadableStream request bodies, so send bytes.
+			bytes = await readRequestBody(actorRequest);
+		}
 		if (bytes.byteLength > 0) {
 			bodyToSend = bytes;
 			guardHeaders.delete("transfer-encoding");
@@ -55,7 +62,7 @@ export async function sendHttpRequestToGateway(
 	});
 }
 
-function buildGuardHeaders(
+export function buildGuardHeaders(
 	runConfig: ClientConfig,
 	actorRequest: Request,
 	options: HttpGatewayRequestOptions,

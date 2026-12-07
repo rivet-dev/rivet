@@ -1,19 +1,21 @@
 import type { Context as HonoContext } from "hono";
 import invariant from "invariant";
 import { deserializeActorKey, serializeActorKey } from "@/actor/keys";
-import type { ClientConfig } from "@/client/client";
 import type { IssuedToken, IssueTokenOptions } from "@/client/auth";
+import type { ClientConfig } from "@/client/client";
 import {
 	isInvalidToken,
 	isInvalidTokenResponse,
 	TokenProvider,
 } from "@/client/token-provider";
 import {
+	HEADER_RIVET_TOKEN,
 	PATH_CONNECT,
 	PATH_WEBSOCKET_BASE,
 	PATH_WEBSOCKET_PREFIX,
 } from "@/common/actor-router-consts";
 import type { JsonCompatValue } from "@/common/encoding";
+import { readRequestBody } from "@/common/fetch-like";
 import { noopNext } from "@/common/utils";
 import type { Actor as ApiActor } from "@/engine-api/actors";
 import type {
@@ -34,7 +36,10 @@ import type { Encoding, UniversalWebSocket } from "@/mod";
 import { encodeCborCompat, uint8ArrayToBase64 } from "@/serde";
 import { combineUrlPath, type GetUpgradeWebSocket } from "@/utils";
 import { getNextPhase } from "@/utils/env-vars";
-import { sendHttpRequestToGateway } from "./actor-http-client";
+import {
+	buildGuardHeaders,
+	sendHttpRequestToGateway,
+} from "./actor-http-client";
 import {
 	buildActorGatewayUrl,
 	buildActorQueryGatewayUrl,
@@ -394,12 +399,56 @@ export class RemoteEngineControlClient implements EngineControlClient {
 	): Promise<Response> {
 		await this.#metadataPromise;
 		const config = await this.#authorizedConfig();
-		const httpOptions = {
+		const httpOptions: {
+			skipReadyWait?: boolean;
+			directActorId?: string;
+			preReadBody?: ArrayBuffer;
+		} = {
 			...options,
 			directActorId: shouldSkipReadyWait(options)
 				? directActorIdFromTarget(target)
 				: undefined,
 		};
+
+		const localDispatch = config.unstable_localDispatch;
+		if (
+			localDispatch &&
+			"directId" in target &&
+			localDispatch.namespace === config.namespace &&
+			actorRequest.method === "POST" &&
+			!actorRequest.signal?.aborted
+		) {
+			const path = requestPath(actorRequest);
+			if (path.startsWith("/action/")) {
+				if (actorRequest.bodyUsed) {
+					throw new Error("Request body has already been consumed");
+				}
+				const bytes = await readRequestBody(actorRequest);
+				httpOptions.preReadBody = bytes;
+				const localHeaders = buildGuardHeaders(
+					config,
+					actorRequest,
+					httpOptions,
+				);
+				stripGatewayCredentials(localHeaders, config.token);
+				if (bytes.byteLength > 0) {
+					localHeaders.delete("transfer-encoding");
+					localHeaders.delete("content-length");
+				}
+				const localRequest = new Request(actorRequest.url, {
+					method: actorRequest.method,
+					headers: localHeaders,
+					body: bytes.byteLength > 0 ? bytes : undefined,
+				});
+				const localResponse = await awaitWithAbortSignal(
+					localDispatch.tryFetch(target.directId, localRequest),
+					actorRequest.signal,
+				);
+				if (localResponse !== undefined) {
+					return localResponse;
+				}
+			}
+		}
 
 		const send = (current: ClientConfig) =>
 			sendHttpRequestToGateway(
@@ -671,6 +720,62 @@ function directActorIdFromTarget(target: GatewayTarget): string | undefined {
 function requestPath(req: Request): string {
 	const url = new URL(req.url);
 	return `${url.pathname}${url.search}`;
+}
+
+/**
+ * Strips Engine gateway credentials before forwarding headers to an actor,
+ * matching `pegboard-gateway/src/routes.rs:forwarded_headers`.
+ */
+function stripGatewayCredentials(headers: Headers, engineToken?: string): void {
+	headers.delete(HEADER_RIVET_TOKEN);
+	const auth = headers.get("authorization");
+	if (auth !== null && engineToken) {
+		const spaceIdx = auth.indexOf(" ");
+		if (
+			spaceIdx > 0 &&
+			auth.slice(0, spaceIdx).toLowerCase() === "bearer" &&
+			auth.slice(spaceIdx + 1).trim() === engineToken
+		) {
+			headers.delete("authorization");
+		}
+	}
+}
+
+async function awaitWithAbortSignal<T>(
+	promise: Promise<T>,
+	signal: AbortSignal | undefined,
+): Promise<T> {
+	if (!signal) {
+		return promise;
+	}
+	if (signal.aborted) {
+		void promise.catch(() => {});
+		throw (
+			signal.reason ??
+			new DOMException("The operation was aborted.", "AbortError")
+		);
+	}
+	let onAbort: (() => void) | undefined;
+	const abortPromise = new Promise<never>((_resolve, reject) => {
+		onAbort = () => {
+			void promise.catch(() => {});
+			reject(
+				signal.reason ??
+					new DOMException(
+						"The operation was aborted.",
+						"AbortError",
+					),
+			);
+		};
+		signal.addEventListener("abort", onAbort, { once: true });
+	});
+	try {
+		return await Promise.race([promise, abortPromise]);
+	} finally {
+		if (onAbort) {
+			signal.removeEventListener("abort", onAbort);
+		}
+	}
 }
 
 function apiActorToOutput(actor: ApiActor): ActorOutput {

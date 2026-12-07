@@ -1,5 +1,6 @@
+import { HEADER_RIVET_TOKEN } from "@/common/actor-router-consts";
 import { isLocalEngineEndpoint } from "@/common/engine";
-import { isResponseLike } from "@/common/fetch-like";
+import { isResponseLike, readRequestBody } from "@/common/fetch-like";
 import { configureBaseLogger } from "@/common/log";
 import { configureServerlessPool } from "@/serverless/configure";
 import { VERSION } from "@/utils";
@@ -148,6 +149,19 @@ export interface RegistryRoutes {
 	health(): Promise<Response>;
 	metadata(): Promise<Response>;
 	prometheusMetrics(request?: Request): Promise<Response>;
+}
+
+/**
+ * Experimental in-process action dispatch handle returned by
+ * {@link Registry.unstable_localDispatch}.
+ *
+ * In-process only. Requests routed through this handle bypass the Engine HTTP
+ * gateway and skip gateway authentication; only pass it to trusted callers in
+ * the same process that already hold the registry.
+ */
+export interface UnstableLocalDispatch {
+	readonly namespace: string;
+	tryFetch(actorId: string, request: Request): Promise<Response | undefined>;
 }
 
 /**
@@ -1044,6 +1058,86 @@ export class Registry<A extends RegistryActors> {
 		}
 		const config = this.parseConfig();
 		this.#startEnvoy(config, true);
+	}
+
+	/**
+	 * Returns an experimental handle that dispatches action requests directly
+	 * to actors hosted in this process without traversing the Engine gateway.
+	 *
+	 * In-process only. This path skips gateway authentication because the
+	 * caller already holds this registry.
+	 */
+	public unstable_localDispatch(): UnstableLocalDispatch {
+		const config = this.parseConfig();
+		const namespace = config.namespace;
+		const engineToken = config.token;
+		return {
+			namespace,
+			tryFetch: async (
+				actorId: string,
+				request: Request,
+			): Promise<Response | undefined> => {
+				if (this.#shutdownInFlight !== null) {
+					return undefined;
+				}
+				if (request.method !== "POST") {
+					return undefined;
+				}
+				const url = new URL(request.url);
+				if (!url.pathname.startsWith("/action/")) {
+					return undefined;
+				}
+				const configured = this.#envoyConfiguredRegistry;
+				if (!configured?.runtime.tryLocalFetch) {
+					return undefined;
+				}
+				const headers: Record<string, string> = {};
+				request.headers.forEach((value, key) => {
+					const lower = key.toLowerCase();
+					if (lower === HEADER_RIVET_TOKEN) {
+						return;
+					}
+					if (lower === "authorization" && engineToken) {
+						const spaceIdx = value.indexOf(" ");
+						if (
+							spaceIdx > 0 &&
+							value.slice(0, spaceIdx).toLowerCase() ===
+								"bearer" &&
+							value.slice(spaceIdx + 1).trim() === engineToken
+						) {
+							return;
+						}
+					}
+					headers[key] = value;
+				});
+				const body = new Uint8Array(await readRequestBody(request));
+				const response = await configured.runtime.tryLocalFetch(
+					configured.registry,
+					namespace,
+					actorId,
+					{
+						method: request.method,
+						path: `${url.pathname}${url.search}`,
+						headers,
+						body,
+					},
+				);
+				if (!response) {
+					return undefined;
+				}
+				const nullBodyStatus =
+					response.status === 204 ||
+					response.status === 205 ||
+					response.status === 304;
+				return new Response(
+					nullBodyStatus ? null : new Uint8Array(response.body),
+					{
+						status: response.status,
+						headers: response.headers,
+					},
+				);
+			},
+		};
 	}
 
 	/**

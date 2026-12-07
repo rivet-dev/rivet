@@ -265,6 +265,58 @@ impl EnvoyHandle {
 		rx.await.ok().flatten()
 	}
 
+	/// Attempts to dispatch an action HTTP request directly to an actor hosted
+	/// by this envoy without traversing the Engine gateway.
+	///
+	/// Returns `LocalFetch::Miss` when admission rejects the request or the
+	/// reply channel closes before the actor task takes ownership, so the caller
+	/// may safely fall back to the gateway. Once the actor task takes ownership,
+	/// an abort reports `LocalFetch::OutcomeUnknown` rather than `Miss`.
+	pub async fn try_local_fetch(
+		&self,
+		namespace: &str,
+		actor_id: &str,
+		request: crate::http::HttpRequest,
+	) -> crate::local::LocalFetch {
+		if !crate::local::is_local_action_request(&request) {
+			crate::local::record_miss(crate::local::LocalMissReason::UnsupportedRoute);
+			return crate::local::LocalFetch::Miss(crate::local::LocalMissReason::UnsupportedRoute);
+		}
+
+		let (reply_tx, reply_rx) = oneshot::channel();
+		if crate::envoy::send_to_envoy_tx(
+			&self.shared,
+			ToEnvoyMessage::LocalRequest {
+				actor_id: actor_id.to_string(),
+				namespace: namespace.to_string(),
+				request,
+				reply: reply_tx,
+			},
+		)
+		.is_err()
+		{
+			let reason = if self.shared.shutting_down.load(Ordering::Acquire) {
+				crate::local::LocalMissReason::Draining
+			} else {
+				crate::local::LocalMissReason::Disconnected
+			};
+			crate::local::record_miss(reason);
+			return crate::local::LocalFetch::Miss(reason);
+		}
+
+		match reply_rx.await {
+			Ok(result) => result,
+			Err(_) => {
+				let reason = if self.shared.shutting_down.load(Ordering::Acquire) {
+					crate::local::LocalMissReason::Draining
+				} else {
+					crate::local::LocalMissReason::InboxClosed
+				};
+				crate::local::LocalFetch::Miss(reason)
+			}
+		}
+	}
+
 	pub async fn wait_actor_registered_then_stopped(&self, actor_id: &str, generation: u32) {
 		let mut registered = false;
 		loop {

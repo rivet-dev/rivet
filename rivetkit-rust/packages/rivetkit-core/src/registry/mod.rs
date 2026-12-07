@@ -69,12 +69,17 @@ pub(crate) use envoy_callbacks::actor_key_from_protocol;
 mod http;
 mod inspector;
 mod inspector_ws;
+pub mod local;
 #[cfg(feature = "native-runtime")]
 mod runner_config;
 mod serving_envoy;
 mod websocket;
 
 use inspector::build_actor_inspector;
+pub use local::{
+	BufferedLocalResponse, HttpRequest as LocalHttpRequest, LocalFetch, LocalMissReason,
+	buffer_local_fetch, outcome_unknown_response,
+};
 pub use serving_envoy::{ActiveActorCountChanges, ServingEnvoy};
 
 const ENVOY_START_TIMEOUT: Duration = Duration::from_secs(30);
@@ -123,6 +128,19 @@ impl CoreEnvoyHandle {
 
 	pub async fn wait_active_actor_count_change(&self, last: Option<usize>) -> Option<usize> {
 		self.handle.wait_active_actor_count_change(last).await
+	}
+
+	/// Attempts to dispatch an action HTTP request directly to an actor hosted
+	/// by this envoy without traversing the Engine gateway.
+	pub async fn try_local_fetch(
+		&self,
+		namespace: &str,
+		actor_id: &str,
+		request: HttpRequest,
+	) -> LocalFetch {
+		self.handle
+			.try_local_fetch(namespace, actor_id, request)
+			.await
 	}
 
 	/// The time a graceful shutdown of this node takes at most, in milliseconds: the drain

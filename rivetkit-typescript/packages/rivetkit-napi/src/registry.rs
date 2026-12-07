@@ -91,6 +91,21 @@ pub struct JsRegistryRouteResponse {
 }
 
 #[napi(object)]
+pub struct JsLocalRequest {
+	pub method: String,
+	pub path: String,
+	pub headers: HashMap<String, String>,
+	pub body: Buffer,
+}
+
+#[napi(object)]
+pub struct JsLocalResponse {
+	pub status: u16,
+	pub headers: HashMap<String, String>,
+	pub body: Buffer,
+}
+
+#[napi(object)]
 #[derive(Clone)]
 pub struct JsServerlessStreamError {
 	pub group: String,
@@ -241,6 +256,43 @@ impl CoreRegistry {
 		}
 		self.serving_envoy_ready.notify_waiters();
 		result.map_err(napi_anyhow_error)
+	}
+
+	/// Attempts to dispatch an action HTTP request directly to an actor hosted
+	/// by this registry's serving envoy. Returns `None` on admission miss or when
+	/// no envoy is serving.
+	#[napi(js_name = "tryLocalFetch")]
+	pub async fn try_local_fetch(
+		&self,
+		namespace: String,
+		actor_id: String,
+		request: JsLocalRequest,
+	) -> napi::Result<Option<JsLocalResponse>> {
+		if self.shutdown_token.is_cancelled() {
+			return Ok(None);
+		}
+		let envoy = self.serving_envoy.lock().clone();
+		let Some(envoy) = envoy else {
+			return Ok(None);
+		};
+		let http_request = rivetkit_core::registry::LocalHttpRequest {
+			method: request.method,
+			path: request.path,
+			headers: request.headers,
+			body: Some(request.body.to_vec()),
+			body_stream: None,
+		};
+		let result = envoy
+			.try_local_fetch(&namespace, &actor_id, http_request)
+			.await;
+		let Some(response) = rivetkit_core::registry::buffer_local_fetch(result).await else {
+			return Ok(None);
+		};
+		Ok(Some(JsLocalResponse {
+			status: response.status,
+			headers: response.headers,
+			body: Buffer::from(response.body),
+		}))
 	}
 
 	/// Wait until the serverful envoy has completed its Engine registration.

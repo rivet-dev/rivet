@@ -1,6 +1,7 @@
 import z from "zod/v4";
 import { EncodingSchema } from "@/common/encoding";
 import { isLocalEngineEndpoint } from "@/common/engine";
+import type { UnstableLocalDispatch } from "@/registry";
 import type { RegistryConfig } from "@/registry/config";
 import type { GetUpgradeWebSocket } from "@/utils";
 import { tryParseEndpoint } from "@/utils/endpoint-parser";
@@ -101,6 +102,13 @@ export const ClientConfigSchemaBase = z.object({
 
 	/** Replaces global fetch for actor HTTP gateway requests. */
 	fetch: z.custom<typeof globalThis.fetch>().optional(),
+
+	/**
+	 * Experimental in-process action dispatch handle from
+	 * `registry.unstable_localDispatch()`. When set, direct action calls to
+	 * actors hosted in the same process bypass the Engine gateway.
+	 */
+	unstable_localDispatch: z.custom<UnstableLocalDispatch>().optional(),
 
 	/** Whether to automatically perform health checks when the client is created. */
 	disableMetadataLookup: z.boolean().optional().default(false),

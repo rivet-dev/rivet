@@ -8,7 +8,7 @@ use std::{
 
 use rivet_envoy_protocol as protocol;
 use tokio::{
-	sync::{Mutex, mpsc},
+	sync::{Mutex, mpsc, oneshot},
 	task::{AbortHandle, JoinError, JoinSet},
 };
 use tracing::Instrument;
@@ -234,6 +234,81 @@ impl Drop for ActiveHttpRequestGuard {
 	fn drop(&mut self) {
 		self.active_http_request_count.decrement();
 	}
+}
+
+/// Placeholder gateway and request IDs passed to `EnvoyCallbacks::fetch` for
+/// same-process local requests. `rivetkit-core` ignores both
+/// (`rivetkit-core/src/registry/envoy_callbacks.rs:113-114`).
+const LOCAL_GATEWAY_ID: protocol::GatewayId = [0; 4];
+const LOCAL_REQUEST_ID: protocol::RequestId = [0; 4];
+
+/// Holds a local request's reply channel so aborting the task before a response
+/// is sent reports `LocalFetch::OutcomeUnknown` instead of hanging the caller.
+struct LocalReplyGuard {
+	reply: Option<oneshot::Sender<crate::local::LocalFetch>>,
+}
+
+impl LocalReplyGuard {
+	fn new(reply: oneshot::Sender<crate::local::LocalFetch>) -> Self {
+		Self { reply: Some(reply) }
+	}
+
+	fn send(mut self, value: crate::local::LocalFetch) {
+		if let Some(reply) = self.reply.take() {
+			let _ = reply.send(value);
+		}
+	}
+}
+
+impl Drop for LocalReplyGuard {
+	fn drop(&mut self) {
+		if let Some(reply) = self.reply.take() {
+			let _ = reply.send(crate::local::LocalFetch::OutcomeUnknown);
+		}
+	}
+}
+
+pub(super) fn handle_local_req_start(
+	ctx: &mut ActorContext,
+	handle: &EnvoyHandle,
+	http_request_tasks: &mut JoinSet<()>,
+	request: HttpRequest,
+	reply: oneshot::Sender<crate::local::LocalFetch>,
+) {
+	let shared = ctx.shared.clone();
+	let handle = handle.clone();
+	let actor_id = ctx.actor_id.clone();
+	let request_guard = ActiveHttpRequestGuard::new(ctx.active_http_request_count.clone());
+	let reply_guard = LocalReplyGuard::new(reply);
+
+	let task = async move {
+		let _request_guard = request_guard;
+		let response = match shared
+			.config
+			.callbacks
+			.fetch(
+				handle,
+				actor_id,
+				LOCAL_GATEWAY_ID,
+				LOCAL_REQUEST_ID,
+				request,
+			)
+			.await
+		{
+			Ok(response) => response,
+			Err(error) => {
+				tracing::error!(?error, "local fetch failed");
+				fetch_failed_response()
+			}
+		};
+		reply_guard.send(crate::local::LocalFetch::Response(response));
+	}
+	.in_current_span();
+
+	#[cfg(target_arch = "wasm32")]
+	http_request_tasks.spawn_local(task);
+	#[cfg(not(target_arch = "wasm32"))]
+	http_request_tasks.spawn(task);
 }
 
 pub(super) fn handle_req_start(
@@ -891,7 +966,7 @@ pub(super) async fn reject_unstarted(
 		.await;
 }
 
-async fn send_fetch_error_response(tunnel_sender: &HttpTunnelSender) {
+pub fn fetch_failed_response() -> HttpResponse {
 	let body =
 		br#"{"group":"envoy","code":"fetch_failed","message":"actor fetch failed","metadata":{}}"#
 			.to_vec();
@@ -901,15 +976,27 @@ async fn send_fetch_error_response(tunnel_sender: &HttpTunnelSender) {
 		("x-rivet-error".to_owned(), "envoy.fetch_failed".to_owned()),
 	]);
 
+	HttpResponse {
+		status: 500,
+		headers,
+		body: Some(body),
+		body_stream: None,
+	}
+}
+
+async fn send_fetch_error_response(tunnel_sender: &HttpTunnelSender) {
+	let response = fetch_failed_response();
+
 	let _ = tunnel_sender
 		.send(protocol::ToRivetTunnelMessageKind::ToRivetResponseStart(
 			protocol::ToRivetResponseStart {
-				status: 500,
-				headers: headers
+				status: response.status,
+				headers: response
+					.headers
 					.into_iter()
 					.map(|(k, v)| (k.into(), v.into()))
 					.collect(),
-				body: Some(body.into()),
+				body: response.body.map(Into::into),
 				stream: false,
 			},
 		))

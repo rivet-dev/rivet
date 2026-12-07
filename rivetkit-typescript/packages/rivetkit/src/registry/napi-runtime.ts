@@ -35,6 +35,8 @@ import type {
 	RuntimeKvEntry,
 	RuntimeKvListOptions,
 	RuntimeListenerConfig,
+	RuntimeLocalRequest,
+	RuntimeLocalResponse,
 	RuntimeOutboundCall,
 	RuntimeQueueEnqueueAndWaitOptions,
 	RuntimeQueueMessage,
@@ -394,6 +396,32 @@ export class NapiCoreRuntime implements CoreRuntime {
 		registry: RegistryHandle,
 	): Promise<RuntimeRegistryRouteResponse> {
 		const response = asNativeRegistry(registry).metrics();
+		return {
+			status: response.status,
+			headers: response.headers,
+			body: response.body,
+		};
+	}
+
+	async tryLocalFetch(
+		registry: RegistryHandle,
+		namespace: string,
+		actorId: string,
+		request: RuntimeLocalRequest,
+	): Promise<RuntimeLocalResponse | undefined> {
+		const response = await asNativeRegistry(registry).tryLocalFetch(
+			namespace,
+			actorId,
+			{
+				method: request.method,
+				path: request.path,
+				headers: request.headers,
+				body: toNapiBuffer(request.body),
+			},
+		);
+		if (!response) {
+			return undefined;
+		}
 		return {
 			status: response.status,
 			headers: response.headers,

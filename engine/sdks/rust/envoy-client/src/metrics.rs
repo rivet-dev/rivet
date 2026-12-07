@@ -239,4 +239,14 @@ lazy_static::lazy_static! {
 		*REGISTRY
 	)
 	.unwrap();
+
+	pub static ref LOCAL_FETCH: IntCounterVec = register_int_counter_vec_with_registry!(
+		Opts::new(
+			"rivetkit_envoy_client_local_fetch_total",
+			"total same-process local action fetch attempts by admission outcome",
+		),
+		&["result"],
+		*REGISTRY
+	)
+	.unwrap();
 }

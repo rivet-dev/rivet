@@ -300,6 +300,17 @@ export interface JsRegistryRouteResponse {
   headers: Record<string, string>
   body: Buffer
 }
+export interface JsLocalRequest {
+  method: string
+  path: string
+  headers: Record<string, string>
+  body: Buffer
+}
+export interface JsLocalResponse {
+  status: number
+  headers: Record<string, string>
+  body: Buffer
+}
 export interface JsServerlessStreamError {
   group: string
   code: string
@@ -600,6 +611,12 @@ export declare class CoreRegistry {
   constructor()
   register(name: string, factory: NapiActorFactory): void
   serve(config: JsServeConfig): Promise<void>
+  /**
+   * Attempts to dispatch an action HTTP request directly to an actor hosted
+   * by this registry's serving envoy. Returns `None` on admission miss or when
+   * no envoy is serving.
+   */
+  tryLocalFetch(namespace: string, actorId: string, request: JsLocalRequest): Promise<JsLocalResponse | null>
   /**
    * Wait until the serverful envoy has completed its Engine registration.
    *

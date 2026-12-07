@@ -27,6 +27,8 @@ import type {
 	RuntimeKvEntry,
 	RuntimeKvListOptions,
 	RuntimeListenerConfig,
+	RuntimeLocalRequest,
+	RuntimeLocalResponse,
 	RuntimeOutboundCall,
 	RuntimeQueueEnqueueAndWaitOptions,
 	RuntimeQueueInspectMessage,
@@ -357,6 +359,15 @@ export class WasmCoreRuntime implements CoreRuntime {
 				}),
 			),
 		};
+	}
+
+	async tryLocalFetch(
+		_registry: RegistryHandle,
+		_namespace: string,
+		_actorId: string,
+		_request: RuntimeLocalRequest,
+	): Promise<RuntimeLocalResponse | undefined> {
+		return undefined;
 	}
 
 	async handleServerlessRequest(
