@@ -1693,11 +1693,11 @@ impl VfsContext {
 				));
 			}
 			Err(err) => {
-				tracing::error!(
-					actor_id = %self.actor_id,
-					dirty_pages = request.dirty_pages.len(),
-					?err,
-					"sqlite commit of a full cork failed"
+				log_failed_commit(
+					&self.actor_id,
+					request.dirty_pages.len(),
+					&err,
+					"sqlite commit of a full cork failed",
 				);
 				handle_non_finalize_commit_error(self, &err);
 				return Err(err);
@@ -1847,6 +1847,53 @@ impl VfsContext {
 		}
 	}
 
+	/// Sends an awaited commit. A commit storage refused without running it is sent again after
+	/// the refusal's hint and a jittered backoff, within [`STORAGE_REFUSAL_BUDGET`], as the
+	/// deferred flusher does. Past it, or for a command that must never wait on storage, the
+	/// refusal reaches the caller as its typed, retryable error. Every other outcome returns at
+	/// once: only a refusal guarantees nothing was committed.
+	async fn commit_buffered_pages_admitted(
+		&self,
+		request: BufferedCommitRequest,
+	) -> std::result::Result<(BufferedCommitOutcome, CommitTransportMetrics), CommitBufferError> {
+		let budget = STORAGE_REFUSAL_BUDGET.min(self.config.deferred_commit.retry_deadline);
+		let deadline = tokio::time::Instant::now() + budget;
+		let mut backoff = RetryBackoff::new(&self.config.deferred_commit);
+		let mut attempts = 1_u32;
+		loop {
+			// Page bytes are reference counted, so each attempt's copy shares them.
+			let result = commit_buffered_pages(
+				&*self.transport,
+				request.clone(),
+				self.config.commit_page_cap(),
+			)
+			.await;
+			let Err(CommitBufferError::Storage(SqliteStorageError::Overloaded {
+				retry_after_ms,
+				..
+			})) = &result
+			else {
+				return result;
+			};
+			if self.flush.refuse_admission.load(Ordering::Acquire) || self.state.read().dead {
+				return result;
+			}
+			let wait = backoff.next_wait(Some(Duration::from_millis(*retry_after_ms)));
+			if tokio::time::Instant::now() + wait >= deadline {
+				return result;
+			}
+			tracing::debug!(
+				actor_id = %self.actor_id,
+				attempts,
+				retry_after_ms = *retry_after_ms,
+				dirty_pages = request.dirty_pages.len(),
+				"sqlite commit refused by storage; sending it again"
+			);
+			tokio::time::sleep(wait).await;
+			attempts += 1;
+		}
+	}
+
 	fn block_on_buffered_commit(
 		&self,
 		request: BufferedCommitRequest,
@@ -1873,9 +1920,9 @@ impl VfsContext {
             stream_id = %format_args!("sqlite-{:p}", self), actor_id = %self.actor_id,
             generation = self.generation, commit_attempt = attempt,
             local_request_id = %format_args!("c{}", self.commit_total.load(Ordering::Relaxed)));
-		let commit =
-			commit_buffered_pages(&*self.transport, request, self.config.commit_page_cap())
-				.instrument(span.clone());
+		let commit = self
+			.commit_buffered_pages_admitted(request)
+			.instrument(span.clone());
 		let result = if let Some(timeout) = timeout {
 			match self
 				.runtime
@@ -2774,12 +2821,11 @@ impl VfsContext {
 				Ok(CommitWait::Completed(outcome)) => outcome,
 				Ok(CommitWait::TimedOut) => return Ok(CommitWait::TimedOut),
 				Err(err) => {
-					tracing::error!(
-						actor_id = %self.actor_id,
-						new_db_size_pages = request.new_db_size_pages,
-						dirty_pages = request.dirty_pages.len(),
-						?err,
-						"sqlite flush commit failed"
+					log_failed_commit(
+						&self.actor_id,
+						request.dirty_pages.len(),
+						&err,
+						"sqlite flush commit failed",
 					);
 					handle_non_finalize_commit_error(self, &err);
 					return Err(err);
@@ -2932,12 +2978,11 @@ impl VfsContext {
 				Ok(CommitWait::Completed(outcome)) => outcome,
 				Ok(CommitWait::TimedOut) => return Ok(CommitWait::TimedOut),
 				Err(err) => {
-					tracing::error!(
-						actor_id = %self.actor_id,
-						new_db_size_pages = request.new_db_size_pages,
-						dirty_pages = request.dirty_pages.len(),
-						?err,
-						"sqlite atomic commit failed"
+					log_failed_commit(
+						&self.actor_id,
+						request.dirty_pages.len(),
+						&err,
+						"sqlite atomic commit failed",
 					);
 					handle_non_finalize_commit_error(self, &err);
 					return Err(err);
@@ -3847,6 +3892,22 @@ async fn verify_batch_atomic_writes_at_process_startup_with_config(
 	result.map_err(anyhow::Error::msg)
 }
 
+/// Logs an awaited commit that failed. A refusal or timeout changed nothing and reaches the
+/// caller as its typed, retryable error, so under load it is routine and logs below error
+/// level; the caller's own log names it once.
+fn log_failed_commit(
+	actor_id: &str,
+	dirty_pages: usize,
+	err: &CommitBufferError,
+	message: &'static str,
+) {
+	if let CommitBufferError::Storage(error) = err {
+		tracing::debug!(actor_id, dirty_pages, %error, "{message}: refused by storage");
+	} else {
+		tracing::error!(actor_id, dirty_pages, ?err, "{message}");
+	}
+}
+
 fn handle_non_finalize_commit_error(ctx: &VfsContext, err: &CommitBufferError) {
 	match err {
 		CommitBufferError::FenceMismatch(message) => ctx.mark_fatal(message.clone()),
@@ -3866,13 +3927,14 @@ fn handle_finalize_fence_error(ctx: &VfsContext, err: &CommitBufferError) {
 	}
 }
 
-/// The longest an open keeps reading the database's first pages while storage refuses the
-/// read without running it, as at the engine's per-connection session cap. It stays well inside
-/// the engine's 30 s actor start threshold, and never passes a flush's own retry deadline.
-const OPEN_REFUSAL_BUDGET: Duration = Duration::from_secs(10);
+/// The longest an open keeps reading the database's first pages, or an awaited commit keeps
+/// sending itself, while storage refuses the request without running it, as at the engine's
+/// per-connection session cap. It stays well inside the engine's 30 s actor start threshold,
+/// and never passes a flush's own retry deadline.
+const STORAGE_REFUSAL_BUDGET: Duration = Duration::from_secs(10);
 
 /// Reads the database's first pages for an open. A read storage refused without running it is
-/// sent again after its hint and a jittered backoff, within [`OPEN_REFUSAL_BUDGET`]. Past it,
+/// sent again after its hint and a jittered backoff, within [`STORAGE_REFUSAL_BUDGET`]. Past it,
 /// and for every other failure, the open fails, keeping a refusal or timeout typed as
 /// [`SqliteStorageError`] so the caller reports a retryable overload, not an internal error.
 pub(crate) async fn fetch_initial_pages_for_registration(
@@ -3882,7 +3944,7 @@ pub(crate) async fn fetch_initial_pages_for_registration(
 	config: &VfsConfig,
 ) -> Result<InitialPages> {
 	let actor_id = actor_id.to_string();
-	let budget = OPEN_REFUSAL_BUDGET.min(config.deferred_commit.retry_deadline);
+	let budget = STORAGE_REFUSAL_BUDGET.min(config.deferred_commit.retry_deadline);
 	let deadline = tokio::time::Instant::now() + budget;
 	let mut backoff = RetryBackoff::new(&config.deferred_commit);
 	let mut retried = false;
@@ -4762,12 +4824,22 @@ unsafe extern "C" fn io_sync(p_file: *mut sqlite3_file, _flags: c_int) -> c_int 
 		match ctx.flush_dirty_pages() {
 			Ok(_) => SQLITE_OK,
 			Err(err) => {
-				tracing::error!(
-					actor_id = %ctx.actor_id,
-					last_error = ?ctx.clone_last_error(),
-					?err,
-					"sqlite sync failed"
-				);
+				// The commit that failed already logged a refusal below error level; the
+				// statement's caller gets it as its typed, retryable error.
+				if let CommitBufferError::Storage(error) = &err {
+					tracing::debug!(
+						actor_id = %ctx.actor_id,
+						%error,
+						"sqlite sync refused by storage; the statement fails with a typed storage error"
+					);
+				} else {
+					tracing::error!(
+						actor_id = %ctx.actor_id,
+						last_error = ?ctx.clone_last_error(),
+						?err,
+						"sqlite sync failed"
+					);
+				}
 				handle_finalize_fence_error(ctx, &err);
 				ctx.abandon_write_buffer();
 				SQLITE_IOERR_FSYNC
