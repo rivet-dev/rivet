@@ -37,7 +37,15 @@ pub const MAX_FLUSH_RETRY_BACKOFF_MS: u64 = 60_000;
 /// backlog within it always flushes as one single-shot commit, never through the staged path.
 pub const MAX_DEFERRED_DB_UNFLUSHED_KIB: u64 = 1280;
 pub const DEFAULT_DEFERRED_DB_UNFLUSHED_KIB: u64 = MAX_DEFERRED_DB_UNFLUSHED_KIB;
+/// The process budget when the process reports no memory limit, as on macOS.
 pub const DEFAULT_DEFERRED_PROCESS_UNFLUSHED_KIB: u64 = 128 * 1024;
+/// The least the process budget derives to on a small machine: room for 25 databases with full
+/// backlogs.
+pub const MIN_DEFERRED_PROCESS_UNFLUSHED_KIB: u64 = 32 * 1024;
+/// The process budget derives to this share of the process memory limit. A deferred backlog
+/// costs about three times its bytes in process memory (load tests, 2026-11-11), so a
+/// sixteenth keeps the backlog under a fifth of the limit.
+const DEFERRED_PROCESS_UNFLUSHED_MEMORY_DIVISOR: u64 = 16;
 pub const MAX_DEFERRED_PROCESS_UNFLUSHED_KIB: u64 = 16 * 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -87,7 +95,8 @@ pub struct SqliteOptimizationFlags {
 	/// into an empty backlog is admitted up to the commit page cap, within the process budget.
 	pub deferred_db_unflushed_kib: u64,
 	/// Unflushed bytes all deferred databases in the process may hold together before a
-	/// commit waits. Only a commit into an empty process budget may exceed it.
+	/// commit waits. Only a commit into an empty process budget may exceed it. Derived from
+	/// the process memory limit unless set.
 	pub deferred_process_unflushed_kib: u64,
 }
 impl Default for SqliteOptimizationFlags {
@@ -97,9 +106,26 @@ impl Default for SqliteOptimizationFlags {
 }
 impl SqliteOptimizationFlags {
 	fn from_process_env() -> Self {
-		Self::from_env_reader(|key| env::var(key).ok())
+		let memory_limit_bytes = crate::process_memory::process_memory_limit_bytes();
+		let flags =
+			Self::from_env_reader_and_memory_limit(|key| env::var(key).ok(), memory_limit_bytes);
+		tracing::info!(
+			memory_limit_bytes,
+			deferred_process_unflushed_kib = flags.deferred_process_unflushed_kib,
+			"sqlite deferred commit process budget"
+		);
+		flags
 	}
-	pub fn from_env_reader(mut read_env: impl FnMut(&str) -> Option<String>) -> Self {
+	/// Flags from `read_env`, with budgets that derive from the machine at their fixed defaults.
+	pub fn from_env_reader(read_env: impl FnMut(&str) -> Option<String>) -> Self {
+		Self::from_env_reader_and_memory_limit(read_env, None)
+	}
+	/// Flags from `read_env`. A budget it does not set derives from `memory_limit_bytes`, the
+	/// memory the process may use, or keeps its fixed default when that is `None`.
+	pub fn from_env_reader_and_memory_limit(
+		mut read_env: impl FnMut(&str) -> Option<String>,
+		memory_limit_bytes: Option<u64>,
+	) -> Self {
 		Self {
 			vfs_page_cache_mode: vfs_page_cache_mode_by_default(
 				read_env(VFS_PAGE_CACHE_MODE_ENV).as_deref(),
@@ -158,7 +184,7 @@ impl SqliteOptimizationFlags {
 			),
 			deferred_process_unflushed_kib: u64_bounded_by_default(
 				read_env(DEFERRED_PROCESS_UNFLUSHED_KIB_ENV).as_deref(),
-				DEFAULT_DEFERRED_PROCESS_UNFLUSHED_KIB,
+				deferred_process_unflushed_kib_for_memory(memory_limit_bytes),
 				MAX_DEFERRED_PROCESS_UNFLUSHED_KIB,
 			),
 		}
@@ -174,6 +200,17 @@ fn usize_bounded_by_default(value: Option<&str>, default: usize, max: usize) -> 
 		.and_then(|value| value.trim().parse::<usize>().ok())
 		.unwrap_or(default)
 		.min(max)
+}
+
+/// The process budget for a process that may use `memory_limit_bytes`.
+fn deferred_process_unflushed_kib_for_memory(memory_limit_bytes: Option<u64>) -> u64 {
+	match memory_limit_bytes {
+		Some(bytes) => (bytes / DEFERRED_PROCESS_UNFLUSHED_MEMORY_DIVISOR / 1024).clamp(
+			MIN_DEFERRED_PROCESS_UNFLUSHED_KIB,
+			MAX_DEFERRED_PROCESS_UNFLUSHED_KIB,
+		),
+		None => DEFAULT_DEFERRED_PROCESS_UNFLUSHED_KIB,
+	}
 }
 
 fn u64_bounded_by_default(value: Option<&str>, default: u64, max: u64) -> u64 {
