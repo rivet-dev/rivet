@@ -87,16 +87,30 @@ impl LaneTransport {
 			DepotPageOperation::Commit
 		};
 		let reply = super::execute_pages(&self.env, guard.as_ref(), stage, database, message).await;
-		if let Err(error) = &reply
-			&& let Some(FilesystemError::Log(error)) = error.downcast_ref::<FilesystemError>()
-			&& error.disposition() == ErrorDisposition::OutcomeUnknown
+		let unconfirmed_kind = match reply
+			.as_ref()
+			.err()
+			.and_then(|error| error.downcast_ref::<FilesystemError>())
 		{
+			Some(FilesystemError::Log(error))
+				if error.disposition() == ErrorDisposition::OutcomeUnknown =>
+			{
+				Some(depot_error_kind(error))
+			}
+			// A commit's admission can time out after Depot received it, so the write may
+			// still land. A read's deadline changes nothing in Depot.
+			Some(FilesystemError::DeadlineExceeded) if operation == DepotPageOperation::Commit => {
+				Some("DeadlineExceeded")
+			}
+			_ => None,
+		};
+		if let Some(error_kind) = unconfirmed_kind {
 			// Block further VFS requests, including rollback writes, and retain the
 			// first operation and error kind for the remote SQL warning.
 			self.unconfirmed_operation
 				.get_or_init(|| UnconfirmedDepotOperation {
 					operation,
-					error_kind: depot_error_kind(error),
+					error_kind,
 				});
 		}
 		lane.check()?;
@@ -109,7 +123,7 @@ impl LaneTransport {
 }
 
 /// Names the Depot error without including its payload, which can contain a write token.
-fn depot_error_kind(error: &WriteError) -> &'static str {
+pub(super) fn depot_error_kind(error: &WriteError) -> &'static str {
 	match error {
 		WriteError::DeadlineExceeded { .. } => "DeadlineExceeded",
 		WriteError::VolumeNotFound => "VolumeNotFound",

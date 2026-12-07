@@ -1250,7 +1250,30 @@ impl Sessions {
 			let database = database.as_mut().context("SQLite database is not open")?;
 			let guard = lane.guard();
 			database.set_server_prefetch((lane.server_prefetch)());
+			let commits_pages = matches!(
+				message,
+				p::ToRivet::ToRivetSqliteCommitRequest(_)
+					| p::ToRivet::ToRivetSqliteCommitFinalizeRequest(_)
+			);
 			let result = execute_pages(&env, guard.as_ref(), stage, database, message).await;
+			// Classify a commit sent to Depot before the lane check: a lane that retired while
+			// the commit ran must not turn a write Depot may hold into a plain storage error.
+			if commits_pages {
+				let filesystem_fenced = database.fs.is_fenced();
+				match &result {
+					Err(error) => {
+						if let Some(indeterminate) =
+							indeterminate_page_commit_error(error, filesystem_fenced)
+						{
+							return Err(indeterminate.into());
+						}
+					}
+					Ok(_) if lane.check().is_err() => {
+						return Err(session_ended_after_commit(filesystem_fenced).into());
+					}
+					Ok(_) => {}
+				}
+			}
 			lane.check()?;
 			result
 		})
@@ -1604,6 +1627,54 @@ impl std::fmt::Display for LegacyEpochMoved {
 }
 
 impl std::error::Error for LegacyEpochMoved {}
+
+/// Classifies a page-path commit or finalize error whose Depot mutation may have been admitted
+/// and still commit in the background, so `routing::request` answers with
+/// `sqlite.remote_indeterminate_result` rather than generic `sqlite.storage_error`.
+fn indeterminate_page_commit_error(
+	error: &anyhow::Error,
+	filesystem_fenced: bool,
+) -> Option<IndeterminateResult> {
+	use depot_client::filesystem::Error as FilesystemError;
+
+	match error.downcast_ref::<FilesystemError>() {
+		Some(FilesystemError::Log(write_error))
+			if write_error.disposition() == ErrorDisposition::OutcomeUnknown =>
+		{
+			Some(IndeterminateResult::DepotUnconfirmed {
+				unconfirmed: UnconfirmedDepotOperation {
+					operation: DepotPageOperation::Commit,
+					error_kind: lane_transport::depot_error_kind(write_error),
+				},
+				filesystem_fenced,
+			})
+		}
+		Some(FilesystemError::DeadlineExceeded) => Some(IndeterminateResult::DepotUnconfirmed {
+			unconfirmed: UnconfirmedDepotOperation {
+				operation: DepotPageOperation::Commit,
+				error_kind: "DeadlineExceeded",
+			},
+			filesystem_fenced,
+		}),
+		Some(FilesystemError::Fenced) => Some(IndeterminateResult::FilesystemFenced),
+		Some(_) | None => None,
+	}
+}
+
+/// Classifies a page-path commit that Depot accepted while its lane retired. The write may be
+/// durable, but the retired lane can no longer vouch for the reply.
+fn session_ended_after_commit(filesystem_fenced: bool) -> IndeterminateResult {
+	if filesystem_fenced {
+		return IndeterminateResult::FilesystemFenced;
+	}
+	IndeterminateResult::DepotUnconfirmed {
+		unconfirmed: UnconfirmedDepotOperation {
+			operation: DepotPageOperation::Commit,
+			error_kind: "SessionEnded",
+		},
+		filesystem_fenced,
+	}
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum DepotPageOperation {

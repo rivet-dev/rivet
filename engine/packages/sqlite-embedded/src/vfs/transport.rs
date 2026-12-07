@@ -3307,11 +3307,12 @@ async fn flusher_task(weak_ctx: Weak<VfsContext>) {
 ///
 /// Depot's head is the sequence of the filesystem entry a commit wrote, which grows by an
 /// unknown amount per commit, so the head depot returns is taken as is and only has to move
-/// ahead. A flush whose reply was lost is retried with the same fence. The actor
-/// single-writer invariant means only this flusher moves the head, and only one batch is in
-/// flight, so a head past the batch's fence after an attempt with an unknown outcome is that
-/// attempt having applied. Only an attempt that may have reached depot makes the outcome
-/// unknown: a refusal depot answered changed nothing.
+/// ahead. A flush whose outcome is unknown is retried with the same fence. If the retry hits a
+/// head fence mismatch and the head moved past the batch's fence, we read back the batch's pages
+/// and size at that head before treating the batch as applied; if another writer or an empty-file
+/// recreation moved the head without applying this batch, we fail with `HeadDiverged` instead of
+/// acknowledging a lost write. Only a typed storage refusal (or a pre-finalize stage error) proves
+/// nothing was committed; any other error reply leaves the outcome unknown.
 ///
 /// The retry deadline counts time without an answer from storage. A typed refusal is an answer
 /// that ran nothing, so it starts the deadline again: a database whose storage only says "not
@@ -3340,26 +3341,26 @@ async fn ship_flush_batch(
 		let mut retry_after = None;
 		let class = match tokio::time::timeout_at(deadline, commit).await {
 			Ok(Ok((outcome, transport_metrics))) => {
-				let head =
-					match outcome.head_txid {
-						Some(head) => head,
-						None => probe_depot_head(ctx, deadline).await?.ok_or(
-							FlushError::HeadDiverged {
-								expected: batch.expected_head_txid,
-								actual: None,
-							},
-						)?,
-					};
+				let head = match outcome.head_txid {
+					Some(head) => head,
+					None => probe_depot_head(ctx, &mut deadline).await?.ok_or(
+						FlushError::HeadDiverged {
+							expected: batch.expected_head_txid,
+							actual: None,
+						},
+					)?,
+				};
 				return accept_flushed_head(batch.expected_head_txid, head)
 					.map(|head| (head, transport_metrics));
 			}
 			Ok(Err(CommitBufferError::FenceMismatch(message))) => {
-				let actual = probe_depot_head(ctx, deadline).await?;
+				let actual = probe_depot_head(ctx, &mut deadline).await?;
 				if outcome_unknown
 					&& let Some(head) = actual
 					&& batch
 						.expected_head_txid
 						.is_none_or(|expected| head > expected)
+					&& verify_batch_applied_at_head(ctx, batch, head, &mut deadline).await?
 				{
 					tracing::info!(
 						actor_id = %ctx.actor_id,
@@ -3402,11 +3403,7 @@ async fn ship_flush_batch(
 					let class = match &storage {
 						SqliteStorageError::Overloaded { retry_after_ms, .. } => {
 							retry_after = Some(Duration::from_millis(*retry_after_ms));
-							// A database dropped without close has no one to wait for its
-							// commits, so its flush keeps the deadline and its context can go.
-							if !ctx.flush.owner_dropped.load(Ordering::Acquire) {
-								deadline = tokio::time::Instant::now() + config.retry_deadline;
-							}
+							restart_retry_deadline(ctx, &mut deadline);
 							"overloaded"
 						}
 						_ => "storage",
@@ -3491,10 +3488,34 @@ fn accept_flushed_head(expected: Option<u64>, head: u64) -> std::result::Result<
 	Ok(head)
 }
 
+/// Starts a flush's retry deadline again after a typed storage refusal, which ran nothing. A
+/// database dropped without close has no one to wait for its commits, so its flush keeps the
+/// deadline and its context can go.
+fn restart_retry_deadline(ctx: &VfsContext, deadline: &mut tokio::time::Instant) {
+	if !ctx.flush.owner_dropped.load(Ordering::Acquire) {
+		*deadline = tokio::time::Instant::now() + ctx.config.deferred_commit.retry_deadline;
+	}
+}
+
+/// The retry hint of a flush read that storage refused under load. Like a refused commit, the
+/// refusal starts the flush's retry deadline again, so a lost-reply check under sustained
+/// overload keeps retrying instead of failing a batch that may have applied.
+fn flush_read_refusal(
+	ctx: &VfsContext,
+	error: &protocol::SqliteErrorResponse,
+	deadline: &mut tokio::time::Instant,
+) -> Option<Duration> {
+	let SqliteStorageError::Overloaded { retry_after_ms, .. } = storage_refusal(error)? else {
+		return None;
+	};
+	restart_retry_deadline(ctx, deadline);
+	Some(Duration::from_millis(retry_after_ms))
+}
+
 /// Reads depot's current head without a fence, retrying failed reads until `deadline`.
 async fn probe_depot_head(
 	ctx: &VfsContext,
-	deadline: tokio::time::Instant,
+	deadline: &mut tokio::time::Instant,
 ) -> std::result::Result<Option<u64>, FlushError> {
 	let mut backoff = RetryBackoff::new(&ctx.config.deferred_commit);
 	let mut attempts = 0_u32;
@@ -3506,7 +3527,8 @@ async fn probe_depot_head(
 			expected_generation: None,
 			expected_head_txid: None,
 		});
-		let last_error = match tokio::time::timeout_at(deadline, read).await {
+		let mut retry_after = None;
+		let last_error = match tokio::time::timeout_at(*deadline, read).await {
 			Ok(Ok(protocol::SqliteGetPagesResponse::SqliteGetPagesOk(ok))) => {
 				return Ok(ok.head_txid);
 			}
@@ -3518,6 +3540,7 @@ async fn probe_depot_head(
 					}
 					return Err(FlushError::Fenced(error.message.to_string()));
 				}
+				retry_after = flush_read_refusal(ctx, &error, deadline);
 				format!("read sqlite head: {}", error.message)
 			}
 			Ok(Err(error)) => format!("read sqlite head: {error}"),
@@ -3532,10 +3555,127 @@ async fn probe_depot_head(
 			%last_error,
 			"retrying sqlite head read"
 		);
-		let wait = backoff.next_wait(None);
-		if tokio::time::timeout_at(deadline, tokio::time::sleep(wait))
+		let wait = backoff.next_wait(retry_after);
+		if tokio::time::timeout_at(*deadline, tokio::time::sleep(wait))
 			.await
-			.is_err() || tokio::time::Instant::now() >= deadline
+			.is_err() || tokio::time::Instant::now() >= *deadline
+		{
+			return Err(FlushError::RetryDeadlineExceeded {
+				attempts,
+				last_error,
+			});
+		}
+	}
+}
+
+/// Maximum number of pages requested in a single `get_pages` round trip during lost-reply
+/// verification, matching the engine's `page_protocol` limit.
+const VERIFY_BATCH_GET_PAGES_CHUNK: usize = 4096;
+
+/// Verifies that `batch` actually applied at `head` by reading back every dirty page in `batch`
+/// (within `1..=batch.db_size_pages`) and the file-size boundary pages pinned to `Some(head)`.
+/// Returns `Ok(true)` only when every page matches byte-for-byte and the database size equals
+/// `batch.db_size_pages`; returns `Ok(false)` on any mismatch or concurrent head movement.
+async fn verify_batch_applied_at_head(
+	ctx: &VfsContext,
+	batch: &FlushBatch,
+	head: u64,
+	deadline: &mut tokio::time::Instant,
+) -> std::result::Result<bool, FlushError> {
+	// An empty batch targeting an empty database with no expected head cannot be distinguished
+	// from an untouched empty file whose inode sequence moved.
+	if batch.pages.is_empty() && batch.db_size_pages == 0 && batch.expected_head_txid.is_none() {
+		return Ok(false);
+	}
+
+	let mut expected_pages = HashMap::with_capacity(batch.pages.len());
+	let mut pgnos = Vec::with_capacity(batch.pages.len() + 2);
+	for page in &batch.pages {
+		if page.pgno <= batch.db_size_pages {
+			expected_pages.insert(page.pgno, page.bytes.as_slice());
+			pgnos.push(page.pgno);
+		}
+	}
+	if batch.db_size_pages > 0 {
+		pgnos.push(batch.db_size_pages);
+	}
+	let past_end_pgno = batch.db_size_pages.checked_add(1);
+	if let Some(past_end) = past_end_pgno {
+		pgnos.push(past_end);
+	}
+	pgnos.sort_unstable();
+	pgnos.dedup();
+
+	for chunk in pgnos.chunks(VERIFY_BATCH_GET_PAGES_CHUNK) {
+		let Some(ok) = fetch_pages_at_head(ctx, chunk, head, deadline).await? else {
+			return Ok(false);
+		};
+		if ok.head_txid.is_some_and(|returned| returned != head) {
+			return Ok(false);
+		}
+		let mut fetched = HashMap::with_capacity(ok.pages.len());
+		for page in &ok.pages {
+			fetched.insert(page.pgno, page.bytes.as_deref());
+		}
+		for &pgno in chunk {
+			let actual = fetched.get(&pgno).copied().flatten();
+			if let Some(&expected) = expected_pages.get(&pgno) {
+				if actual != Some(expected) {
+					return Ok(false);
+				}
+			}
+			if batch.db_size_pages > 0 && pgno == batch.db_size_pages && actual.is_none() {
+				return Ok(false);
+			}
+			if past_end_pgno == Some(pgno) && actual.is_some() {
+				return Ok(false);
+			}
+		}
+	}
+
+	Ok(true)
+}
+
+/// Reads `pgnos` pinned to `expected_head_txid = Some(head)`, retrying transient failures until
+/// `deadline`. Returns `Ok(None)` if the head moved or fenced while reading.
+async fn fetch_pages_at_head(
+	ctx: &VfsContext,
+	pgnos: &[u32],
+	head: u64,
+	deadline: &mut tokio::time::Instant,
+) -> std::result::Result<Option<protocol::SqliteGetPagesOk>, FlushError> {
+	let mut backoff = RetryBackoff::new(&ctx.config.deferred_commit);
+	let mut attempts = 0_u32;
+	loop {
+		attempts = attempts.saturating_add(1);
+		let read = ctx.transport.get_pages(protocol::SqliteGetPagesRequest {
+			actor_id: ctx.actor_id.clone().into(),
+			pgnos: pgnos.to_vec(),
+			expected_generation: None,
+			expected_head_txid: Some(head),
+		});
+		let mut retry_after = None;
+		let last_error = match tokio::time::timeout_at(*deadline, read).await {
+			Ok(Ok(protocol::SqliteGetPagesResponse::SqliteGetPagesOk(ok))) => {
+				return Ok(Some(ok));
+			}
+			Ok(Ok(protocol::SqliteGetPagesResponse::SqliteErrorResponse(error))) => {
+				if is_head_fence_mismatch_response(&error) {
+					return Ok(None);
+				}
+				retry_after = flush_read_refusal(ctx, &error, deadline);
+				format!("verify sqlite batch pages: {}", error.message)
+			}
+			Ok(Err(error)) => format!("verify sqlite batch pages: {error}"),
+			Err(_) => "verify sqlite batch pages timed out".to_string(),
+		};
+		if let Some(metrics) = &ctx.metrics {
+			metrics.record_flush_retry("head_probe");
+		}
+		let wait = backoff.next_wait(retry_after);
+		if tokio::time::timeout_at(*deadline, tokio::time::sleep(wait))
+			.await
+			.is_err() || tokio::time::Instant::now() >= *deadline
 		{
 			return Err(FlushError::RetryDeadlineExceeded {
 				attempts,
@@ -3954,13 +4094,7 @@ async fn commit_buffered_pages(
 			))
 		}
 		protocol::SqliteCommitResponse::SqliteErrorResponse(error) => {
-			if is_head_fence_mismatch_response(&error) {
-				Err(CommitBufferError::FenceMismatch(error.message.to_string()))
-			} else if let Some(refusal) = storage_refusal(&error) {
-				Err(CommitBufferError::Storage(refusal))
-			} else {
-				Err(CommitBufferError::Refused(error.message.to_string()))
-			}
+			Err(commit_error_response(error))
 		}
 	}
 }
@@ -3991,11 +4125,11 @@ async fn commit_staged_pages(
 			expected_head_txid: request.expected_head_txid,
 		})
 		.await
-		.map_err(commit_transport_error)?
+		.map_err(staged_stage_transport_error)?
 	{
 		protocol::SqliteCommitStageBeginResponse::SqliteCommitStageBeginOk(ok) => ok.txid,
 		protocol::SqliteCommitStageBeginResponse::SqliteErrorResponse(error) => {
-			return Err(staged_commit_error(error));
+			return Err(staged_stage_error(error));
 		}
 	};
 
@@ -4030,13 +4164,13 @@ async fn commit_staged_pages(
 						dirty_pages,
 					})
 					.await
-					.map_err(commit_transport_error)?
+					.map_err(staged_stage_transport_error)?
 				{
 					protocol::SqliteCommitStageSegmentResponse::SqliteCommitStageSegmentOk(_) => {
 						Ok(())
 					}
 					protocol::SqliteCommitStageSegmentResponse::SqliteErrorResponse(error) => {
-						Err(staged_commit_error(error))
+						Err(staged_stage_error(error))
 					}
 				}
 			}
@@ -4062,7 +4196,7 @@ async fn commit_staged_pages(
 	{
 		protocol::SqliteCommitFinalizeResponse::SqliteCommitFinalizeOk(ok) => ok.head_txid,
 		protocol::SqliteCommitFinalizeResponse::SqliteErrorResponse(error) => {
-			return Err(staged_commit_error(error));
+			return Err(commit_error_response(error));
 		}
 	};
 	metrics.transport_ns += transport_start.elapsed().as_nanos() as u64;
@@ -4087,7 +4221,31 @@ fn commit_transport_error(error: anyhow::Error) -> CommitBufferError {
 	}
 }
 
-fn staged_commit_error(error: protocol::SqliteErrorResponse) -> CommitBufferError {
+/// Transport error for `commit_stage_begin` / `commit_stage_segment`, which never commit the
+/// transaction and therefore cannot leave an applied commit behind.
+fn staged_stage_transport_error(error: anyhow::Error) -> CommitBufferError {
+	if let Some(timeout) = storage_timeout(&error) {
+		return CommitBufferError::Storage(timeout);
+	}
+	CommitBufferError::Refused(error.to_string())
+}
+
+/// Maps a `commit` or `commit_finalize` error reply. Only a head fence mismatch or a typed
+/// storage refusal proves nothing ran; every other reply leaves the commit outcome unknown.
+fn commit_error_response(error: protocol::SqliteErrorResponse) -> CommitBufferError {
+	if is_head_fence_mismatch_response(&error) {
+		CommitBufferError::FenceMismatch(error.message.to_string())
+	} else if is_indeterminate_response(&error) {
+		CommitBufferError::Indeterminate(error.message.to_string())
+	} else if let Some(refusal) = storage_refusal(&error) {
+		CommitBufferError::Storage(refusal)
+	} else {
+		CommitBufferError::Other(error.message.to_string())
+	}
+}
+
+/// Maps a `commit_stage_begin` or `commit_stage_segment` error reply, which never commits.
+fn staged_stage_error(error: protocol::SqliteErrorResponse) -> CommitBufferError {
 	if is_head_fence_mismatch_response(&error) {
 		CommitBufferError::FenceMismatch(error.message.to_string())
 	} else if let Some(refusal) = storage_refusal(&error) {
@@ -4095,6 +4253,10 @@ fn staged_commit_error(error: protocol::SqliteErrorResponse) -> CommitBufferErro
 	} else {
 		CommitBufferError::Refused(error.message.to_string())
 	}
+}
+
+fn is_indeterminate_response(error: &protocol::SqliteErrorResponse) -> bool {
+	error.group == "sqlite" && error.code == "remote_indeterminate_result"
 }
 
 fn is_head_fence_mismatch_response(error: &protocol::SqliteErrorResponse) -> bool {
