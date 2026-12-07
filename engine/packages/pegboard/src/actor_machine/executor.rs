@@ -2235,9 +2235,10 @@ pub(crate) fn envoy_gone(
 /// in any other way is alive and may still serve the connection.
 ///
 /// An ended lease counts only because a worker whose lease ended no longer serves envoy
-/// connections: a released worker closed them first, and an expired one is assumed dead.
-/// pegboard-envoy does not yet close its connections when its lease fences, so an expired
-/// worker that is still alive breaks this assumption, as it does the envoy check.
+/// connections: a released worker closed them first, and pegboard-envoy closes every
+/// connection and stops its pings once its own lease fences or passes its deadline, even when
+/// the process stays alive. The envoy then stops its actors one lost threshold after its last
+/// ping, which is before `envoy_gone` holds for the disconnect this worker records.
 async fn connection_ended(
 	ctx: &EngineContext,
 	envoy: &wire::EnvoyData,

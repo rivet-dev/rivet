@@ -587,11 +587,20 @@ where
 	let debug_latency_ms = shared.config.debug_latency_ms;
 	let mut deadline = Instant::now() + INIT_TIMEOUT;
 	let mut contact_threshold = None;
+	let mut ping_gap = PingGap::new(Instant::now());
 
 	let timed_out = loop {
 		let msg = tokio::select! {
 			biased;
 			_ = tokio::time::sleep_until(deadline) => break true,
+			_ = tokio::time::sleep_until(ping_gap.warn_at(contact_threshold)),
+				if ping_gap.armed(contact_threshold) =>
+			{
+				if let Some(threshold) = contact_threshold {
+					ping_gap.warn(shared, session, threshold);
+				}
+				continue;
+			}
 			_ = writer.join_next() => {
 				disconnect_reason = "write_error";
 				result = read_close_after_writer(&mut read, deadline).await
@@ -632,6 +641,7 @@ where
 				if now >= deadline {
 					break true;
 				}
+				ping_gap.last_inbound = now;
 				// Pre-Init pings get a pong but do not extend registration.
 				let renew_with = match &decoded {
 					protocol::ToEnvoy::ToEnvoyInit(init) => {
@@ -651,6 +661,11 @@ where
 					};
 					deadline = next_deadline;
 					contact_threshold = Some(threshold);
+					let ping_ts = match &decoded {
+						protocol::ToEnvoy::ToEnvoyPing(ping) => Some(ping.ts),
+						_ => None,
+					};
+					ping_gap.renewed(shared, session, now, ping_ts);
 				}
 
 				match decoded {
@@ -699,6 +714,7 @@ where
 		writer.abort_all();
 		disconnect_reason = "contact_timeout";
 		tracing::warn!(
+			envoy_key = %shared.envoy_key,
 			session,
 			"node contact expired while the WebSocket remained open"
 		);
@@ -732,6 +748,83 @@ where
 		.on_disconnect(EnvoyHandle::from_shared(shared.clone()));
 
 	Ok((session, end))
+}
+
+/// Ping-gap diagnostics for one session. Contact renews on Init and on each ping. Once the
+/// silence since the last renewal passes half the lost threshold, one warning names the gap, so
+/// a later "node contact expired" shows whether the Engine sent nothing at all (its process
+/// stalled or exited) or sent frames but no pings. The next ping after a warning logs its publish
+/// gap and transit, which tell a late Engine publish from a late delivery.
+struct PingGap {
+	/// When contact last renewed: the last ping, or Init before the first ping.
+	last_renewal: Instant,
+	/// The Engine's wall clock when it published the last ping; `None` before the first ping.
+	last_ping_ts: Option<i64>,
+	/// When the last frame of any kind arrived from the Engine.
+	last_inbound: Instant,
+	/// Whether this silence already logged its warning.
+	warned: bool,
+}
+
+impl PingGap {
+	fn new(now: Instant) -> Self {
+		Self {
+			last_renewal: now,
+			last_ping_ts: None,
+			last_inbound: now,
+			warned: false,
+		}
+	}
+
+	/// Whether the warning timer runs: contact exists and this silence has not warned yet.
+	fn armed(&self, threshold: Option<Duration>) -> bool {
+		threshold.is_some() && !self.warned
+	}
+
+	fn warn_at(&self, threshold: Option<Duration>) -> Instant {
+		self.last_renewal + threshold.unwrap_or_default() / 2
+	}
+
+	fn warn(&mut self, shared: &SharedContext, session: u64, threshold: Duration) {
+		self.warned = true;
+		let now = Instant::now();
+		tracing::warn!(
+			envoy_key = %shared.envoy_key,
+			session,
+			last_ping_age_ms = now.duration_since(self.last_renewal).as_millis() as u64,
+			threshold_ms = threshold.as_millis() as u64,
+			last_inbound_frame_age_ms = now.duration_since(self.last_inbound).as_millis() as u64,
+			last_ping_ts = self.last_ping_ts,
+			"no ping from the Engine for half the node lost threshold; contact expires at the threshold. A last inbound frame as old as the last ping means the Engine sent nothing"
+		);
+	}
+
+	fn renewed(
+		&mut self,
+		shared: &SharedContext,
+		session: u64,
+		now: Instant,
+		ping_ts: Option<i64>,
+	) {
+		if self.warned
+			&& let Some(ts) = ping_ts
+		{
+			// The publish gap is on the Engine's clock; transit compares it with this host's.
+			tracing::info!(
+				envoy_key = %shared.envoy_key,
+				session,
+				gap_ms = now.duration_since(self.last_renewal).as_millis() as u64,
+				ping_ts_delta_ms = self.last_ping_ts.map(|last| ts - last),
+				ping_transit_ms = crate::time::now_millis() - ts,
+				"late ping arrived. A ping_ts_delta_ms near gap_ms means the Engine published late; a short one with a long ping_transit_ms means delivery was late"
+			);
+		}
+		self.warned = false;
+		self.last_renewal = now;
+		if ping_ts.is_some() {
+			self.last_ping_ts = ping_ts;
+		}
+	}
 }
 
 // A structured close can be queued behind pings when the writer fails.

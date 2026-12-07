@@ -506,6 +506,18 @@ pub async fn connect(
 		}
 	};
 
+	// A worker whose lease ended must not renew any envoy's contact: other workers already
+	// treat its connections as ended. The envoy retries the connect after the close.
+	if crate::connection::lease_ended_now(&ctx)? {
+		tracing::debug!("refusing envoy connect because this worker's topology lease ended");
+		return Ok(reject(
+			ws,
+			protocols,
+			TRY_AGAIN_LATER,
+			"engine.shutdown".into(),
+		));
+	}
+
 	// Reserve ownership before on_upgrade can detach from the HTTP response.
 	let Some(connection_owner) = service.connections.enter() else {
 		return Ok(reject(

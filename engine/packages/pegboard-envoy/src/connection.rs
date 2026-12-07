@@ -446,7 +446,7 @@ pub async fn run(
 	let ping_task = tasks.spawn_result(async move {
 		let clock = ctx2.env().clock();
 		let period_ms = ctx2.config().pegboard().envoy_update_ping_interval();
-		run_ping_loop(
+		let pings = run_ping_loop(
 			clock, period_ms, &conn2.ping,
 			|| async {
 				// Once the fleet reads the pool volume, the ring heartbeat renews admission.
@@ -488,7 +488,13 @@ pub async fn run(
 				}
 				Ok(())
 			},
-		).await
+		);
+		// Pings renew the envoy's contact, so they end with this worker's lease: dropping the
+		// loop at the lease's end publishes no later ping.
+		rivet_env::select_biased!("an ended lease stops pings before the loop publishes another",
+			res = close_on_lease_end(&ctx2, &conn2) => res,
+			res = pings => res,
+		)
 	});
 
 	// Remote SQL sessions expire on one deadline queue, owned and joined with the connection.
@@ -2124,6 +2130,85 @@ async fn pong_watchdog(
 		let expires_at = last_pong.saturating_add(ping_timeout_ms).saturating_add(1);
 		clock.sleep_until(expires_at).await?;
 	}
+}
+
+/// Whether this worker's topology lease, in `status` at `now_boot_ms`, no longer lets it serve
+/// envoys: it fenced, is releasing or stopped, or is live only until a deadline that passed.
+/// Other workers then treat this worker's envoy connections as ended
+/// (`pegboard::actor_machine::executor::connection_ended`) and may start their actors elsewhere.
+/// An observer or a registering lease has not served, so neither counts as ended.
+pub(crate) fn lease_ended(status: &rivet_topology::LeaseStatus, now_boot_ms: u64) -> bool {
+	use rivet_topology::LeaseStatus;
+	match status {
+		LeaseStatus::Fenced { .. } | LeaseStatus::Releasing | LeaseStatus::Stopped => true,
+		LeaseStatus::Live {
+			deadline_boot_ms, ..
+		} => now_boot_ms >= *deadline_boot_ms,
+		LeaseStatus::Observer | LeaseStatus::Registering => false,
+	}
+}
+
+/// Whether this worker's topology lease has ended now (see [`lease_ended`]). A process whose
+/// topology never started holds no lease, so nothing has ended.
+pub(crate) fn lease_ended_now(ctx: &EngineContext) -> Result<bool> {
+	let Ok(snapshots) = ctx.topology().subscribe() else {
+		return Ok(false);
+	};
+	let status = snapshots.borrow().status.clone();
+	Ok(lease_ended(&status, ctx.env().clock().boot_ms()?))
+}
+
+/// Returns once this worker's topology lease ends (see [`lease_ended`]). A live lease ends at
+/// its deadline by this process's clock even when the topology runner is late to fence it, and
+/// a stopped runner can renew nothing, so it counts as ended too.
+async fn wait_for_lease_end(ctx: &EngineContext) -> Result<()> {
+	let Ok(mut snapshots) = ctx.topology().subscribe() else {
+		return std::future::pending().await;
+	};
+	let clock = ctx.env().clock();
+	loop {
+		let status = snapshots.borrow_and_update().status.clone();
+		if lease_ended(&status, clock.boot_ms()?) {
+			return Ok(());
+		}
+		let changed = match status {
+			rivet_topology::LeaseStatus::Live {
+				deadline_boot_ms, ..
+			} => {
+				rivet_env::select_biased!("the lease deadline ends service even when no snapshot follows it",
+					slept = clock.sleep_until(deadline_boot_ms) => { slept?; continue; },
+					changed = snapshots.changed() => changed,
+				)
+			}
+			_ => snapshots.changed().await,
+		};
+		if changed.is_err() {
+			return Ok(());
+		}
+	}
+}
+
+/// Ends the connection once this worker's topology lease ends. Other workers treat the
+/// connection as ended from then on, so it must stop renewing the envoy's contact: the envoy
+/// stops its actors one lost threshold after its last ping, before those workers find it gone
+/// and start the actors elsewhere. A fenced process that kept pinging would let both run.
+/// The caller drops the ping loop when this returns, so no ping follows the lease's end.
+async fn close_on_lease_end(ctx: &EngineContext, conn: &Connection) -> Result<()> {
+	wait_for_lease_end(ctx).await?;
+	tracing::warn!(
+		envoy_key = %conn.envoy_key,
+		"closing envoy connection because this worker's topology lease ended; the envoy stops its actors after its lost threshold so other workers can start them"
+	);
+	// Best effort: the envoy reconnects after this close. A full lane drops it, and the socket
+	// closes when the connection's tasks end.
+	if conn
+		.control_tx
+		.try_send(ToEnvoyFrame::Close(shutdown_close()))
+		.is_err()
+	{
+		tracing::debug!("envoy socket control queue full; closing without a close frame");
+	}
+	bail!("this worker's topology lease ended")
 }
 
 /// Fairly drains the bounded data and control lanes until both close or a close frame
