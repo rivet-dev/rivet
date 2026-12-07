@@ -1905,6 +1905,7 @@ fn run_command(
 	// A storage failure belongs to the command whose statement saw it. One that a command
 	// left unreported, such as an uncork's, must not relabel a later command's own failure.
 	let _ = vfs.take_storage_error();
+	let _ = vfs.take_closing_abort();
 	let mut held = None;
 	run_command_inner(
 		db,
@@ -2196,16 +2197,20 @@ fn worker_command_result<T>(
 		return Err(SqliteCommitIndeterminateError(operation).into());
 	}
 
-	// A command its owner interrupted fails like the commands the close fails in the queue,
-	// instead of with SQLite's generic "interrupted".
+	// A command its owner interrupted, or whose deferred commit stopped waiting because the
+	// database is closing, fails like the commands the close fails in the queue, instead of with
+	// SQLite's generic "interrupted" or "disk I/O error".
+	let closing_abort = vfs.take_closing_abort();
 	let result = match result {
 		SqliteWorkerResult {
 			result: Err(error),
 			profile,
-		} if progress.interrupted() && is_sqlite_interrupt(&error) => SqliteWorkerResult {
-			result: Err(sqlite_closing_error()),
-			profile,
-		},
+		} if closing_abort || (progress.interrupted() && is_sqlite_interrupt(&error)) => {
+			SqliteWorkerResult {
+				result: Err(sqlite_closing_error()),
+				profile,
+			}
+		}
 		result => result,
 	};
 

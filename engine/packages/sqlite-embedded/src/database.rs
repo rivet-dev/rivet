@@ -536,8 +536,14 @@ impl NativeDatabaseHandle {
 		self.map_worker_result(self.worker.execute_batch(statements).await)
 	}
 
+	/// Marks the database as closing and wakes any commit waiting for deferred backlog room.
+	pub fn begin_close(&self) {
+		self.vfs.begin_close();
+	}
+
 	/// Stops accepting SQL and lets the pool finish closing its retained connection and VFS.
 	pub fn request_close(&self) {
+		self.vfs.begin_close();
 		self.worker.request_close();
 	}
 
@@ -579,6 +585,7 @@ impl NativeDatabaseHandle {
 	/// Interrupts the statement running on the worker without closing the database; the
 	/// database must close afterwards. See [`SqliteWorkerHandle::interrupt`].
 	pub fn interrupt(&self) {
+		self.vfs.begin_close();
 		self.worker.interrupt();
 	}
 

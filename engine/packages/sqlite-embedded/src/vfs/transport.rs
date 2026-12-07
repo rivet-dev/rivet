@@ -1016,8 +1016,11 @@ struct FlushController {
 	wake: Arc<Notify>,
 	shutdown: AtomicBool,
 	/// Set once the database closes, so a flush failure during close is reported by the close
-	/// instead of as a generation failure.
+	/// instead of as a generation failure, and a commit waiting for backlog room stops waiting.
 	closing: AtomicBool,
+	/// Set when `commit_locally` aborted a waiting or unadmitted commit because the database is
+	/// closing, so the worker reports a closing error instead of SQLite's generic I/O error.
+	aborted_on_close: AtomicBool,
 	/// Set while the worker runs a command whose commits must not wait; see `CommitAdmission`.
 	refuse_admission: AtomicBool,
 	/// Set while a commit waits for earlier commits to flush.
@@ -1036,6 +1039,7 @@ impl FlushController {
 			wake: Arc::new(Notify::new()),
 			shutdown: AtomicBool::new(false),
 			closing: AtomicBool::new(false),
+			aborted_on_close: AtomicBool::new(false),
 			refuse_admission: AtomicBool::new(false),
 			waiting_for_storage: AtomicBool::new(false),
 			owner_dropped: AtomicBool::new(false),
@@ -2068,6 +2072,14 @@ impl VfsContext {
 			if !admitted {
 				let unflushed_bytes = state.overlay.bytes;
 				drop(state);
+				// A close already started: stop waiting for backlog room so the worker and every
+				// waiter settle at once while earlier admitted commits still drain.
+				if self.flush.closing.load(Ordering::Acquire) {
+					self.flush.aborted_on_close.store(true, Ordering::Release);
+					return Err(CommitBufferError::Other(
+						"sqlite database is closing".to_string(),
+					));
+				}
 				// A refusing command fails at once. A waiting one waits at most one flush retry
 				// deadline: storage that only refuses keeps the backlog full without breaking
 				// the database, and an unbounded wait would hold the worker, and a close behind
@@ -2109,6 +2121,12 @@ impl VfsContext {
 				});
 				if let Some(error) = self.flush.progress.lock().error.clone() {
 					return Err(CommitBufferError::Other(error.to_string()));
+				}
+				if self.flush.closing.load(Ordering::Acquire) {
+					self.flush.aborted_on_close.store(true, Ordering::Release);
+					return Err(CommitBufferError::Other(
+						"sqlite database is closing".to_string(),
+					));
 				}
 				continue;
 			}
@@ -4825,12 +4843,19 @@ unsafe extern "C" fn io_sync(p_file: *mut sqlite3_file, _flags: c_int) -> c_int 
 			Ok(_) => SQLITE_OK,
 			Err(err) => {
 				// The commit that failed already logged a refusal below error level; the
-				// statement's caller gets it as its typed, retryable error.
+				// statement's caller gets it as its typed, retryable error. A close that aborted
+				// the flush stops it on purpose.
 				if let CommitBufferError::Storage(error) = &err {
 					tracing::debug!(
 						actor_id = %ctx.actor_id,
 						%error,
 						"sqlite sync refused by storage; the statement fails with a typed storage error"
+					);
+				} else if ctx.flush.aborted_on_close.load(Ordering::Acquire) {
+					tracing::debug!(
+						actor_id = %ctx.actor_id,
+						?err,
+						"sqlite sync stopped without committing"
 					);
 				} else {
 					tracing::error!(
@@ -4913,13 +4938,19 @@ unsafe extern "C" fn io_file_control(
 					SQLITE_OK
 				}
 				Err(err) => {
-					// A refusal or timeout changed nothing and reaches the caller as its typed,
-					// retryable error, so under load it is routine, not a failure.
+					// A refusal, timeout, or close-driven abort changed nothing and reaches the
+					// caller as a typed error, so it is routine, not an error-level failure.
 					if let CommitBufferError::Storage(error) = &err {
 						tracing::debug!(
 							actor_id = %ctx.actor_id,
 							%error,
 							"sqlite atomic write refused by storage; the statement fails with a typed storage error"
+						);
+					} else if ctx.flush.aborted_on_close.load(Ordering::Acquire) {
+						tracing::debug!(
+							actor_id = %ctx.actor_id,
+							?err,
+							"sqlite atomic write aborted while database is closing"
 						);
 					} else {
 						tracing::error!(
@@ -5252,9 +5283,10 @@ impl SqliteVfs {
 	}
 
 	/// Marks the database as closing, so a flush failure from here on is reported by the close
-	/// instead of as a generation failure.
+	/// instead of as a generation failure, and wakes any commit waiting for deferred backlog room.
 	pub fn begin_close(&self) {
 		self.ctx.flush.closing.store(true, Ordering::Release);
+		self.ctx.flush.publish_change();
 	}
 
 	/// How long a close waits for held commits: one flush's whole retry window.
@@ -5330,6 +5362,13 @@ impl SqliteVfs {
 
 	pub(crate) fn take_storage_error(&self) -> Option<SqliteStorageError> {
 		self.ctx.take_storage_error()
+	}
+
+	pub(crate) fn take_closing_abort(&self) -> bool {
+		self.ctx
+			.flush
+			.aborted_on_close
+			.swap(false, Ordering::AcqRel)
 	}
 
 	fn clone_last_error(&self) -> Option<String> {

@@ -53,6 +53,13 @@ pub struct SqliteTransaction {
 }
 
 impl SqliteTransaction {
+	pub(super) fn for_sync_call(&self) -> Self {
+		Self {
+			db: self.db.for_sync_call(),
+			key: self.key.clone(),
+		}
+	}
+
 	pub fn key(&self) -> &str {
 		&self.key
 	}
@@ -670,10 +677,12 @@ impl SqliteDb {
 			Box::pin(self.apply_deferred_bootstrap(&key)).await?;
 		}
 
-		Ok(SqliteTransaction {
-			db: self.clone(),
-			key,
-		})
+		// Async methods on the returned transaction (including `commit().await`) run off the host
+		// thread and may wait for earlier deferred commits to flush. The `*_sync` methods opt back
+		// into `sync_call` per call so they never block the host thread.
+		let mut db = self.clone();
+		db.sync_call = false;
+		Ok(SqliteTransaction { db, key })
 	}
 
 	/// Acquires the exclusive gate once the connection is in autocommit mode.

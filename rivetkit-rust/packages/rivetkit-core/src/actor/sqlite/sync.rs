@@ -60,7 +60,7 @@ impl SqliteDb {
 		db
 	}
 
-	fn for_sync_call(&self) -> Self {
+	pub(super) fn for_sync_call(&self) -> Self {
 		let mut db = self.clone();
 		db.sync_call = true;
 		db
@@ -170,8 +170,10 @@ impl SqliteDb {
 		self.wait_sync(async move { db.exec(sql).await })
 	}
 
-	/// Begins a host-thread transaction. The caller must finish it with `commit_sync` or
-	/// `rollback_sync`, or it rolls back at its timeout.
+	/// Begins a host-thread transaction. Its synchronous methods (`execute_sync`, `exec_sync`,
+	/// `commit_sync`, `rollback_sync`) never wait on storage; its asynchronous `commit()` waits
+	/// on the worker for deferred backlog room without blocking the host thread. If left open, it
+	/// rolls back at its timeout.
 	pub fn begin_transaction_sync(
 		&self,
 		name: Option<String>,
@@ -342,7 +344,7 @@ impl SqliteTransaction {
 		params: Option<Vec<BindParam>>,
 	) -> Result<ExecuteResult> {
 		self.db.ensure_sync_supported()?;
-		let transaction = self.clone();
+		let transaction = self.for_sync_call();
 		let sql = sql.into();
 		self.db
 			.wait_sync(async move { transaction.execute(sql, params).await })
@@ -350,7 +352,7 @@ impl SqliteTransaction {
 
 	pub fn exec_sync(&self, sql: impl Into<String>) -> Result<QueryResult> {
 		self.db.ensure_sync_supported()?;
-		let transaction = self.clone();
+		let transaction = self.for_sync_call();
 		let sql = sql.into();
 		self.db
 			.wait_sync(async move { transaction.exec(sql).await })
@@ -358,13 +360,13 @@ impl SqliteTransaction {
 
 	pub fn commit_sync(&self) -> Result<()> {
 		self.db.ensure_sync_supported()?;
-		let transaction = self.clone();
+		let transaction = self.for_sync_call();
 		self.db.wait_sync(async move { transaction.commit().await })
 	}
 
 	pub fn rollback_sync(&self) -> Result<()> {
 		self.db.ensure_sync_supported()?;
-		let transaction = self.clone();
+		let transaction = self.for_sync_call();
 		self.db
 			.wait_sync_rollback(async move { transaction.rollback().await })
 	}

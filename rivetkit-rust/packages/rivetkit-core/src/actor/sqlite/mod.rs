@@ -1170,11 +1170,21 @@ impl SqliteDb {
 		Ok(())
 	}
 
+	/// Marks the local native database as closing before draining the coordinator so any commit
+	/// parked waiting for deferred backlog room wakes immediately instead of holding shutdown.
+	fn begin_native_close(&self) {
+		#[cfg(feature = "sqlite-local")]
+		if let Some(native_db) = self.db.lock().clone() {
+			native_db.begin_close();
+		}
+	}
+
 	pub async fn close(&self) -> Result<()> {
 		let db = self.clone();
 		run_detached_transaction_task(
 			self,
 			async move {
+				db.begin_native_close();
 				let _gate = db.shutdown_transaction_coordinator().await;
 				db.close_backend(NativeClose::Bounded).await
 			},
@@ -1189,6 +1199,7 @@ impl SqliteDb {
 		// Keep this strict path in the caller task. Wrapping it in a detached task
 		// would make a task-level join failure ambiguous: the caller could no longer
 		// prove that the worker had relinquished SQLite before replacing the actor.
+		self.begin_native_close();
 		let _gate = self.shutdown_transaction_coordinator().await;
 		self.close_backend(NativeClose::Strict).await
 	}
@@ -1210,6 +1221,7 @@ impl SqliteDb {
 	/// without a deadline would hold this close for as long as its request. A remote database
 	/// has no local worker to wait for, so `limit` bounds its whole close.
 	pub(crate) async fn close_and_wait_within(&self, limit: Duration) -> Result<()> {
+		self.begin_native_close();
 		let gate = self.shutdown_transaction_coordinator_within(limit).await;
 		if let Err(timed_out) = &gate {
 			tracing::warn!(
@@ -1354,18 +1366,13 @@ impl SqliteDb {
 		}
 	}
 
-	/// Profiled worker calls carry the statement's own result inside a successful reply. Only
-	/// statement errors are structured here; other errors stay raw for the Actor Runtime
-	/// Socket's wire mapping.
+	/// Profiled worker calls carry the statement's own result inside a successful reply. Map
+	/// worker and storage errors into typed `RivetError`s so async callers get the same
+	/// structured errors (`sqlite.storage_overloaded`, `sqlite.closed`, `sqlite.statement_failed`,
+	/// etc.) as synchronous callers while keeping `SqliteStatementError` in the chain.
 	#[cfg(feature = "sqlite-local")]
 	fn map_local_worker_reply<T>(&self, mut reply: SqliteWorkerResult<T>) -> SqliteWorkerResult<T> {
-		reply.result = reply.result.map_err(|error| {
-			if error.downcast_ref::<SqliteStatementError>().is_some() {
-				map_local_worker_error(error)
-			} else {
-				error
-			}
-		});
+		reply.result = self.map_local_worker_result(reply.result);
 		reply
 	}
 
