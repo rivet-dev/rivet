@@ -16,6 +16,7 @@ use libsqlite3_sys::{
 };
 pub use sqlite_types::{BindParam, ColumnValue, ExecResult, ExecuteResult, QueryResult};
 
+use crate::statement_cache::{LeasedStatement, PreparedStatement, StatementCache};
 use crate::vfs::{FCNTL_COMMIT_PAGE_CAP, SqliteTransactionTooLargeError};
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -250,68 +251,10 @@ pub fn execute_single_statement(
 	params: Option<&[BindParam]>,
 	max_result_bytes: Option<u64>,
 ) -> Result<ExecuteResult> {
-	let c_sql = CString::new(sql).map_err(|err| anyhow!(err.to_string()))?;
-	let mut stmt = ptr::null_mut();
-	let mut tail = ptr::null();
-	let rc = unsafe { sqlite3_prepare_v2(db, c_sql.as_ptr(), -1, &mut stmt, &mut tail) };
-	let _stmt = FinalizeOnDrop(stmt);
-	if rc != SQLITE_OK {
-		return Err(sqlite_error(
-			db,
-			0,
-			"failed to prepare sqlite execute statement",
-		));
-	}
-	if has_non_whitespace_tail(tail) {
-		return Err(SqliteStatementError {
-			code: -1,
-			statement_index: 0,
-			message: "sqlite execute only supports a single statement".to_owned(),
-			detail: "sqlite execute only supports a single statement".to_owned(),
-			offset: None,
-		}
-		.into());
-	}
-	if stmt.is_null() {
-		return Ok(ExecuteResult {
-			columns: Vec::new(),
-			rows: Vec::new(),
-			changes: 0,
-			last_insert_row_id: None,
-		});
-	}
-
-	refuse_oversize_vacuum(db, stmt)?;
-	if let Some(params) = params {
-		bind_params(db, stmt, params)?;
-	}
-
-	let columns = collect_columns(stmt);
-	let mut rows = Vec::new();
-	let mut budget = ResultBudget::new(max_result_bytes);
-	loop {
-		let step_rc = unsafe { sqlite3_step(stmt) };
-		if step_rc == SQLITE_DONE {
-			break;
-		}
-		if step_rc != SQLITE_ROW {
-			return Err(sqlite_error(
-				db,
-				0,
-				"failed to step sqlite execute statement",
-			));
-		}
-
-		rows.push(read_row(stmt, columns.len(), &mut budget)?);
-	}
-
-	let changes = unsafe { sqlite3_changes(db) as i64 };
-	Ok(ExecuteResult {
-		columns,
-		rows,
-		changes,
-		last_insert_row_id: (changes > 0).then(|| unsafe { sqlite3_last_insert_rowid(db) }),
-	})
+	let Some(statement) = prepare_single_statement(db, sql)? else {
+		return Ok(empty_execute_result());
+	};
+	run_prepared_statement(db, &statement, params, max_result_bytes, None)
 }
 
 /// Like [`execute_single_statement`], also returning the statement's profile.
@@ -321,11 +264,67 @@ pub fn execute_single_statement_profiled(
 	params: Option<&[BindParam]>,
 	max_result_bytes: Option<u64>,
 ) -> Result<(ExecuteResult, SqliteQueryProfile)> {
+	let Some(statement) = prepare_single_statement(db, sql)? else {
+		return Ok((empty_execute_result(), SqliteQueryProfile::default()));
+	};
+	let mut profile = SqliteQueryProfile::default();
+	let result =
+		run_prepared_statement(db, &statement, params, max_result_bytes, Some(&mut profile))?;
+	Ok((result, profile))
+}
+
+/// Like [`execute_single_statement`], reusing the statement `cache` holds for `sql` and caching
+/// it after a successful run. With `profile`, the run is also counted into it.
+///
+/// SQLite prepares a cached statement again inside its step when the schema changed. When that
+/// fails, for example on a dropped column, SQLite reports the same code, message and offset a
+/// fresh prepare would.
+pub(crate) fn execute_single_statement_cached(
+	db: *mut sqlite3,
+	cache: &mut StatementCache,
+	sql: &str,
+	params: Option<&[BindParam]>,
+	max_result_bytes: Option<u64>,
+	profile: Option<&mut SqliteQueryProfile>,
+) -> Result<ExecuteResult> {
+	let (key, statement) = match cache.take(sql) {
+		Some(entry) => entry,
+		None => {
+			let Some(statement) = prepare_single_statement(db, sql)? else {
+				return Ok(empty_execute_result());
+			};
+			// PRAGMA statements may compute their result while they are prepared, so a cached
+			// one could return a stale value.
+			if is_pragma(sql) {
+				return run_prepared_statement(db, &statement, params, max_result_bytes, profile);
+			}
+			(sql.to_owned(), statement)
+		}
+	};
+
+	let mut lease = LeasedStatement::new(cache, key, statement);
+	let result = run_prepared_statement(db, lease.statement(), params, max_result_bytes, profile)?;
+	lease.succeeded();
+	Ok(result)
+}
+
+fn empty_execute_result() -> ExecuteResult {
+	ExecuteResult {
+		columns: Vec::new(),
+		rows: Vec::new(),
+		changes: 0,
+		last_insert_row_id: None,
+	}
+}
+
+/// Prepares `sql`, which must hold a single statement. Returns `None` when it holds no
+/// statement, such as only a comment.
+fn prepare_single_statement(db: *mut sqlite3, sql: &str) -> Result<Option<PreparedStatement>> {
 	let c_sql = CString::new(sql).map_err(|err| anyhow!(err.to_string()))?;
 	let mut stmt = ptr::null_mut();
 	let mut tail = ptr::null();
 	let rc = unsafe { sqlite3_prepare_v2(db, c_sql.as_ptr(), -1, &mut stmt, &mut tail) };
-	let _stmt = FinalizeOnDrop(stmt);
+	// SQLite leaves no statement behind when the prepare fails.
 	if rc != SQLITE_OK {
 		return Err(sqlite_error(
 			db,
@@ -333,6 +332,14 @@ pub fn execute_single_statement_profiled(
 			"failed to prepare sqlite execute statement",
 		));
 	}
+	let statement = if stmt.is_null() {
+		None
+	} else {
+		Some(PreparedStatement::new(
+			stmt,
+			statement_is_in_place_vacuum(stmt),
+		))
+	};
 	if has_non_whitespace_tail(tail) {
 		return Err(SqliteStatementError {
 			code: -1,
@@ -343,60 +350,76 @@ pub fn execute_single_statement_profiled(
 		}
 		.into());
 	}
-	if stmt.is_null() {
-		return Ok((
-			ExecuteResult {
-				columns: Vec::new(),
-				rows: Vec::new(),
-				changes: 0,
-				last_insert_row_id: None,
-			},
-			SqliteQueryProfile::default(),
-		));
-	}
+	Ok(statement)
+}
 
-	refuse_oversize_vacuum(db, stmt)?;
-	let mut profile = SqliteQueryProfile::default();
+/// Binds `params` to a prepared statement, runs it to completion and collects its rows. The
+/// caller resets or finalizes the statement afterwards.
+fn run_prepared_statement(
+	db: *mut sqlite3,
+	statement: &PreparedStatement,
+	params: Option<&[BindParam]>,
+	max_result_bytes: Option<u64>,
+	mut profile: Option<&mut SqliteQueryProfile>,
+) -> Result<ExecuteResult> {
+	let stmt = statement.as_ptr();
+	if statement.in_place_vacuum {
+		refuse_oversize_in_place_vacuum(db)?;
+	}
 	if let Some(params) = params {
-		bind_params_profiled(db, stmt, params, &mut profile)?;
+		match profile.as_deref_mut() {
+			Some(profile) => bind_params_profiled(db, stmt, params, profile)?,
+			None => bind_params(db, stmt, params)?,
+		}
 	}
 
-	let columns = collect_columns(stmt);
-	profile.result_columns = columns.len() as u64;
+	// Columns are read after the first step, because a cached statement whose schema changed
+	// is prepared again inside that step and may return different columns.
+	let mut columns = None;
 	let mut rows = Vec::new();
 	let mut budget = ResultBudget::new(max_result_bytes);
 	loop {
 		let step_rc = unsafe { sqlite3_step(stmt) };
-		if step_rc == SQLITE_DONE {
-			break;
-		}
-		if step_rc != SQLITE_ROW {
+		if step_rc != SQLITE_DONE && step_rc != SQLITE_ROW {
 			return Err(sqlite_error(
 				db,
 				0,
 				"failed to step sqlite execute statement",
 			));
 		}
+		let column_count = columns.get_or_insert_with(|| collect_columns(stmt)).len();
+		if step_rc == SQLITE_DONE {
+			break;
+		}
 
-		rows.push(read_row_profiled(
-			stmt,
-			columns.len(),
-			&mut budget,
-			&mut profile,
-		)?);
-		profile.result_rows = profile.result_rows.saturating_add(1);
+		let row = match profile.as_deref_mut() {
+			Some(profile) => {
+				let row = read_row_profiled(stmt, column_count, &mut budget, profile)?;
+				profile.result_rows = profile.result_rows.saturating_add(1);
+				row
+			}
+			None => read_row(stmt, column_count, &mut budget)?,
+		};
+		rows.push(row);
 	}
 
+	let columns = columns.unwrap_or_default();
+	if let Some(profile) = profile {
+		profile.result_columns = columns.len() as u64;
+	}
 	let changes = unsafe { sqlite3_changes(db) as i64 };
-	Ok((
-		ExecuteResult {
-			columns,
-			rows,
-			changes,
-			last_insert_row_id: (changes > 0).then(|| unsafe { sqlite3_last_insert_rowid(db) }),
-		},
-		profile,
-	))
+	Ok(ExecuteResult {
+		columns,
+		rows,
+		changes,
+		last_insert_row_id: (changes > 0).then(|| unsafe { sqlite3_last_insert_rowid(db) }),
+	})
+}
+
+fn is_pragma(sql: &str) -> bool {
+	sql_words(sql)
+		.first()
+		.is_some_and(|word| word.eq_ignore_ascii_case("pragma"))
 }
 
 /// Runs every statement in `sql` and returns the rows of the last one that has columns or
@@ -753,15 +776,24 @@ fn logical_bind_bytes(param: &BindParam) -> u64 {
 /// cap and is still refused here, which keeps a large VACUUM from holding a whole copy in
 /// memory. Connections on other VFSes report no cap and are not checked.
 fn refuse_oversize_vacuum(db: *mut sqlite3, stmt: *mut sqlite3_stmt) -> Result<()> {
+	if statement_is_in_place_vacuum(stmt) {
+		refuse_oversize_in_place_vacuum(db)
+	} else {
+		Ok(())
+	}
+}
+
+fn statement_is_in_place_vacuum(stmt: *mut sqlite3_stmt) -> bool {
 	let sql = unsafe { sqlite3_sql(stmt) };
 	if sql.is_null() {
-		return Ok(());
+		return false;
 	}
 	let sql = unsafe { CStr::from_ptr(sql) }.to_string_lossy();
-	if !is_in_place_vacuum(&sql) {
-		return Ok(());
-	}
+	is_in_place_vacuum(&sql)
+}
 
+/// The check of [`refuse_oversize_vacuum`] for a statement known to be an in-place `VACUUM`.
+fn refuse_oversize_in_place_vacuum(db: *mut sqlite3) -> Result<()> {
 	let mut max_pages: i64 = 0;
 	let rc = unsafe {
 		sqlite3_file_control(

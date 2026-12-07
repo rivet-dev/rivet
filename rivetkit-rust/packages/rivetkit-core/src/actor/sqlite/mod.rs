@@ -680,6 +680,12 @@ impl SqliteDb {
 		if self.backend != SqliteBackend::LocalNative {
 			return None;
 		}
+		// An autocommit statement's profile is only reported through the metrics sink, so
+		// without one its fingerprint is not computed. A transaction's statements still shape
+		// the transaction fingerprint it logs.
+		if transaction_mode == "autocommit" && self.vfs_metrics.is_none() {
+			return None;
+		}
 		let fingerprint = self.profiling.statement_fingerprint(sql)?;
 		let observation = profiling::StatementObservation {
 			fingerprint,

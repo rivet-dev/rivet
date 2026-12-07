@@ -33,8 +33,8 @@ use crate::{
 	optimization_flags::sqlite_optimization_flags,
 	page_buffer::PageBudget,
 	query::{
-		BindParam, ExecuteResult, QueryResult, SqliteStatementError, exec_statements,
-		exec_statements_profiled, execute_single_statement, execute_single_statement_profiled,
+		BindParam, ExecuteResult, QueryResult, SqliteQueryProfile, SqliteStatementError,
+		exec_statements, exec_statements_profiled, execute_single_statement_cached,
 	},
 	vfs::{
 		CommitAdmission, CorkClose, NativeConnection, NativeVfsHandle,
@@ -2009,17 +2009,20 @@ fn run_command_inner(
 				let worker_wait_ns = enqueued_at.elapsed().as_nanos() as u64;
 				let operation_profile = db.begin_operation_profile();
 				let execution_start = Instant::now();
-				let result = execute_single_statement_profiled(
+				let mut query_profile = SqliteQueryProfile::default();
+				let result = execute_single_statement_cached(
 					db.as_ptr(),
+					&mut db.statement_cache(),
 					&sql,
 					params.as_deref(),
 					max_result_bytes,
+					Some(&mut query_profile),
 				);
 				let execution_ns = execution_start.elapsed().as_nanos() as u64;
 				let mut profile = operation_profile.finish();
 				profile.worker_wait_ns = worker_wait_ns;
 				profile.sqlite_execution_ns = execution_ns.saturating_sub(profile.storage_ns);
-				if let Ok((_, query_profile)) = &result {
+				if result.is_ok() {
 					profile.bind_count = query_profile.bind_count;
 					profile.bind_logical_bytes = query_profile.bind_logical_bytes;
 					profile.result_rows = query_profile.result_rows;
@@ -2034,16 +2037,15 @@ fn run_command_inner(
 					&result,
 					start.elapsed(),
 				);
-				SqliteWorkerResult {
-					result: result.map(|(value, _)| value),
-					profile,
-				}
+				SqliteWorkerResult { result, profile }
 			} else {
-				let result = execute_single_statement(
+				let result = execute_single_statement_cached(
 					db.as_ptr(),
+					&mut db.statement_cache(),
 					&sql,
 					params.as_deref(),
 					max_result_bytes,
+					None,
 				);
 				record_command_metrics(
 					metrics,
@@ -2125,12 +2127,15 @@ fn run_command_inner(
 				.map_or("other", |(sql, _)| classify_statement(sql));
 			let mut results = Vec::with_capacity(statements.len());
 			let mut failure = None;
+			let mut statement_cache = db.statement_cache();
 			for (sql, params) in statements {
-				match execute_single_statement(
+				match execute_single_statement_cached(
 					db.as_ptr(),
+					&mut statement_cache,
 					&sql,
 					params.as_deref(),
 					max_result_bytes,
+					None,
 				) {
 					Ok(result) => results.push(result),
 					Err(error) => {
@@ -2139,6 +2144,7 @@ fn run_command_inner(
 					}
 				}
 			}
+			drop(statement_cache);
 			let result = match failure {
 				Some(error) => Err(error),
 				None => Ok(results),

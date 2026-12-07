@@ -1,4 +1,5 @@
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use sha2::{Digest, Sha256};
 use sqlite_embedded::vfs::SqliteOperationProfile;
@@ -88,6 +89,10 @@ pub(super) struct SqliteProfilingState {
 	pub(super) config: SqliteProfilingConfig,
 	pub(super) selection: QuerySelection,
 	cataloged: scc::HashSet<String>,
+	/// Fingerprints already computed for exact SQL, so a repeated statement skips hashing.
+	/// Holds at most `max_tracked_statement_fingerprints` statements.
+	statement_fingerprints: scc::HashMap<String, Option<StatementFingerprint>>,
+	statement_fingerprint_count: AtomicUsize,
 }
 
 impl Default for SqliteProfilingState {
@@ -104,10 +109,36 @@ impl SqliteProfilingState {
 			config,
 			selection,
 			cataloged: scc::HashSet::new(),
+			statement_fingerprints: scc::HashMap::new(),
+			statement_fingerprint_count: AtomicUsize::new(0),
 		}
 	}
 
+	/// Returns the fingerprint profiling records for `sql`. The result depends only on the SQL
+	/// text and the immutable selection, so it is remembered per statement.
 	pub(super) fn statement_fingerprint(&self, sql: &str) -> Option<StatementFingerprint> {
+		if let Some(fingerprint) = self
+			.statement_fingerprints
+			.read_sync(sql, |_, fingerprint| fingerprint.clone())
+		{
+			return fingerprint;
+		}
+
+		let fingerprint = self.compute_statement_fingerprint(sql);
+		let remembered = self.statement_fingerprint_count.load(Ordering::Relaxed);
+		if remembered < self.config.max_tracked_statement_fingerprints
+			&& self
+				.statement_fingerprints
+				.insert_sync(sql.to_owned(), fingerprint.clone())
+				.is_ok()
+		{
+			self.statement_fingerprint_count
+				.fetch_add(1, Ordering::Relaxed);
+		}
+		fingerprint
+	}
+
+	fn compute_statement_fingerprint(&self, sql: &str) -> Option<StatementFingerprint> {
 		if self.selection.tracks_transactions() {
 			return statement_fingerprint(sql);
 		}

@@ -39,6 +39,9 @@ pub mod guard;
 #[cfg(feature = "transport")]
 pub mod query;
 
+#[cfg(feature = "transport")]
+mod statement_cache;
+
 /// Lightweight SQLite page classification for prefetch planning.
 #[cfg(feature = "transport")]
 pub mod sqlite_page;

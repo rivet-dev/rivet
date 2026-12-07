@@ -2,6 +2,7 @@
 //!
 //! This crate owns the KV-backed SQLite behavior used by `rivetkit-napi`.
 
+use std::cell::{RefCell, RefMut};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
 use std::ptr;
@@ -28,6 +29,7 @@ use crate::optimization_flags::{
 	SqliteOptimizationFlags, SqliteVfsPageCacheMode, sqlite_optimization_flags,
 };
 use crate::sqlite_page::{PageClass, classify};
+use crate::statement_cache::StatementCache;
 
 const DEFAULT_MAX_PAGES_PER_STAGE: usize = 4_000;
 const DEFAULT_PAGE_SIZE: usize = 4096;
@@ -1184,6 +1186,8 @@ struct SqliteVfsRegistration {
 pub struct NativeDatabase {
 	db: *mut sqlite3,
 	_vfs: NativeVfsHandle,
+	/// Borrowed only by the thread that owns the connection, one statement at a time.
+	statements: RefCell<StatementCache>,
 }
 
 unsafe impl Send for NativeDatabase {}
@@ -5539,6 +5543,11 @@ impl NativeDatabase {
 		self.db
 	}
 
+	/// The connection's cache of prepared statements.
+	pub(crate) fn statement_cache(&self) -> RefMut<'_, StatementCache> {
+		self.statements.borrow_mut()
+	}
+
 	pub fn take_last_kv_error(&self) -> Option<String> {
 		self._vfs.take_last_error()
 	}
@@ -5611,6 +5620,7 @@ impl NativeDatabase {
 	}
 
 	pub fn release_idle_memory(&self) -> bool {
+		self.statements.borrow_mut().clear();
 		{
 			let state = self._vfs.ctx.state.read();
 			if state.write_buffer.in_atomic_write
@@ -5709,8 +5719,9 @@ impl Drop for NativeDatabase {
 
 			// Every committed transaction is now in Depot or discarded. SQLite's rollback of an
 			// open transaction during close only restores that state, so nothing it writes is
-			// sent. Every statement the connection's callers prepare is finalized before their
+			// sent. Cached statements are finalized here and every other statement before its
 			// call returns, so the close is never deferred by a statement nobody owns.
+			self.statements.borrow_mut().clear();
 			ctx.state.write().closing = true;
 			let rc = unsafe { sqlite3_close_v2(self.db) };
 			if rc != SQLITE_OK {
@@ -5773,7 +5784,11 @@ pub fn open_connection(
 		return Err(format!("sqlite3_open_v2 failed with code {rc}: {message}"));
 	}
 
-	Ok(NativeDatabase { db, _vfs: vfs })
+	Ok(NativeDatabase {
+		db,
+		_vfs: vfs,
+		statements: RefCell::new(StatementCache::new()),
+	})
 }
 
 #[derive(rivet_error::RivetError)]
