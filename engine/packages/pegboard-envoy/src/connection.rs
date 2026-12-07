@@ -1657,6 +1657,19 @@ async fn handle_ws_msg(
 				}
 			}
 
+			// Init renews the envoy's contact like a ping. A worker whose lease ended while this
+			// envoy was connecting must not send it: other workers already treat this
+			// connection as ended and may start its actors elsewhere.
+			if lease_ended_now(ctx)? {
+				tracing::debug!(
+					"refusing envoy connect because this worker's topology lease ended"
+				);
+				return Ok(Some(crate::rejection::Rejection::connect(
+					anyhow::Error::msg("this worker's topology lease ended"),
+					ctx.config().pegboard().envoy_connect_retry_after_ms(),
+				)));
+			}
+
 			conn.control_tx
 				.send(p::ToEnvoy::ToEnvoyInit(p::ToEnvoyInit {
 					metadata: p::ProtocolMetadata {
