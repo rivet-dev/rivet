@@ -313,7 +313,7 @@ export function workflow<
 	}
 
 	return defineRunHandler(run, {
-		icon: "diagram-project",
+		icon: "diagram-next",
 		inspectorKind: "workflow",
 		createInspector: ({ actorId, control }) => {
 			const workflowInspector = getWorkflowInspector(actorId);

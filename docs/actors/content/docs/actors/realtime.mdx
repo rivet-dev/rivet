@@ -1,0 +1,49 @@
+---
+title: "Realtime & Multiplayer"
+description: "Push live updates from a Rivet Actor to every connected client with events, track who is connected, and serve raw WebSockets."
+---
+
+A Rivet Actor holds live connections to its clients and pushes changes to them as they happen. One Actor per room, document, or game keeps every player in step without a separate pub-sub service.
+
+| Use | When | From a client |
+|---|---|---|
+| **Events** | Push typed updates to connected RivetKit clients | `conn.on("noteAdded", ...)` |
+| **Connections** | Know who is connected and react when they join or leave | `client.room.getOrCreate([id]).connect()` |
+| **Low-Level WebSockets** | Your own protocol, or clients without the RivetKit client | `new WebSocket(url)` |
+
+## Events
+
+An action broadcasts an event, and every client with an open connection receives it. Call `.connect()` for a live connection instead of one-off calls.
+
+<CodeGroup workspace>
+<CodeSnippet file="examples/docs/overview/realtime.ts" title="realtime.ts" />
+<CodeSnippet file="examples/docs/overview/realtime-client.ts" title="client.ts" />
+</CodeGroup>
+
+<DocsButton href="/docs/actors/events">Events docs</DocsButton>
+
+## Connections
+
+`onConnect` and `onDisconnect` run as clients join and leave. Keep the room's live members in `c.vars`, keyed by connection id.
+
+<CodeGroup workspace>
+<CodeSnippet file="examples/docs/realtime-connections/actor.ts" title="actor.ts" />
+<CodeSnippet file="examples/docs/realtime-connections/client.ts" title="client.ts" />
+</CodeGroup>
+
+<DocsButton href="/docs/actors/connections">Connections docs</DocsButton>
+
+## Low-Level WebSockets
+
+`onWebSocket` receives a standard WebSocket for your own message format.
+
+<CodeGroup workspace>
+<CodeSnippet file="examples/docs/realtime-websocket/actor.ts" title="actor.ts" />
+<CodeSnippet file="examples/docs/realtime-websocket/client.ts" title="client.ts" />
+</CodeGroup>
+
+<DocsButton href="/docs/actors/request-handler#websockets">WebSockets docs</DocsButton>
+
+## Build one
+
+<DocsButton href="/guides/chat-room">Chat Room guide</DocsButton>

@@ -4,7 +4,7 @@ description: "Run your app's Jazz core in a Rivet Actor and store app data in th
 skill: false
 ---
 
-[Jazz](https://jazz.tools) is a relational database that runs inside your backend, with real-time queries and built-in permissions. Its Rivet adapter runs your app's Jazz core in a Rivet Actor. The Actor stores app data in its embedded [SQLite](/actors/docs/sqlite) database. Your Node.js backend authenticates users, serves clients at `/jazz`, and connects to the core through the `rivet()` store.
+[Jazz](https://jazz.tools) is a relational database that runs inside your backend, with real-time queries and built-in permissions. Its Rivet adapter runs your app's Jazz core in a Rivet Actor. The Actor stores app data in its embedded [SQLite](/docs/actors/sqlite) database. Your Node.js backend authenticates users, serves clients at `/jazz`, and connects to the core through the `rivet()` store.
 
 <Diagram
   id="jazz"
@@ -114,9 +114,9 @@ Clients connect to `http://localhost:3000/jazz`.
 
 | Event | What happens |
 | --- | --- |
-| First request for a key | The backend gets or creates the `jazz` Actor for that [key](/actors/docs/keys). |
+| First request for a key | The backend gets or creates the `jazz` Actor for that [key](/docs/actors/keys). |
 | Clients connected | Each open WebSocket keeps the Actor awake. |
-| No clients | The Actor [sleeps](/actors/docs/lifecycle#sleeping). The next request wakes it with its data. |
+| No clients | The Actor [sleeps](/docs/actors/lifecycle#sleeping). The next request wakes it with its data. |
 | Deploy or restart | Sessions reconnect automatically. Writes made during the disconnect stay queued on the client and sync when the Actor returns. |
 | Actor destroyed | Destroying the Actor deletes the app's data. The same key then opens an empty app. |
 

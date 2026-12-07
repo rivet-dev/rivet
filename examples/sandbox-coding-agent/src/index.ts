@@ -1,5 +1,3 @@
-import fs from "node:fs";
-import path from "node:path";
 import { actor, event, setup } from "rivetkit";
 import { db, type RawAccess } from "rivetkit/db";
 import {
@@ -74,19 +72,6 @@ function buildSharedEnvList(): string[] {
 	);
 }
 
-function buildDockerBinds(): string[] {
-	if (!process.env.HOME) {
-		return [];
-	}
-
-	const codexAuthPath = path.join(process.env.HOME, ".codex", "auth.json");
-	if (!fs.existsSync(codexAuthPath)) {
-		return [];
-	}
-
-	return [`${codexAuthPath}:/root/.codex/auth.json:ro`];
-}
-
 function resolveProviderName(): "docker" | "daytona" | "e2b" {
 	const provider = process.env.SANDBOX_PROVIDER?.trim().toLowerCase();
 	if (provider === "daytona" || provider === "e2b") {
@@ -124,7 +109,6 @@ function createSandboxProvider() {
 		default:
 			return docker({
 				env: buildSharedEnvList(),
-				binds: buildDockerBinds(),
 			});
 	}
 }

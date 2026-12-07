@@ -1,0 +1,232 @@
+---
+title: "React"
+seoTitle: "React SDK for Rivet Actors"
+description: "Build realtime React apps on Rivet Actors with typed hooks for actor connections, actions and events."
+skill: true
+---
+
+import { Hosting } from "@/components/docs/Hosting";
+import { ConfigurationOptions } from "@/components/docs/ConfigurationOptions";
+
+`@rivetkit/react` connects React components to Rivet Actors with typed hooks for actions, state and realtime events.
+
+## Quickstart
+
+<Steps>
+<Step title="Connect Your Coding Agent to Rivet (Optional)">
+
+Add the [Rivet MCP server](/docs/mcp) to your coding agent.
+
+<ConnectMcp />
+
+</Step>
+
+<Step title="Create a Project">
+
+Create an empty project and install RivetKit, React, and Vite:
+
+```sh
+mkdir my-app
+cd my-app
+npm init -y
+npm pkg set type=module
+npm install rivetkit @rivetkit/react react react-dom
+npm install -D vite @vitejs/plugin-react tsx
+```
+
+The finished project has this layout:
+
+```
+my-app/
+  backend/index.ts
+  frontend/Counter.tsx
+  frontend/main.tsx
+  index.html
+  vite.config.ts
+```
+
+</Step>
+
+<Step title="Create Backend Actor and Start Server">
+
+Create your actor registry on the backend and start the server:
+
+<CodeSnippet file="examples/docs/actors-quickstart-react/backend/index.ts" title="backend/index.ts" />
+
+</Step>
+
+<Step title="Create React Frontend">
+
+Create a component that connects to the actor, then mount it:
+
+<CodeGroup workspace>
+<CodeSnippet file="examples/docs/actors-quickstart-react/frontend/Counter.tsx" title="frontend/Counter.tsx" />
+<CodeSnippet file="examples/docs/actors-quickstart-react/frontend/main.tsx" title="frontend/main.tsx" />
+</CodeGroup>
+
+Create the HTML page that loads it:
+
+```html index.html
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <title>Rivet Counter</title>
+  </head>
+  <body>
+    <div id="root"></div>
+    <script type="module" src="/frontend/main.tsx"></script>
+  </body>
+</html>
+```
+
+</Step>
+
+<Step title="Setup Vite Configuration">
+
+Configure Vite for development:
+
+```ts vite.config.ts @nocheck
+import { defineConfig } from 'vite'
+import react from '@vitejs/plugin-react'
+
+export default defineConfig({
+  plugins: [react()],
+  server: {
+    port: 5173,
+  },
+})
+```
+
+</Step>
+
+<Step title="Run Your Application">
+
+Start both the backend and frontend:
+
+**Terminal 1**: Start the backend
+
+<CodeGroup>
+
+```sh Node.js
+npx tsx --watch backend/index.ts
+```
+
+```sh Bun
+bun --watch backend/index.ts
+```
+
+```sh Deno
+deno run --allow-net --allow-read --allow-env --watch backend/index.ts
+```
+
+</CodeGroup>
+
+**Terminal 2**: Start the frontend
+
+```sh Frontend
+npx vite
+```
+
+Open `http://localhost:5173` in your browser. Try opening multiple tabs to see realtime sync in action.
+
+</Step>
+
+<Step title="Deploy">
+
+<Hosting />
+
+</Step>
+
+</Steps>
+
+## Minimal Client
+
+<CodeGroup>
+<CodeSnippet file="examples/docs/clients-react/minimal-client/Counter.tsx" title="Counter.tsx" />
+</CodeGroup>
+
+## Stateless vs Stateful
+
+<CodeSnippet file="examples/docs/clients-react/stateful-counter.tsx" />
+
+<CodeSnippet file="examples/docs/clients-react/stateless-client.tsx" />
+
+## Getting Actors
+
+<CodeSnippet file="examples/docs/clients-react/getting-actors.tsx" />
+
+## Connection Parameters
+
+<CodeSnippet file="examples/docs/clients-react/connection-parameters.tsx" />
+
+## Subscribing to Events
+
+<CodeSnippet file="examples/docs/clients-react/subscribing-to-events.tsx" />
+
+## Connection Lifecycle
+
+<CodeSnippet file="examples/docs/clients-react/connection-lifecycle.tsx" />
+
+## Low-Level HTTP & WebSocket
+
+Use the JavaScript client for raw HTTP and WebSocket access:
+
+```tsx @nocheck
+import { createClient } from "rivetkit/client";
+
+const client = createClient();
+const handle = client.chatRoom.getOrCreate(["general"]);
+
+const response = await handle.fetch("history");
+const history = await response.json();
+
+const ws = await handle.webSocket("stream");
+ws.addEventListener("message", (event) => {
+  console.log("message:", event.data);
+});
+ws.send("hello");
+```
+
+## Calling from Backend
+
+Use the JavaScript client on your backend (Node.js/Bun). See the [JavaScript client docs](/docs/sdks/typescript).
+
+## Error Handling
+
+<CodeSnippet file="examples/docs/clients-react/error-handling.tsx" />
+
+## Concepts
+
+### Keys
+
+Keys uniquely identify actor instances. Use compound keys (arrays) for hierarchical addressing:
+
+<CodeGroup>
+<CodeSnippet file="examples/docs/clients-react/keys/ChatRoom.tsx" title="ChatRoom.tsx" />
+</CodeGroup>
+
+Don't build keys with string interpolation like `"org:${userId}"` when `userId` contains user data. Use arrays instead to prevent key injection attacks.
+
+### Endpoint and Token
+
+Pass `endpoint` to `createRivetKit()`. A browser cannot read `RIVET_*` environment variables, so without it the client connects to `http://localhost:6420`, the local default.
+
+In production, put a public (`pk_`) token in the endpoint with URL auth syntax. Never ship a secret (`sk_`) token to the browser. To issue short-lived tokens from your backend instead, pass `getToken`.
+
+```
+https://namespace:pk_xxxxx@rivet.example.com
+```
+
+See [token types](/docs/connect) and [URL auth syntax](/docs/endpoints#url-auth-syntax).
+
+## Configuration Options
+
+<ConfigurationOptions />
+
+## API Reference
+
+**Package:** [@rivetkit/react](https://www.npmjs.com/package/@rivetkit/react)
+
+- [`createRivetKit`](#quickstart): create hooks for React
+- [`useActor`](#getting-actors): connect to an Actor from a component

@@ -1,0 +1,74 @@
+---
+title: "File and Shell Tools"
+description: "Pi's read, write, edit, and bash tools: where they run with and without a sandbox, and how to choose them."
+---
+
+Built-in tools are Pi's own file and shell tools. The `CodingTools` extension from `@earendil-works/pi-durable/tools` installs all four:
+
+| Tool | What it does |
+| --- | --- |
+| `read` | Reads a text file, or a PNG, JPEG, GIF, or WebP image. The model reads a long file in parts. |
+| `write` | Creates or replaces a file. |
+| `edit` | Changes part of a file. |
+| `bash` | Runs a shell command. |
+
+## Where they run
+
+The `sandbox` option decides where the tools run. They never touch your backend's file system or shell. With a sandbox, all four tools run there. Without one, the file tools work on files in the Actor's own SQLite database and `bash` returns an error. See [Without a sandbox](/docs/actors/agents/security#keep-files-and-commands-off-your-nodes).
+
+<div style="overflow-x:auto">
+<svg viewBox="0 0 640 220" role="img" aria-label="Without a sandbox, the agent Actor's read, write, and edit tools work on files in the Actor's SQLite database. With a sandbox, read, write, edit, and bash run in the sandbox." style="width:100%;min-width:520px;max-width:640px;height:auto;display:block;margin:2.5rem auto;font-family:system-ui,sans-serif">
+  <defs>
+    <marker id="built-in-tools-arrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0 L10 5 L0 10 z" fill="rgb(var(--site-ink, 27 25 22))"/></marker>
+  </defs>
+  <rect x="20" y="30" width="150" height="160" rx="7" fill="#c7e4fb" stroke="#3d9df3" stroke-width="2"/>
+  <rect x="400" y="30" width="220" height="56" rx="7" fill="#ffffff" stroke="#1b1916" stroke-width="1.4"/>
+  <rect x="400" y="134" width="220" height="56" rx="7" fill="#fecaca" stroke="#ef4444" stroke-width="2"/>
+  <g stroke="rgb(var(--site-ink, 27 25 22))" stroke-width="1.4" fill="none">
+    <path d="M171 58 L398 58" marker-end="url(#built-in-tools-arrow)"/>
+    <path d="M171 162 L398 162" marker-end="url(#built-in-tools-arrow)"/>
+  </g>
+  <text x="95" y="115" text-anchor="middle" font-size="14" font-weight="600" fill="#1b1916">Agent Actor</text>
+  <text x="510" y="63" text-anchor="middle" font-size="14" font-weight="600" fill="#1b1916">Actor's SQLite database</text>
+  <text x="510" y="167" text-anchor="middle" font-size="14" font-weight="600" fill="#1b1916">Sandbox</text>
+  <g text-anchor="middle" font-size="12" fill="#56524a">
+    <text x="284.5" y="50">read, write, edit</text>
+    <text x="284.5" y="76">no sandbox</text>
+    <text x="284.5" y="154">read, write, edit, bash</text>
+    <text x="284.5" y="180">with a sandbox</text>
+  </g>
+</svg>
+</div>
+
+Without a sandbox, there is nothing to set up. The files are saved with the conversation and survive sleep and crashes. This agent has no sandbox, so it installs the file tools without `bash`:
+
+<CodeGroup>
+<CodeSnippet product="agents" file="examples/docs/built-in-tools/server.ts" title="server.ts" />
+<CodeSnippet product="agents" file="examples/docs/built-in-tools/client.ts" title="client.ts" />
+</CodeGroup>
+
+The second prompt edits the file that the first prompt wrote. To run commands, give the agent a [sandbox](/guides/agent-sandboxes).
+
+## Move files in and out
+
+To move files between the sandbox and your storage, give the agent tools that return presigned URLs, and let it run `curl` in the sandbox:
+
+<CodeSnippet product="agents" file="examples/docs/files/server.ts" title="server.ts" />
+
+- **The file never passes through the agent loop,** so its size doesn't matter.
+- **The sandbox gets one URL that expires,** never your storage keys.
+- **`read` returns images to the model.** `write` writes text only, so the agent makes binary files with `bash`, such as with `curl` or a script.
+
+## Choose tools
+
+Each tool also has its own factory: `createReadTool`, `createWriteTool`, `createEditTool`, and `createBashTool`. Install only the tools you want in your own extension. This reviewer can read files and run tests, but it has no `write` or `edit` tool:
+
+<CodeSnippet product="agents" file="examples/docs/built-in-tools/reviewer.ts" title="server.ts" />
+
+- The `bash` tool can still change files in the sandbox. For an agent that must not change anything, leave `bash` out too.
+- A client can narrow the tools of one conversation with `conversation.configure(id, { tools: ["read"] })`.
+- In a sandbox, the file tools reject paths outside the sandbox's working directory.
+- The `bash` tool accepts a timeout, and long output is truncated before it reaches the model.
+- The `read` tool sends an image to the model as an attachment. Without an image processor, it sends PNG, JPEG, GIF, and WebP files up to 2000×2000 pixels and 4.5 MB as they are, and refuses larger images and other formats. To resize and convert them, install `createCodingTools({ images: await createNodePhotonImages() })` from Pi Durable. A model without image input sees a placeholder instead.
+
+To give an agent your own tools, see [Custom Tools](/docs/actors/agents/custom-tools).

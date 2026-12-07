@@ -6,6 +6,8 @@ templates: ["scheduling"]
 
 import ExampleLinkBar from "@/components/docs/ExampleLinkBar.astro";
 
+Run a daily report on a cron schedule inside a Rivet Actor, then add one-shot and fixed-interval jobs that survive sleep, restarts, and deploys.
+
 <ExampleLinkBar href="https://github.com/rivet-dev/rivet/tree/main/examples/scheduling" />
 
 <Diagram
@@ -50,14 +52,14 @@ npm add rivetkit @rivetkit/react
 
 <Step title="Create the reminder Actor">
 
-The Actor's [SQLite](/actors/docs/sqlite) database holds the reminders and the bookkeeping the daily report needs:
+The Actor's [SQLite](/docs/actors/sqlite) database holds the reminders and the bookkeeping the daily report needs:
 
 <CodeSnippet file="examples/scheduling/src/index.ts" title="index.ts" highlight="state,registry" />
 
 - `onMigrate` creates the tables before any other lifecycle hook runs. The `reminders` table belongs to the one-shot reminders you add in the last step. The `daily_report` row holds `last_report_at` and `last_report` for the daily report. Every write is saved before the action returns, so it survives sleep and restarts.
 - `last_report_at` starts at `0`, so the first report covers everything that happened before it.
-- `events` declares `reminderTriggered` and `dailyReport`, the two typed [events](/actors/docs/events) the Actor broadcasts.
-- Every schedule belongs to one Actor, so the [key](/actors/docs/keys) decides the scope of the job. The example uses a single key, `["main"]`, which gives one global job. Use one key per user or per resource for reminders, trials, billing periods, and other per-entity jobs.
+- `events` declares `reminderTriggered` and `dailyReport`, the two typed [events](/docs/actors/events) the Actor broadcasts.
+- Every schedule belongs to one Actor, so the [key](/docs/actors/keys) decides the scope of the job. The example uses a single key, `["main"]`, which gives one global job. Use one key per user or per resource for reminders, trials, billing periods, and other per-entity jobs.
 
 </Step>
 
@@ -71,7 +73,7 @@ The Actor's [SQLite](/actors/docs/sqlite) database holds the reminders and the b
 - `timezone` takes an IANA name and defaults to UTC. The job keeps firing at 9:00 local time across daylight saving changes.
 - `action` names an action on the same Actor. The name is fixed in your code, never taken from a client.
 - `name` is unique per Actor. Calling `cron.set` again with the same name updates the job instead of adding a second one, so there is no need to re-arm a one-shot schedule after every run.
-- The Actor does not stay awake between runs. It can [sleep](/actors/docs/lifecycle#sleeping) as usual, and Rivet wakes it when the job is due.
+- The Actor does not stay awake between runs. It can [sleep](/docs/actors/lifecycle#sleeping) as usual, and Rivet wakes it when the job is due.
 
 <Note>
 `onCreate` runs once per Actor, so a new expression in your code only reaches Actors created after the deploy. To update Actors that already exist, call the same `cron.set` from `onWake`, which runs on every start. Calling it with an unchanged expression keeps the next run time as it is.
@@ -89,10 +91,10 @@ The cron job calls `sendDailyReport`, an ordinary action:
 - The report covers the window from `last_report_at` to `fire.scheduledAt`. Using the planned time instead of `Date.now()` keeps every window exactly one day long, even when a run starts a little late.
 - If the window was already reported, the action returns the saved report and changes nothing. Running it twice for the same occurrence is harmless, so a manual retry is safe.
 - It saves the report to the `daily_report` row and broadcasts `dailyReport`, so connected clients see it right away.
-- A run that is still going when the next one is due makes the next one skip. Failed runs are not retried; the job continues at its next normal time. See [Execution behavior](/actors/docs/schedule#execution-behavior).
+- A run that is still going when the next one is due makes the next one skip. Failed runs are not retried; the job continues at its next normal time. See [Execution behavior](/docs/actors/schedule#execution-behavior).
 
 <Warning>
-`sendDailyReport` is a public action, so any client that can reach the Actor can call it with any arguments. In production, check who connects with `onBeforeConnect` (see [Authentication](/guides/authentication)) and keep scheduled actions idempotent like this one.
+`sendDailyReport` is a public action, so any client that can reach the Actor can call it with any arguments. In production, check who connects with `onBeforeConnect` (see [Authentication](/docs/actors/authentication)) and keep scheduled actions idempotent like this one.
 </Warning>
 
 <Warning>
@@ -133,7 +135,7 @@ Pick the API by how often the work runs:
 | `c.cron.every({ name, interval, action })` | Run every `interval` milliseconds, at least 5,000. Use it for frequent work such as presence sweeps or cache refreshes. Runs stay on their planned times, so a slow run does not push the next one later. |
 | `c.cron.delete(name)` | Stop a recurring job. Recurring jobs are managed by name, and calling `cron.set` or `cron.every` again with the same name replaces the job. |
 
-See [Schedule & Cron](/actors/docs/schedule) for `c.schedule.list`, `c.cron.list`, and the full set of options.
+See [Schedule & Cron](/docs/actors/schedule) for `c.schedule.list`, `c.cron.list`, and the full set of options.
 
 </Step>
 
@@ -154,6 +156,6 @@ Open `http://localhost:5173`. Schedule a reminder 5 seconds out and watch it mov
 
 ## Next steps
 
-- [Schedule & Cron](/actors/docs/schedule): every schedule and cron API, run history, and execution behavior.
-- [Lifecycle](/actors/docs/lifecycle): when `onCreate` and `onWake` run, and how Actors sleep between scheduled runs.
+- [Schedule & Cron](/docs/actors/schedule): every schedule and cron API, run history, and execution behavior.
+- [Lifecycle](/docs/actors/lifecycle): when `onCreate` and `onWake` run, and how Actors sleep between scheduled runs.
 - [Workflows](/workflows/docs): durable multi-step work for jobs that must finish even when a step fails.

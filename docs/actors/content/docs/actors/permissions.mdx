@@ -1,0 +1,78 @@
+---
+title: "Permissions"
+seoTitle: "Authorize Callers Inside Rivet Actors"
+description: "Decide what an authenticated caller may do in a Rivet Actor: check every action and event subscription with deny-by-default rules."
+skill: true
+---
+
+Permissions decide what an authenticated caller may do. They are enforced inside your Actor, which is the only layer that can see the Actor's own data, `c.key`, and action arguments, so every domain rule lives here.
+
+Two layers come first. [Control plane authentication](/docs/authentication) and [scoped tokens](/docs/jwt) decide which Actors a client may reach at all. [Actor authentication](/docs/actors/authentication) decides who the caller is when it connects. This page starts from that identity.
+
+## Quickstart
+
+<Steps>
+
+<Step title="Gate an action on the caller's identity">
+
+The Actor records each caller in `c.vars` when it connects (see [Actor authentication](/docs/actors/authentication)). Each action looks the caller up with `c.conn.id` and throws `forbidden` unless the caller is allowed. The document body itself lives in [SQLite](/docs/actors/sqlite).
+
+<CodeGroup workspace>
+<CodeSnippet file="examples/docs/actors-permissions/quickstart/index.ts" title="index.ts" />
+<CodeSnippet file="examples/docs/actors-permissions/quickstart/client.ts" title="client.ts" />
+</CodeGroup>
+
+</Step>
+
+<Step title="Verify the rejection">
+
+Running the client prints the allowed read, then the rejected edit:
+
+```
+(empty string)
+ActorError: Admins only
+```
+
+</Step>
+
+</Steps>
+
+## Permission Surfaces
+
+Authorization is explicit per surface. Nothing is checked implicitly.
+
+| Surface | Checks |
+| --- | --- |
+| `onBeforeConnect` | Whether the caller may connect at all. See [Actor authentication](/docs/actors/authentication). |
+| Action handlers | Per-action rules. |
+| `events.<name>.canSubscribe` | Whether the caller may subscribe to an event. |
+
+<CodeSnippet file="examples/docs/actors-permissions/chat-room.ts" />
+
+### Fail by Default
+
+1. Keep connection hooks strict and reject invalid credentials.
+2. In each action, allow the expected roles explicitly and throw `forbidden` otherwise.
+3. In `canSubscribe`, return `true` only for allowed roles and end with `return false`.
+
+### `canSubscribe` Return Value
+
+`canSubscribe` must return a boolean. `true` allows, `false` denies with `forbidden`. Returning `undefined`, `null`, or any non-boolean throws an internal error.
+
+`canSubscribe` applies only to event names declared in `events`. Broadcasting an undeclared event still reaches its subscribers.
+
+## Patterns
+
+### Role-Based Access Control
+
+<CodeSnippet file="examples/docs/actors-permissions/role-based-access-control.ts" />
+
+### Authorizing Against Actor Data
+
+`c.vars`, `c.db`, and `c.key` are all available in `onBeforeConnect`, so an Actor can decide access from its own data. This profile stores its owner in SQLite and loads it into `c.vars` on start.
+
+<CodeSnippet file="examples/docs/actors-permissions/using-state.ts" />
+
+## When You Need Less of This
+
+If you scope each user's [JWT](/docs/jwt) to a single Actor, that Actor has exactly one participant and needs little authorization of its own. These checks earn their keep once an Actor is shared, as in a chat room or a per-tenant database.

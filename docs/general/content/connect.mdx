@@ -4,6 +4,8 @@ description: "Tell your nodes and clients where the Rivet control plane is, with
 skill: true
 ---
 
+Tell your nodes and clients where the Rivet control plane is, with the namespace and token in one URL.
+
 ## Local development
 
 No configuration is needed. RivetKit runs a local control plane on your machine.
@@ -56,7 +58,7 @@ RIVET_ENDPOINT=https://my-namespace:<rivet-token>@rivet.example.com
 
 Clients reach your Actors through the control plane's gateway, never through your backend directly. Point them at the same endpoint with a public token instead of a secret one.
 
-Pass the public endpoint directly when constructing a [JavaScript](/actors/docs/clients/javascript), [React](/actors/docs/clients/react), [Swift](/actors/docs/clients/swift), or [Rust](/actors/docs/clients/rust) client.
+Pass the public endpoint directly when constructing a [JavaScript](/docs/sdks/typescript), [React](/docs/sdks/react), [Swift](/docs/sdks/swift), or [Rust](/docs/sdks/rust) client.
 
 ## URL Auth Syntax
 

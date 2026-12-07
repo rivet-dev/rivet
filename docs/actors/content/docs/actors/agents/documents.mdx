@@ -1,0 +1,26 @@
+---
+title: "Documents"
+description: "Use Pi Durable's harness from your own actions with c.pi, and keep typed app state in a document saved with the conversation."
+---
+
+Your own code can use the agent's Pi Durable harness directly, and keep typed app state next to its conversations.
+
+## Your own actions and `c.pi`
+
+Your own actions and lifecycle hooks get Pi Durable's `Harness` as `c.pi`. In `onSleep` and `onDestroy`, it's set only if Pi is already open. This action reports what the agent has spent on model calls:
+
+<CodeSnippet product="agents" file="examples/docs/pi/cost.ts" title="server.ts" />
+
+## Keep app state in a document
+
+A <a href="https://github.com/earendil-works/pi/blob/main/packages/durable/README.md#your-own-state" target="_blank" rel="noopener noreferrer">document</a> is typed state saved with the conversation. Change it inside `c.pi.commit`, and read it with `c.pi.snapshot`:
+
+<CodeGroup>
+<CodeSnippet product="agents" file="examples/docs/pi/documents/chambers.ts" title="chambers.ts" />
+<CodeSnippet product="agents" file="examples/docs/pi/documents/server.ts" title="server.ts" />
+<CodeSnippet product="agents" file="examples/docs/pi/documents/client.ts" title="client.ts" />
+</CodeGroup>
+
+A fork with `fork: "current"` starts with a copy of the document. Clients can also read it by kind with the `harness.snapshot` and `harness.watchDoc` actions.
+
+List the documents clients may read in the `documents` option of `pi()`. See [Configuration](/docs/actors/agents/configuration).

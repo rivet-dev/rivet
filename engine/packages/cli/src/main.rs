@@ -44,6 +44,8 @@ enum Commands {
 	Cluster(commands::cluster::Opts),
 	/// Prepare cluster builds to roll out later.
 	Build(commands::build::Opts),
+	/// Install and run a BYOC cluster from an extracted BYOC kit.
+	Byoc(commands::byoc::Opts),
 	/// Build and deploy the current project to Rivet Cloud.
 	Deploy(commands::deploy::Opts),
 	/// View logs for your Rivet Compute instances.
@@ -71,6 +73,7 @@ async fn main() -> Result<()> {
 		Commands::Engine(opts) => opts.execute().await,
 		Commands::Cluster(opts) => opts.execute().await,
 		Commands::Build(opts) => opts.execute().await,
+		Commands::Byoc(opts) => opts.execute().await,
 		Commands::Deploy(opts) => opts.execute().await,
 		Commands::Logs(opts) => opts.execute().await,
 		Commands::Pool(opts) => opts.execute().await,

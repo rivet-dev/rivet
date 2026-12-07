@@ -19,9 +19,9 @@ function showError(message: string) {
 
 const conn = actorHandle.connect();
 conn.onError((error: ActorError) => {
-	if (error.code === "forbidden") {
+	if (error.code === "invalid_token") {
 		window.location.href = "/login";
-	} else if (error.code === "insufficient_permissions") {
+	} else if (error.code === "forbidden") {
 		showError("You don't have permission for this action");
 	}
 });

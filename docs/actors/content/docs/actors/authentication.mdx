@@ -1,0 +1,148 @@
+---
+title: "Authentication"
+seoTitle: "Rivet Actor Authentication"
+description: "Validate credentials before clients connect to a Rivet Actor, reject the ones that fail, and record the caller's identity for actions."
+skill: true
+---
+
+Authentication decides who the caller is: validate a credential when a client connects, reject it if it fails, and record the caller's identity for actions to use. To decide what an authenticated caller may do, see [Permissions](/docs/actors/permissions).
+
+## Do You Need Authentication?
+
+<Tabs>
+<Tab title="Rivet Cloud">
+	Actors are private by default on Rivet Cloud. Only requests with the publishable token can reach them.
+
+	- **Backend-only Actors**: If the publishable token is only on your backend, authentication is not necessary.
+	- **Frontend-accessible Actors**: If the publishable token is in your frontend, implement authentication.
+</Tab>
+<Tab title="Self-Hosted">
+	Control plane authentication is required by default on self-hosted Rivet. Configure an admin token on the control plane and issue scoped tokens for clients.
+
+	See [control plane authentication](/docs/authentication) for credentials and [Scoped Tokens](/docs/jwt) for permissions.
+</Tab>
+</Tabs>
+
+Keep the control plane's admin credential on your backend. Issue [scoped tokens](/docs/jwt) for clients that grant only the resources and operations they need: `actor_gateway` permissions for Actor traffic, `actor` permissions for creating and looking up Actors. Scoped tokens decide which Actors a client can reach. The hooks on this page check your application's own users.
+
+## Quickstart
+
+<Steps>
+
+<Step title="Validate the credential and record the caller">
+
+`onBeforeConnect` runs before a connection is usable. It can be async, and throwing from it rejects the connection. Once the connection is accepted, `onConnect` stores the caller in `c.vars`, keyed by `conn.id`, and actions look it up with `c.conn.id`.
+
+<CodeSnippet file="examples/docs/actors-permissions/on-before-connect.ts" />
+
+</Step>
+
+<Step title="Pass the credential from the client">
+
+Use `getParams` when the credential can change between attempts, such as a token that must be fresh on every reconnect. Use `params` for a fixed value.
+
+<CodeSnippet file="examples/docs/actors-permissions/passing-credentials-connection.ts" />
+
+</Step>
+
+<Step title="Handle rejections">
+
+Rejections surface through the normal [error system](/docs/actors/errors).
+
+<CodeGroup>
+<CodeSnippet file="examples/docs/actors-permissions/handling-errors-connection.ts" title="Connection" />
+<CodeSnippet file="examples/docs/actors-permissions/handling-errors-stateless.ts" title="Stateless-Action" />
+</CodeGroup>
+
+</Step>
+
+</Steps>
+
+## Available Data
+
+`onBeforeConnect` can read:
+
+| Property | Description |
+| --- | --- |
+| `params` | Data the client passed when connecting. See [connection params](/docs/actors/connections#parameters). |
+| `c.request` | The underlying HTTP request. |
+| `c.request.headers` | Request headers. Not available for `.connect()`. |
+| `c.key` | The Actor's key. See [keys](/docs/actors/keys). |
+| `c.vars`, `c.db` | The Actor's own data. See [Authorizing Against Actor Data](/docs/actors/permissions#authorizing-against-actor-data). |
+
+Prefer `params` over `c.request.headers`. Params work for both HTTP and WebSocket connections; headers do not.
+
+## Passing Credentials Without a Connection
+
+The Quickstart passes credentials on a connection. Stateless action calls take the same `params`, and HTTP headers work for stateless calls only.
+
+<CodeGroup>
+<CodeSnippet file="examples/docs/actors-permissions/passing-credentials-stateless.ts" title="Stateless-Action" />
+<CodeSnippet file="examples/docs/actors-permissions/passing-credentials-headers.ts" title="HTTP-Headers" />
+</CodeGroup>
+
+## Issuing Scoped Tokens from Your Backend
+
+A browser cannot hold the admin token, because anyone can read it out of the bundle. Instead, your backend logs the user in and mints a short-lived [scoped token](/docs/jwt) that reaches only that user's Actor. The control plane rejects any other Actor before a request touches your code.
+
+<Diagram
+  id="authentication"
+  label="The browser logs in by calling POST /token on your backend. The backend checks the user's session, resolves the user's userProfile Actor, and calls issueToken, which asks the Rivet control plane for a JWT scoped to that one Actor. The backend returns the JWT and the Actor ID to the browser. The browser connects with the JWT. The control plane verifies the JWT and its grants, then routes actions such as recordVisit to the Actor, which checks what the caller may do. The numbers show the order of the calls. There is one userProfile Actor per user."
+  stackLabel="One per user"
+  nodes={[
+    { id: "browser", x: 20, y: 42, w: 150, title: "Browser", subtitle: "your app" },
+    { id: "server", kind: "group", x: 300, y: 20, w: 200, h: 84, title: "Your backend" },
+    { id: "token", kind: "slot", x: 315, y: 54, w: 170, h: 36, title: "`POST /token`" },
+    { id: "control", x: 300, y: 180, w: 200, title: "Rivet control plane", subtitle: "verifies the JWT" },
+    { id: "profile", x: 640, y: 180, product: "actors", stack: true, title: "`userProfile`", subtitle: "authorizes actions" },
+  ]}
+  edges={[
+    { from: "browser", to: "token", fromOffset: -8, toOffset: -8, label: "log in", step: 1 },
+    { from: "token", to: "control", fromSide: "bottom", toSide: "top", label: "`issueToken`", labelAt: [414, 147], labelAnchor: "start", step: 2 },
+    { from: "token", to: "browser", kind: "reply", fromOffset: 8, toOffset: 8, label: "JWT", labelAt: [242, 100], step: 3 },
+    { from: "browser", to: "control", fromSide: "bottom", via: [[95, 210]], label: "`connect` with the JWT", step: 4 },
+    { from: "control", to: "profile", label: "`recordVisit`", step: 5 },
+  ]}
+/>
+
+<CodeGroup workspace>
+<CodeSnippet file="examples/docs/general-jwt/quickstart/server.ts" title="server.ts" />
+<CodeSnippet file="examples/docs/general-jwt/quickstart/client.ts" title="client.ts" />
+<CodeSnippet file="examples/docs/general-jwt/quickstart/registry.ts" title="registry.ts" />
+</CodeGroup>
+
+- **Backend**: replace `authenticateUser` with your session check. `getOrCreate(["user", userId])` runs on the backend, so the client never names an Actor and cannot ask for someone else's. `issueToken` defaults to `actor_gateway` `read` on that one Actor. `expiresIn` is in seconds, capped at 24 hours.
+- **Browser**: pass `getToken` instead of a static `token`. RivetKit calls it on first use and again whenever a token expires, so a 15 minute token supports a connection that stays open for hours. Connect with `getForId`, which checks `actor_gateway` `read`; resolving by key with `getOrCreate` checks the `actor` grant, which the token lacks.
+- **Actor**: the token decides which Actor a user reaches, not what they may do there. `actor_gateway` `read` allows every action, so check the caller with the hooks above and [Permissions](/docs/actors/permissions).
+
+<Warning>
+Expiry is enforced on open connections. When a token expires, the control plane closes the WebSocket with code `1008` and `auth.token_expired`. With `getToken`, RivetKit fetches a new token and reconnects. With a static `token`, the connection stays closed. There is no revocation, so keep tokens short.
+</Warning>
+
+The [`jwt-counter`](https://github.com/rivet-dev/rivet/tree/main/examples/jwt-counter) example runs this flow end to end, and [`jwt-better-auth`](https://github.com/rivet-dev/rivet/tree/main/examples/jwt-better-auth) adds signup and login through Better Auth.
+
+## Patterns
+
+### Verifying a JWT from Your Auth Provider
+
+Tokens from Clerk, Auth0, Supabase, or your own issuer are opaque to Rivet. Verify them with your provider's SDK or a library such as `jose`, checking the signature, issuer, audience, and expiry.
+
+<CodeSnippet file="examples/docs/actors-permissions/jwt.ts" />
+
+### Calling an External Auth Service
+
+<CodeSnippet file="examples/docs/actors-permissions/external-auth-provider.ts" />
+
+### Caching Validated Tokens
+
+Avoid revalidating the same token on every reconnect, and between `onBeforeConnect` and `onConnect`.
+
+<CodeSnippet file="examples/docs/actors-permissions/caching-tokens.ts" />
+
+### Rate Limiting Connections
+
+Track attempts in `c.vars` and reject callers that exceed a limit.
+
+<CodeSnippet file="examples/docs/actors-permissions/rate-limiting.ts" />
+
+These counters live in [in-memory state](/docs/actors/state) and reset when the Actor sleeps. Store them in [SQLite](/docs/actors/sqlite) to keep them.

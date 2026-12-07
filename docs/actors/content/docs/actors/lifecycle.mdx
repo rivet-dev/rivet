@@ -1,0 +1,152 @@
+---
+title: Lifecycle
+description: "How a Rivet Actor is created, wakes, sleeps, and is destroyed, and which lifecycle hooks run at each stage."
+skill: true
+---
+
+A Rivet Actor is created once, wakes into memory when it has work, sleeps when idle, and keeps its data until it is destroyed.
+
+| Stage | What happens | Triggered by |
+| --- | --- | --- |
+| [Create](#creating) | The Actor gets its ID and runs one-time setup. | The first `create` or `getOrCreate` for its key. |
+| [Wake](#waking) | The Actor starts in memory with its saved data. | Creation, a request or connection, a due [schedule](/docs/actors/schedule), or a restart after a crash or upgrade. |
+| [Sleep](#sleeping) | The Actor leaves memory. Its data stays. | No activity for `sleepTimeout`, `c.sleep()`, or its node shutting down. |
+| [Destroy](#destroying) | The Actor and its data are deleted. | `c.destroy()` or the [destroy API](/docs/actors/destroy). |
+
+Callers do not manage these stages. A request to a sleeping Actor wakes it, and the request waits until the Actor is ready.
+
+## Lifecycle hooks
+
+Define hooks on the Actor definition. Every hook can be async.
+
+| Hook | When it runs | Receives |
+| --- | --- | --- |
+| `onMigrate` | Every start, before any other hook. Use it for [database migrations](/docs/actors/sqlite). | `c`, `isNew` (`true` on the first start) |
+| `onCreate` | First start only, after `onMigrate`. | `c`, `input` |
+| `vars` / `createVars` | Every start, after `onCreate`. Builds [in-memory variables](/docs/actors/state). | `c` |
+| `onFork` | First start of a [fork](/docs/actors/fork#onfork), in place of `onCreate`. | `c`, `fork` |
+| `onWake` | Every start, last. Traffic waits until it finishes. | `c` |
+| `run` | After `onWake`, in the background. A [workflow](/docs/actors/workflows) that resumes where it left off. | workflow context |
+| `onBeforeConnect`, `onConnect`, `onDisconnect` | Per client connection. See [Connections](/docs/actors/connections). | `c`, `params` or `conn` |
+| `onRequest`, `onWebSocket` | Per raw HTTP request or WebSocket. See [HTTP & WebSockets](/docs/actors/request-handler). | `c`, `request` or `websocket` |
+| `onBeforeActionResponse` | Before each action result is sent. Returns the output to send. | `c`, `name`, `args`, `output` |
+| `onSleep` | When the Actor starts to sleep. | `c` |
+| `onDestroy` | When an awake Actor is destroyed. | `c` |
+
+## Creating
+
+`onCreate` runs once in the Actor's life and is the only hook that receives [input](/docs/actors/input). Save anything later hooks need, usually in [SQLite](/docs/actors/sqlite).
+
+<CodeSnippet file="examples/docs/actors-lifecycle/on-create.ts" />
+
+## Waking
+
+Every start runs the same hooks: `onMigrate`, `vars` or `createVars`, then `onWake`. The first start also runs `onCreate` (or `onFork` for a fork). A wake after sleep, a crash, or an upgrade is the same as any other start, so rebuild in-memory resources such as timers and clients in `onWake` or `createVars`.
+
+Requests that arrive while the Actor is starting are held at the gateway until `onWake` finishes. The caller does not need to retry.
+
+### Background tasks
+
+For work that does not need to be durable, such as a tick loop, start a task from `onWake`:
+
+1. `onWake` starts the task and stores its promise in `c.vars`. It runs on every start, so the task restarts after each wake.
+2. The task checks `c.aborted` and passes `c.abortSignal` to anything it waits on, so it exits when shutdown starts.
+3. `onSleep` waits for the task to exit.
+
+<CodeSnippet file="examples/docs/actors-lifecycle/run-tick-loop.ts" />
+
+A background task does not keep the Actor awake. For work that must survive a sleep or crash, use a `run` [workflow](/docs/actors/workflows).
+
+## Sleeping
+
+### Idle timeout
+
+An Actor is idle when it has none of the following:
+
+- HTTP requests in progress
+- Open connections, except [hibernatable WebSockets](/docs/actors/request-handler#websocket-hibernation)
+- An active `run` workflow
+- Pending `c.keepAwake(promise)` promises
+- `onDisconnect` hooks or async WebSocket handlers still running
+
+After `sleepTimeout` (default 30 seconds) of continuous idleness, the Actor starts to sleep. Any activity restarts the timer. Background tasks, `c.waitUntil()` promises, and outbound `fetch` calls do not count as activity.
+
+The Actor also sleeps when you call `c.sleep()`, and when its node shuts down, for example during a deploy. In that case it wakes on another node with its saved data.
+
+### keepAwake vs waitUntil
+
+| | `c.keepAwake(promise)` | `c.waitUntil(promise)` |
+| --- | --- | --- |
+| Stops the Actor from going to sleep | Yes | No |
+| Waited on during shutdown | Yes, up to `sleepGracePeriod` | Yes, up to `sleepGracePeriod` |
+| Returns | The same promise | Nothing |
+| Use for | Work the Actor must stay up for, such as a game turn or a tool call | Best-effort work, such as an analytics upload or a cleanup write |
+
+<CodeSnippet file="examples/docs/actors-lifecycle/keep-awake-wait-until.ts" />
+
+Wrapping a loop that never ends in `c.keepAwake()` keeps the Actor awake until it is destroyed. Only do that for an Actor that must never sleep.
+
+### Shutdown sequence
+
+Sleep and destroy share one shutdown sequence, bounded by `sleepGracePeriod` (default 15 seconds):
+
+1. `c.abortSignal` fires and `c.aborted` becomes `true`.
+2. These run at the same time:
+   - `onSleep`, or `onDestroy` on destroy
+   - `onDisconnect` for each connection that closes
+   - pending `c.keepAwake()` and `c.waitUntil()` promises, HTTP requests in progress, and async WebSocket handlers
+   - on sleep only, the `run` workflow until it returns or stops
+3. The Actor saves its state and stops.
+
+When the grace period runs out, the Actor cuts off whatever is still running and stops anyway.
+
+Until it stops, the Actor works normally: `c.db`, `broadcast`, and `schedule.after` all work. Schedules set during shutdown fire after the next wake.
+
+| | Sleep | Destroy |
+| --- | --- | --- |
+| New actions during shutdown | New requests wait at the gateway; actions on connections that are still open run | Refused with `actor.destroying` |
+| Requests after the Actor stops | Held at the gateway, which wakes the Actor again | Fail; see [Destroying Actors](/docs/actors/destroy#accessing-actor-after-destroy) |
+| Connections | Closed; clients reconnect and wake the Actor. Hibernatable WebSockets stay open. | Closed with `actor.destroyed` |
+
+`onSleep` does not run if the Actor crashes. Do not rely on it for writes that must happen; write them when the data changes.
+
+### Actor shutdown abort signal
+
+`c.abortSignal` is an `AbortSignal` that fires at the start of shutdown, before `onSleep` or `onDestroy` runs. `c.aborted` is the same check as a boolean. Pass the signal to long calls so they stop early. See [Canceling long-running actions](/docs/actors/actions#canceling-long-running-actions) to cancel work on demand.
+
+<CodeSnippet file="examples/docs/actors-lifecycle/abort-signal.ts" />
+
+### Sleep or reschedule from the API
+
+Set `$RIVET_API` to your control plane URL, such as `https://rivet.example.com`. `/sleep` runs the normal sleep sequence. `/reschedule` stops the Actor and starts it again on a fresh placement, which helps after crashes.
+
+```bash
+curl -X POST "$RIVET_API/actors/$ACTOR_ID/sleep?namespace=$NAMESPACE" \
+  -H "Authorization: Bearer $RIVET_TOKEN" -H "Content-Type: application/json" -d '{}'
+
+curl -X POST "$RIVET_API/actors/$ACTOR_ID/reschedule?namespace=$NAMESPACE" \
+  -H "Authorization: Bearer $RIVET_TOKEN" -H "Content-Type: application/json" -d '{}'
+```
+
+Health checks that must reach the Actor while it starts or shuts down can use [Skip Ready Wait](/docs/sdks/typescript#skip-ready-wait).
+
+## Destroying
+
+Destroying an awake Actor runs the [shutdown sequence](#shutdown-sequence) with `onDestroy` in place of `onSleep`, then deletes the Actor and its data. Destroying a sleeping Actor deletes it without starting it, so `onDestroy` does not run. Do not put work in `onDestroy` that must always happen.
+
+If the Actor is destroyed while `onMigrate` is running, `onMigrate` is aborted and `onDestroy` still runs, but `c.vars` may not be set yet.
+
+See [Destroying Actors](/docs/actors/destroy) for the destroy API and what callers see afterwards.
+
+## Options
+
+<CodeSnippet file="examples/docs/actors-lifecycle/options.ts" />
+
+| Option | Default | Description |
+| --- | --- | --- |
+| `sleepTimeout` | 30000ms | Idle time before the Actor starts to sleep. |
+| `sleepGracePeriod` | 15000ms | Total shutdown window for sleep and destroy. |
+| `onMigrateTimeout` | 30000ms | Time limit for `onMigrate`. |
+| `createVarsTimeout` | 5000ms | Time limit for `createVars`. |
+
+See [Actor Configuration](/docs/actors/actor-configuration) for every option.

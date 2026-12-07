@@ -1,8 +1,11 @@
-import { actor, setup } from "rivetkit";
+import {
+  setup,
+  type WorkflowStepContextOf,
+  workflow,
+} from "@rivet-dev/workflows";
 import { db } from "rivetkit/db";
-import { type WorkflowStepContextOf, workflow } from "rivetkit/workflow";
 
-export const invoiceActor = actor({
+export const invoiceActor = workflow({
   db: db({
     onMigrate: async (db) => {
       await db.execute(`
@@ -20,7 +23,7 @@ export const invoiceActor = actor({
       );
     },
   }),
-  run: workflow(async (ctx) => {
+  run: async (ctx) => {
     const subtotal = await ctx.step("load-subtotal", async (ctx) =>
       loadSubtotal(),
     );
@@ -32,7 +35,7 @@ export const invoiceActor = actor({
     await ctx.step("save-invoice", async (step) =>
       saveInvoice(step, subtotal, tax),
     );
-  }),
+  },
   actions: {
     getState: async (c) => {
       const rows = await c.db.execute<{

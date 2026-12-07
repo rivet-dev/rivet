@@ -19,7 +19,7 @@ Your Rivet token is the `auth.admin_token` value in the control plane config. It
 RIVET_ENDPOINT=https://my-namespace:<rivet-token>@rivet.example.com
 ```
 
-Scoped tokens are minted with [Create Token](/docs/api/tokens/create) and are the right choice for handing a browser access to a single actor. See [Permissions](/actors/docs/permissions) for how this fits with your own user auth.
+Scoped tokens are minted with [Create Token](/docs/api/tokens/create) and are the right choice for handing a browser access to a single actor. See [Permissions](/docs/actors/permissions) for how this fits with your own user auth.
 
 <Warning>
 Never ship your Rivet token to a browser or mobile app. Anyone holding it can create, destroy, and read every actor in the namespace.

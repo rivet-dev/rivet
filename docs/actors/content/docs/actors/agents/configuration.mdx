@@ -1,0 +1,25 @@
+---
+title: "Configuration"
+description: "Every option of pi(), its defaults, and how Pi Durable errors reach clients."
+---
+
+The `pi()` function accepts every [`actor()`](/docs/actors/actor-configuration) option except `db`, plus:
+
+| Option | Description |
+| --- | --- |
+| `registry` | Required. Your tools and tasks, from `createRegistry()`. See [Extensions](/docs/actors/agents/extensions). |
+| `model` | Starting model of new conversations, as `provider/modelId`. See [Models & Keys](/docs/actors/agents/models). |
+| `scopedModels` | Models a client may switch to. |
+| `apiKeys` | API keys by provider. See [Keys in code](/docs/actors/agents/models#keys-in-code). |
+| `providers` | Providers Pi does not know. See [Custom providers](/docs/actors/agents/models#custom-providers). |
+| `credentials` | Logins your app stores. See [User Subscriptions](/docs/actors/agents/user-subscriptions). |
+| `sandbox` | Where `CodingTools` run. See [Sandbox Providers](/docs/actors/agents/sandbox-providers) for each provider's options. |
+| `documents` | Documents clients may read. See [Documents](/docs/actors/agents/documents). |
+| `settings` | Pi Durable settings, such as `retry` and `compaction`. |
+| `onAnswer` | Runs for every final answer. See [Deliver answers](/docs/actors/agents/conversations#deliver-answers). |
+
+Other options, such as `thinkingLevel` and `env`, pass through to Pi Durable. By default, `actionTimeout` is ten minutes and `sleepGracePeriod` is 15 minutes. See [Durability](/docs/actors/agents/durability#upgrades) for what the grace period covers.
+
+## Errors
+
+A `ConversationBusy` error reaches clients as a `UserError`, and so does `pi_schema_too_new` when the actor's data has a newer Pi Durable schema than the code. Other Pi Durable errors reach clients as internal errors.

@@ -20,11 +20,11 @@ function showError(message: string) {
 try {
 	const result = await actorHandle.protectedAction();
 } catch (error) {
-	if (error instanceof ActorError && error.code === "forbidden") {
+	if (error instanceof ActorError && error.code === "invalid_token") {
 		window.location.href = "/login";
 	} else if (
 		error instanceof ActorError &&
-		error.code === "insufficient_permissions"
+		error.code === "forbidden"
 	) {
 		showError("You don't have permission for this action");
 	}

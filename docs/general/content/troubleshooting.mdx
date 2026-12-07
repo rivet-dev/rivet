@@ -4,13 +4,15 @@ description: "Troubleshoot Rivet control plane connectivity, deployment configur
 skill: true
 ---
 
+Troubleshoot Rivet control plane connectivity, deployment configuration, and persistent logs with practical diagnostic checks.
+
 ## Common Steps
 
 Before diving into specific errors, try these general troubleshooting steps:
 
 - Check your server logs for `level=ERROR` or `level=WARN` messages.
 - Check if any of your backend processes have crashed or restarted unexpectedly.
-- If you need more diagnostics, set `RIVET_LOG_LEVEL=DEBUG` for verbose logging. See [Logging](/actors/docs/logging) for more options.
+- If you need more diagnostics, set `RIVET_LOG_LEVEL=DEBUG` for verbose logging. See [Logging](/docs/actors/logging) for more options.
 
 ## Logs report `storage.zone is unset`
 
@@ -59,7 +61,7 @@ The actor's `run` handler threw an unhandled exception or exited unexpectedly. C
 
 ### `internal_error`
 
-An unexpected error occurred within Rivet. If this persists, please [contact support](https://rivet.dev/actors/docs).
+An unexpected error occurred within Rivet. If this persists, please [contact support](https://rivet.dev/docs).
 
 ## Actors crashing immediately on startup
 

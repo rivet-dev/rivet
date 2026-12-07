@@ -1,0 +1,108 @@
+---
+title: "Workflows"
+description: "Run multi-step work in Rivet Actors that records each step's result and picks up where it left off after a crash or restart."
+skill: true
+---
+
+A workflow is multi-step work that must finish, such as charging a card and then sending a receipt. Each step's result is recorded, so after a crash, restart, or deploy the workflow picks up where it left off and finished steps do not run twice. There are two ways to run workflows on Actors:
+
+- **Rivet Workflows** defines an Actor whose `run` function is a workflow, so it shares the Actor's SQLite database and actions.
+- **Vercel Workflow SDK** stores its runs in Rivet Actors.
+
+## Quickstart
+
+<Tabs>
+
+<Tab title="Rivet Workflows">
+
+<Steps>
+
+<Step title="Install">
+
+```sh
+npm install @rivet-dev/workflows rivetkit
+```
+
+</Step>
+
+<Step title="Define the workflow">
+
+`workflow({ run, ... })` takes the same options as `actor(...)`, with `run` as the workflow. `ctx.step(name, callback)` runs the callback and records what it returns. This workflow loads a cart subtotal, quotes tax, and saves the invoice to the Actor's SQLite database.
+
+<CodeSnippet file="examples/docs/actors-workflows/simple-workflow/index.ts" title="index.ts" />
+
+</Step>
+
+<Step title="Read the result from a client">
+
+The workflow starts when the Actor starts and runs in the background. Actions run alongside it, so a client can read its progress at any time.
+
+<CodeSnippet file="examples/docs/actors-workflows/simple-workflow/client.ts" title="client.ts" />
+
+</Step>
+
+</Steps>
+
+<DocsButton href="/ecosystem/rivet-workflows/">Rivet Workflows docs</DocsButton>
+
+</Tab>
+
+<Tab title="Vercel Workflow SDK">
+
+<Steps>
+
+<Step title="Create a project">
+
+Set up a [Workflow SDK](https://workflow-sdk.dev/docs/getting-started) project for your framework on Node.js 22 or newer, then install the Rivet World:
+
+```sh
+npm install workflow @rivet-dev/workflow-world
+```
+
+</Step>
+
+<Step title="Write a workflow">
+
+<CodeSnippet file="examples/workflow-sdk/workflows/order.ts" title="workflows/order.ts" />
+
+</Step>
+
+<Step title="Serve it">
+
+The World starts Rivet inside the Workflow SDK process, so there is no second server. With Hono, Nitro compiles the workflow and serves its handler:
+
+<CodeSnippet file="examples/workflow-sdk/nitro.config.ts" title="nitro.config.ts" />
+
+<CodeSnippet file="examples/workflow-sdk/src/server.ts" title="src/server.ts" />
+
+Select the World in `.env`:
+
+```sh title=".env"
+WORKFLOW_TARGET_WORLD=@rivet-dev/workflow-world
+WORKFLOW_RUNTIME_URL=http://127.0.0.1:3000
+```
+
+</Step>
+
+<Step title="Start a run">
+
+```sh
+npm run dev
+curl -X POST http://localhost:3000/orders/42
+```
+
+</Step>
+
+</Steps>
+
+This integration is in beta.
+
+<DocsButton href="/ecosystem/vercel-workflows-sdk/">Vercel Workflow SDK docs</DocsButton>
+
+</Tab>
+
+</Tabs>
+
+## AI-Generated Workflows
+
+Workflows can also come from code an AI wrote. [Dynamic Apps](/dynamic-apps/docs) runs an AI-generated backend in an isolated VM, and that backend can define its own durable workflows that sleep and resume like any other. See [Workflows in Dynamic Apps](/dynamic-apps/docs/workflows).

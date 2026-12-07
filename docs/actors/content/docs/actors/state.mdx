@@ -1,0 +1,54 @@
+---
+title: "In-Memory State"
+description: "Keep live objects and hot data on c.vars. In-memory state is rebuilt on every start and lost when the Rivet Actor sleeps."
+skill: true
+---
+
+In-memory state is the `c.vars` object on each Rivet Actor. Use it for things that only make sense while the Actor runs: live objects that cannot be saved (clients, emitters, timers), per-connection data, and copies of data for fast reads. It is never saved. Store anything that must survive in [SQLite](/docs/actors/sqlite).
+
+Each Actor has its own `c.vars`. Other Actors and clients reach it only through [Actions](/docs/actors/actions).
+
+## Quickstart
+
+<Steps>
+
+<Step title="Declare a starting value with `vars`">
+
+Rivet copies the value with `structuredClone` on every start, so it must be clonable.
+
+<CodeSnippet file="examples/docs/actors-state/ephemeral-basic.ts" />
+
+</Step>
+
+<Step title="Build live objects with `createVars`">
+
+Use `createVars` instead when the value holds objects that cannot be cloned, or must be built at runtime. It runs on every start and can be async. An Actor defines `vars` or `createVars`, not both.
+
+<CodeSnippet file="examples/docs/actors-state/runtime-objects.ts" />
+
+</Step>
+
+</Steps>
+
+## When It Is Lost
+
+In-memory state lives only as long as the Actor's process holds it.
+
+| Event | What happens to `c.vars` |
+| --- | --- |
+| Actor starts or wakes | Built fresh from `vars` or `createVars`. |
+| Actor [sleeps](/docs/actors/lifecycle#sleeping) | Dropped. |
+| Actor crashes or moves to another node | Dropped. |
+| Actor is [destroyed](/docs/actors/destroy) | Dropped. |
+
+Dropping `c.vars` does not stop the work it started. Clear per-Actor timers, subscriptions, and dedicated connections in `onSleep` and `onDestroy`. A pool shared at module scope stays open for the whole process, so do not close it per Actor.
+
+<CodeSnippet file="examples/docs/actors-state/cleanup.ts" />
+
+## Loading Saved Data into Memory
+
+To keep a fast in-memory copy of saved data, load it in `createVars` and write every change to [SQLite](/docs/actors/sqlite) as well. Actions run concurrently, so read [Actions](/docs/actors/actions) before updating the copy across an `await`.
+
+<CodeSnippet file="examples/docs/actors-state/load-from-sqlite.ts" />
+
+Data in an external database works the same way: create its connection pool once at module scope and query it from `createVars`.

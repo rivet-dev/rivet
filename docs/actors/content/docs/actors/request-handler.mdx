@@ -1,0 +1,130 @@
+---
+title: "HTTP & WebSockets"
+description: "Handle raw HTTP requests and WebSocket connections inside a Rivet Actor with onRequest and onWebSocket for custom routes, protocols, and framework integrations."
+skill: true
+---
+
+`onRequest` and `onWebSocket` let a Rivet Actor serve standard HTTP requests and WebSockets, for custom protocols, streaming, and libraries that need a `Request`, `Response`, or `WebSocket`. For typed calls from your app, use [actions](/docs/actors/actions) instead.
+
+## Quickstart
+
+<Steps>
+
+<Step title="Add the handlers">
+
+`onRequest` receives a standard `Request` and returns a `Response`. `onWebSocket` receives a standard `WebSocket`.
+
+<CodeSnippet file="examples/docs/actors-request-handler/quickstart/index.ts" title="index.ts" />
+
+</Step>
+
+<Step title="Call them from a client">
+
+`.fetch()` sends a request to `onRequest`, and `.webSocket()` opens a socket to `onWebSocket`. Both work from a frontend or a backend.
+
+<CodeSnippet file="examples/docs/actors-request-handler/quickstart/client.ts" title="client.ts" />
+
+</Step>
+
+</Steps>
+
+## Ways to Reach an Actor
+
+| Way | Use when | Call |
+|---|---|---|
+| [RivetKit client](#quickstart) | Your app already uses the RivetKit client | `handle.fetch()`, `handle.webSocket()` |
+| [Gateway URL](#gateway-url) | A library or tool needs a plain URL | `handle.getGatewayUrl()` |
+| [HTTP API](#http-api) | The caller cannot use the RivetKit client, such as curl, webhooks, or other languages | `/gateway/{actor}/request/{path}`, `/gateway/{actor}/websocket/{path}` |
+| [Your own server](#proxy-through-your-server) | You add authentication, rate limits, or rewrites before the Actor | `handle.fetch(request)`, `handle.webSocket()` |
+
+The gateway holds requests and WebSockets until the Actor is ready. To skip that wait, see [Skip Ready Wait](/docs/sdks/typescript#skip-ready-wait).
+
+### Gateway URL
+
+`getGatewayUrl()` returns the Actor's gateway URL. Add `/request/{path}` for HTTP or `/websocket/{path}` for a WebSocket. The URL carries routing parameters and the client's token, so edit it with `URL` instead of appending strings, and do not log or share it.
+
+<CodeSnippet file="examples/docs/actors-request-handler/gateway-url.ts" />
+
+### HTTP API
+
+Call the gateway directly. The path after `/request/` or `/websocket/` becomes the request path the handler sees. Method, headers, and body pass through unchanged.
+
+```bash
+# HTTP, routed to onRequest as POST /increment
+curl -X POST "https://rivet.example.com/gateway/{actorId}/request/increment" \
+  -H "x-rivet-token: {token}"
+
+# WebSocket, routed to onWebSocket with path /admin
+wscat -c "wss://rivet.example.com/gateway/{actorId}@{token}/websocket/admin"
+```
+
+See [Gateway Request](/docs/api/gateway/request) and [Raw WebSocket](/docs/api/websockets) for authentication and for addressing an Actor by name instead of ID.
+
+### Proxy Through Your Server
+
+Forward traffic from your own server with the RivetKit client. `.fetch()` accepts a `Request`, so you can forward the incoming one after rewriting its URL.
+
+<Tabs>
+<Tab title="HTTP">
+
+<CodeSnippet file="examples/docs/actors-request-handler/proxy.ts" />
+
+</Tab>
+<Tab title="WebSocket">
+
+<CodeSnippet file="examples/docs/actors-websocket-handler/proxy.ts" />
+
+</Tab>
+</Tabs>
+
+## HTTP Requests
+
+`onRequest` uses the standard `Request` and `Response` types, so WinterTC-compatible routers work inside it. This counter routes with Hono:
+
+<CodeSnippet file="examples/docs/actors-request-handler/hono.ts" />
+
+`OPTIONS` requests are handled by Rivet and do not reach `onRequest`.
+
+### Streaming and Server-Sent Events
+
+Return a `Response` with a `ReadableStream` body to stream data as it becomes available. For server-sent events (SSE), set `Content-Type` to `text/event-stream` and end each event with a blank line.
+
+<CodeGroup>
+<CodeSnippet file="examples/docs/actors-request-handler/sse.ts" title="actor.ts" />
+<CodeSnippet file="examples/docs/actors-request-handler/sse-client.ts" title="client.ts" />
+</CodeGroup>
+
+The request stays active until the stream closes, errors, or the client disconnects. When the client disconnects, `request.signal` aborts: stop producers there and in the stream's `cancel()` callback.
+
+## WebSockets
+
+`onWebSocket` receives the Actor context and a standard `WebSocket`. This chat Actor stores messages in SQLite and sends the history to each new socket:
+
+<CodeSnippet file="examples/docs/actors-websocket-handler/chat-actor.ts" />
+
+`c.request` holds the upgrade request, so you can route on its path and query:
+
+<CodeSnippet file="examples/docs/actors-websocket-handler/accessing-request.ts" />
+
+The handler can be `async` to finish setup, such as loading data, before it adds listeners.
+
+## Connections
+
+`onRequest` and `onWebSocket` run the `onBeforeConnect`, `onConnect`, and `onDisconnect` hooks, and in-flight requests and open WebSockets are listed in `c.conns`. `conn.send()` and `c.broadcast()` have no effect on `onWebSocket` sockets; send with `websocket.send()`. See [Connections](/docs/actors/connections).
+
+## WebSocket Hibernation
+
+*WebSocket hibernation is in beta and disabled by default.*
+
+A hibernatable WebSocket stays open while the Actor sleeps, and the Actor wakes when a message arrives or the socket closes. Without hibernation, a WebSocket closes when the Actor sleeps. Enable it with `canHibernateWebSocket: true`. It applies to `onWebSocket` sockets and to `.connect()` connections.
+
+<CodeSnippet file="examples/docs/actors-websocket-handler/hibernation.ts" />
+
+Where per-connection data lives depends on whether the socket outlives the Actor's memory:
+
+| Socket | Store per-connection data in |
+|---|---|
+| Regular | [`c.vars`](/docs/actors/state), keyed by `conn.id`. Add it in `onConnect` and remove it in `onDisconnect`. |
+| Hibernatable | [SQLite](/docs/actors/sqlite), keyed by `conn.id`. `c.vars` is rebuilt when the Actor wakes, so data kept there is lost. |
+
+A hibernatable socket that closes while the Actor sleeps may never reach `onDisconnect`, so in `onWake` also delete rows whose `conn_id` is not in `c.conns`.

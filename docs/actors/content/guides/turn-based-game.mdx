@@ -5,6 +5,8 @@ description: "Build a turn-based game such as correspondence chess, where a matc
 
 import ExampleLinkBar from "@/components/docs/ExampleLinkBar.astro";
 
+Build a turn-based game such as correspondence chess, where a match Actor validates every move and keeps the board between turns.
+
 <ExampleLinkBar href="https://github.com/rivet-dev/rivet/tree/main/examples/multiplayer-game-patterns/src/actors/turn-based" />
 
 <Diagram
@@ -49,8 +51,8 @@ One `turnBasedMatchmaker` Actor, keyed `["main"]`, hands out matches. It support
 
 <CodeSnippet file="examples/multiplayer-game-patterns/src/actors/turn-based/matchmaker.ts" title="matchmaker.ts" highlight="invite,queue" />
 
-- Every request is an [action](/actors/docs/actions) that returns its result to the caller. `createGame` creates the `turnBasedMatch` Actor, seats the creator as `X` with `createPlayer`, and stores the invite code in the `matches` table. `joinByCode` looks the code up, rejects a full game with `game_full`, and seats the joiner as `O`.
-- Actions run at the same time, so `joinByCode` checks for an open seat and takes it in one [`c.db.transaction`](/actors/docs/sqlite#transactions). Two players can press "Join" at the same moment, and only one of them gets the seat. The joiner is seated after the transaction commits, because a transaction must not wait on another Actor. If seating fails, the seat opens again.
+- Every request is an [action](/docs/actors/actions) that returns its result to the caller. `createGame` creates the `turnBasedMatch` Actor, seats the creator as `X` with `createPlayer`, and stores the invite code in the `matches` table. `joinByCode` looks the code up, rejects a full game with `game_full`, and seats the joiner as `O`.
+- Actions run at the same time, so `joinByCode` checks for an open seat and takes it in one [`c.db.transaction`](/docs/actors/sqlite#transactions). Two players can press "Join" at the same moment, and only one of them gets the seat. The joiner is seated after the transaction commits, because a transaction must not wait on another Actor. If seating fails, the seat opens again.
 - `queueForMatch` adds the player to `player_pool` and calls `attemptPairing`, which takes the two oldest players in one transaction, creates a match, and broadcasts `assignmentReady`. If creating the match fails, `returnToPool` puts both players back. The `assignments` row stores the queueing connection's id, so `getAssignment` only returns it to that connection. `onDisconnect` removes a player from the queue when they close the tab.
 
 </Step>
@@ -66,7 +68,7 @@ Each match is its own `turnBasedMatch` Actor, keyed by the match id. Its SQLite 
 - There is no tick loop. The match only changes when a player moves, so it broadcasts `gameUpdate` from the action that changed it.
 
 <Warning>
-The player id is the only credential in this example. Anyone who knows it can connect as that player. In production, issue a signed token from the matchmaker and check it in `onConnect`, or use [authentication](/guides/authentication).
+The player id is the only credential in this example. Anyone who knows it can connect as that player. In production, issue a signed token from the matchmaker and check it in `onConnect`, or use [authentication](/docs/actors/authentication).
 </Warning>
 
 </Step>
@@ -91,12 +93,12 @@ Turns can be hours apart, so a match should not hold anything open while it wait
 <CodeSnippet file="examples/multiplayer-game-patterns/src/actors/turn-based/match.ts" title="match.ts" highlight="abandon" />
 
 - `onDisconnect` clears the seat's connection. When the last player leaves, and the match is not shutting down, it records `emptySince` and calls `c.schedule.after(EMPTY_MATCH_DESTROY_DELAY_MS, "destroyIfEmpty", emptySince)`. `onConnect` clears `emptySince` again when someone comes back.
-- The [schedule](/actors/docs/schedule) is saved with the Actor, so it still runs `destroyIfEmpty` on time after a restart or a [sleep](/actors/docs/lifecycle#sleeping), and it wakes the Actor to do it. A shutdown disconnects everyone too, but those players reconnect afterward, so it does not start the countdown.
+- The [schedule](/docs/actors/schedule) is saved with the Actor, so it still runs `destroyIfEmpty` on time after a restart or a [sleep](/docs/actors/lifecycle#sleeping), and it wakes the Actor to do it. A shutdown disconnects everyone too, but those players reconnect afterward, so it does not start the countdown.
 - `destroyIfEmpty` refuses to run unless a schedule called it (`c.scheduledFire`), so a client cannot destroy someone else's match. It checks again before it calls `c.destroy()`. It keeps the match if a player is connected, and ignores an older schedule if a player came back and left again, so the match is destroyed `EMPTY_MATCH_DESTROY_DELAY_MS` (10 seconds) after the last player leaves. Tic-tac-toe is played in one sitting, so an empty match is an abandoned one.
 - `onDestroy` calls `closeMatch` on the matchmaker, which deletes the match's invite code and assignments.
 
 <Note>
-For correspondence chess or a word game, keep the match instead of destroying it. Remove `destroyIfEmpty`, the schedule in `onDisconnect`, and `onDestroy`. The board, the turn, and the seats are already saved in SQLite after every change, so the Actor [sleeps](/actors/docs/lifecycle#sleeping) once nobody is connected and wakes with the same board on the next `connect` or `makeMove`. For a turn deadline, such as forfeiting a player who has not moved in three days, call `c.schedule.after(...)` after each move. A [schedule](/actors/docs/schedule) wakes a sleeping Actor when it is due.
+For correspondence chess or a word game, keep the match instead of destroying it. Remove `destroyIfEmpty`, the schedule in `onDisconnect`, and `onDestroy`. The board, the turn, and the seats are already saved in SQLite after every change, so the Actor [sleeps](/docs/actors/lifecycle#sleeping) once nobody is connected and wakes with the same board on the next `connect` or `makeMove`. For a turn deadline, such as forfeiting a player who has not moved in three days, call `c.schedule.after(...)` after each move. A [schedule](/docs/actors/schedule) wakes a sleeping Actor when it is due.
 </Note>
 
 </Step>
@@ -148,5 +150,5 @@ Open `http://localhost:5173` and pick **Turn-Based**. Click **Create Private** t
 ## Next steps
 
 - [Ranked Matchmaking](/guides/ranked-game): pair players by rating and keep a leaderboard.
-- [Schedule & Cron](/actors/docs/schedule): add turn deadlines that wake a sleeping match.
-- [Lifecycle](/actors/docs/lifecycle): how Actors sleep, wake, and get destroyed.
+- [Schedule & Cron](/docs/actors/schedule): add turn deadlines that wake a sleeping match.
+- [Lifecycle](/docs/actors/lifecycle): how Actors sleep, wake, and get destroyed.

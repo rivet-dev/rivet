@@ -1,0 +1,290 @@
+---
+title: "Agent Design Patterns"
+description: "Patterns for agent keys, subagents, agent-to-agent messages, workflows, schedules, background jobs, and shared credentials."
+---
+
+Each agent is an Actor, so agent apps use the same building blocks as the rest of Rivet: keys pick the agent, and agents call other Actors.
+
+## One Agent per Key
+
+The key decides which conversation a prompt continues. Pick it from what the agent should remember:
+
+- **Per user:** a personal assistant remembers everything a user has asked, across every chat.
+- **Per thread:** each Slack thread, support ticket, or chat tab is its own conversation.
+- **Per task:** each job, such as fixing one GitHub issue, starts fresh in its own sandbox. When it's done, an action that calls `c.destroy()` deletes the agent and its sandbox, like `finish` below.
+
+<div style="overflow-x:auto">
+<svg viewBox="0 0 560 220" role="img" aria-label="Each key reaches its own agent: an assistant keyed by user, a Slack thread agent keyed by channel and thread, and an issue fixer keyed by repository and issue, which is deleted after the fix." style="width:100%;min-width:520px;max-width:560px;height:auto;display:block;margin:2.5rem auto;font-family:system-ui,sans-serif">
+  <defs>
+    <marker id="dp-keys-arrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0 L10 5 L0 10 z" fill="rgb(var(--site-ink, 27 25 22))"/></marker>
+  </defs>
+  <rect x="20" y="20" width="230" height="48" rx="7" fill="#ffffff" stroke="#1b1916" stroke-width="1.4"/>
+  <rect x="350" y="20" width="190" height="48" rx="7" fill="#c7e4fb" stroke="#3d9df3" stroke-width="2"/>
+  <path d="M251 44 L348 44" stroke="rgb(var(--site-ink, 27 25 22))" stroke-width="1.4" fill="none" marker-end="url(#dp-keys-arrow)"/>
+  <text x="135" y="49" text-anchor="middle" font-size="13" font-weight="600" fill="#1b1916" font-family="ui-monospace,monospace">assistant/:userId</text>
+  <text x="445" y="41" text-anchor="middle" font-size="14" font-weight="600" fill="#1b1916">Assistant</text>
+  <text x="445" y="58" text-anchor="middle" font-size="12" fill="#56524a">remembers the user</text>
+  <text x="299.5" y="37" text-anchor="middle" font-size="12" fill="#56524a">getOrCreate</text>
+  <rect x="20" y="86" width="230" height="48" rx="7" fill="#ffffff" stroke="#1b1916" stroke-width="1.4"/>
+  <rect x="350" y="86" width="190" height="48" rx="7" fill="#c7e4fb" stroke="#3d9df3" stroke-width="2"/>
+  <path d="M251 110 L348 110" stroke="rgb(var(--site-ink, 27 25 22))" stroke-width="1.4" fill="none" marker-end="url(#dp-keys-arrow)"/>
+  <text x="135" y="115" text-anchor="middle" font-size="13" font-weight="600" fill="#1b1916" font-family="ui-monospace,monospace">slackThread/:channel/:ts</text>
+  <text x="445" y="107" text-anchor="middle" font-size="14" font-weight="600" fill="#1b1916">Slack thread</text>
+  <text x="445" y="124" text-anchor="middle" font-size="12" fill="#56524a">one conversation</text>
+  <text x="299.5" y="103" text-anchor="middle" font-size="12" fill="#56524a">getOrCreate</text>
+  <rect x="20" y="152" width="230" height="48" rx="7" fill="#ffffff" stroke="#1b1916" stroke-width="1.4"/>
+  <rect x="350" y="152" width="190" height="48" rx="7" fill="#c7e4fb" stroke="#3d9df3" stroke-width="2"/>
+  <path d="M251 176 L348 176" stroke="rgb(var(--site-ink, 27 25 22))" stroke-width="1.4" fill="none" marker-end="url(#dp-keys-arrow)"/>
+  <text x="135" y="181" text-anchor="middle" font-size="13" font-weight="600" fill="#1b1916" font-family="ui-monospace,monospace">issueFixer/:repo/:issue</text>
+  <text x="445" y="173" text-anchor="middle" font-size="14" font-weight="600" fill="#1b1916">Issue fixer</text>
+  <text x="445" y="190" text-anchor="middle" font-size="12" fill="#56524a">one fix, then deleted</text>
+  <text x="299.5" y="169" text-anchor="middle" font-size="12" fill="#56524a">getOrCreate</text>
+</svg>
+</div>
+
+<CodeGroup>
+<CodeSnippet product="agents" file="examples/docs/design-patterns/agent-per-key/server.ts" title="server.ts" />
+<CodeSnippet product="agents" file="examples/docs/design-patterns/agent-per-key/client.ts" title="client.ts" />
+</CodeGroup>
+
+Keys are arrays, so a channel id or repository name from a webhook can't break the key's structure. See [Actor Keys](/docs/actors/keys).
+
+The `prompt` action uses the agent's root conversation, so by default the key is the conversation. An agent can also hold more conversations and forks, which lets related conversations share one Actor, one sandbox, and its documents.
+
+## Lead Agent with Subagents
+
+A lead agent hands a focused task to a specialist with its own tools and waits for its answer. The specialist starts with a fresh context, so only the answer comes back.
+
+<div style="overflow-x:auto">
+<svg viewBox="0 0 580 200" role="img" aria-label="The support agent&#x27;s ask_specialist tool sends a question to either the orders specialist, which has the get_order tool, or the engineering specialist, which has a sandbox. The specialist&#x27;s answer comes back as the tool result." style="width:100%;min-width:520px;max-width:580px;height:auto;display:block;margin:2.5rem auto;font-family:system-ui,sans-serif">
+  <defs>
+    <marker id="dp-subagents-arrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0 L10 5 L0 10 z" fill="rgb(var(--site-ink, 27 25 22))"/></marker>
+  </defs>
+  <rect x="20" y="72" width="170" height="56" rx="7" fill="#c7e4fb" stroke="#3d9df3" stroke-width="2"/>
+  <rect x="340" y="30" width="220" height="48" rx="7" fill="#c7e4fb" stroke="#3d9df3" stroke-width="2"/>
+  <rect x="340" y="122" width="220" height="48" rx="7" fill="#c7e4fb" stroke="#3d9df3" stroke-width="2"/>
+  <g stroke="rgb(var(--site-ink, 27 25 22))" stroke-width="1.4" fill="none">
+    <path d="M191 100 L270 100 L270 54 L338 54" marker-end="url(#dp-subagents-arrow)"/>
+    <path d="M270 100 L270 146 L338 146" marker-end="url(#dp-subagents-arrow)"/>
+  </g>
+  <text x="105" y="97" text-anchor="middle" font-size="14" font-weight="600" fill="#1b1916">Support agent</text>
+  <text x="105" y="114" text-anchor="middle" font-size="12" fill="#56524a">ask_specialist tool</text>
+  <text x="450" y="51" text-anchor="middle" font-size="14" font-weight="600" fill="#1b1916">Orders specialist</text>
+  <text x="450" y="68" text-anchor="middle" font-size="12" fill="#56524a">get_order tool</text>
+  <text x="450" y="143" text-anchor="middle" font-size="14" font-weight="600" fill="#1b1916">Engineering specialist</text>
+  <text x="450" y="160" text-anchor="middle" font-size="12" fill="#56524a">sandbox</text>
+  <text x="230" y="92" text-anchor="middle" font-size="12" fill="#56524a">question</text>
+</svg>
+</div>
+
+<CodeGroup>
+<CodeSnippet product="agents" file="examples/docs/subagents/server.ts" title="server.ts" />
+<CodeSnippet product="agents" file="examples/docs/subagents/specialists.ts" title="specialists.ts" />
+<CodeSnippet product="agents" file="examples/docs/subagents/client.ts" title="client.ts" />
+</CodeGroup>
+
+The `get_order` tool in `get-order.ts` is the one from [Custom Tools](/docs/actors/agents/custom-tools).
+
+Here each specialist is its own Actor with its own tools and sandbox, and the tool holds the lead's process while it waits. When the subagent only needs a fresh context in the lead's environment, run it as a child conversation in the same agent instead. The tool call parks until the child's submission settles, and aborting the lead aborts the child. See [Subagents](/guides/subagents) to choose between them.
+
+## Agents Messaging Each Other
+
+When an agent hands work off and doesn't need the answer, it sends a message instead of waiting. The receiving agent schedules its own prompt, so the message survives the sender going away.
+
+<div style="overflow-x:auto">
+<svg viewBox="0 0 600 130" role="img" aria-label="The coder agent calls requestReview on the reviewer agent for the repository and returns right away." style="width:100%;min-width:520px;max-width:600px;height:auto;display:block;margin:2.5rem auto;font-family:system-ui,sans-serif">
+  <defs>
+    <marker id="dp-messaging-arrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0 L10 5 L0 10 z" fill="rgb(var(--site-ink, 27 25 22))"/></marker>
+  </defs>
+  <rect x="20" y="40" width="150" height="52" rx="7" fill="#c7e4fb" stroke="#3d9df3" stroke-width="2"/>
+  <rect x="380" y="40" width="190" height="52" rx="7" fill="#c7e4fb" stroke="#3d9df3" stroke-width="2"/>
+  <g stroke="rgb(var(--site-ink, 27 25 22))" stroke-width="1.4" fill="none">
+    <path d="M171 66 L378 66" marker-end="url(#dp-messaging-arrow)"/>
+  </g>
+  <text x="95" y="71" text-anchor="middle" font-size="14" font-weight="600" fill="#1b1916">Coder agent</text>
+  <text x="475" y="63" text-anchor="middle" font-size="14" font-weight="600" fill="#1b1916">Reviewer agent</text>
+  <text x="475" y="80" text-anchor="middle" font-size="12" fill="#56524a">key: repository</text>
+  <text x="274.5" y="59" text-anchor="middle" font-size="12" fill="#56524a">requestReview()</text>
+  <text x="274.5" y="82" text-anchor="middle" font-size="12" fill="#56524a">returns right away</text>
+</svg>
+</div>
+
+<CodeGroup>
+<CodeSnippet product="agents" file="examples/docs/agent-to-agent/coder.ts" title="coder.ts" />
+<CodeSnippet product="agents" file="examples/docs/agent-to-agent/server.ts" title="server.ts" />
+<CodeSnippet product="agents" file="examples/docs/agent-to-agent/client.ts" title="client.ts" />
+</CodeGroup>
+
+See [Agent-to-Agent Messages](/guides/agent-to-agent).
+
+## Agent as a Workflow Step
+
+When the work has fixed steps, waits, or retries, let a workflow drive the agent. Each step prompts the agent and waits for its answer.
+
+<div style="overflow-x:auto">
+<svg viewBox="0 0 600 130" role="img" aria-label="A workflow step prompts an agent. The workflow retries the step if it throws." style="width:100%;min-width:520px;max-width:600px;height:auto;display:block;margin:2.5rem auto;font-family:system-ui,sans-serif">
+  <defs>
+    <marker id="dp-workflow-arrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0 L10 5 L0 10 z" fill="rgb(var(--site-ink, 27 25 22))"/></marker>
+  </defs>
+  <rect x="20" y="40" width="170" height="52" rx="7" fill="#ffffff" stroke="#1b1916" stroke-width="1.4"/>
+  <rect x="380" y="40" width="150" height="52" rx="7" fill="#c7e4fb" stroke="#3d9df3" stroke-width="2"/>
+  <g stroke="rgb(var(--site-ink, 27 25 22))" stroke-width="1.4" fill="none">
+    <path d="M191 66 L378 66" marker-end="url(#dp-workflow-arrow)"/>
+  </g>
+  <text x="105" y="63" text-anchor="middle" font-size="14" font-weight="600" fill="#1b1916">Workflow step</text>
+  <text x="105" y="80" text-anchor="middle" font-size="12" fill="#56524a">triage</text>
+  <text x="455" y="71" text-anchor="middle" font-size="14" font-weight="600" fill="#1b1916">Agent</text>
+  <text x="284.5" y="59" text-anchor="middle" font-size="12" fill="#56524a">prompt</text>
+</svg>
+</div>
+
+```sh
+npm add @rivet-dev/workflows
+```
+
+<CodeGroup>
+<CodeSnippet product="agents" file="examples/docs/workflows/server.ts" title="server.ts" />
+<CodeSnippet product="agents" file="examples/docs/workflows/client.ts" title="client.ts" />
+</CodeGroup>
+
+See [Workflows](/guides/agent-workflows).
+
+## Scheduled Agents
+
+An agent can wake itself on a schedule and sleep between runs.
+
+<div style="overflow-x:auto">
+<svg viewBox="0 0 600 130" role="img" aria-label="A cron schedule on the agent calls its prompt action every morning." style="width:100%;min-width:520px;max-width:600px;height:auto;display:block;margin:2.5rem auto;font-family:system-ui,sans-serif">
+  <defs>
+    <marker id="dp-schedule-arrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0 L10 5 L0 10 z" fill="rgb(var(--site-ink, 27 25 22))"/></marker>
+  </defs>
+  <rect x="20" y="40" width="170" height="52" rx="7" fill="#ffffff" stroke="#1b1916" stroke-width="1.4"/>
+  <rect x="380" y="40" width="150" height="52" rx="7" fill="#c7e4fb" stroke="#3d9df3" stroke-width="2"/>
+  <g stroke="rgb(var(--site-ink, 27 25 22))" stroke-width="1.4" fill="none">
+    <path d="M191 66 L378 66" marker-end="url(#dp-schedule-arrow)"/>
+  </g>
+  <text x="105" y="63" text-anchor="middle" font-size="14" font-weight="600" fill="#1b1916">Cron</text>
+  <text x="105" y="80" text-anchor="middle" font-size="12" fill="#56524a">0 9 * * *</text>
+  <text x="455" y="63" text-anchor="middle" font-size="14" font-weight="600" fill="#1b1916">Agent</text>
+  <text x="455" y="80" text-anchor="middle" font-size="12" fill="#56524a">asleep between runs</text>
+  <text x="284.5" y="59" text-anchor="middle" font-size="12" fill="#56524a">prompt</text>
+</svg>
+</div>
+
+<CodeGroup>
+<CodeSnippet product="agents" file="examples/docs/schedules/server.ts" title="server.ts" />
+<CodeSnippet product="agents" file="examples/docs/schedules/client.ts" title="client.ts" />
+</CodeGroup>
+
+See [Schedules](/guides/agent-schedules).
+
+## Background Agents That Must Finish
+
+When nobody is watching a run, such as an agent started by a webhook, a crash must not lose the work or repeat a side effect. Every model call and tool call of a [`pi()`](/docs/actors/durable-agents) run is saved before the next step starts, so the run continues where it stopped. Pass a `requestId`, so a redelivered webhook returns the first submission instead of starting a second run.
+
+<div style="overflow-x:auto">
+<svg viewBox="0 0 600 130" role="img" aria-label="A GitHub webhook submits the issue to the fixer agent with the delivery id as requestId. The fixer agent opens a pull request, a tool that is never repeated after a crash." style="width:100%;min-width:520px;max-width:600px;height:auto;display:block;margin:2.5rem auto;font-family:system-ui,sans-serif">
+  <defs>
+    <marker id="dp-background-arrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0 L10 5 L0 10 z" fill="rgb(var(--site-ink, 27 25 22))"/></marker>
+  </defs>
+  <rect x="20" y="40" width="150" height="52" rx="7" fill="#ffffff" stroke="#1b1916" stroke-width="1.4"/>
+  <rect x="240" y="40" width="150" height="52" rx="7" fill="#c7e4fb" stroke="#3d9df3" stroke-width="2"/>
+  <rect x="440" y="40" width="140" height="52" rx="7" fill="#ffffff" stroke="#1b1916" stroke-width="1.4"/>
+  <g stroke="rgb(var(--site-ink, 27 25 22))" stroke-width="1.4" fill="none">
+    <path d="M171 66 L238 66" marker-end="url(#dp-background-arrow)"/>
+    <path d="M391 66 L438 66" marker-end="url(#dp-background-arrow)"/>
+  </g>
+  <text x="95" y="63" text-anchor="middle" font-size="14" font-weight="600" fill="#1b1916">GitHub webhook</text>
+  <text x="95" y="80" text-anchor="middle" font-size="12" fill="#56524a">requestId: delivery</text>
+  <text x="315" y="63" text-anchor="middle" font-size="14" font-weight="600" fill="#1b1916">Fixer agent</text>
+  <text x="315" y="80" text-anchor="middle" font-size="12" fill="#56524a">key: repo, issue</text>
+  <text x="510" y="63" text-anchor="middle" font-size="14" font-weight="600" fill="#1b1916">Open PR</text>
+  <text x="510" y="80" text-anchor="middle" font-size="12" fill="#56524a">never repeated</text>
+  <text x="204.5" y="58" text-anchor="middle" font-size="12" fill="#56524a">submit</text>
+</svg>
+</div>
+
+<CodeGroup>
+<CodeSnippet product="agents" file="examples/docs/design-patterns/background-job/server.ts" title="server.ts" />
+<CodeSnippet product="agents" file="examples/docs/design-patterns/background-job/client.ts" title="client.ts" />
+</CodeGroup>
+
+- The `conversation.submit` action returns once the input is saved, so the webhook answers right away while the agent works.
+- The `open_pull_request` tool has no `replay`, so a call cut off by a crash isn't repeated. The model is told the call was interrupted. Mark only tools that are safe to run twice as `replay: "safe"`.
+- When you ship new code, the Actor lets the run finish, for up to `sleepGracePeriod`, before it restarts on the new version. Anything still running then carries on from its last saved step.
+
+See [Resuming a run](/docs/actors/agents/durability#resuming-a-run).
+
+## Credentials Shared per Tenant
+
+Start agent keys with the tenant id, and pick the `credentials` Actor from it. Every agent in a tenant shares one set of model logins, and never sees another tenant's.
+
+<div style="overflow-x:auto">
+<svg viewBox="0 0 600 220" role="img" aria-label="Agents keyed acme/alice and acme/bob share the acme credentials Actor. The agent keyed globex/carol uses the globex credentials Actor." style="width:100%;min-width:520px;max-width:600px;height:auto;display:block;margin:2.5rem auto;font-family:system-ui,sans-serif">
+  <defs>
+    <marker id="dp-tenant-arrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0 L10 5 L0 10 z" fill="rgb(var(--site-ink, 27 25 22))"/></marker>
+  </defs>
+  <rect x="20" y="20" width="170" height="44" rx="7" fill="#c7e4fb" stroke="#3d9df3" stroke-width="2"/>
+  <rect x="20" y="84" width="170" height="44" rx="7" fill="#c7e4fb" stroke="#3d9df3" stroke-width="2"/>
+  <rect x="20" y="156" width="170" height="44" rx="7" fill="#c7e4fb" stroke="#3d9df3" stroke-width="2"/>
+  <rect x="370" y="52" width="200" height="44" rx="7" fill="#ffffff" stroke="#1b1916" stroke-width="1.4"/>
+  <rect x="370" y="156" width="200" height="44" rx="7" fill="#ffffff" stroke="#1b1916" stroke-width="1.4"/>
+  <g stroke="rgb(var(--site-ink, 27 25 22))" stroke-width="1.4" fill="none">
+    <path d="M191 42 L300 42 L300 74 L368 74" marker-end="url(#dp-tenant-arrow)"/>
+    <path d="M191 106 L300 106 L300 74"/>
+    <path d="M191 178 L368 178" marker-end="url(#dp-tenant-arrow)"/>
+  </g>
+  <text x="105" y="47" text-anchor="middle" font-size="14" font-weight="600" fill="#1b1916" font-family="ui-monospace,monospace">[&quot;acme&quot;, &quot;alice&quot;]</text>
+  <text x="105" y="111" text-anchor="middle" font-size="14" font-weight="600" fill="#1b1916" font-family="ui-monospace,monospace">[&quot;acme&quot;, &quot;bob&quot;]</text>
+  <text x="105" y="183" text-anchor="middle" font-size="14" font-weight="600" fill="#1b1916" font-family="ui-monospace,monospace">[&quot;globex&quot;, &quot;carol&quot;]</text>
+  <text x="470" y="79" text-anchor="middle" font-size="14" font-weight="600" fill="#1b1916">credentials acme</text>
+  <text x="470" y="183" text-anchor="middle" font-size="14" font-weight="600" fill="#1b1916">credentials globex</text>
+</svg>
+</div>
+
+<CodeGroup>
+<CodeSnippet product="agents" file="examples/docs/design-patterns/tenant-credentials/server.ts" title="server.ts" />
+<CodeSnippet product="agents" file="examples/docs/design-patterns/tenant-credentials/credentials.ts" title="credentials.ts" />
+<CodeSnippet product="agents" file="examples/docs/design-patterns/tenant-credentials/client.ts" title="client.ts" />
+</CodeGroup>
+
+See [User Subscriptions](/docs/actors/agents/user-subscriptions).
+
+## Anti-Patterns
+
+### One Agent for Every User
+
+With a single key for everyone, every user shares one conversation and its history. A prompt from one user waits in the queue while another user's prompt runs.
+
+<CodeSnippet product="agents" file="examples/docs/design-patterns/one-agent.ts" title="answer.ts" />
+
+**Solution:** Key the agent by user, thread, or task.
+
+### A New Key per Request
+
+A new key creates a new agent with an empty conversation, so the agent forgets the conversation after every message and leaves an Actor behind.
+
+<CodeSnippet product="agents" file="examples/docs/design-patterns/key-per-request.ts" title="answer.ts" />
+
+**Solution:** Reuse the key of the conversation the message belongs to.
+
+### Webhooks Without a `requestId`
+
+Webhook providers deliver the same event again when your handler is slow or fails. Without a `requestId`, each delivery starts its own run, so the agent does the work twice and a tool with side effects can run twice.
+
+**Solution:** Pass the delivery id as the `requestId` of every submission. See [Background Agents That Must Finish](#background-agents-that-must-finish).
+
+## Where to Go Next
+
+| Goal | Read |
+| --- | --- |
+| Give agents model access | [Models & Keys](/docs/actors/agents/models#model-access) |
+| Give the agent your own APIs | [Custom Tools](/docs/actors/agents/custom-tools) |
+| Let the agent run commands and edit files | [Sandboxes](/guides/agent-sandboxes), then [File and Shell Tools](/docs/actors/agents/built-in-tools) |
+| Run agents on your users' own subscriptions | [User Subscriptions](/docs/actors/agents/user-subscriptions) |
+| Make runs finish after a crash, with no one to retry them | [Durability](/docs/actors/agents/durability) |
+| Wait for a person before a risky action | [Human in the Loop](/guides/human-in-the-loop#pause-a-pi-agents-tool-call) |
+| Talk to users in Slack, Linear, GitHub, or Discord | [Slack](/guides/connect-slack) and the other connectors |
+| See what happens while an agent answers a prompt | [Call the agent](/docs/actors/agents/conversations#call-the-agent) |
+| Build a chat UI | [React](/docs/actors/agents/react) |
+| Secure and deploy agents | [Security](/docs/actors/agents/security), then [Deploy](/docs/deploy) |

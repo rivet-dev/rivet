@@ -1,0 +1,35 @@
+---
+title: "Requests"
+description: "Call a Rivet Actor with typed actions from the RivetKit client, or serve standard HTTP requests from it with onRequest."
+---
+
+A client calls a Rivet Actor and gets a response back. Use actions by default: they are typed end to end. Use low-level HTTP when the caller cannot use the RivetKit client or needs a standard `Request` and `Response`.
+
+| Use | When | From a client |
+|---|---|---|
+| **Actions** | Your app calls the Actor through the RivetKit client | `await handle.addNote("ship it")` |
+| **Low-Level HTTP** | Webhooks, existing HTTP clients, streaming responses | `await handle.fetch("/count")` |
+
+Both reach the same Actor by its key, so one Actor can serve both.
+
+## Actions
+
+An action is a function on the Actor that clients call by name. Arguments and results are typed, and the first call starts the Actor.
+
+<CodeGroup workspace>
+<CodeSnippet file="examples/docs/overview/actions.ts" title="actions.ts" />
+<CodeSnippet file="examples/docs/overview/actions-client.ts" title="client.ts" />
+</CodeGroup>
+
+<DocsButton href="/docs/actors/actions">Actions docs</DocsButton>
+
+## Low-Level HTTP
+
+`onRequest` takes a standard `Request` and returns a `Response`. Clients reach it with `.fetch()`, or over plain HTTP through the gateway.
+
+<CodeGroup workspace>
+<CodeSnippet file="examples/docs/actors-request-handler/via-client/index.ts" title="index.ts" />
+<CodeSnippet file="examples/docs/actors-request-handler/via-client/client.ts" title="client.ts" />
+</CodeGroup>
+
+<DocsButton href="/docs/actors/request-handler">HTTP & WebSockets docs</DocsButton>

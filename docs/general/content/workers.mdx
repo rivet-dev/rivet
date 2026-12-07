@@ -17,7 +17,7 @@ RIVET_POOL=default
 
 `RIVET_POOL` defaults to `default`. The pool must be configured in the selected namespace before the node connects.
 
-Actor traffic uses the outbound connection, so nodes need no public URL or inbound port. Your app can expose its own [health and metrics routes](/actors/docs/http-server#add-health-and-metrics-routes).
+Actor traffic uses the outbound connection, so nodes need no public URL or inbound port. Your app can expose its own [health and metrics routes](/docs/actors/http-server#add-health-and-metrics-routes).
 
 ## Add capacity
 
@@ -27,4 +27,4 @@ When a node stops, its Actors sleep and can wake on another node in the pool. Se
 
 ## Deploy
 
-Use the shared [node deployment guides](/docs/deploy/self-host/workers/) for Kubernetes, Docker, virtual machines, and other platforms that run a persistent process. Nodes can connect to Rivet Cloud or a self-hosted control plane.
+Use the shared [node deployment guides](/docs/deploy/self-host/nodes/) for Kubernetes, Docker, virtual machines, and other platforms that run a persistent process. Nodes can connect to Rivet Cloud or a self-hosted control plane.

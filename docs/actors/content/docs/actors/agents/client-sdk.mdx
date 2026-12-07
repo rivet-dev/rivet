@@ -1,0 +1,106 @@
+---
+title: "Client SDK"
+description: "Call a durable agent from your backend, scripts, or a browser with rivetkit/client, and stream its work."
+---
+
+The client is the `rivetkit/client` package. It calls actions on the agent and gets the agent's events over a connection. A browser connects with a short-lived token from your backend.
+
+<div style="overflow-x:auto">
+<svg viewBox="0 0 640 300" role="img" aria-label="client.ts calls actions on the agent and receives its events over a connection. A browser fetches a short-lived token from token.ts, then connects to the agent with it." style="width:100%;min-width:520px;max-width:640px;height:auto;display:block;margin:2.5rem auto;font-family:system-ui,sans-serif">
+  <defs>
+    <marker id="client-sdk-arrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0 L10 5 L0 10 z" fill="rgb(var(--site-ink, 27 25 22))"/></marker>
+  </defs>
+  <rect x="20" y="40" width="150" height="52" rx="7" fill="#ffffff" stroke="#1b1916" stroke-width="1.4"/>
+  <rect x="20" y="200" width="150" height="52" rx="7" fill="#ffffff" stroke="#1b1916" stroke-width="1.4"/>
+  <rect x="250" y="200" width="150" height="52" rx="7" fill="#ffffff" stroke="#1b1916" stroke-width="1.4"/>
+  <rect x="470" y="110" width="150" height="60" rx="7" fill="#c7e4fb" stroke="#3d9df3" stroke-width="2"/>
+  <g stroke="rgb(var(--site-ink, 27 25 22))" stroke-width="1.4" fill="none">
+    <path d="M171 58 L440 58 L440 122 L468 122" marker-end="url(#client-sdk-arrow)"/>
+    <path d="M469 140 L420 140 L420 76 L172 76" marker-end="url(#client-sdk-arrow)" stroke-dasharray="5 4"/>
+    <path d="M171 226 L248 226" marker-end="url(#client-sdk-arrow)"/>
+    <path d="M95 199 L95 158 L468 158" marker-end="url(#client-sdk-arrow)"/>
+  </g>
+  <text x="95" y="63" text-anchor="middle" font-size="14" font-weight="600" fill="#1b1916">client.ts</text>
+  <text x="95" y="80" text-anchor="middle" font-size="12" fill="#56524a">your backend</text>
+  <text x="95" y="223" text-anchor="middle" font-size="14" font-weight="600" fill="#1b1916">Browser</text>
+  <text x="95" y="240" text-anchor="middle" font-size="12" fill="#56524a">browser.ts</text>
+  <text x="325" y="223" text-anchor="middle" font-size="14" font-weight="600" fill="#1b1916">token.ts</text>
+  <text x="325" y="240" text-anchor="middle" font-size="12" fill="#56524a">issueToken</text>
+  <text x="545" y="145" text-anchor="middle" font-size="14" font-weight="600" fill="#1b1916">Agent Actor</text>
+  <text x="300" y="51" text-anchor="middle" font-size="12" fill="#56524a">actions</text>
+  <text x="300" y="92" text-anchor="middle" font-size="12" fill="#56524a">events</text>
+  <text x="209.5" y="219" text-anchor="middle" font-size="12" fill="#56524a">fetch token</text>
+  <text x="300" y="151" text-anchor="middle" font-size="12" fill="#56524a">connect with token</text>
+</svg>
+</div>
+
+<CodeGroup>
+<CodeSnippet product="agents" file="examples/docs/client-sdk/client.ts" title="client.ts" />
+<CodeSnippet product="agents" file="examples/docs/client-sdk/server.ts" title="server.ts" />
+</CodeGroup>
+
+## Handles and connections
+
+- With no options, `createClient()` reads `RIVET_ENDPOINT`, `RIVET_NAMESPACE`, and `RIVET_TOKEN` from the environment, and defaults to a local Rivet at `localhost:6420`.
+- The `getOrCreate` method returns a handle to the agent with that key, and creates the agent on first use. Actions called on the handle, like `conversation.context`, are single requests.
+- An agent starts with one root conversation. The `harness.root()` action returns its id, and `prompt` uses it unless you pass a `conversationId`.
+- Calling `connect()` opens a live connection that can receive events. Actions called before it opens wait until it does.
+- A dropped connection reconnects on its own. The `onStatusChange` callback reports `connecting`, `connected`, and `disconnected`, and `idle` after `dispose()` closes the connection for good.
+
+## Events
+
+Events go only to a connection that asks for them. Call `conversation.watch(id)` on the connection. It returns the conversation's view as `{ value }`, including any answer in progress, and then the connection receives `pi.view` frames as the agent works.
+
+- Each frame after the first value has Chord operations in `ops`. Apply them with `applyImmutable` from `@earendil-works/chord/delta`, which you install with `npm add @earendil-works/chord`.
+- The view holds the newest entries of the transcript. Read older ones with `conversation.entries`.
+- The `seq` number goes up by one for each frame. If a number is missing, call `conversation.watch` again to get a new view.
+- To stop listening, call the function that `on` returns, or `conversation.unwatch(id)`.
+
+See [Stream a conversation](#stream-a-conversation) for what the view holds.
+
+## Stream a conversation
+
+<CodeSnippet product="agents" file="examples/docs/pi/stream.ts" title="stream.ts" />
+
+The `conversation.watch(id)` action returns `{ value }`, the conversation's view, including a partial answer, so a client that connects late catches up. Then the agent sends `pi.view` frames to that connection only. Each frame has `conversationId`, `seq`, and either `value` or `ops`. A frame with `seq` 0 has a `value`, which replaces everything the client had.
+
+| In the view | What it shows |
+| --- | --- |
+| `entries` | The newest entries of the transcript, starting with the newest 50. |
+| `before` | The id of the entry just before `entries`. It is absent when `entries` reaches the start of the transcript. |
+| `docs["pi.live"].run` | Present while a run is in progress. |
+| `docs["pi.live"].generation` | The partial answer in `message`, and the retry backoff in `retry`. |
+| `docs["pi.live"].tools` | The tools of the current round, each with a `name`, a `status`, and its running `output`. |
+| `docs["pi.live"].compactions` | Older messages are being summarized to free up context. |
+| `docs["pi.live"].runFailure` | Why the newest run ended without an answer. |
+| `docs["pi.inbox"]` | Messages waiting for the current run. |
+| `docs["pi.usage"]` | The conversation's token and cost totals. |
+
+To read older entries, pass `before` to `conversation.entries(id, { maxEntryId: before }, limit)`. To read the messages the model sees, call `conversation.context(id)`, which returns `{ messages }`.
+
+Many clients can watch the same conversation at once. Each gets its own view and frames, so several users can follow and steer one agent together.
+
+## Results and errors
+
+The `prompt` action resolves with `{ status, text }` when the run ends, and its `requestId` and `whenBusy` options decide what a resent prompt or a prompt during a run does. See [Call the agent](/docs/actors/agents/conversations#call-the-agent).
+
+- The `prompt` action rejects with an `ActorError` when the action itself fails. For example, the run passes the ten-minute action timeout (`action_timed_out`). A timeout only stops the wait.
+- To start a run without waiting for it, call `conversation.submit(id, { type: "input", content })`. Follow its progress with `conversation.watch`.
+
+## Browsers
+
+A browser shouldn't hold your Rivet credentials. Your backend checks who the user is, then mints a short-lived token that reaches only their agent.
+
+<CodeGroup>
+<CodeSnippet product="agents" file="examples/docs/client-sdk/browser.ts" title="browser.ts" />
+<CodeSnippet product="agents" file="examples/docs/client-sdk/token.ts" title="token.ts" />
+</CodeGroup>
+
+- In `token.ts`, your backend resolves the user's agent and calls `issueToken`, which returns a token for that one agent that expires in 15 minutes.
+- In `browser.ts`, the client connects with `getForId`, and `getToken` fetches a new token whenever the old one expires, so the connection stays up.
+
+See [JWTs](/docs/jwt) and [Authentication](/docs/authentication).
+
+The same actions work over HTTP. See the curl tab in the [Quickstart](/docs/actors/durable-agents#quickstart).
+
+See the [client documentation](/docs/sdks/typescript) in the Actors docs for everything `rivetkit/client` can do.

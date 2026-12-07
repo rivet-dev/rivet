@@ -6,6 +6,8 @@ templates: ["per-tenant-database"]
 
 import ExampleLinkBar from "@/components/docs/ExampleLinkBar.astro";
 
+Give every tenant its own SQLite database by running one Rivet Actor per tenant, with tables and migrations scoped to that tenant.
+
 <ExampleLinkBar href="https://github.com/rivet-dev/rivet/tree/main/examples/per-tenant-database" />
 
 <Diagram
@@ -54,16 +56,16 @@ Each tenant is its own `companyDatabase` Actor:
 
 <CodeSnippet file="examples/per-tenant-database/src/index.ts" title="index.ts" highlight="actor,registry" />
 
-- The [key](/actors/docs/keys) is the tenant id. `companyDatabase["Acme"]` always reaches the same Actor, and two tenants can never share one. Reaching another tenant's data means building the wrong key, not forgetting a `WHERE` clause.
+- The [key](/docs/actors/keys) is the tenant id. `companyDatabase["Acme"]` always reaches the same Actor, and two tenants can never share one. Reaching another tenant's data means building the wrong key, not forgetting a `WHERE` clause.
 - Keys are arrays, so the tenant id is passed as `[tenantId]` and never concatenated into a string such as `"tenant:" + tenantId`. There is nothing to escape.
-- `onCreate` runs once, the first time a tenant's Actor is created, after the tables exist. It reads the tenant id from `c.key[0]` and inserts the single `company` row that tracks when the tenant's database was created and last updated. See [Lifecycle](/actors/docs/lifecycle).
+- `onCreate` runs once, the first time a tenant's Actor is created, after the tables exist. It reads the tenant id from `c.key[0]` and inserts the single `company` row that tracks when the tenant's database was created and last updated. See [Lifecycle](/docs/actors/lifecycle).
 - `setup({ use: { companyDatabase } })` registers the Actor, and `registry.start()` serves it on port 6420.
 
 </Step>
 
 <Step title="Define the schema and migration">
 
-`db({ onMigrate })` gives every `companyDatabase` Actor its own [SQLite](/actors/docs/sqlite) database and creates the tables in it:
+`db({ onMigrate })` gives every `companyDatabase` Actor its own [SQLite](/docs/actors/sqlite) database and creates the tables in it:
 
 <CodeSnippet file="examples/per-tenant-database/src/index.ts" title="index.ts" highlight="schema" />
 
@@ -73,7 +75,7 @@ Each tenant is its own `companyDatabase` Actor:
 - The schema enforces its own rules. `company` can only hold the row with `id = 1`, and `projects.status` must be `planning`, `active`, or `done`.
 
 <Note>
-SQLite fits tenant data that is relational, grows over time, or needs queries. For a small dataset per tenant that always fits in memory, plain [state](/actors/docs/state) is simpler: the same one Actor per tenant model works, but there are no tables or queries. If you want a typed schema and generated migration files, use [SQLite with Drizzle](/actors/docs/sqlite-drizzle) on the same database.
+SQLite fits tenant data that is relational, grows over time, or needs queries. For a small dataset per tenant that always fits in memory, plain [state](/docs/actors/state) is simpler: the same one Actor per tenant model works, but there are no tables or queries. If you want a typed schema and generated migration files, use [SQLite with Drizzle](/docs/actors/sqlite-drizzle) on the same database.
 </Note>
 
 </Step>
@@ -86,12 +88,12 @@ The actions are plain SQL against the tenant's tables:
 
 - `c.db.execute<Employee>(...)` returns the rows as an array of `Employee` objects, ordered by `id`. `getStats` counts both tables with subqueries and reads the timestamps from the `company` row.
 - Every query uses `?` placeholders, so names and roles from the client never end up inside the SQL string.
-- Each write runs inside `c.db.transaction`. The `INSERT ... RETURNING` and the `UPDATE` of `company.updated_at` either both happen or neither does. A project with an unknown status fails the `CHECK` constraint, the transaction rolls back, and the caller gets an error. The static `name` groups the transaction in [SQLite profiling](/actors/docs/sqlite-profiling).
+- Each write runs inside `c.db.transaction`. The `INSERT ... RETURNING` and the `UPDATE` of `company.updated_at` either both happen or neither does. A project with an unknown status fails the `CHECK` constraint, the transaction rolls back, and the caller gets an error. The static `name` groups the transaction in [SQLite profiling](/docs/actors/sqlite-profiling).
 - The Actor is the only writer to its tenant's database, so the writes need no locks, and `AUTOINCREMENT` gives each tenant its own id sequence.
-- Queries only ever see one tenant. A query across tenants, such as an admin report, needs a separate path: call each tenant's Actor with [actor-to-actor calls](/actors/docs/communicating-between-actors), or copy the rows you need into a shared analytics store.
+- Queries only ever see one tenant. A query across tenants, such as an admin report, needs a separate path: call each tenant's Actor with [actor-to-actor calls](/docs/actors/actions#calling-other-actors), or copy the rows you need into a shared analytics store.
 
 <Warning>
-`listEmployees` and `listProjects` return every row with no limit, and the actions only trim their input. In production, add `LIMIT` with pagination, cap the length of names and roles, and check each caller's role before `addEmployee` and `addProject`, not only when they connect. See [Permissions](/actors/docs/permissions).
+`listEmployees` and `listProjects` return every row with no limit, and the actions only trim their input. In production, add `LIMIT` with pagination, cap the length of names and roles, and check each caller's role before `addEmployee` and `addProject`, not only when they connect. See [Permissions](/docs/actors/permissions).
 </Warning>
 
 </Step>
@@ -102,7 +104,7 @@ After each write commits, the Actor pushes the new row to every dashboard that h
 
 <CodeSnippet file="examples/per-tenant-database/src/index.ts" title="index.ts" highlight="broadcast" />
 
-- `events` declares `employeeAdded` and `projectAdded` as typed [events](/actors/docs/events) carrying the same `Employee` and `Project` rows the list actions return.
+- `events` declares `employeeAdded` and `projectAdded` as typed [events](/docs/actors/events) carrying the same `Employee` and `Project` rows the list actions return.
 - `c.broadcast` runs after the transaction has committed, so a row other clients have seen is already saved. The action also returns the row to the caller.
 - A broadcast only reaches the connections of this tenant's Actor. Dashboards open on another company never receive it.
 
@@ -114,7 +116,7 @@ The React dashboard connects to the Actor for the signed-in company, loads its d
 
 <CodeSnippet file="examples/per-tenant-database/frontend/App.tsx" title="App.tsx" region="client" highlight="connect,events,add" />
 
-- `createRivetKit<typeof registry>` returns hooks typed against the backend. See the [React client](/actors/docs/clients/react).
+- `createRivetKit<typeof registry>` returns hooks typed against the backend. See the [React client](/docs/sdks/react).
 - `useActor({ name: "companyDatabase", key: [companyName] })` connects to that company's Actor and creates it, with its database, if it does not exist yet. Switching companies connects to a different Actor, so the whole dataset swaps.
 - Once `company.connection` is ready, the dashboard calls `listEmployees`, `listProjects`, and `getStats` together. After that, `useEvent` appends each new row and refreshes the stats.
 - `addEmployee` and `addProject` only wait for the action. The new row shows up through the same event that every other open dashboard receives.
@@ -123,7 +125,7 @@ The React dashboard connects to the Actor for the signed-in company, loads its d
 In the example, the visitor types a company name and that string becomes the Actor key, so anyone can read and write any tenant's data. In production, the tenant id must come from your auth, never from the client:
 
 - Derive the tenant id from a verified credential, such as a claim in a [JWT](/docs/jwt).
-- In [`onBeforeConnect`](/actors/docs/permissions), check that the credential's tenant matches `c.key[0]` and reject the connection if it does not. Keep the verified user in a `c.vars` map keyed by connection ID, filled in `onConnect`, for per-action checks. See [Connections](/actors/docs/connections).
+- In [`onBeforeConnect`](/docs/actors/authentication), check that the credential's tenant matches `c.key[0]` and reject the connection if it does not. Keep the verified user in a `c.vars` map keyed by connection ID, filled in `onConnect`, for per-action checks. See [Connections](/docs/actors/connections).
 - Never build a key from one tenant's input to reach another tenant's Actor.
 </Warning>
 
@@ -148,6 +150,6 @@ Open `http://localhost:5173`, continue as one company, and add a few employees a
 
 ## Next steps
 
-- [SQLite](/actors/docs/sqlite): queries, transactions, and migrations in the Actor's database.
-- [Authentication](/guides/authentication): verify who connects before they reach a tenant's Actor.
+- [SQLite](/docs/actors/sqlite): queries, transactions, and migrations in the Actor's database.
+- [Authentication](/docs/actors/authentication): verify who connects before they reach a tenant's Actor.
 - [Chat Room](/guides/chat-room): the same one Actor per key pattern with SQLite history and broadcasts.

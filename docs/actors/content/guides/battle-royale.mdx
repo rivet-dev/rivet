@@ -5,6 +5,8 @@ description: "Build a battle royale game like Fortnite, Apex Legends, or PUBG, w
 
 import ExampleLinkBar from "@/components/docs/ExampleLinkBar.astro";
 
+Build a battle royale game like Fortnite, Apex Legends, or PUBG, where players fill a lobby and fight in a shrinking zone until one is left.
+
 <ExampleLinkBar href="https://github.com/rivet-dev/rivet/tree/main/examples/multiplayer-game-patterns/src/actors/battle-royale" />
 
 <Diagram
@@ -74,7 +76,7 @@ Each match is its own `battleRoyaleMatch` Actor, keyed by the match id. A player
 - After every join and leave, `updateMatchmaker` calls `updateMatch` with the player count and whether the match has started. The matchmaker stops sending players to a match once `is_started` is set.
 
 <Warning>
-The `playerId` is the only credential in this example. Anyone who knows it can connect as that player. In production, have the matchmaker issue a signed token and check it in the match, or use [authentication](/guides/authentication).
+The `playerId` is the only credential in this example. Anyone who knows it can connect as that player. In production, have the matchmaker issue a signed token and check it in the match, or use [authentication](/docs/actors/authentication).
 </Warning>
 
 </Step>
@@ -145,5 +147,5 @@ Open `http://localhost:5173`, pick **Battle Royale**, and click **Find Match**. 
 ## Next steps
 
 - [IO Game](/guides/io-game): open lobbies that players join and leave at any time.
-- [Transactions](/actors/docs/sqlite#transactions): how the matchmaker reserves seats when requests overlap.
-- [Connections](/actors/docs/connections): connection params, `onConnect`, and per-connection state.
+- [Transactions](/docs/actors/sqlite#transactions): how the matchmaker reserves seats when requests overlap.
+- [Connections](/docs/actors/connections): connection params, `onConnect`, and per-connection state.

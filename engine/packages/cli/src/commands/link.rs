@@ -85,6 +85,8 @@ pub struct UnlinkOpts {}
 impl UnlinkOpts {
 	pub async fn execute(self) -> Result<()> {
 		match remove_link()? {
+			// The file stays when it still remembers BYOC kits.
+			Some(path) if path.exists() => eprintln!("removed the link from {}", path.display()),
 			Some(path) => eprintln!("removed {}", path.display()),
 			None => eprintln!("this directory is not linked"),
 		}

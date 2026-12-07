@@ -17,6 +17,7 @@ base64.workspace = true
 chrono.workspace = true
 clap = { workspace = true, features = ["env"] }
 dirs.workspace = true
+inquire.workspace = true
 futures-util.workspace = true
 md5.workspace = true
 reqwest = { workspace = true, features = ["stream"] }
@@ -25,7 +26,7 @@ rivetkit-engine-process.workspace = true
 rpassword.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-sha2.workspace = true
+serde_yaml.workspace = true
 tempfile.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread", "signal", "process", "fs", "io-std", "net"] }
 tracing.workspace = true

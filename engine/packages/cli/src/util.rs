@@ -205,23 +205,32 @@ fn parse_memory_mib(memory: &str) -> Result<u64> {
 /// Default image tag: the current git short SHA, or a unix timestamp outside a
 /// git repo.
 pub fn default_image_tag() -> String {
-	if let Ok(output) = StdCommand::new("git")
-		.args(["rev-parse", "--short=7", "HEAD"])
-		.stderr(Stdio::null())
-		.output()
-	{
-		if output.status.success() {
-			let tag = String::from_utf8_lossy(&output.stdout).trim().to_string();
-			if !tag.is_empty() {
-				return tag;
-			}
-		}
+	if let Some(commit) = git_short_sha() {
+		return commit;
 	}
 	SystemTime::now()
 		.duration_since(UNIX_EPOCH)
 		.unwrap_or_default()
 		.as_secs()
 		.to_string()
+}
+
+/// The current directory's Git commit, shortened to 7 characters; none outside Git.
+pub fn git_short_sha() -> Option<String> {
+	let output = StdCommand::new("git")
+		.args(["rev-parse", "--short=7", "HEAD"])
+		.stderr(Stdio::null())
+		.output()
+		.ok()?;
+	if !output.status.success() {
+		return None;
+	}
+	let commit = String::from_utf8_lossy(&output.stdout).trim().to_string();
+	if commit.is_empty() {
+		None
+	} else {
+		Some(commit)
+	}
 }
 
 pub fn docker_login(registry: &str, token: &str) -> Result<()> {

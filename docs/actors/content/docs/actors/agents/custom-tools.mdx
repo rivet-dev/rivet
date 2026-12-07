@@ -1,0 +1,119 @@
+---
+title: "Custom Tools"
+description: "Give a durable agent tools that run in your backend, with access to your APIs, secrets, and the Actor's context."
+---
+
+A custom tool is a function the model can call. It runs in the agent Actor in your backend, next to your server code, so it can use your APIs and secrets.
+
+<div style="overflow-x:auto">
+<svg viewBox="0 0 660 282" role="img" aria-label="In your backend, the agent Actor calls the model provider and runs the get_order tool, which calls the orders API with a token from the environment." style="width:100%;min-width:520px;max-width:660px;height:auto;display:block;margin:2.5rem auto;font-family:system-ui,sans-serif">
+  <defs>
+    <marker id="custom-tools-arrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0 L10 5 L0 10 z" fill="rgb(var(--site-ink, 27 25 22))"/></marker>
+  </defs>
+  <rect x="20" y="40" width="380" height="130" rx="10" style="fill:rgb(var(--site-paper-mid, 250 248 243));stroke:rgb(var(--site-pine, 46 64 52));stroke-width:1.4;stroke-dasharray:7 6"/>
+  <text x="20" y="30" font-size="11" font-family="ui-monospace, monospace" font-weight="600" letter-spacing="0.14em" style="fill:rgb(var(--site-pine, 46 64 52))">YOUR BACKEND</text>
+  <rect x="40" y="72" width="150" height="64" rx="7" fill="#c7e4fb" stroke="#3d9df3" stroke-width="2"/>
+  <rect x="240" y="72" width="140" height="64" rx="7" fill="#ffffff" stroke="#1b1916" stroke-width="1.4"/>
+  <rect x="40" y="210" width="150" height="52" rx="7" fill="#ffffff" stroke="#1b1916" stroke-width="1.4"/>
+  <rect x="500" y="78" width="140" height="52" rx="7" fill="#ffffff" stroke="#1b1916" stroke-width="1.4"/>
+  <g stroke="rgb(var(--site-ink, 27 25 22))" stroke-width="1.4" fill="none">
+    <path d="M191 104 L238 104" marker-end="url(#custom-tools-arrow)"/>
+    <path d="M115 137 L115 208" marker-end="url(#custom-tools-arrow)"/>
+    <path d="M381 104 L498 104" marker-end="url(#custom-tools-arrow)"/>
+  </g>
+  <text x="115" y="109" text-anchor="middle" font-size="14" font-weight="600" fill="#1b1916">Agent Actor</text>
+  <text x="310" y="101" text-anchor="middle" font-size="13" font-weight="600" fill="#1b1916" font-family="ui-monospace,monospace">get_order</text>
+  <text x="310" y="119" text-anchor="middle" font-size="12" fill="#56524a">custom tool</text>
+  <text x="115" y="241" text-anchor="middle" font-size="14" font-weight="600" fill="#1b1916">Model provider</text>
+  <text x="570" y="109" text-anchor="middle" font-size="14" font-weight="600" fill="#1b1916">Orders API</text>
+  <text x="450" y="96" text-anchor="middle" font-size="12" fill="#56524a">API token</text>
+</svg>
+</div>
+
+Tool parameters are JSON Schema. Pi validates every call against them. Build them with pi-schema:
+
+```sh
+npm add @earendil-works/pi-schema
+```
+
+<CodeGroup>
+<CodeSnippet product="agents" file="examples/docs/custom-tools/get-order.ts" title="get-order.ts" />
+<CodeSnippet product="agents" file="examples/docs/custom-tools/server.ts" title="server.ts" />
+</CodeGroup>
+
+Both `defineTool` and `defineExtension` come from `@earendil-works/pi-durable`. A tool is installed through an [extension](/docs/actors/agents/extensions), and by default every conversation uses every installed extension.
+
+- The model reads the tool's `description` and calls it with arguments that match `parameters`. Pi rejects a call whose arguments don't match.
+- The model reads `output` as the result. Clients get `details` for your UI.
+- A thrown error, like the 404 in `fetchOrder`, becomes an error result. The model reads the message and can try something else.
+- The `context.abortSignal` aborts when the run is cancelled or the Actor stops, so a Stop from the client also cancels the request. Until the tool returns, the Actor can't sleep, and an upgrade waits for it.
+
+## Schemas and message types
+
+The pi-ai package is Pi's model library, and Pi Durable is built on it. The pi-schema package builds tool parameters. Install them next to Pi Durable:
+
+```sh
+npm add @earendil-works/pi-ai @earendil-works/pi-schema
+```
+
+| To | Use |
+| --- | --- |
+| Define a tool's parameters | `obj`, `str`, and the other builders from pi-schema, which build the JSON Schema Pi checks every call against |
+| Read the messages of a conversation | `AssistantMessage`, `UserMessage`, and `ToolResultMessage` |
+| Pick a thinking level for `thinkingLevel` | `ModelThinkingLevel`, from `"off"` to `"max"` |
+
+<CodeGroup>
+<CodeSnippet product="agents" file="examples/docs/pi/pokedex.ts" title="pokedex.ts" />
+<CodeSnippet product="agents" file="examples/docs/pi/messages.ts" title="messages.ts" />
+</CodeGroup>
+
+## Use the Actor's context
+
+To use the agent's key, database, `c.pi`, or other Actors from a tool, define the tool in the `tools` option of `pi()`, the way you define an action:
+
+<CodeSnippet product="agents" file="examples/docs/pi/actor-tools.ts" title="server.ts" />
+
+- The key in `tools` is the tool's name. The other fields, such as `description`, `parameters`, and `replay`, are the same as in `defineTool`.
+- `execute(c, args, api, context)` gets the Actor's context as `c`, typed from the Actor's config, such as its `vars`. `args` are typed from `parameters`.
+- `c` has no connection. The tool runs in the background, also after a wake.
+- Hooks in `hooks` get `c` first the same way, such as `beforeTool(c, call)`.
+
+## After a crash
+
+If the Actor restarts while a tool runs, the agent runs that tool again on wake only if the tool sets `replay: "safe"`. The `get_order` tool only reads, so it sets it. See [Resuming a run](/docs/actors/agents/durability#resuming-a-run) for every case.
+
+Leave `replay` unset for a tool with side effects, such as one that deploys a preview. For work that must finish exactly once, launch a [task](#tasks) from the tool.
+
+## Tasks
+
+For multi-step work with side effects, launch a task from the tool. A task runs in your backend like the tool that launched it:
+
+<CodeSnippet product="agents" file="examples/docs/pi/tasks.ts" title="server.ts" />
+
+If the Actor restarts during `comment`, the task resumes there and doesn't deploy a second preview. If the run is cancelled first, `abort` deletes the preview.
+
+## Secrets
+
+The orders API token stays in your backend. The tool reads it from your backend's environment as `ORDERS_API_TOKEN`, and nothing else sees it:
+
+| | Sees the token |
+| --- | --- |
+| Your tool code | Yes, from `process.env` in your backend. |
+| The model | No. It sees the tool's name, description, parameters, and results. |
+| The conversation and connected clients | No. They store and receive tool arguments and results. |
+| The sandbox | No. Commands run with the sandbox's own environment. |
+
+Tool results and error messages are stored in the conversation and sent to every watching client, so keep secrets out of both. For model keys, see [Models & Keys](/docs/actors/agents/models#model-access).
+
+Custom tools need no sandbox. To also give the model file and shell tools, see [File and Shell Tools](/docs/actors/agents/built-in-tools).
+
+## MCP servers
+
+Pi has no built-in MCP client. Connect to the MCP server from your backend with the <a href="https://github.com/modelcontextprotocol/typescript-sdk" target="_blank" rel="noopener noreferrer">MCP SDK</a>, and expose each MCP tool the agent needs as a tool:
+
+<CodeSnippet product="agents" file="examples/docs/mcp/server.ts" title="server.ts" />
+
+- **The server's token stays in your backend.** The model only sees the tool and its result.
+- **Pick the tools you expose.** Each tool's description goes in every model call, so expose only what the agent needs.
+- **For a server with many tools,** set `deferred: true` on them and install `createToolSearchExtension()` from `@earendil-works/pi-durable/tool-search`. The model then searches for tools and loads only the ones it finds.
+

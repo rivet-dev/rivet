@@ -379,43 +379,109 @@ fn confirm(prompt: &str) -> Result<bool> {
 	Ok(answer.is_empty() || answer == "y" || answer == "yes")
 }
 
-/// Finds the nearest `.rivet/project.json` walking up from the current
-/// directory.
+/// The keys of `.rivet/project.json` that hold the `rivet link` target. Any other key, such as
+/// `byoc`, belongs to someone else and survives linking and unlinking.
+const LINK_KEYS: [&str; 3] = ["cluster", "org", "project"];
+
+/// Finds the nearest `.rivet/project.json` with a link target, walking up from the current
+/// directory. A file holding only other keys, such as `rivet byoc`'s kit record, is skipped.
 pub fn find_link() -> Result<Option<(Link, PathBuf)>> {
-	let cwd = std::env::current_dir()?;
+	find_link_in(&std::env::current_dir()?)
+}
+
+fn find_link_in(cwd: &Path) -> Result<Option<(Link, PathBuf)>> {
 	for dir in cwd.ancestors() {
 		let path = link_path(dir);
-		if path.is_file() {
-			let link = serde_json::from_str(&fs::read_to_string(&path)?)
-				.with_context(|| format!("parse {}", path.display()))?;
-			return Ok(Some((link, path)));
+		if !path.is_file() {
+			continue;
 		}
+		let object = read_project_file(&path)?;
+		if !LINK_KEYS.iter().any(|key| object.contains_key(*key)) {
+			continue;
+		}
+		let link = serde_json::from_value(serde_json::Value::Object(object))
+			.with_context(|| format!("parse {}", path.display()))?;
+		return Ok(Some((link, path)));
 	}
 	Ok(None)
 }
 
+/// Writes `link` as the link target of `.rivet/project.json` in the current directory, keeping
+/// the file's other keys.
 pub fn write_link(link: &Link) -> Result<PathBuf> {
-	let path = link_path(&std::env::current_dir()?);
-	if let Some(parent) = path.parent() {
-		fs::create_dir_all(parent)?;
+	write_link_in(&std::env::current_dir()?, link)
+}
+
+fn write_link_in(dir: &Path, link: &Link) -> Result<PathBuf> {
+	let path = link_path(dir);
+	let mut object = if path.is_file() {
+		read_project_file(&path)?
+	} else {
+		serde_json::Map::new()
+	};
+	for key in LINK_KEYS {
+		object.remove(key);
 	}
-	fs::write(&path, format!("{}\n", serde_json::to_string_pretty(link)?))
-		.with_context(|| format!("write {}", path.display()))?;
+	match serde_json::to_value(link)? {
+		serde_json::Value::Object(fields) => object.extend(fields),
+		_ => bail!("a link is not a JSON object"),
+	}
+	write_project_file(&path, &object)?;
 	Ok(path)
 }
 
+/// Removes the link target from `.rivet/project.json` in the current directory, deleting the file
+/// when nothing else is left in it. Returns the file's path when it held a link target.
 pub fn remove_link() -> Result<Option<PathBuf>> {
-	let path = link_path(&std::env::current_dir()?);
+	remove_link_in(&std::env::current_dir()?)
+}
+
+fn remove_link_in(dir: &Path) -> Result<Option<PathBuf>> {
+	let path = link_path(dir);
 	if !path.is_file() {
 		return Ok(None);
 	}
-	fs::remove_file(&path)?;
-	if let Some(parent) = path.parent() {
-		let _ = fs::remove_dir(parent);
+	let mut object = read_project_file(&path)?;
+	let removed = LINK_KEYS
+		.iter()
+		.filter(|key| object.remove(**key).is_some())
+		.count();
+	if removed == 0 {
+		return Ok(None);
+	}
+	if object.is_empty() {
+		fs::remove_file(&path)?;
+		if let Some(parent) = path.parent() {
+			let _ = fs::remove_dir(parent);
+		}
+	} else {
+		write_project_file(&path, &object)?;
 	}
 	Ok(Some(path))
 }
 
-fn link_path(dir: &Path) -> PathBuf {
+/// Reads a `.rivet/project.json` as a JSON object.
+pub fn read_project_file(path: &Path) -> Result<serde_json::Map<String, serde_json::Value>> {
+	let text = fs::read_to_string(path).with_context(|| format!("read {}", path.display()))?;
+	match serde_json::from_str(&text).with_context(|| format!("parse {}", path.display()))? {
+		serde_json::Value::Object(object) => Ok(object),
+		_ => bail!("{} is not a JSON object", path.display()),
+	}
+}
+
+/// Writes a `.rivet/project.json`, creating its `.rivet` directory.
+pub fn write_project_file(
+	path: &Path,
+	object: &serde_json::Map<String, serde_json::Value>,
+) -> Result<()> {
+	if let Some(parent) = path.parent() {
+		fs::create_dir_all(parent)?;
+	}
+	let text = serde_json::to_string_pretty(object)?;
+	fs::write(path, format!("{text}\n")).with_context(|| format!("write {}", path.display()))
+}
+
+/// The `.rivet/project.json` path of `dir`.
+pub fn link_path(dir: &Path) -> PathBuf {
 	dir.join(LINK_DIR).join(LINK_FILE)
 }

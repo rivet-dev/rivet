@@ -1,0 +1,188 @@
+---
+title: "Durability"
+description: "How a durable agent saves every step, sleeps, survives crashes, resumes a run, and upgrades to new code."
+---
+
+Each agent is a Rivet Actor. A run is a series of steps, such as model calls, tool calls, and task phases, and the agent saves each step to the Actor's SQLite database before the next one begins. Each key gets its own agent, with its own conversations, files, and sandbox.
+
+## States
+
+A conversation is idle until a prompt starts a run, and goes back to idle when the run ends or is cancelled. When the context fills up during a run, the agent compacts it and keeps going.
+
+<div style="overflow-x:auto">
+<svg viewBox="0 0 640 300" role="img" aria-label="Agent states: a prompt moves Idle to Running, and the run ending or being cancelled moves it back. Running moves to Compacting when the context is full and back when compaction is done. Idle moves to Sleeping when idle, and the next action wakes it back to Idle. Running sends tool calls to the sandbox." style="width:100%;min-width:520px;max-width:640px;height:auto;display:block;margin:2.5rem auto;font-family:system-ui,sans-serif">
+  <defs>
+    <marker id="arch-states-arrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0 L10 5 L0 10 z" fill="rgb(var(--site-ink, 27 25 22))"/></marker>
+  </defs>
+  <g fill="rgb(var(--site-paper-mid, 227 227 229))" stroke="rgb(var(--site-pine, 46 64 52))" stroke-width="1.4" stroke-dasharray="7 6">
+    <rect x="16" y="40" width="390" height="244" rx="10"/>
+  </g>
+  <rect x="40" y="70" width="130" height="48" rx="7" fill="#c7e4fb" stroke="#3d9df3" stroke-width="2"/>
+  <rect x="262" y="70" width="130" height="48" rx="7" fill="#c7e4fb" stroke="#3d9df3" stroke-width="2"/>
+  <rect x="262" y="206" width="130" height="48" rx="7" fill="#c7e4fb" stroke="#3d9df3" stroke-width="2"/>
+  <rect x="40" y="206" width="130" height="48" rx="7" fill="#c7e4fb" stroke="#3d9df3" stroke-width="2" opacity="0.45"/>
+  <rect x="490" y="70" width="130" height="48" rx="7" fill="#fecaca" stroke="#ef4444" stroke-width="2"/>
+  <g stroke="rgb(var(--site-ink, 27 25 22))" stroke-width="1.4" fill="none">
+    <path d="M171 84 L260 84" marker-end="url(#arch-states-arrow)"/>
+    <path d="M261 104 L172 104" marker-end="url(#arch-states-arrow)"/>
+    <path d="M309 119 L309 204" marker-end="url(#arch-states-arrow)"/>
+    <path d="M345 205 L345 120" marker-end="url(#arch-states-arrow)"/>
+    <path d="M87 119 L87 204" marker-end="url(#arch-states-arrow)"/>
+    <path d="M123 205 L123 120" marker-end="url(#arch-states-arrow)"/>
+    <path d="M393 94 L488 94" marker-end="url(#arch-states-arrow)"/>
+  </g>
+  <text x="16" y="28" font-size="11" font-family="ui-monospace,monospace" font-weight="600" letter-spacing="0.14em" fill="rgb(var(--site-pine, 46 64 52))">AGENT</text>
+  <text x="105" y="99" text-anchor="middle" font-size="14" font-weight="600" fill="#1b1916">Idle</text>
+  <text x="327" y="99" text-anchor="middle" font-size="14" font-weight="600" fill="#1b1916">Running</text>
+  <text x="327" y="235" text-anchor="middle" font-size="14" font-weight="600" fill="#1b1916">Compacting</text>
+  <text x="105" y="235" text-anchor="middle" font-size="14" font-weight="600" fill="#1b1916">Sleeping</text>
+  <text x="555" y="99" text-anchor="middle" font-size="14" font-weight="600" fill="#1b1916">Sandbox</text>
+  <text x="215.5" y="77" text-anchor="middle" font-size="12" fill="#56524a">prompt</text>
+  <text x="216.5" y="120" text-anchor="middle" font-size="12" fill="#56524a">done, abort</text>
+  <text x="301" y="165.5" text-anchor="end" font-size="12" fill="#56524a">context full</text>
+  <text x="353" y="166.5" text-anchor="start" font-size="12" fill="#56524a">done</text>
+  <text x="79" y="165.5" text-anchor="end" font-size="12" fill="#56524a">idle</text>
+  <text x="131" y="166.5" text-anchor="start" font-size="12" fill="#56524a">next action</text>
+  <text x="448" y="87" text-anchor="middle" font-size="12" fill="#56524a">tool calls</text>
+</svg>
+</div>
+
+## Sleep
+
+An idle agent sleeps and frees its memory. The next action on its key wakes it: the agent opens Pi from SQLite, resumes interrupted work, and reconnects to the same sandbox the first time a tool needs it, so clients don't do anything different. While the agent sleeps, its sandbox is suspended.
+
+During a retry or poll wait, the Actor also sleeps, and a scheduled wake resumes the work when the wait ends.
+
+<div style="overflow-x:auto">
+<svg viewBox="0 0 640 280" role="img" aria-label="The agent loop runs in memory and saves each step to the Actor&#x27;s SQLite database, which also holds the sandbox id. On wake, the loop is restored from SQLite and reconnects to the same sandbox. Sleep, a crash, or an upgrade clears memory, and SQLite is kept." style="width:100%;min-width:520px;max-width:640px;height:auto;display:block;margin:2.5rem auto;font-family:system-ui,sans-serif">
+  <defs>
+    <marker id="arch-durability-arrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0 L10 5 L0 10 z" fill="rgb(var(--site-ink, 27 25 22))"/></marker>
+  </defs>
+  <g fill="rgb(var(--site-paper-mid, 227 227 229))" stroke="rgb(var(--site-pine, 46 64 52))" stroke-width="1.4" stroke-dasharray="7 6">
+    <rect x="70" y="40" width="310" height="210" rx="10"/>
+  </g>
+  <rect x="150" y="66" width="170" height="56" rx="7" fill="#c7e4fb" stroke="#3d9df3" stroke-width="2"/>
+  <rect x="150" y="172" width="170" height="56" rx="7" fill="#fddcbb" stroke="#f0923b" stroke-width="2"/>
+  <rect x="480" y="66" width="140" height="56" rx="7" fill="#fecaca" stroke="#ef4444" stroke-width="2"/>
+  <g stroke="rgb(var(--site-ink, 27 25 22))" stroke-width="1.4" fill="none">
+    <path d="M205 123 L205 170" marker-end="url(#arch-durability-arrow)"/>
+    <path d="M265 171 L265 124" marker-end="url(#arch-durability-arrow)"/>
+    <path d="M321 94 L478 94" marker-end="url(#arch-durability-arrow)"/>
+  </g>
+  <text x="70" y="28" font-size="11" font-family="ui-monospace,monospace" font-weight="600" letter-spacing="0.14em" fill="rgb(var(--site-pine, 46 64 52))">AGENT ACTOR</text>
+  <text x="235" y="91" text-anchor="middle" font-size="14" font-weight="600" fill="#1b1916">Agent loop</text>
+  <text x="235" y="108" text-anchor="middle" font-size="12" fill="#56524a">in memory</text>
+  <text x="235" y="197" text-anchor="middle" font-size="14" font-weight="600" fill="#1b1916">SQLite</text>
+  <text x="235" y="214" text-anchor="middle" font-size="12" fill="#56524a">conversations, sandbox id</text>
+  <text x="550" y="99" text-anchor="middle" font-size="14" font-weight="600" fill="#1b1916">Sandbox</text>
+  <text x="197" y="150.5" text-anchor="end" font-size="12" fill="#56524a">save each step</text>
+  <text x="273" y="151.5" text-anchor="start" font-size="12" fill="#56524a">restore on wake</text>
+  <text x="434" y="87" text-anchor="middle" font-size="12" fill="#56524a">tool calls</text>
+  <text x="434" y="110" text-anchor="middle" font-size="12" fill="#56524a">reconnect by id</text>
+  <text x="70" y="272" text-anchor="start" font-size="12" fill="#56524a">Sleep, a crash, or an upgrade clears memory. SQLite is kept.</text>
+</svg>
+</div>
+
+## What survives
+
+| | Conversations | Sandbox |
+| --- | --- | --- |
+| Sleep | Every step so far. | Reconnected on first use. |
+| Crash | Every step saved before the crash. A run in progress resumes on wake from the step it reached. | Reconnected on first use. |
+| Upgrade | Every step so far. A run in progress gets time to finish first. See [Upgrades](#upgrades). | Reconnected on first use. |
+| Destroy | Deleted. | Deleted. |
+
+A model or instructions set with `conversation.configure` are part of the conversation, so they are kept too. If the sandbox no longer exists when the agent wakes, a new one is created and the old files are lost.
+
+Actions that don't run a tool, such as `conversation.context` or `conversation.configure`, don't connect to the sandbox. They keep working while the sandbox provider is down.
+
+## Resuming a run
+
+After a crash or a cut-off upgrade, the agent reads the saved steps on wake and carries on from the step it reached:
+
+| Stopped while | On wake |
+| --- | --- |
+| The model was answering | The call counts as a failed attempt, and the partial answer is saved as a stopped message. The model call is sent again after the retry backoff. With no retries left, the run ends unanswered. |
+| A tool marked `replay: "safe"` ran | The tool runs again. |
+| Any other tool ran | The tool isn't run again. Its result tells the model the call stopped partway. |
+| A task phase ran | The phase runs again, and earlier phases are kept. |
+| The run was cancelled with `abort` | Nothing resumes. |
+
+<div style="overflow-x:auto">
+<svg viewBox="0 0 680 296" role="img" aria-label="One Pi Actor before and after a crash. Before the crash, the model call and tool call are saved and a task phase is running. Each step is saved to SQLite, which is kept through the crash. After restart, the Actor reads SQLite and resumes at the task phase." style="display:block;width:100%;min-width:560px;max-width:680px;height:auto;margin:2.5rem auto;font-family:system-ui,sans-serif" xmlns="http://www.w3.org/2000/svg">
+  <defs>
+    <marker id="pi-durable-arch-arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M 0 0 L 10 5 L 0 10 z" style="fill:rgb(var(--site-pine, 46 64 52))"/></marker>
+  </defs>
+  <rect x="12" y="12" width="656" height="272" rx="10" style="fill:rgb(var(--site-paper-mid, 250 248 243));stroke:rgb(var(--site-pine, 46 64 52));stroke-width:1.4;stroke-dasharray:7 6"/>
+  <text x="30" y="35" font-size="11" font-family="ui-monospace, monospace" font-weight="600" letter-spacing="0.14em" style="fill:rgb(var(--site-pine, 46 64 52))">YOUR BACKEND</text>
+
+  <rect x="36" y="48" width="250" height="146" rx="8" fill="#c7e4fb" stroke="#3d9df3" stroke-width="2"/>
+  <rect x="394" y="48" width="250" height="146" rx="8" fill="#c7e4fb" stroke="#3d9df3" stroke-width="2"/>
+  <g text-anchor="middle" font-size="15" font-weight="600" fill="#1b1916">
+    <text x="161" y="78">Before the crash</text>
+    <text x="519" y="78">After restart</text>
+  </g>
+  <g>
+    <rect x="52" y="96" width="218" height="24" rx="5" fill="#ffffff" stroke="#3d9df3" stroke-width="1.2"/>
+    <text x="62" y="112" font-size="12" fill="#1b1916">Model call</text>
+    <text x="260" y="112" text-anchor="end" font-size="12" font-weight="600" fill="#2E4034">✓</text>
+  </g>
+  <g>
+    <rect x="52" y="126" width="218" height="24" rx="5" fill="#ffffff" stroke="#3d9df3" stroke-width="1.2"/>
+    <text x="62" y="142" font-size="12" fill="#1b1916">Tool call</text>
+    <text x="260" y="142" text-anchor="end" font-size="12" font-weight="600" fill="#2E4034">✓</text>
+  </g>
+  <g>
+    <rect x="52" y="156" width="218" height="24" rx="5" fill="#ffffff" stroke="#3d9df3" stroke-width="1.2"/>
+    <text x="62" y="172" font-size="12" fill="#1b1916">Task phase</text>
+    <text x="260" y="172" text-anchor="end" font-size="12" font-weight="600" fill="#d63e00">running</text>
+  </g>
+  <g opacity="0.5">
+    <rect x="410" y="96" width="218" height="24" rx="5" fill="#ffffff" stroke="#3d9df3" stroke-width="1.2"/>
+    <text x="420" y="112" font-size="12" fill="#1b1916">Model call</text>
+    <text x="618" y="112" text-anchor="end" font-size="12" font-weight="600" fill="#2E4034">✓</text>
+  </g>
+  <g opacity="0.5">
+    <rect x="410" y="126" width="218" height="24" rx="5" fill="#ffffff" stroke="#3d9df3" stroke-width="1.2"/>
+    <text x="420" y="142" font-size="12" fill="#1b1916">Tool call</text>
+    <text x="618" y="142" text-anchor="end" font-size="12" font-weight="600" fill="#2E4034">✓</text>
+  </g>
+  <g>
+    <rect x="410" y="156" width="218" height="24" rx="5" fill="#ffffff" stroke="#3d9df3" stroke-width="2"/>
+    <text x="420" y="172" font-size="12" fill="#1b1916">Task phase</text>
+    <text x="618" y="172" text-anchor="end" font-size="12" font-weight="600" fill="#2E4034">resumes here</text>
+  </g>
+
+  <text x="340" y="36" text-anchor="middle" font-size="12" font-weight="600" fill="#ef4444">Crash</text>
+  <line x1="340" y1="44" x2="340" y2="200" stroke="#ef4444" stroke-width="1.6" stroke-dasharray="6 5"/>
+
+  <rect x="220" y="222" width="240" height="44" rx="7" fill="#ffffff" stroke="#1b1916" stroke-width="1.4"/>
+  <g text-anchor="middle">
+    <text x="340" y="241" font-size="14" font-weight="600" fill="#1b1916">SQLite</text>
+    <text x="340" y="258" font-size="12" fill="#56524a">kept through the crash</text>
+  </g>
+
+  <g style="fill:none;stroke:rgb(var(--site-pine, 46 64 52));stroke-width:1.4">
+    <path d="M161 195 V244 H218" marker-end="url(#pi-durable-arch-arrow)"/>
+    <path d="M462 244 H519 V196" marker-end="url(#pi-durable-arch-arrow)"/>
+  </g>
+  <g font-size="12" style="fill:rgb(var(--site-ink-soft, 86 82 74))">
+    <text x="153" y="226" text-anchor="end">saves each step</text>
+    <text x="527" y="226">reads on restart</text>
+  </g>
+</svg>
+</div>
+
+Streamed output is saved in batches, about once a second. A crash can lose about the last second of a partial answer or of a tool's running output. Finished messages and tool results are saved before the run continues.
+
+Nothing runs while a crashed Actor is down. The run resumes when the Actor starts again. A client that is still connected gets a fresh view of the conversation.
+
+## Upgrades
+
+When you ship new code, running work gets up to `sleepGracePeriod` (15 minutes by default) to finish before the Actor restarts on the new version. See [Versions](/docs/versions). Work still running when the grace period ends resumes on wake, after your `onWake` runs.
+
+A client waiting on `prompt` gets an error if the Actor stops first. It can send the prompt again with the same `requestId` to get the first prompt's result instead of a second run.
+
+Destroying the Actor stops running work at once, without a grace period.
+
+Roll forward only. An older version of Pi Durable can't open data that a newer version wrote, so don't roll back after an upgrade has run.

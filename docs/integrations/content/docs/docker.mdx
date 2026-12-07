@@ -69,4 +69,4 @@ docker run --rm --entrypoint /bin/sh my-image -c 'for t in tail cat mkdir rm tou
 
 A non-root `USER` needs a `cwd` it owns, such as `/home/app`, because Docker creates the default `/workspace` as `root`. Commands can only use what the image has, such as `git` or `node`.
 
-The `Sandbox` API, lifecycle, and the other providers are in the [sandbox adapter guide](/guides/sandbox-adapter).
+The `Sandbox` API, lifecycle, and the other providers are in the [Sandbox Providers](/docs/actors/agents/sandbox-providers) page.

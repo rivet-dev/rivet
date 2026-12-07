@@ -256,7 +256,7 @@
           "related": [
             {
               "title": "Destroying Actors",
-              "href": "/actors/docs/destroy"
+              "href": "/docs/actors/destroy"
             }
           ]
         },
@@ -277,7 +277,7 @@
           "related": [
             {
               "title": "Lifecycle",
-              "href": "/actors/docs/lifecycle"
+              "href": "/docs/actors/lifecycle"
             }
           ]
         },
@@ -307,7 +307,7 @@
           "related": [
             {
               "title": "Lifecycle",
-              "href": "/actors/docs/lifecycle"
+              "href": "/docs/actors/lifecycle"
             }
           ]
         },
@@ -328,7 +328,7 @@
           "related": [
             {
               "title": "Lifecycle",
-              "href": "/actors/docs/lifecycle"
+              "href": "/docs/actors/lifecycle"
             }
           ]
         },
@@ -373,7 +373,7 @@
             },
             {
               "title": "Lifecycle",
-              "href": "/actors/docs/lifecycle"
+              "href": "/docs/actors/lifecycle"
             }
           ]
         },
@@ -407,7 +407,7 @@
             },
             {
               "title": "Lifecycle",
-              "href": "/actors/docs/lifecycle"
+              "href": "/docs/actors/lifecycle"
             }
           ]
         }
@@ -453,7 +453,7 @@
           "related": [
             {
               "title": "Actions",
-              "href": "/actors/docs/actions"
+              "href": "/docs/actors/actions"
             },
             {
               "title": "Actor Routing",
@@ -648,15 +648,15 @@
           "related": [
             {
               "title": "Connections",
-              "href": "/actors/docs/connections"
+              "href": "/docs/actors/connections"
             },
             {
               "title": "Actions",
-              "href": "/actors/docs/actions"
+              "href": "/docs/actors/actions"
             },
             {
               "title": "Events",
-              "href": "/actors/docs/events"
+              "href": "/docs/actors/events"
             },
             {
               "title": "Errors",

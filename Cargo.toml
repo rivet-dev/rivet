@@ -114,6 +114,7 @@ members = [
   imbl = { version = "7.0.2", features = ["serde"] }
   include_dir = "0.7.4"
   indoc = "2.0.5"
+  inquire = { version = "0.9", default-features = false, features = [ "crossterm" ] }
   json5 = "0.4.1"
   jsonwebtoken = { version = "11", default-features = false, features = [ "aws_lc_rs" ] }
   lazy_static = "1.4"

@@ -1,0 +1,340 @@
+---
+title: "Durable Agents"
+description: "Run durable AI agents inside Rivet Actors. Each agent saves its conversations and tool calls as it works, so it can sleep, crash, or upgrade mid-run and pick up where it left off."
+skill: true
+---
+
+Durable agents run inside [Rivet Actors](/docs/). You define the agent once, and every key you call it with gets its own Actor, conversations, and files. The agent loop runs in your backend, next to your app code and keys. Its file and shell tools run in a sandbox.
+
+<svg viewBox="0 0 472 330" role="img" aria-label="Your backend runs three agents. Each agent sends its tool calls to its own sandbox, which holds the shell and files." style="width:100%;max-width:472px;height:auto;display:block;margin:2.5rem auto;font-family:system-ui,sans-serif">
+  <defs>
+    <marker id="overview-harness-arrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0 L10 5 L0 10 z" fill="rgb(var(--site-ink, 27 25 22))"/></marker>
+  </defs>
+  <g font-size="11" font-family="ui-monospace,monospace" font-weight="600" letter-spacing="0.14em" fill="rgb(var(--site-pine, 46 64 52))">
+    <text x="20" y="26">YOUR BACKEND</text>
+    <text x="280" y="26">SANDBOXES</text>
+  </g>
+  <rect x="20" y="40" width="180" height="276" rx="10" fill="rgb(var(--site-paper-mid, 227 227 229))" stroke="rgb(var(--site-pine, 46 64 52))" stroke-width="1.4" stroke-dasharray="7 6"/>
+  <g fill="rgb(var(--site-paper-mid, 227 227 229))" stroke="rgb(var(--site-pine, 46 64 52))" stroke-width="1.4" stroke-dasharray="7 6">
+    <rect x="280" y="54" width="172" height="72" rx="10"/>
+    <rect x="280" y="142" width="172" height="72" rx="10"/>
+    <rect x="280" y="230" width="172" height="72" rx="10"/>
+  </g>
+  <g fill="#c7e4fb" stroke="#3d9df3" stroke-width="2">
+    <rect x="45" y="62" width="130" height="56" rx="7"/>
+    <rect x="45" y="150" width="130" height="56" rx="7"/>
+    <rect x="45" y="238" width="130" height="56" rx="7"/>
+  </g>
+  <g fill="#fecaca" stroke="#ef4444" stroke-width="2">
+    <rect x="292" y="66" width="148" height="48" rx="7"/>
+    <rect x="292" y="154" width="148" height="48" rx="7"/>
+    <rect x="292" y="242" width="148" height="48" rx="7"/>
+  </g>
+  <g stroke="rgb(var(--site-ink, 27 25 22))" stroke-width="1.4" marker-end="url(#overview-harness-arrow)">
+    <line x1="176" y1="90" x2="290" y2="90"/>
+    <line x1="176" y1="178" x2="290" y2="178"/>
+    <line x1="176" y1="266" x2="290" y2="266"/>
+  </g>
+  <text x="240" y="81" text-anchor="middle" font-size="11" fill="rgb(var(--site-ink-soft, 86 82 74))">tool calls</text>
+  <g text-anchor="middle" font-size="14" font-weight="600" fill="rgb(var(--site-ink, 27 25 22))">
+    <text x="110" y="95">Agent</text>
+    <text x="366" y="95">Shell + files</text>
+    <text x="110" y="183">Agent</text>
+    <text x="366" y="183">Shell + files</text>
+    <text x="110" y="271">Agent</text>
+    <text x="366" y="271">Shell + files</text>
+  </g>
+</svg>
+
+## What is a durable agent?
+
+An agent is an Actor that runs an agent loop. Create one per user, task or thread, call it by key, and it keeps its conversations between prompts.
+
+- **Durable**: Every model call, tool call and task step is saved before the next one starts. See [Durability](/docs/actors/agents/durability).
+- **Sleeps when idle**: Uses no memory while idle and wakes on the next prompt in about 12 ms.
+- **Survives crashes and deploys**: A run picks up from the step it reached.
+- **Realtime & multiplayer**: Clients stream the agent's work, and many users can watch one conversation.
+- **Safe by default**: The loop and your keys stay in your backend. Files and shell run in a sandbox.
+- **Any model**: Any major provider, with your keys or your users' subscriptions.
+
+## Quickstart
+
+<Steps>
+
+<Step title="Install">
+
+```sh
+npm add @rivet-dev/pi @earendil-works/pi-durable rivetkit
+```
+
+</Step>
+
+<Step title="Define the agent">
+
+<CodeSnippet product="agents" file="examples/docs/quickstart/server.ts" title="server.ts" />
+
+Set `ANTHROPIC_API_KEY`. For another model provider, change `model` and set that provider's key, such as `OPENAI_API_KEY`. See [Models & Keys](/docs/actors/agents/models).
+
+To give the agent tools, see [Custom Tools](#custom-tools).
+
+</Step>
+
+<Step title="Send a prompt">
+
+<Tabs>
+<Tab title="TypeScript">
+
+<CodeSnippet product="agents" file="examples/docs/quickstart/client.ts" title="client.ts" />
+
+</Tab>
+<Tab title="curl">
+
+```sh
+URL="http://localhost:6420/gateway/agent/action"
+AGENT="rvt-namespace=default&rvt-method=getOrCreate&rvt-key=user-123&rvt-pool=default"
+
+curl -X POST "$URL/prompt?$AGENT" \
+  -H "Content-Type: application/json" \
+  -d '{"args": ["Write a haiku about durable agents.", {"requestId": "haiku-1"}]}'
+```
+
+Each action is a `POST` to the gateway with its arguments in `args`. See [Call Action](/docs/api/gateway/call-action).
+
+</Tab>
+</Tabs>
+
+The `prompt` action waits for the run to finish and returns `{ status, text }`. A model error doesn't reject it: `status` is `unanswered`, with the reason. Sending the same `requestId` again returns the first answer instead of running twice.
+
+</Step>
+
+<Step title="Add a sandbox (optional)">
+
+To let the agent run commands, give it a sandbox and `CodingTools`, which add `read`, `write`, `edit` and `bash`:
+
+```sh
+npm add @rivet-dev/sandbox-adapter
+```
+
+<CodeGroup>
+<CodeSnippet product="agents" file="examples/docs/pi/server.ts" title="e2b.ts" />
+<CodeSnippet product="agents" file="examples/docs/pi/daytona.ts" title="daytona.ts" />
+<CodeSnippet product="agents" file="examples/docs/sandboxes/freestyle.ts" title="freestyle.ts" />
+<CodeSnippet product="agents" file="examples/docs/sandboxes/agentos.ts" title="agentos.ts" />
+</CodeGroup>
+
+See [Sandbox Providers](/docs/actors/agents/sandbox-providers) for every provider, and [File and Shell Tools](/docs/actors/agents/built-in-tools) for what the agent can do in it.
+
+These providers come from the [sandbox adapter](/docs/actors/agents/sandbox-providers#use-a-sandbox-from-any-actor), which any Actor can also use directly, without an agent.
+
+</Step>
+
+</Steps>
+
+## Talking to the Agent
+
+### Prompt and Wait
+
+`prompt` sends a message and returns the answer. A `requestId` makes retries safe: sending it again returns the first answer instead of running twice.
+
+<CodeSnippet product="agents" file="examples/docs/pi/client.ts" title="client.ts" />
+
+<DocsButton href="/docs/actors/agents/conversations">Conversations docs</DocsButton>
+
+### Stream a Conversation
+
+Connect and watch a conversation to see the answer as the model writes it. Many clients can watch the same conversation.
+
+<CodeSnippet product="agents" file="examples/docs/pi/stream-simple.ts" title="stream.ts" />
+
+<DocsButton href="/docs/actors/agents/client-sdk#stream-a-conversation">Client SDK docs</DocsButton>
+
+### Steer, Follow Up, or Cancel
+
+A prompt sent while the agent is working is a follow-up by default: the agent reads it once its current tool calls are done. Pass `whenBusy: "steer"` to have it read before the next model call, or call `conversation.abort` to stop the run.
+
+| To | Call |
+| --- | --- |
+| Follow up (the default) | `prompt(text)` |
+| Steer the current run | `prompt(text, { whenBusy: "steer" })` |
+| Start without waiting | `submit(text, { requestId })` |
+| Cancel | `conversation.abort(id)` |
+
+<DocsButton href="/docs/actors/agents/conversations#steer-follow-up-or-cancel">Conversations docs</DocsButton>
+
+### Reply to Webhooks
+
+`prompt` only works while a caller waits for the reply. A webhook from Slack, SMS or email can't wait: it starts the run with `submit` and returns right away.
+
+To send the reply back, give the agent an `onAnswer` hook. The agent calls it when it finishes each answer, inside the agent's own Actor, so it can post the text wherever the request came from. If the agent crashes mid-run, `onAnswer` still runs once the run finishes.
+
+In this example, the agent's key is the user's phone number, and it texts every answer back to that number:
+
+<CodeGroup workspace>
+<CodeSnippet product="agents" file="examples/docs/deliver-answers/server.ts" title="server.ts" />
+<CodeSnippet product="agents" file="examples/docs/deliver-answers/webhook.ts" title="webhook.ts" />
+<CodeSnippet product="agents" file="examples/docs/deliver-answers/sms.ts" title="sms.ts" />
+</CodeGroup>
+
+<DocsButton href="/docs/actors/agents/conversations#deliver-answers">onAnswer docs</DocsButton>
+
+## Tools
+
+### Custom Tools
+
+Tools run in your backend, next to your app code, APIs and secrets. The model only sees the result.
+
+<CodeSnippet product="agents" file="examples/docs/custom-tools/order-status.ts" title="server.ts" />
+
+<DocsButton href="/docs/actors/agents/custom-tools">Custom Tools docs</DocsButton>
+
+### Tasks
+
+For multi-step work with side effects, a tool launches a task. Each phase is saved, so after a crash the task resumes where it stopped instead of repeating work.
+
+<CodeSnippet product="agents" file="examples/docs/pi/tasks.ts" title="server.ts" />
+
+<DocsButton href="/docs/actors/agents/custom-tools#tasks">Tasks docs</DocsButton>
+
+### MCP Servers
+
+There's no built-in MCP client. Connect to the MCP server from your backend with the MCP SDK, and expose each MCP tool you need as a tool. The server's token stays in your backend, and the agent sees an ordinary tool.
+
+<CodeSnippet product="agents" file="examples/docs/mcp/server.ts" title="server.ts" />
+
+For a server with many tools, mark them `deferred` and add the `tool_search` tool, so the model loads only the tools it searches for.
+
+<DocsButton href="/docs/actors/agents/custom-tools#mcp-servers">MCP docs</DocsButton>
+
+### Files In and Out of the Sandbox
+
+To move files between the sandbox and your storage, give the agent tools that return presigned URLs, and let it upload or download with `curl` in the sandbox. The file never passes through the agent loop, and the sandbox gets a URL for one file that expires, never your storage keys.
+
+<CodeSnippet product="agents" file="examples/docs/files/server.ts" title="server.ts" />
+
+<DocsButton href="/docs/actors/agents/built-in-tools#move-files-in-and-out">File and Shell Tools docs</DocsButton>
+
+## Prompts and Skills
+
+### System Prompt and AGENTS.md
+
+The system prompt is built from sections. Each section is a function that returns text, and it runs again before every model call, so it can include live values such as the date or a file from the sandbox. The agent doesn't read `AGENTS.md` on its own: load it with a section, like `agents_md` here.
+
+<CodeSnippet product="agents" file="examples/docs/system-prompt/server.ts" title="server.ts" />
+
+<DocsButton href="/docs/actors/agents/system-prompt">System Prompt docs</DocsButton>
+
+### Skills
+
+A skill is a folder with a `SKILL.md` file of instructions for one kind of task. Skills aren't discovered on their own. Put them in the sandbox, list each skill's description in a section, and the agent reads the full `SKILL.md` with `read` only when it needs that skill. This keeps the prompt small however many skills you have.
+
+<CodeSnippet product="agents" file="examples/docs/skills/server.ts" title="server.ts" />
+
+<DocsButton href="/docs/actors/agents/system-prompt#skills">Skills docs</DocsButton>
+
+## Hooks
+
+Pass `hooks` to `pi()` to run your code at points in the agent loop. `beforeTool` runs before every tool call and can block it or change its arguments.
+
+<CodeSnippet product="agents" file="examples/docs/hooks/server.ts" title="server.ts" />
+
+To reuse tools, hooks and prompt sections across agents, bundle them in an [extension](/docs/actors/agents/extensions).
+
+<DocsButton href="/docs/actors/agents/extensions">Extensions docs</DocsButton>
+
+## Your Own Actions
+
+Agents are Actors, so you can add your own actions. They get the agent's harness as `c.pi`, to read its conversations and usage.
+
+<CodeSnippet product="agents" file="examples/docs/pi/cost.ts" title="server.ts" />
+
+<DocsButton href="/docs/actors/agents/documents">Your own actions docs</DocsButton>
+
+## Models
+
+### Models & Keys
+
+Set the provider's key, such as `ANTHROPIC_API_KEY`, or pass `apiKeys` from your secret manager. Keys stay in your backend and never reach the sandbox.
+
+<CodeSnippet product="agents" file="examples/docs/credentials/api-keys.ts" title="server.ts" />
+
+<DocsButton href="/docs/actors/agents/models">Models & Keys docs</DocsButton>
+
+### User Subscriptions
+
+Let users sign in with their own model subscription. The login lives in a `credentials` Actor, and the agent never sees the refresh token.
+
+<CodeGroup workspace>
+<CodeSnippet product="agents" file="examples/docs/user-subscriptions/server.ts" title="server.ts" />
+<CodeSnippet product="agents" file="examples/docs/user-subscriptions/credentials.ts" title="credentials.ts" />
+</CodeGroup>
+
+<DocsButton href="/docs/actors/agents/user-subscriptions">User Subscriptions docs</DocsButton>
+
+## Security
+
+<Diagram
+  id="agent-security"
+  label="Authenticated clients call the agent in your backend. The agent holds the agent loop, the model keys and the conversations, and calls the model provider with the key. It sends only tool calls to the sandbox, which holds the shell and files and has no secrets."
+  stackLabel="One per key"
+  nodes={[
+    { id: "backend", kind: "boundary", x: 192, y: 20, w: 238, h: 220, title: "Your backend: trusted" },
+    { id: "clients", x: 20, y: 100, w: 120, title: "Clients", subtitle: "authenticated" },
+    { id: "agent", x: 200, y: 100, w: 210, product: "agents", stack: true, highlight: true, title: "Agent", subtitle: "loop, keys, conversations" },
+    { id: "model", x: 610, y: 40, w: 170, title: "Model provider" },
+    { id: "sandbox", x: 610, y: 160, w: 180, stack: true, title: "Sandbox: untrusted", subtitle: "shell and files, no secrets" },
+  ]}
+  edges={[
+    { from: "clients", to: "agent", label: "actions", labelAt: [166, 112] },
+    { from: "agent", to: "model", label: "model calls", labelAt: [562, 62] },
+    { from: "agent", to: "sandbox", label: "tool calls", labelAt: [562, 182] },
+  ]}
+/>
+
+An agent splits into two parts with different trust. The agent loop runs in an Actor on your backend, next to your keys and app code. The commands the model chooses run in a sandbox that holds nothing secret, so a bad command can only touch that sandbox. Your own tools run in your backend with its full access, so treat their arguments as untrusted input.
+
+- **Keys stay in your backend.** Model keys, sandbox keys and your tools' secrets never reach the model or the sandbox.
+- **The sandbox gets only tool calls.** Never give an agent file or shell access to the machine your Actors run on.
+- **Anyone who can connect can prompt.** Add [authentication](/docs/actors/authentication) and check the caller may use the agent's key.
+
+<DocsButton href="/docs/actors/agents/security">Security docs</DocsButton>
+
+## Tracing
+
+Every run is traced with OpenTelemetry and keeps one trace ID across retries, sleeps and restarts. Prompts, tool arguments and tool results are never recorded.
+
+<DocsButton href="/docs/actors/agents/observability">Tracing docs</DocsButton>
+
+## Common Patterns
+
+### One Agent per Key
+
+The key decides which conversation a prompt continues. Pick it from what the agent should remember:
+
+- **Per user:** a personal assistant remembers everything a user has asked, across every chat.
+- **Per thread:** each Slack thread, support ticket or chat tab is its own conversation.
+- **Per task:** each job starts fresh in its own sandbox, and is destroyed when it's done.
+
+<CodeGroup workspace>
+<CodeSnippet product="agents" file="examples/docs/design-patterns/agent-per-key/server.ts" title="server.ts" />
+<CodeSnippet product="agents" file="examples/docs/design-patterns/agent-per-key/client.ts" title="client.ts" />
+</CodeGroup>
+
+#### Never share one key, or use a new key per request
+
+One key for everyone puts every user in one conversation, and their prompts wait on each other. A new key per request starts an empty agent each time, so it forgets the conversation and leaves an Actor behind.
+
+### Lead Agent with Subagents
+
+A lead agent hands a focused task to a specialist with its own tools and waits for the answer. The specialist starts with a fresh context, so only its answer comes back to the lead.
+
+<CodeSnippet product="agents" file="examples/docs/subagents/one-file.ts" title="server.ts" />
+
+### More Patterns
+
+- **[Agents messaging each other](/docs/actors/agents/design-patterns#agents-messaging-each-other):** one agent asks another for a review and reads the reply later.
+- **[Agent as a workflow step](/docs/actors/agents/design-patterns#agent-as-a-workflow-step):** a durable workflow prompts an agent and retries safely.
+- **[Scheduled agents](/docs/actors/agents/design-patterns#scheduled-agents):** an agent wakes itself on a cron and sleeps between runs.
+- **[Background agents that must finish](/docs/actors/agents/design-patterns#background-agents-that-must-finish):** start a run from a webhook and make sure it completes once.
+- **[Credentials shared per tenant](/docs/actors/agents/design-patterns#credentials-shared-per-tenant):** every agent in a team uses the team's model login.
+
+<DocsButton href="/docs/actors/agents/design-patterns">Design Patterns docs</DocsButton>

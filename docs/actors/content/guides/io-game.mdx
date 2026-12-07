@@ -5,6 +5,8 @@ description: "Build an IO game like Agar.io or Slither.io, where players drop in
 
 import ExampleLinkBar from "@/components/docs/ExampleLinkBar.astro";
 
+Build an IO game like Agar.io or Slither.io, where players drop into an open lobby at any time and the server moves everyone.
+
 <ExampleLinkBar href="https://github.com/rivet-dev/rivet/tree/main/examples/multiplayer-game-patterns/src/actors/io-style" />
 
 <Diagram
@@ -74,7 +76,7 @@ Each lobby is its own `ioStyleMatch` Actor, keyed by the match id. A player join
 - After every join and leave, `updateMatchmaker` calls `updateMatch` with the number of seats in use, so the matchmaker's counts stay correct as players come and go.
 
 <Warning>
-The `playerId` is the only credential in this example. Anyone who knows it can connect as that player. In production, have the matchmaker issue a signed token and check it in the match, or use [authentication](/guides/authentication).
+The `playerId` is the only credential in this example. Anyone who knows it can connect as that player. In production, have the matchmaker issue a signed token and check it in the match, or use [authentication](/docs/actors/authentication).
 </Warning>
 
 </Step>
@@ -145,5 +147,5 @@ Open `http://localhost:5173`, pick **IO-Style**, and click **Find Match**. Move 
 ## Next steps
 
 - [Battle Royale](/guides/battle-royale): the same lobby flow, with a start countdown and combat.
-- [Lifecycle](/actors/docs/lifecycle): how `onWake`, `onSleep`, and `c.aborted` drive a tick loop.
-- [Events](/actors/docs/events): broadcast to everyone or send to one connection.
+- [Lifecycle](/docs/actors/lifecycle): how `onWake`, `onSleep`, and `c.aborted` drive a tick loop.
+- [Events](/docs/actors/events): broadcast to everyone or send to one connection.

@@ -1,0 +1,208 @@
+---
+title: "Sandbox Providers"
+description: "Options for the agentOS, E2B, Daytona, Freestyle, and Docker sandbox providers, the sandbox adapter API for any Actor, and how to write your own provider."
+---
+
+A sandbox provider creates, connects to, suspends, and deletes one sandbox per Actor. `@rivet-dev/sandbox-adapter` ships a provider for agentOS, E2B, Daytona, Freestyle, and Docker. Every provider has the same `SandboxProvider` shape, so you switch by changing one import and one call.
+
+Use a provider in one of two ways:
+
+- **Give a Pi agent a sandbox.** Pass the provider to `pi()` as `sandbox`, and Pi makes every call for you. See [Give an Agent a Sandbox](/guides/agent-sandboxes).
+- **Use it from any Actor.** Call the provider yourself when your Actor runs its own process, such as a build or a coding CLI. See [Use a sandbox from any Actor](#use-a-sandbox-from-any-actor).
+
+## Providers
+
+| Provider | Function | Import from | Also install | Credentials |
+| --- | --- | --- | --- | --- |
+| [agentOS](/agentos/docs) | `agentOSProvider()` | `@rivet-dev/sandbox-adapter/agentos` | Nothing | None |
+| <a href="https://e2b.dev" target="_blank" rel="noopener noreferrer">E2B</a> | `e2bProvider()` | `@rivet-dev/sandbox-adapter/e2b` | `e2b` | `E2B_API_KEY` |
+| <a href="https://daytona.io" target="_blank" rel="noopener noreferrer">Daytona</a> | `daytonaProvider()` | `@rivet-dev/sandbox-adapter/daytona` | `@daytonaio/sdk` | `DAYTONA_API_KEY` |
+| <a href="https://freestyle.sh" target="_blank" rel="noopener noreferrer">Freestyle</a> | `freestyleProvider({ create })` | `@rivet-dev/sandbox-adapter/freestyle` | `freestyle` | `FREESTYLE_API_KEY` |
+| <a href="https://docs.docker.com" target="_blank" rel="noopener noreferrer">Docker</a> | `dockerProvider()` | `@rivet-dev/sandbox-adapter/docker` | Nothing. Uses the `docker` CLI. | None |
+
+| Provider | While the Actor sleeps | When the Actor is destroyed |
+| --- | --- | --- |
+| agentOS | Sleeps when idle, and keeps its files | Left in place |
+| E2B | Paused | Deleted |
+| Daytona | Stopped | Deleted |
+| Freestyle | Paused | Deleted |
+| Docker | Stopped | Removed |
+
+Provider credentials stay on your node and never enter the sandbox.
+
+### agentOS
+
+<CodeSnippet product="agents" file="examples/docs/sandboxes/agentos.ts" title="server.ts" />
+
+| Option | Description |
+| --- | --- |
+| `cwd` | Working directory inside the VM. Defaults to `/workspace`. |
+| `software` | Packages installed when the VM is created, such as coreutils for `sh`. |
+
+The VM is an agentOS Actor in the `services` pool, with the key `["sandbox", <owning Actor id>]`. It keeps its files in its own SQLite database, so they persist while the owning Actor sleeps. The VM sleeps on its own when idle, so the provider has no `suspend`. It has no `destroy` either: destroying the owning Actor leaves the VM and its files in place.
+
+agentOS runs software from its own registry only, not binaries downloaded with `curl`.
+
+### E2B
+
+<CodeSnippet product="agents" file="examples/docs/sandboxes/e2b.ts" title="server.ts" />
+
+| Option | Description |
+| --- | --- |
+| `template` | Template name or id. Defaults to `base`. |
+| `create` | Options for E2B's `Sandbox.create`. The API key defaults to `E2B_API_KEY`. |
+| `cwd` | Working directory inside the sandbox. Defaults to `/home/user`. |
+
+E2B ends a sandbox when its timeout runs out, so the provider creates sandboxes that pause on timeout and resume on the next call.
+
+### Daytona
+
+<CodeSnippet product="agents" file="examples/docs/sandboxes/daytona.ts" title="server.ts" />
+
+| Option | Description |
+| --- | --- |
+| `client` | A Daytona client. Defaults to `new Daytona()`, which reads `DAYTONA_API_KEY`. |
+| `create` | Options for Daytona's `create`. |
+
+The working directory is the sandbox's own working directory. A stopped sandbox is started again the next time the Actor uses it.
+
+### Freestyle
+
+<CodeSnippet product="agents" file="examples/docs/sandboxes/freestyle.ts" title="server.ts" />
+
+| Option | Description |
+| --- | --- |
+| `create` | Options for Freestyle's `vms.create`, or a function that receives the Actor context and returns them. Required, because `firewall` is required. |
+| `client` | A Freestyle client. Defaults to `new Freestyle()`, which reads `FREESTYLE_API_KEY`. |
+| `cwd` | Working directory inside the VM. Created when the Actor connects. Defaults to `/workspace`. |
+
+A Freestyle VM has no network access until a `firewall` rule allows it. Commands run as `root` through Python 3, so the image must include it. Every `freestyle/ubuntu*` snapshot does.
+
+### Docker
+
+For local development. The provider runs the `docker` CLI on your node, so it uses the current Docker context.
+
+<CodeSnippet product="agents" file="examples/docs/sandboxes/docker.ts" title="server.ts" />
+
+| Option | Description |
+| --- | --- |
+| `image` | Image to run. See [Docker image requirements](#docker-image-requirements). Defaults to `ubuntu:24.04`. |
+| `cwd` | Working directory inside the container. Created when the Actor connects. Defaults to `/workspace`. |
+| `env` | Environment variables of the container. |
+| `network` | Docker network to join. Set `"none"` for no network access. Defaults to `bridge`. The `host` network is rejected. |
+| `ports` | Container ports to publish on a random `127.0.0.1` port. Read the address with `dockerPortAddress(sandboxId, port)`. |
+| `keepImageEntrypoint` | Runs the image's own entrypoint, for images such as `cloudflare/sandbox` that start a server. By default the container runs an idle process. |
+| `docker` | Path of the Docker CLI. Defaults to `docker`. |
+
+Each sandbox is one container with the label `dev.rivet.sandbox-adapter.sandbox-id`. The container has no host mounts, no host environment, no privileged mode, and no host network. A kill or timeout ends the command and its child processes. A process that detaches from it, such as one started with `(command &)`, keeps running until the container stops.
+
+#### Docker image requirements
+
+The Docker provider has no agent inside the container. It runs every operation through a shell and a few command-line tools from the image. `ubuntu:24.04`, `debian:bookworm-slim`, `alpine:3.22`, and `busybox:1.37` have all of them.
+
+| The image needs | Used for | Without it |
+| --- | --- | --- |
+| `/bin/sh` | Everything. Any POSIX shell with built-in `echo`, `printf`, `[`, `cd`, and `kill`, such as `dash` or BusyBox `ash`. | `connect` fails. |
+| `tail` | The idle process that keeps the container running. Not needed with `keepImageEntrypoint`. | `create` succeeds, then `connect` fails because the container is not running. |
+| `mkdir` | `connect`, `mkdir`, and `exec`. | `connect` fails. |
+| `cat` | `readFile`, `writeFile`, and stopping a command. | File reads and writes fail. After a timeout or abort, the command keeps running and `exec` does not return until the command ends. |
+| `rm` | Cleaning up after `exec`. | Every `exec` gets `rm: not found` in `stderr` and leaves a file in `/tmp/.rivet-exec`. |
+| `touch` | Stopping a command that is still starting. | A kill that arrives before the command starts does not stop it. |
+| `stat` (GNU, BusyBox, or BSD) | Pi's `read` and `edit` tools. The `Sandbox` API does not use it. | Those two tools return an error. |
+| A writable `/tmp` | Recording the process that `exec` starts, so a kill can find it. | Every `exec` gets a `mkdir` error in `stderr`. After a timeout or abort, the command keeps running and `exec` does not return until the command ends. |
+
+Check an image with this command. It prints `missing` or `not writable` for each problem:
+
+```sh
+docker run --rm --entrypoint /bin/sh my-image -c 'for t in tail cat mkdir rm touch stat; do command -v "$t" >/dev/null || echo "missing: $t"; done; [ -w /tmp ] || echo "not writable: /tmp"'
+```
+
+- **Non-root users need a writable `cwd`.** Docker creates the default `/workspace` as `root`, so a non-root `USER` can't write there. Set `cwd` to a directory that the user owns, such as `/home/app`.
+- **Commands bring their own tools.** A command you run, or that an agent runs with `bash`, can only use what the image has, such as `git` or `node`.
+- **With `keepImageEntrypoint`, the entrypoint must keep running.** The container stops when it exits.
+
+## Use a sandbox from any Actor
+
+This example uses Docker because it needs no account. Your node must have the `docker` CLI.
+
+```sh
+npm add @rivet-dev/sandbox-adapter
+```
+
+<CodeSnippet product="agents" file="examples/docs/sandbox-adapter/actor.ts" title="server.ts" />
+
+The first `run`, `saveFile`, or `readFile` creates the Actor's sandbox. Later calls connect to the same sandbox.
+
+### Lifecycle
+
+The adapter stores nothing. Your Actor stores the sandbox id and decides when to make each call. `openSandbox`, `onSleep`, and `onDestroy` in the example above make these calls.
+
+| Call | When to call it | Result |
+| --- | --- | --- |
+| `create(c)` | No id is stored, or `connect` returned `undefined`. | A new sandbox id. Store it right away. |
+| `connect(c, id)` | Before you use the sandbox after a wake. | A `Sandbox`, or `undefined` when the provider reports that the sandbox no longer exists. |
+| `suspend?.(c, id)` | In `onSleep`. | The sandbox stops using resources while the Actor sleeps. agentOS has no `suspend`. |
+| `destroy?.(c, id)` | In `onDestroy`. | The sandbox is deleted. agentOS has no `destroy`, so its VM stays. |
+
+- **Store the id, not the `Sandbox`.** A `Sandbox` object exists only in memory, so connect again after a wake.
+- **Keep the id when `connect` throws.** It throws on any failure other than a missing sandbox, so a provider outage does not replace the sandbox.
+- **A new sandbox starts empty.** When `connect` returns `undefined`, the old files are gone.
+
+### Run commands
+
+`exec` runs one command in the sandbox and waits for it to end. A non-zero exit code is a normal result, not an error.
+
+| Option | Description |
+| --- | --- |
+| `cwd` | Required. Absolute working directory. Use `sandbox.cwd` for the sandbox's own. |
+| `env` | Variables for this command. Your node's environment is never passed in. |
+| `timeoutMs` | Kills the command after this many milliseconds. Leave it out, or pass `0`, for no timeout. |
+| `signal` | Aborting kills the command, and `exec` rejects with `Error("aborted")`. |
+| `onData` | Receives stdout and stderr chunks as bytes, in one stream, as they arrive. |
+
+| Result | Description |
+| --- | --- |
+| `exitCode` | The exit code. `null` when the command timed out or a signal killed it. |
+| `timedOut` | `true` when `timeoutMs` ended the command. |
+| `stdout` | All standard output. |
+| `stderr` | All standard error. |
+
+Some providers report output differently:
+
+- **Daytona** returns stdout and stderr together in `stdout`, leaves `stderr` empty, and calls `onData` once when the command ends.
+- **E2B and Daytona** return empty `stdout` and `stderr` after a timeout. On E2B, `onData` has already received the output.
+
+### Use files
+
+All paths are absolute paths inside the sandbox.
+
+| Operation | Result |
+| --- | --- |
+| `readFile(path)` | The contents as a `Uint8Array`. |
+| `writeFile(path, content)` | Writes a string. Binary content is not supported. Create the parent directory first. |
+| `mkdir(path)` | Creates the directory. |
+| `stat(path)` | `{ isDirectory }`. |
+| `readdir(path)` | The entry names. |
+| `exists(path)` | `true` or `false`. |
+
+## Write your own provider
+
+Any sandbox service can back an Actor or an agent. Implement <a href="https://github.com/rivet-dev/agents/blob/main/packages/sandbox-adapter/src/index.ts" target="_blank" rel="noopener noreferrer">`SandboxProvider`</a> over it:
+
+<CodeSnippet product="agents" file="examples/docs/sandbox-adapter/custom-provider.ts" title="provider.ts" />
+
+| Member | Description |
+| --- | --- |
+| `name` | Stored next to the sandbox id, so a changed provider is detected on wake. |
+| `cwd` | Optional. Set it when the working directory is known before a connect. Pi then connects only when a tool first uses the sandbox. Without it, Pi must connect to learn the directory. |
+| `create(c)` | Provisions a new sandbox and returns its id. |
+| `connect(c, id)` | Connects to an existing sandbox and returns a `Sandbox`. Returns `undefined` when the sandbox no longer exists. |
+| `suspend(c, id)` | Optional. Releases resources while the Actor sleeps. When omitted, the sandbox stops itself when idle or keeps running, depending on the provider. |
+| `destroy(c, id)` | Optional. Deletes the sandbox when the Actor is destroyed. When omitted, the sandbox is left in place. |
+
+- **Keep no per-Actor state in the provider.** One provider object is shared by every Actor of a definition. The Actor stores the sandbox id.
+- **The context `c`** carries the owning Actor's `actorId` and a `client()` for your registry.
+- **`suspend` and `destroy` must be no-ops** when the sandbox is already suspended (`suspend`) or no longer exists (both). Real failures, such as authentication, rate limit, server, or network errors, must still throw.
+- **`runRemoteProcess`** is optional. Use it when your service keeps a process's output by sequence number and has no way to wait for exit. It polls every 100 milliseconds, streams output to `onData`, and applies `timeoutMs` and `signal`.
+
+See the <a href="https://github.com/rivet-dev/agents/blob/main/packages/sandbox-adapter/src/e2b.ts" target="_blank" rel="noopener noreferrer">E2B provider</a> for a complete example. Pass your provider to `pi()` as `sandbox`, or call it from your Actor in place of `dockerProvider()`.

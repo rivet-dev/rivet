@@ -1,0 +1,47 @@
+---
+title: "React"
+description: "Build a chat UI for a durable agent with @rivetkit/react."
+---
+
+The chat UI uses the `@rivetkit/react` package. The agent logic lives in one hook, and the UI in one component.
+
+<div style="overflow-x:auto">
+<svg viewBox="0 0 640 190" role="img" aria-label="Chat.tsx renders what the useAgentChat hook returns. The hook calls submit and abort on the agent and updates from its events." style="width:100%;min-width:520px;max-width:640px;height:auto;display:block;margin:2.5rem auto;font-family:system-ui,sans-serif">
+  <defs>
+    <marker id="react-sdk-arrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0 L10 5 L0 10 z" fill="rgb(var(--site-ink, 27 25 22))"/></marker>
+  </defs>
+  <rect x="20" y="64" width="140" height="52" rx="7" fill="#ffffff" stroke="#1b1916" stroke-width="1.4"/>
+  <rect x="240" y="64" width="160" height="52" rx="7" fill="#ffffff" stroke="#1b1916" stroke-width="1.4"/>
+  <rect x="500" y="64" width="130" height="52" rx="7" fill="#c7e4fb" stroke="#3d9df3" stroke-width="2"/>
+  <g stroke="rgb(var(--site-ink, 27 25 22))" stroke-width="1.4" fill="none">
+    <path d="M239 90 L162 90" marker-end="url(#react-sdk-arrow)"/>
+    <path d="M401 80 L498 80" marker-end="url(#react-sdk-arrow)"/>
+    <path d="M499 100 L402 100" marker-end="url(#react-sdk-arrow)" stroke-dasharray="5 4"/>
+  </g>
+  <text x="90" y="95" text-anchor="middle" font-size="14" font-weight="600" fill="#1b1916">Chat.tsx</text>
+  <text x="320" y="95" text-anchor="middle" font-size="14" font-weight="600" fill="#1b1916">useAgentChat</text>
+  <text x="565" y="95" text-anchor="middle" font-size="14" font-weight="600" fill="#1b1916">Agent Actor</text>
+  <text x="200.5" y="83" text-anchor="middle" font-size="12" fill="#56524a">state</text>
+  <text x="449.5" y="73" text-anchor="middle" font-size="12" fill="#56524a">submit, abort</text>
+  <text x="450.5" y="116" text-anchor="middle" font-size="12" fill="#56524a">events</text>
+</svg>
+</div>
+
+<CodeGroup>
+<CodeSnippet product="agents" file="examples/docs/react-sdk/Chat.tsx" title="Chat.tsx" />
+<CodeSnippet product="agents" file="examples/docs/react-sdk/useAgentChat.ts" title="useAgentChat.ts" />
+</CodeGroup>
+
+- The `useActor` hook connects to the agent by name and key. Once the connection opens, the hook calls `conversation.watch` on the root conversation. The returned view has the newest messages and any answer in progress, and from then on the connection receives `pi.view` frames.
+- Each frame has Chord operations. The hook applies them with `applyImmutable` from `@earendil-works/chord/delta`, and reads the messages, the partial answer, and the running tool from the view. See [Stream a conversation](/docs/actors/agents/client-sdk#stream-a-conversation) for what the view holds.
+- Each frame has a `seq` number. If one is missing, the hook watches again and starts from a new view.
+- The `send` function calls `conversation.submit`, which starts a run without waiting for it. A message sent during a run waits as a follow-up.
+- The view's `pi.live` document has a `run` while the agent works. The `Chat` component switches its button from Send to Stop while it does, and Stop calls `conversation.abort`.
+
+## Next steps
+
+- To steer a run in progress, see [Call the agent](/docs/actors/agents/conversations#call-the-agent). To handle errors, see [Client SDK](/docs/actors/agents/client-sdk#results-and-errors).
+- To send a login token, add `params` to `useActor`.
+- To switch models from the UI, call `conversation.configure(id, { model: { provider, modelId } })` on the connection with one of the agent's `scopedModels`.
+
+See [React](/docs/sdks/react) in the Actors docs for everything `@rivetkit/react` can do.

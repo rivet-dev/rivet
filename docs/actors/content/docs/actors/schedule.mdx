@@ -1,0 +1,111 @@
+---
+title: "Schedules & Cron"
+description: "Run a Rivet Actor action after a delay, at a set time, or on a cron or fixed-interval schedule that survives sleep and restarts."
+skill: true
+---
+
+Use a one-shot schedule for delayed work such as a reminder, and a cron job or fixed interval for recurring work such as a daily report. Schedules survive sleep, restarts, upgrades, and crashes.
+
+## Quickstart
+
+<Steps>
+
+<Step title="Schedule an action">
+
+`c.schedule.after(ms, action, ...args)` runs an action on the same Actor after a delay in milliseconds. Here `remind` schedules `sendReminder` and passes it the reminder text.
+
+<CodeSnippet file="examples/docs/actors-schedule/reminders.ts" title="reminders.ts" />
+
+</Step>
+
+<Step title="Call it from a client">
+
+`remind` returns the schedule ID. `getReminder` reads the pending schedule back with `c.schedule.get`.
+
+<CodeSnippet file="examples/docs/actors-schedule/client.ts" title="client.ts" />
+
+</Step>
+
+</Steps>
+
+## Schedules
+
+A schedule runs an action once, after a delay or at a set time. The [quickstart](#quickstart) shows `c.schedule.after`.
+
+### Run at a specific time
+
+`c.schedule.at(timestamp, action, ...args)` runs an action once at a Unix timestamp in milliseconds.
+
+<CodeSnippet file="examples/docs/actors-schedule/remind-at.ts" />
+
+### List and cancel schedules
+
+`after` and `at` return a schedule ID. Use it to read or cancel the schedule before it runs.
+
+<CodeSnippet file="examples/docs/actors-schedule/manage-reminders.ts" />
+
+## Cron
+
+A cron job runs an action again and again, on a cron expression or a fixed interval. Each job has a name, unique per Actor.
+
+### Run on a cron expression
+
+`c.cron.set` runs an action on a standard five-field cron expression. Set it up in `onCreate`, which runs once when the Actor is created. The timezone defaults to UTC.
+
+<CodeSnippet file="examples/docs/actors-schedule/cron.ts" />
+
+### Run at a fixed interval
+
+`c.cron.every` runs an action every `interval` milliseconds, with a minimum of 5 seconds. Each run is scheduled from the previous deadline, so the time an action takes does not shift later runs.
+
+<CodeSnippet file="examples/docs/actors-schedule/every.ts" />
+
+### Update and delete jobs
+
+Calling `set` or `every` with an existing name updates that job. A new cadence calculates a new next run. Changing only the action, arguments, or history setting keeps the current cadence.
+
+<CodeSnippet file="examples/docs/actors-schedule/jobs.ts" />
+
+### View run history
+
+`c.cron.history` returns a recurring job's past runs, newest first. Each run's `result` is `running`, `ok`, `error`, or `skipped`, and failed runs include an `error` with a `code` and `message`.
+
+<CodeSnippet file="examples/docs/actors-schedule/job-history.ts" />
+
+Each job keeps its last 100 runs. Pass `maxHistory` to `set` or `every` to keep up to 1,000, or `0` to turn history off and clear it.
+
+## Sleep between runs
+
+An Actor does not need to stay awake while it waits for a schedule. Once it is idle, it [sleeps](/docs/actors/lifecycle#sleeping) as usual, and Rivet wakes it when the next action is due, whether that is in seconds or months. One-shot schedules stay pending until their time. Recurring jobs run until you update or delete them.
+
+## Run information
+
+A scheduled action is a regular action, so clients can call it too. When a schedule runs it, `c.scheduledFire` holds a `ScheduledFireInfo` object, and the same object is passed as an extra argument after the schedule's `args`. For calls from a client, `c.scheduledFire` is `undefined`.
+
+<CodeSnippet file="examples/docs/actors-schedule/fire-info.ts" />
+
+## Execution behavior
+
+- A failed run is not retried. A recurring job runs again at its next normal time, and a one-shot schedule is done after its one attempt. Use [run history](#view-run-history) to find failures and retry them yourself.
+- Write scheduled actions so that running them twice is safe, because a retry may repeat work that a failed run already did.
+- If a recurring run is still going when the next one is due, the next one is skipped and recorded as `skipped`.
+- A recurring job is deleted when its action no longer exists, for example after you rename the action and deploy.
+
+## API
+
+| Method | Returns | Description |
+| --- | --- | --- |
+| `c.schedule.after(ms, action, ...args)` | `string` | Runs `action` once after `ms` milliseconds. Returns the schedule ID. |
+| `c.schedule.at(timestamp, action, ...args)` | `string` | Runs `action` once at a Unix timestamp in milliseconds. |
+| `c.schedule.get(id)` | `{ id, action, args, runAt } \| undefined` | Reads a pending one-shot schedule. |
+| `c.schedule.list()` | `{ id, action, args, runAt }[]` | Lists pending one-shot schedules. |
+| `c.schedule.cancel(id)` | `boolean` | Cancels a one-shot schedule. `false` if it was not found. |
+| `c.cron.set({ name, expression, action, args, timezone, maxHistory })` | `void` | Creates or updates a cron job. |
+| `c.cron.every({ name, interval, action, args, maxHistory })` | `void` | Creates or updates a fixed-interval job. |
+| `c.cron.get(name)` / `c.cron.list()` | job info | Reads recurring jobs, including `kind` and `nextRunAt`. |
+| `c.cron.delete(name)` | `boolean` | Deletes a job and its history. `false` if it was not found. |
+| `c.cron.history(name, { limit })` | run entries | Lists past runs, newest first. `limit` defaults to 20, maximum 1,000. |
+
+`ScheduledFireInfo` has `kind` (`"at"`, `"cron"`, or `"every"`), `id`, `name` (recurring jobs only), `scheduledAt`, and `firedAt`, both in milliseconds.
+
+An Actor keeps at most 10,000 history entries across all its jobs.

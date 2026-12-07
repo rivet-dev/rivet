@@ -1,43 +1,46 @@
 import { actor, UserError } from "rivetkit";
-import { db } from "rivetkit/db";
 
 interface ConnParams {
 	authToken: string;
 }
 
-// Example token validation function
-async function validateToken(
-	token: string,
-	roomKey: string[],
-): Promise<boolean> {
-	// In production, verify JWT or call auth service
-	return token.length > 0 && roomKey.length > 0;
+interface Caller {
+	userId: string;
 }
 
-const chatRoom = actor({
-	db: db({
-		onMigrate: async (db) => {
-			await db.execute(
-				"CREATE TABLE IF NOT EXISTS messages (id INTEGER PRIMARY KEY AUTOINCREMENT, text TEXT NOT NULL, timestamp INTEGER NOT NULL)",
-			);
-		},
-	}),
+// Replace this with your auth provider or session store.
+async function verifyToken(token: string): Promise<Caller | null> {
+	return token.length > 0 ? { userId: "user-123" } : null;
+}
 
-	onBeforeConnect: async (c, params: ConnParams) => {
-		const roomName = c.key;
-		const isValid = await validateToken(params.authToken, roomName);
-		if (!isValid) {
-			throw new UserError("Forbidden", { code: "forbidden" });
-		}
+// Resolve the caller, or reject the connection.
+async function identify(params: ConnParams): Promise<Caller> {
+	const caller = await verifyToken(params.authToken);
+	if (!caller) {
+		throw new UserError("Invalid token", { code: "invalid_token" });
+	}
+	return caller;
+}
+
+export const chatRoom = actor({
+	// The caller for each live connection, keyed by connection ID
+	createVars: () => ({ callers: new Map<string, Caller>() }),
+
+	// Runs before the connection is usable. Throwing rejects it.
+	onBeforeConnect: async (_c, params: ConnParams) => {
+		await identify(params);
+	},
+
+	// Record who the caller is so actions can read it
+	onConnect: async (c, conn) => {
+		c.vars.callers.set(conn.id, await identify(conn.params));
+	},
+
+	onDisconnect: (c, conn) => {
+		c.vars.callers.delete(conn.id);
 	},
 
 	actions: {
-		sendMessage: async (c, text: string) => {
-			await c.db.execute(
-				"INSERT INTO messages (text, timestamp) VALUES (?, ?)",
-				text,
-				Date.now(),
-			);
-		},
+		whoAmI: (c) => c.vars.callers.get(c.conn.id)?.userId,
 	},
 });

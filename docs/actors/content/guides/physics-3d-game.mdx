@@ -5,6 +5,8 @@ description: "Build a 3D multiplayer physics game where a Rivet Actor runs Rapie
 
 import ExampleLinkBar from "@/components/docs/ExampleLinkBar.astro";
 
+Build a 3D multiplayer physics game where a Rivet Actor runs Rapier on the server and players render the world with three.js.
+
 <ExampleLinkBar href="https://github.com/rivet-dev/rivet/tree/main/examples/multiplayer-game-patterns/src/actors/physics-3d" />
 
 <Diagram
@@ -83,7 +85,7 @@ The `physics3dWorld` Actor holds the Rapier world and gives each connection a bo
 - Velocity on x and z is multiplied by 0.85 each tick so players stop quickly. Vertical velocity is left alone so gravity still works.
 - After stepping, it calls `c.broadcast("snapshot", ...)` once for all players. Each body in the snapshot carries a quaternion for its rotation. The simulation itself stays in memory, so ticks don't write to the database.
 - Every `SNAPSHOT_INTERVAL_MS` (1 second) the loop calls `saveWorld`, so a crash loses at most about a second of movement. When the Actor sleeps or stops, `c.aborted` ends the loop and `runWorld` saves once more. Only position and size are saved, so rotation and velocity reset when the Actor restarts.
-- An empty world [sleeps](/actors/docs/lifecycle#sleeping) after the idle timeout. The next player's connection wakes it, `onWake` restores the last save, and that player gets a body like everyone else.
+- An empty world [sleeps](/docs/actors/lifecycle#sleeping) after the idle timeout. The next player's connection wakes it, `onWake` restores the last save, and that player gets a body like everyone else.
 
 `saveWorld` writes the copy in SQLite:
 
@@ -167,4 +169,4 @@ Open `http://localhost:5173`, choose **Physics 3D**, and click **Join World**. M
 
 - [2D Physics Game](/guides/physics-2d-game): the same pattern with Rapier 2D and a canvas.
 - [Open World Game](/guides/open-world-game): split a large world across many Actors.
-- [State](/actors/docs/state): when to keep data in SQLite and when to use `vars`.
+- [State](/docs/actors/state): when to keep data in SQLite and when to use `vars`.

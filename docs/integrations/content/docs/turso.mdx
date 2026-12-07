@@ -99,11 +99,11 @@ npx tsx scripts/client.ts
 
 | Hook | What it does |
 | --- | --- |
-| `onCreate` | Runs once, when the actor is created. Creates the actor's database and a token scoped to it, and saves both in the actor's embedded [SQLite](/actors/docs/sqlite) database. A database left over from a failed creation attempt is reused. |
+| `onCreate` | Runs once, when the actor is created. Creates the actor's database and a token scoped to it, and saves both in the actor's embedded [SQLite](/docs/actors/sqlite) database. A database left over from a failed creation attempt is reused. |
 | `createVars` | Runs on every start. Reads the saved database details, opens a client to the database on `c.vars` and creates the table if it does not exist. When the actor sleeps, `c.vars` is dropped, and the next wake opens a new client. |
 | `onDestroy` | Deletes the database. |
 
-The client lives on `c.vars` because it is a live object. [Ephemeral variables](/actors/docs/state#ephemeral-state) are never persisted, so each start gets a fresh client.
+The client lives on `c.vars` because it is a live object. [Ephemeral variables](/docs/actors/state) are never persisted, so each start gets a fresh client.
 
 Databases are named `todos-<actor id>`, so a new actor with a reused key gets a new database. Each one counts toward your Turso plan's database limit.
 
@@ -113,7 +113,7 @@ Every action awaits its statement. `execute()` resolves only after the server re
 
 In Node, `@libsql/client` sends `libsql://` URLs over HTTP. Each statement opens a stream and closes it when its result arrives, and connections come from Node's shared `fetch` pool. An idle client holds no connections, so dropping `c.vars` releases it.
 
-Calling `close()` in `onSleep` or `onDestroy` would not release anything more, and it can break writes. `close()` is synchronous and does not flush: it rejects statements the client has not sent yet. `onSleep` and `onDestroy` run alongside in-flight actions during the [shutdown sequence](/actors/docs/lifecycle#shutdown-sequence), so a write that is still queued would fail.
+Calling `close()` in `onSleep` or `onDestroy` would not release anything more, and it can break writes. `close()` is synchronous and does not flush: it rejects statements the client has not sent yet. `onSleep` and `onDestroy` run alongside in-flight actions during the [shutdown sequence](/docs/actors/lifecycle#shutdown-sequence), so a write that is still queued would fail.
 
 This relies on the HTTP transport. A `wss://` URL keeps a WebSocket open, and an interactive transaction holds a server-side stream until it commits or rolls back. Close those explicitly, after every statement that uses them has settled.
 
@@ -125,7 +125,7 @@ The Platform API token can create and delete every database in its organization,
 
 ## Startup timeout
 
-`createVars` must finish within `createVarsTimeout`, which defaults to 5 seconds. Its first query opens the connection to Turso, so a node far from the database's region spends part of that budget on the round trip. Raise `options.createVarsTimeout` if starts time out. See [Options](/actors/docs/lifecycle#options).
+`createVars` must finish within `createVarsTimeout`, which defaults to 5 seconds. Its first query opens the connection to Turso, so a node far from the database's region spends part of that budget on the round trip. Raise `options.createVarsTimeout` if starts time out. See [Options](/docs/actors/lifecycle#options).
 
 See the [Turso Platform API](https://docs.turso.tech/api-reference/introduction) and [TypeScript reference](https://docs.turso.tech/sdk/ts/reference) for the full APIs.
 

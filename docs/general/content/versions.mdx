@@ -4,6 +4,8 @@ description: "Roll out new code to your nodes and upgrade Rivet Actor state with
 skill: true
 ---
 
+Roll out new code to your nodes and upgrade Rivet Actor state without downtime.
+
 ## Rolling out a new version
 
 Deploy new code by rolling your nodes like any other service. When a node stops, its Rivet Actors sleep and save their state, then wake on a running node on their next request. During the rollout, old and new nodes both run Rivet Actors, so keep each deploy compatible with the state the previous one wrote. See [Upgrading Actor State](#upgrading-actor-state).
@@ -33,11 +35,11 @@ When you deploy a new version, existing actors may need to handle schema changes
 
 **Drizzle (recommended)**
 
-Use [Drizzle](/actors/docs/sqlite-drizzle) for typed schemas with generated migrations. Drizzle generates versioned `.sql` migration files from your TypeScript schema and applies them in order automatically. This is the recommended approach when your schema evolves frequently.
+Use [Drizzle](/docs/actors/sqlite-drizzle) for typed schemas with generated migrations. Drizzle generates versioned `.sql` migration files from your TypeScript schema and applies them in order automatically. This is the recommended approach when your schema evolves frequently.
 
 **Raw SQL**
 
-For actors using [raw SQLite](/actors/docs/sqlite), use `migrations` to apply numbered SQL steps in order. Give each schema its own migration table. RivetKit runs the returned `onMigrate` hook inside a SQLite savepoint, so the migration ladder is atomic:
+For actors using [raw SQLite](/docs/actors/sqlite), use `migrations` to apply numbered SQL steps in order. Give each schema its own migration table. RivetKit runs the returned `onMigrate` hook inside a SQLite savepoint, so the migration ladder is atomic:
 
 <CodeSnippet file="examples/docs/actors-versions/sqlite-migrate.ts" />
 
@@ -49,4 +51,4 @@ When a node receives `SIGTERM`, it puts each of its Rivet Actors to sleep before
 ## Related
 
 - [Architecture](/docs/architecture)
-- [Deploy nodes](/docs/deploy/self-host/workers/)
+- [Deploy nodes](/docs/deploy/self-host/nodes/)

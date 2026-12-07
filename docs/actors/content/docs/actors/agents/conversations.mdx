@@ -1,0 +1,83 @@
+---
+title: "Conversations"
+description: "Prompt a durable agent, steer or cancel a run, compact older messages, and deliver answers with onAnswer."
+---
+
+A conversation is one thread of messages inside an agent. Each agent has a root conversation, which `prompt` uses by default, and can hold more conversations. A conversation keeps the full history of messages and tool calls, handles one run at a time, calling the model and tools until the model is done, and streams its changes to every client that watches it. It survives sleep, crashes, and upgrades. See [Durability](/docs/actors/agents/durability).
+
+<div style="overflow-x:auto">
+<svg viewBox="0 0 640 132" role="img" aria-label="A client sends a prompt to a conversation of the agent. The agent calls the model, runs the tools it asks for in the sandbox, and repeats until the model stops calling tools. Events stream back to the client the whole time." style="width:100%;min-width:520px;max-width:640px;height:auto;display:block;margin:2.5rem auto;font-family:system-ui,sans-serif">
+  <defs>
+    <marker id="session-events-arrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0 L10 5 L0 10 z" fill="rgb(var(--site-ink, 27 25 22))"/></marker>
+  </defs>
+  <rect x="20" y="20" width="120" height="56" rx="7" fill="#ffffff" stroke="#1b1916" stroke-width="1.4"/>
+  <rect x="250" y="20" width="150" height="56" rx="7" fill="#c7e4fb" stroke="#3d9df3" stroke-width="2"/>
+  <rect x="500" y="20" width="120" height="56" rx="7" fill="#fecaca" stroke="#ef4444" stroke-width="2"/>
+  <g stroke="rgb(var(--site-ink, 27 25 22))" stroke-width="1.4" fill="none">
+    <path d="M141 36 L248 36" marker-end="url(#session-events-arrow)"/>
+    <path d="M249 60 L142 60" marker-end="url(#session-events-arrow)" stroke-dasharray="5 4"/>
+    <path d="M401 36 L498 36" marker-end="url(#session-events-arrow)"/>
+    <path d="M499 60 L402 60" marker-end="url(#session-events-arrow)"/>
+  </g>
+  <text x="80" y="53" text-anchor="middle" font-size="14" font-weight="600" fill="#1b1916">Client</text>
+  <text x="325" y="45" text-anchor="middle" font-size="14" font-weight="600" fill="#1b1916">Agent</text>
+  <text x="325" y="62" text-anchor="middle" font-size="12" fill="#56524a">calls the model</text>
+  <text x="560" y="45" text-anchor="middle" font-size="14" font-weight="600" fill="#1b1916">Sandbox</text>
+  <text x="560" y="62" text-anchor="middle" font-size="12" fill="#56524a">runs tools</text>
+  <text x="194.5" y="29" text-anchor="middle" font-size="12" fill="#56524a">prompt</text>
+  <text x="195.5" y="76" text-anchor="middle" font-size="12" fill="#56524a">view</text>
+  <text x="449.5" y="29" text-anchor="middle" font-size="12" fill="#56524a">tool call</text>
+  <text x="450.5" y="76" text-anchor="middle" font-size="12" fill="#56524a">result</text>
+  <text x="325" y="116" text-anchor="middle" font-size="12" fill="#56524a">repeats until the model stops calling tools</text>
+</svg>
+</div>
+
+## Call the agent
+
+<CodeSnippet product="agents" file="examples/docs/pi/client.ts" title="client.ts" />
+
+The `prompt` action sends input, waits, and returns `{ status: "done", text }` or `{ status: "unanswered", reason }`. A model error doesn't reject it: a failed model call is retried automatically, and if it keeps failing, `status` is `unanswered` with Pi's reason, and the conversation is kept. The other actions mirror Pi Durable's methods under `harness`, `conversation`, and `submission`, with IDs in place of objects.
+
+| To | Call |
+| --- | --- |
+| Prompt and wait | `prompt(text, { requestId })` |
+| Start a run without waiting | `submit(text, { requestId })` |
+| Steer a run | `prompt(text, { whenBusy: "steer" })` |
+| Cancel a run | `conversation.abort(id)` |
+| Switch models | `conversation.configure(id, { model: { provider, modelId } })` |
+| Summarize older messages | `conversation.compact(id)` |
+| Get the root conversation | `harness.root()` |
+| Start a conversation | `harness.createConversation({ ownership: { kind: "ownerless" } })` |
+
+Actions wait up to ten minutes, and a timed-out wait leaves the run going. Only `abort` stops a run. If `prompt` times out or its client disconnects, `prompt` rejects, and the run keeps going until it finishes. Send the prompt again with the same `requestId` to get its result instead of running the agent twice. `submit` takes the same options as `prompt` and returns `{ submissionId }` at once. Pair it with [`onAnswer`](#deliver-answers) to deliver the answer. See the <a href="https://github.com/rivet-dev/agents/blob/main/packages/pi/src/actions.ts" target="_blank" rel="noopener noreferrer">source</a> for every action.
+
+## Steer, follow up, or cancel
+
+On an idle conversation, a prompt runs right away. While a run is in progress, `prompt(text, { whenBusy })` decides what happens to the new prompt:
+
+| `whenBusy` | What it does |
+| --- | --- |
+| `"followUp"` | The default. The agent reads the message once it has no tool calls left, and the run continues. |
+| `"steer"` | The agent reads the message after its current tool calls finish, before its next model call. |
+| `"reject"` | The prompt fails with a `ConversationBusy` error, and nothing is queued. |
+
+To cancel a run, call `conversation.abort(id)`. It stops any command still running in the sandbox. Daytona can't cancel a command, so it runs until it exits or times out.
+
+## Compaction
+
+When the context fills up, the agent summarizes older messages and keeps going. Call `conversation.compact(id)` to do it yourself. The conversation keeps working while the summary is written.
+
+## Deliver answers
+
+`onAnswer` runs in the agent Actor for every final answer, with the Actor's context. Use it to send answers somewhere, such as a chat app or a text message, without a client waiting on `prompt`:
+
+<CodeSnippet product="agents" file="examples/docs/personal-agent/assistant.ts" title="assistant.ts" region="answer" />
+
+- It gets `{ conversationId, text, message }`. Responses that only call tools aren't final answers, so they don't call it.
+- It runs inside the run, so an answer that finishes after a crash or restart is still delivered. If the Actor stops while `onAnswer` is running, it can run again for the same answer.
+- A throw goes to `onReport` and leaves the answer in the conversation.
+- It runs in conversations that use the default extensions. A conversation that selects its extensions by name doesn't get it.
+
+See [Personal Agent over SMS](/guides/personal-agent) for a complete example.
+
+To stream a conversation as it runs, see [Client SDK](/docs/actors/agents/client-sdk#stream-a-conversation).

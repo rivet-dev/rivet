@@ -1,67 +1,17 @@
 ---
 title: Rivet MCP
-description: Connect your AI client to Rivet to inspect Actors, call actions, and use the Actor Inspector.
+description: Connect your AI client to Rivet to inspect Actors, call actions, and open an Actor view in the conversation.
 seoTitle: "Rivet MCP: connect your AI client to Rivet"
-seoDescription: Connect Claude Code, Codex, Cursor, and other AI clients to Rivet to inspect Actors, call actions, and use the Actor Inspector.
+seoDescription: Connect Claude Code, Codex, Grok Build, and other AI clients to Rivet to inspect Actors, call actions, and open an Actor view in the conversation.
 ---
 
-import { faClaude, faCursor, faGemini, faLaptopCode, faOpenai, faVscode } from '@rivet-gg/icons';
+Connect your AI client to Rivet to inspect Actors, call actions, and open an Actor view in the conversation.
 
 ## Connect your client
 
-The hosted endpoint is `https://mcp.rivet.dev/mcp`. When a hosted client connects, Rivet opens a sign-in flow so you can choose and approve its access.
+The hosted endpoint is `https://mcp.rivet.dev/mcp`. When a hosted client connects, Rivet opens a sign-in flow so you can choose and approve its access. The Local tab connects to Rivet already running on your machine and needs no sign-in.
 
-<Tabs label="MCP setup options">
-
-<Tab title="Claude Code" icon={faClaude}>
-
-Run this command, then approve the Rivet sign-in when it opens.
-
-<CodeSnippet file="examples/docs/mcp/claude-code.sh" title="Terminal" />
-
-</Tab>
-
-<Tab title="Codex" icon={faOpenai}>
-
-Run this command, then approve the Rivet sign-in when it opens.
-
-<CodeSnippet file="examples/docs/mcp/codex.sh" title="Terminal" />
-
-</Tab>
-
-<Tab title="Cursor" icon={faCursor}>
-
-Add this configuration to Cursor, then approve the Rivet sign-in when it opens.
-
-<CodeSnippet file="examples/docs/mcp/cursor.json" title="MCP configuration" />
-
-</Tab>
-
-<Tab title="Gemini CLI" icon={faGemini}>
-
-Run this command, then approve the Rivet sign-in when it opens.
-
-<CodeSnippet file="examples/docs/mcp/gemini-cli.sh" title="Terminal" />
-
-</Tab>
-
-<Tab title="VS Code" icon={faVscode}>
-
-Run this command, then approve the Rivet sign-in when it opens.
-
-<CodeSnippet file="examples/docs/mcp/vs-code.sh" title="Terminal" />
-
-</Tab>
-
-<Tab title="Local" icon={faLaptopCode}>
-
-Add this configuration to your client to connect to Rivet already running on your machine. Local connections need neither a URL nor sign-in.
-
-<CodeSnippet file="examples/docs/mcp/local.json" title="MCP configuration" />
-
-</Tab>
-
-</Tabs>
+<ConnectMcp />
 
 ## Control access
 
@@ -84,7 +34,7 @@ Replace the placeholders with your organization, project, and namespace slugs. I
 - Every call goes through Rivet. Rivet checks it against the access you approved and attaches your credentials.
 - A hosted connection carries only the access you granted, and its grant expires after 15 minutes.
 - Your credentials stay on Rivet and never reach the model.
-- An inline Inspector is limited to the Actor you requested and disappears with the conversation. Clients that cannot render it receive the same details as text.
+- An inline Actor view is limited to the Actor you requested and disappears with the conversation. Clients that cannot render it receive the same details as text.
 
 ## What you can do
 

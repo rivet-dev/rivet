@@ -1,16 +1,15 @@
 import { actor } from "rivetkit";
 
 const counter = actor({
-  // Constant ephemeral value, reset each time the actor starts
+  // Initial in-memory state, copied fresh each time the Actor starts
   vars: { count: 0, lastAccessedAt: 0 },
 
   actions: {
     increment: (c) => {
-      // Read and write the ephemeral vars
       c.vars.lastAccessedAt = Date.now();
       return ++c.vars.count;
     },
 
-    getLastAccessed: (c) => c.vars.lastAccessedAt
-  }
+    getLastAccessed: (c) => c.vars.lastAccessedAt,
+  },
 });

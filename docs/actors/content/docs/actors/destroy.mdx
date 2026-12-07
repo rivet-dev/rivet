@@ -1,0 +1,69 @@
+---
+title: "Destroying Actors"
+description: "Permanently destroy Rivet Actors and their stored state, use lifecycle cleanup hooks, and choose safe deletion patterns."
+skill: true
+---
+
+Permanently destroy Rivet Actors and their stored state, use lifecycle cleanup hooks, and choose safe deletion patterns.
+
+- User account deletion
+- Ending a user session
+- Closing a room or game
+- Cleaning up temporary resources
+- GDPR/compliance data removal
+
+Actors sleep when idle, so destruction is only needed to permanently remove data, not to save compute.
+
+## Destroying An Actor
+
+### Destroy via Action
+
+To destroy an actor, use `c.destroy()` like this:
+
+<CodeSnippet file="examples/docs/actors-destroy/destroy-via-action.ts" />
+
+### Destroy via HTTP
+
+Send a DELETE request to your control plane to destroy an actor. Authenticate with your Rivet token.
+
+<CodeGroup>
+
+```typescript
+const actorId = "your-actor-id";
+const namespace = "default";
+const token = "your-token";
+
+await fetch(`https://rivet.example.com/actors/${actorId}?namespace=${namespace}`, {
+  method: "DELETE",
+  headers: {
+    Authorization: `Bearer ${token}`,
+  },
+});
+```
+
+```bash
+curl -X DELETE "https://rivet.example.com/actors/{actorId}?namespace={namespace}" \
+  -H "Authorization: Bearer {token}"
+```
+</CodeGroup>
+
+To find the actor ID, list the actors with that name first:
+
+```bash
+curl "https://rivet.example.com/actors?namespace={namespace}&name={actor-name}" \
+  -H "Authorization: Bearer {token}"
+```
+
+## Lifecycle Hook
+
+If the Actor is awake when it is destroyed, its `onDestroy` hook runs before the Actor is deleted. Use it to clean up resources related to the Actor. Destroying a sleeping Actor deletes it without starting it, so `onDestroy` does not run. See [Lifecycle](/docs/actors/lifecycle#destroying).
+
+<CodeSnippet file="examples/docs/actors-destroy/on-destroy.ts" />
+
+## Accessing Actor After Destroy
+
+Once an actor is destroyed, its data, including its SQLite database, is permanently deleted.
+
+- Requests through `get` or `getForId` fail with an `actor.not_found` error (`{ group: "actor", code: "not_found" }`).
+- Requests through `getOrCreate` create a new, empty actor under the same key.
+- Open connections close with an `actor.destroyed` error (`{ group: "actor", code: "destroyed" }`).

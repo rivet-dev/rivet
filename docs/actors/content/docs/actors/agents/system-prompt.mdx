@@ -1,0 +1,87 @@
+---
+title: "System Prompt"
+description: "Build a durable agent's system prompt from sections, load AGENTS.md from the workspace, and add instructions to one conversation or context to one prompt."
+---
+
+An agent's system prompt is built from prompt sections. Your extensions add sections that every conversation gets, and a conversation can add its own `instructions` after them. The agent renders the system prompt again before every model call.
+
+<div style="overflow-x:auto">
+<svg viewBox="0 0 620 214" role="img" aria-label="Extension sections, for every conversation, and instructions, for one conversation, combine into the conversation&#x27;s system prompt, which goes with every model call." style="width:100%;min-width:520px;max-width:620px;height:auto;display:block;margin:2.5rem auto;font-family:system-ui,sans-serif">
+  <defs>
+    <marker id="instructions-arrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0 L10 5 L0 10 z" fill="rgb(var(--site-ink, 27 25 22))"/></marker>
+  </defs>
+  <rect x="20" y="40" width="180" height="52" rx="7" fill="#ffffff" stroke="#1b1916" stroke-width="1.4"/>
+  <rect x="20" y="124" width="180" height="52" rx="7" fill="#ffffff" stroke="#1b1916" stroke-width="1.4"/>
+  <rect x="270" y="80" width="140" height="56" rx="7" fill="#c7e4fb" stroke="#3d9df3" stroke-width="2"/>
+  <rect x="480" y="82" width="120" height="52" rx="7" fill="#ffffff" stroke="#1b1916" stroke-width="1.4"/>
+  <g stroke="rgb(var(--site-ink, 27 25 22))" stroke-width="1.4" fill="none">
+    <path d="M201 66 L268 100" marker-end="url(#instructions-arrow)"/>
+    <path d="M201 150 L268 116" marker-end="url(#instructions-arrow)"/>
+    <path d="M411 108 L478 108" marker-end="url(#instructions-arrow)"/>
+  </g>
+  <text x="110" y="63" text-anchor="middle" font-size="14" font-weight="600" fill="#1b1916" font-family="ui-monospace,monospace">section()</text>
+  <text x="110" y="80" text-anchor="middle" font-size="12" fill="#56524a">every conversation</text>
+  <text x="110" y="147" text-anchor="middle" font-size="14" font-weight="600" fill="#1b1916" font-family="ui-monospace,monospace">instructions</text>
+  <text x="110" y="164" text-anchor="middle" font-size="12" fill="#56524a">one conversation</text>
+  <text x="340" y="105" text-anchor="middle" font-size="14" font-weight="600" fill="#1b1916">Conversation</text>
+  <text x="340" y="122" text-anchor="middle" font-size="12" fill="#56524a">system prompt</text>
+  <text x="540" y="113" text-anchor="middle" font-size="14" font-weight="600" fill="#1b1916">Model</text>
+  <text x="444.5" y="101" text-anchor="middle" font-size="12" fill="#56524a">every call</text>
+</svg>
+</div>
+
+## Sections for every conversation
+
+Add sections with an extension. A section is a key and a function that returns its text:
+
+<CodeSnippet product="agents" file="examples/docs/system-prompt/server.ts" title="server.ts" />
+
+The model gets each section as a block tagged with its key:
+
+```text
+<role>
+You review pull requests for the payments team. Be brief and cite file paths.
+</role>
+<date>
+Today is Mon Oct 12 2026.
+</date>
+<agents_md>
+Run `npm test` before proposing a fix. Never edit files in `migrations/`.
+</agents_md>
+```
+
+- **Sections render before every model call.** A section can return text that changes, such as the current date, a file, or a value from your database.
+- **Order follows the conversation's extensions,** which is install order by default. See [Extensions](/docs/actors/agents/extensions).
+- **Return `undefined` to leave a section out.** Pass `{ tag: false }` as the third argument of `section()` to send the text without the tags.
+- **A section that throws keeps its previous text.** The model keeps what it already had, and the error is reported.
+- **`wrapSection`** changes a section from another extension by its key. See [Wrap a tool](/docs/actors/agents/extensions#wrap-a-tool).
+
+## AGENTS.md
+
+Pi doesn't read `AGENTS.md` on its own. Load it with a section, as `agents_md` does above. The section gets the conversation's workspace as `input.env`, the same files Pi's `read` tool sees: the [sandbox](/guides/agent-sandboxes), or the files in the Actor's database when there is no sandbox. An edit to `AGENTS.md` reaches the model on its next call.
+
+With a sandbox, reading the file connects the sandbox on the first model call instead of the first tool call.
+
+## Skills
+
+A skill is a folder with a `SKILL.md` file of instructions for one kind of task. Pi doesn't discover skills on its own. Put them in the workspace, list each skill's description in a section, and let the agent read the full `SKILL.md` with `read` when it needs it:
+
+<CodeSnippet product="agents" file="examples/docs/skills/server.ts" title="server.ts" />
+
+- **Only the descriptions go in every prompt.** The full instructions cost tokens only in the turns that use them.
+- **The list is read before every model call,** so a skill added to the sandbox shows up on the agent's next call.
+- **The agent needs `read`,** from `CodingTools`, to open a skill. See [File and Shell Tools](/docs/actors/agents/built-in-tools).
+
+## How changes reach the model
+
+The agent records a change to the system prompt in the conversation, at the point where it changed. After a restart, and in a fork, the conversation has exactly the system prompt the model saw at each point. On models that accept system prompt changes in the middle of a conversation, only the change is sent, so the provider's prompt cache stays valid.
+
+## Instructions for one conversation
+
+Call `conversation.configure(id, { instructions })` to give one conversation its own instructions. They go after every extension section, and they apply from the next model call. Pass `instructions: null` to remove them.
+
+## Context for one prompt
+
+Put context for a single turn in the prompt itself. The `prompt` action takes a string, or an array of text and image blocks. Each image is `{ type: "image", data, mimeType }`, with the image base64-encoded in `data`. The system prompt stays the same.
+
+<CodeSnippet product="agents" file="examples/docs/system-prompt/client.ts" title="client.ts" />

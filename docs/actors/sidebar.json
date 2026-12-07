@@ -1,240 +1,115 @@
 {
 	"docs": [
 		{
-			"title": "General",
+			"title": "Get Started",
 			"pages": [
 				{
 					"title": "Introduction",
-					"href": "/actors/docs",
+					"href": "/docs",
 					"icon": "faSquareInfo"
-				},
-				{
-					"title": "Quickstart",
-					"icon": "faFastForward",
-					"collapsible": true,
-					"pages": [
-						{
-							"title": "Node.js & Bun",
-							"href": "/actors/docs/quickstart/backend",
-							"icon": "faNodeJs"
-						},
-						{
-							"title": "React",
-							"href": "/actors/docs/quickstart/react",
-							"icon": "faReact"
-						},
-						{
-							"title": "Rust",
-							"href": "/actors/docs/quickstart/rust",
-							"icon": "faRust"
-						},
-						{
-							"title": "Effect.ts",
-							"href": "/actors/docs/quickstart/effect",
-							"icon": "faLayerGroup",
-							"badge": "Beta"
-						}
-					]
 				}
 			]
 		},
 		{
-			"title": "Features",
+			"title": "Actor Features",
 			"pages": [
 				{
-					"title": "State",
-					"href": "/actors/docs/state",
-					"icon": "faFloppyDisk"
-				},
-				{
-					"title": "Actions",
-					"href": "/actors/docs/actions",
+					"title": "Requests",
+					"href": "/docs/actors/requests",
 					"icon": "faBolt"
 				},
 				{
-					"title": "Realtime",
-					"href": "/actors/docs/events",
+					"title": "Realtime & Multiplayer",
+					"href": "/docs/actors/realtime",
 					"icon": "faTowerBroadcast"
 				},
 				{
-					"title": "Schedule & Cron",
-					"href": "/actors/docs/schedule",
+					"title": "Schedules",
+					"href": "/docs/actors/schedule",
 					"icon": "faClock"
 				},
 				{
-					"title": "SQLite",
-					"href": "/actors/docs/sqlite",
-					"icon": "faSqlite"
+					"title": "Durable Agents",
+					"href": "/docs/actors/durable-agents",
+					"icon": "faSparkles"
 				},
 				{
-					"title": "Forking",
-					"href": "/actors/docs/forking",
-					"icon": "faCodeBranch"
+					"title": "Workflows",
+					"href": "/docs/actors/workflows",
+					"icon": "faDiagramNext"
 				},
 				{
-					"title": "Secure Code Execution",
-					"href": "/actors/docs/secure-code-execution",
+					"title": "Secure Code Exec",
+					"href": "/docs/actors/secure-code-execution",
 					"icon": "faSquareTerminal"
 				}
 			]
 		},
 		{
-			"title": "Concepts",
+			"title": "Storage Features",
 			"pages": [
 				{
-					"title": "Crash Course",
-					"href": "/actors/docs/crash-course"
+					"title": "SQLite",
+					"href": "/docs/actors/sqlite",
+					"icon": "faSqlite"
 				},
 				{
-					"title": "Design Patterns",
-					"href": "/actors/docs/design-patterns"
+					"title": "Forking",
+					"href": "/docs/actors/fork",
+					"icon": "faCodeBranch"
 				},
 				{
-					"title": "Communication & Networking",
-					"collapsible": true,
-					"pages": [
-						{
-							"title": "Authentication",
-							"href": "/actors/docs/authentication"
-						},
-						{
-							"title": "Connections",
-							"href": "/actors/docs/connections"
-						},
-						{
-							"title": "Actor-Actor Communication",
-							"href": "/actors/docs/communicating-between-actors"
-						},
-						{
-							"title": "Low-Level WebSocket Handler",
-							"href": "/actors/docs/websocket-handler"
-						},
-						{
-							"title": "Low-Level HTTP Handler",
-							"href": "/actors/docs/request-handler"
-						}
-					]
+					"title": "Files",
+					"href": "/docs/storage/files",
+					"icon": "faFileLines",
+					"badge": "Soon",
+					"hidden": true
 				},
 				{
-					"title": "Lifecycle & Config",
-					"collapsible": true,
-					"pages": [
-						{
-							"title": "Lifecycle",
-							"href": "/actors/docs/lifecycle"
-						},
-						{
-							"title": "Input Parameters",
-							"href": "/actors/docs/input"
-						},
-						{
-							"title": "Keys",
-							"href": "/actors/docs/keys"
-						},
-						{
-							"title": "Metadata",
-							"href": "/actors/docs/metadata"
-						},
-						{
-							"title": "Destroying",
-							"href": "/actors/docs/destroy"
-						}
-					]
+					"title": "Checkpoints & Forks",
+					"href": "/docs/storage/forking",
+					"icon": "faCodeBranch",
+					"badge": "Soon",
+					"hidden": true
 				},
 				{
-					"title": "More",
-					"collapsible": true,
-					"pages": [
-						{
-							"title": "SQLite + Drizzle",
-							"href": "/actors/docs/sqlite-drizzle"
-						},
-						{
-							"title": "SQLite Profiling",
-							"href": "/actors/docs/sqlite-profiling"
-						},
-						{
-							"title": "Logging",
-							"href": "/actors/docs/logging"
-						},
-						{
-							"title": "Performance Monitoring",
-							"href": "/actors/docs/performance-monitoring"
-						},
-						{
-							"title": "Errors",
-							"href": "/actors/docs/errors"
-						},
-						{
-							"title": "Testing",
-							"href": "/actors/docs/testing"
-						},
-						{
-							"title": "Debugging Actors",
-							"href": "/actors/docs/debugging"
-						},
-						{
-							"title": "Types",
-							"href": "/actors/docs/types"
-						},
-						{
-							"title": "CORS",
-							"href": "/actors/docs/cors"
-						},
-						{
-							"title": "Icons & Names",
-							"href": "/actors/docs/appearance"
-						},
-						{
-							"title": "Limits",
-							"href": "/actors/docs/limits"
-						}
-					]
+					"title": "Mount Filesystem",
+					"href": "/docs/storage/mount",
+					"icon": "faHardDrive",
+					"badge": "Soon",
+					"hidden": true
 				}
 			]
 		},
 		{
-			"title": "Clients",
+			"title": "SDKs",
 			"pages": [
 				{
-					"title": "Overview",
-					"href": "/actors/docs/clients"
+					"title": "TypeScript",
+					"href": "/docs/sdks/typescript",
+					"icon": "faTypescript"
 				},
 				{
-					"title": "Languages & Frameworks",
-					"collapsible": true,
-					"pages": [
-						{
-							"title": "JavaScript",
-							"href": "/actors/docs/clients/javascript",
-							"icon": "faNodeJs"
-						},
-						{
-							"title": "React",
-							"href": "/actors/docs/clients/react",
-							"icon": "faReact"
-						},
-						{
-							"title": "Rust",
-							"href": "/actors/docs/clients/rust",
-							"icon": "faRust"
-						},
-						{
-							"title": "Effect",
-							"href": "/actors/docs/clients/effect",
-							"icon": "faLayerGroup"
-						},
-						{
-							"title": "Swift",
-							"href": "/actors/docs/clients/swift",
-							"icon": "faSwift"
-						},
-						{
-							"title": "SwiftUI",
-							"href": "/actors/docs/clients/swiftui",
-							"icon": "faSwift"
-						}
-					]
+					"title": "Rust",
+					"href": "/docs/sdks/rust",
+					"icon": "faRust"
+				},
+				{
+					"title": "Effect",
+					"href": "/docs/sdks/effect",
+					"icon": {
+						"src": "/images/tools/effect.svg"
+					}
+				},
+				{
+					"title": "React",
+					"href": "/docs/sdks/react",
+					"icon": "faReact"
+				},
+				{
+					"title": "Swift",
+					"href": "/docs/sdks/swift",
+					"icon": "faSwift"
 				}
 			]
 		},
@@ -242,64 +117,378 @@
 			"title": "Reference",
 			"pages": [
 				{
+					"title": "Design Patterns",
+					"href": "/docs/actors/design-patterns"
+				},
+				{
+					"title": "Architecture",
+					"href": "/docs/architecture"
+				},
+				{
 					"title": "Troubleshooting",
-					"href": "/actors/docs/troubleshooting"
+					"href": "/docs/troubleshooting"
 				},
 				{
 					"title": "Production Checklist",
-					"href": "/actors/docs/production-checklist"
+					"href": "/docs/actors/production-checklist"
+				},
+				{
+					"title": "CLI",
+					"href": "/docs/cli"
+				},
+				{
+					"title": "Actor",
+					"pages": [
+						{
+							"title": "Actions",
+							"href": "/docs/actors/actions"
+						},
+						{
+							"title": "Events",
+							"href": "/docs/actors/events"
+						},
+						{
+							"title": "Connections",
+							"href": "/docs/actors/connections"
+						},
+						{
+							"title": "In-Memory State",
+							"href": "/docs/actors/state"
+						},
+						{
+							"title": "HTTP & WebSockets",
+							"href": "/docs/actors/request-handler"
+						},
+						{
+							"title": "Lifecycle",
+							"href": "/docs/actors/lifecycle"
+						},
+						{
+							"title": "Statuses",
+							"href": "/docs/statuses"
+						},
+						{
+							"title": "Keys",
+							"href": "/docs/actors/keys"
+						},
+						{
+							"title": "Input Parameters",
+							"href": "/docs/actors/input"
+						},
+						{
+							"title": "Metadata",
+							"href": "/docs/actors/metadata"
+						},
+						{
+							"title": "Destroying",
+							"href": "/docs/actors/destroy"
+						},
+						{
+							"title": "Icons & Names",
+							"href": "/docs/actors/appearance"
+						},
+						{
+							"title": "Types",
+							"href": "/docs/actors/types"
+						}
+					],
+					"collapsible": true
+				},
+				{
+					"title": "Storage",
+					"collapsible": true,
+					"pages": [
+						{
+							"title": "Durability & Guarantees",
+							"href": "/docs/storage/guarantees",
+							"badge": "Soon",
+							"hidden": true
+						},
+						{
+							"title": "SQLite + Drizzle",
+							"href": "/docs/actors/sqlite-drizzle"
+						},
+						{
+							"title": "SQLite Profiling",
+							"href": "/docs/actors/sqlite-profiling"
+						},
+						{
+							"title": "Performance",
+							"href": "/docs/storage/performance",
+							"badge": "Soon",
+							"hidden": true
+						},
+						{
+							"title": "Errors",
+							"href": "/docs/storage/errors",
+							"badge": "Soon",
+							"hidden": true
+						},
+						{
+							"title": "Limits",
+							"href": "/docs/storage/limits",
+							"badge": "Soon",
+							"hidden": true
+						},
+						{
+							"title": "Architecture",
+							"href": "/docs/storage/architecture",
+							"badge": "Soon",
+							"hidden": true
+						}
+					]
+				},
+				{
+					"title": "Agents",
+					"collapsible": true,
+					"pages": [
+						{
+							"title": "Conversations",
+							"href": "/docs/actors/agents/conversations"
+						},
+						{
+							"title": "Client SDK",
+							"href": "/docs/actors/agents/client-sdk"
+						},
+						{
+							"title": "React",
+							"href": "/docs/actors/agents/react"
+						},
+						{
+							"title": "Custom Tools",
+							"href": "/docs/actors/agents/custom-tools"
+						},
+						{
+							"title": "File and Shell Tools",
+							"href": "/docs/actors/agents/built-in-tools"
+						},
+						{
+							"title": "Sandbox Providers",
+							"href": "/docs/actors/agents/sandbox-providers"
+						},
+						{
+							"title": "Extensions",
+							"href": "/docs/actors/agents/extensions"
+						},
+						{
+							"title": "System Prompt",
+							"href": "/docs/actors/agents/system-prompt"
+						},
+						{
+							"title": "Documents",
+							"href": "/docs/actors/agents/documents"
+						},
+						{
+							"title": "Durability",
+							"href": "/docs/actors/agents/durability"
+						},
+						{
+							"title": "Models & Keys",
+							"href": "/docs/actors/agents/models"
+						},
+						{
+							"title": "User Subscriptions",
+							"href": "/docs/actors/agents/user-subscriptions"
+						},
+						{
+							"title": "Security",
+							"href": "/docs/actors/agents/security"
+						},
+						{
+							"title": "Configuration",
+							"href": "/docs/actors/agents/configuration"
+						},
+						{
+							"title": "Tracing",
+							"href": "/docs/actors/agents/observability"
+						},
+						{
+							"title": "Agent Design Patterns",
+							"href": "/docs/actors/agents/design-patterns"
+						}
+					]
+				},
+				{
+					"title": "Control Plane",
+					"pages": [
+						{
+							"title": "Namespaces",
+							"href": "/docs/namespaces"
+						},
+						{
+							"title": "Nodes",
+							"href": "/docs/workers"
+						},
+						{
+							"title": "Node Pool Configuration",
+							"href": "/docs/pool-configuration"
+						},
+						{
+							"title": "Endpoints",
+							"href": "/docs/endpoints"
+						},
+						{
+							"title": "Versions & Upgrades",
+							"href": "/docs/versions"
+						}
+					],
+					"collapsible": true
+				},
+				{
+					"title": "Security",
+					"pages": [
+						{
+							"title": "Authentication",
+							"href": "/docs/actors/authentication"
+						},
+						{
+							"title": "Permissions",
+							"href": "/docs/actors/permissions"
+						},
+						{
+							"title": "CORS",
+							"href": "/docs/actors/cors"
+						},
+						{
+							"title": "Control Plane Credentials",
+							"href": "/docs/authentication"
+						},
+						{
+							"title": "Scoped Tokens",
+							"href": "/docs/jwt"
+						}
+					],
+					"collapsible": true
 				},
 				{
 					"title": "Configuration",
-					"collapsible": true,
 					"pages": [
 						{
 							"title": "Registry Configuration",
-							"href": "/actors/docs/registry-configuration"
+							"href": "/docs/actors/registry-configuration"
 						},
 						{
 							"title": "Actor Configuration",
-							"href": "/actors/docs/actor-configuration"
+							"href": "/docs/actors/actor-configuration"
 						},
 						{
-							"title": "HTTP Server",
-							"href": "/actors/docs/http-server"
+							"title": "Connection Variables",
+							"href": "/docs/environment-variables"
 						},
 						{
-							"title": "Environment Variables",
-							"href": "/actors/docs/environment-variables"
+							"title": "Runtime Variables",
+							"href": "/docs/actors/environment-variables"
 						},
 						{
-							"title": "WASM vs Native SDK",
-							"href": "/actors/docs/wasm-vs-native-sdk"
+							"title": "Native vs WebAssembly",
+							"href": "/docs/actors/wasm-vs-native-sdk"
 						}
-					]
+					],
+					"collapsible": true
 				},
 				{
-					"title": "Deprecated",
-					"collapsible": true,
+					"title": "Debugging & Monitoring",
 					"pages": [
 						{
-							"title": "State",
-							"href": "/actors/docs/deprecated/state"
+							"title": "Testing",
+							"href": "/docs/actors/testing"
 						},
 						{
-							"title": "Queues",
-							"href": "/actors/docs/deprecated/queues"
+							"title": "Debugging",
+							"href": "/docs/actors/debugging"
 						},
 						{
-							"title": "KV",
-							"href": "/actors/docs/deprecated/kv"
+							"title": "Logging",
+							"href": "/docs/actors/logging"
 						},
 						{
-							"title": "preventSleep",
-							"href": "/actors/docs/deprecated/prevent-sleep"
+							"title": "Health & Metrics Server",
+							"href": "/docs/actors/http-server"
 						},
 						{
-							"title": "run",
-							"href": "/actors/docs/deprecated/run"
+							"title": "Performance Monitoring",
+							"href": "/docs/actors/performance-monitoring"
+						},
+						{
+							"title": "Control Plane API",
+							"href": "/docs/debugging"
+						},
+						{
+							"title": "Tracing",
+							"href": "/docs/tracing"
+						},
+						{
+							"title": "Benchmarking",
+							"href": "/docs/benchmarking"
 						}
-					]
+					],
+					"collapsible": true
+				},
+				{
+					"title": "Errors & Limits",
+					"pages": [
+						{
+							"title": "Errors",
+							"href": "/docs/actors/errors"
+						},
+						{
+							"title": "Limits",
+							"href": "/docs/actors/limits"
+						}
+					],
+					"collapsible": true
+				},
+				{
+					"title": "Advanced",
+					"pages": [
+						{
+							"title": "Migrating from Rivet 2",
+							"href": "/docs/migrating-from-v2"
+						},
+						{
+							"title": "Deprecated",
+							"collapsible": true,
+							"pages": [
+								{
+									"title": "State",
+									"href": "/docs/actors/deprecated/state"
+								},
+								{
+									"title": "Queues",
+									"href": "/docs/actors/deprecated/queues"
+								},
+								{
+									"title": "KV",
+									"href": "/docs/actors/deprecated/kv"
+								},
+								{
+									"title": "preventSleep",
+									"href": "/docs/actors/deprecated/prevent-sleep"
+								},
+								{
+									"title": "run",
+									"href": "/docs/actors/deprecated/run"
+								}
+							]
+						}
+					],
+					"collapsible": true
+				},
+				{
+					"title": "API Specs",
+					"pages": [
+						{
+							"title": "OpenAPI",
+							"href": "https://github.com/rivet-dev/rivet/tree/main/rivetkit-openapi",
+							"external": true
+						},
+						{
+							"title": "AsyncAPI",
+							"href": "https://github.com/rivet-dev/rivet/tree/main/rivetkit-asyncapi",
+							"external": true
+						}
+					],
+					"collapsible": true
 				}
 			]
 		}
@@ -309,20 +498,8 @@
 			"title": "Agents",
 			"pages": [
 				{
-					"title": "AI Agent",
-					"href": "/guides/ai-agent"
-				},
-				{
-					"title": "Side Questions (/btw)",
-					"href": "/guides/side-questions"
-				},
-				{
-					"title": "Branch Conversations (/fork)",
+					"title": "Fork a Conversation (/fork and /btw)",
 					"href": "/guides/branch-conversations"
-				},
-				{
-					"title": "Forking Subagents",
-					"href": "/guides/forking-subagents"
 				},
 				{
 					"title": "Agent Swarms",
@@ -331,11 +508,28 @@
 			]
 		},
 		{
-			"title": "Databases",
+			"title": "Apps",
 			"pages": [
 				{
 					"title": "Database per Tenant",
 					"href": "/guides/per-tenant-database"
+				},
+				{
+					"title": "Chat Room",
+					"href": "/guides/chat-room"
+				},
+				{
+					"title": "Collaborative Text Editor",
+					"href": "/guides/collaborative-text-editor"
+				}
+			]
+		},
+		{
+			"title": "Workflows & Background Jobs",
+			"pages": [
+				{
+					"title": "Cron Jobs and Scheduled Tasks",
+					"href": "/guides/cron-jobs"
 				}
 			]
 		},
@@ -381,49 +575,6 @@
 				{
 					"title": "3D Physics Game",
 					"href": "/guides/physics-3d-game"
-				}
-			]
-		},
-		{
-			"title": "Workflows",
-			"pages": [
-				{
-					"title": "Cron Jobs and Scheduled Tasks",
-					"href": "/guides/cron-jobs"
-				}
-			]
-		},
-		{
-			"title": "Realtime",
-			"pages": [
-				{
-					"title": "Chat Room",
-					"href": "/guides/chat-room"
-				},
-				{
-					"title": "Live Cursors and Presence",
-					"href": "/guides/live-cursors"
-				},
-				{
-					"title": "Collaborative Text Editor (CRDT)",
-					"href": "/guides/collaborative-text-editor"
-				},
-				{
-					"title": "Collaborative Text Editor (OT)",
-					"href": "/guides/collaborative-text-editor-ot"
-				}
-			]
-		},
-		{
-			"title": "Concepts",
-			"pages": [
-				{
-					"title": "A Radically Simpler Architecture",
-					"href": "/guides/a-radically-simpler-architecture"
-				},
-				{
-					"title": "Authentication",
-					"href": "/guides/authentication"
 				}
 			]
 		}

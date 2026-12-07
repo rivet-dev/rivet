@@ -1,10 +1,12 @@
 ---
-title: "Collaborative Text Editor (CRDT)"
+title: "Collaborative Text Editor"
 description: "Build a collaborative text editor such as Google Docs or Notion with Yjs, where one Actor per document relays edits and presence and saves the document."
-templates: ["collaborative-document"]
+templates: ["collaborative-document", "cursors"]
 ---
 
 import ExampleLinkBar from "@/components/docs/ExampleLinkBar.astro";
+
+Build a collaborative text editor such as Google Docs or Notion with Yjs, where one Actor per document relays edits and presence and saves the document.
 
 <ExampleLinkBar href="https://github.com/rivet-dev/rivet/tree/main/examples/collaborative-document" />
 
@@ -37,7 +39,7 @@ What we'll build:
 - A React editor that syncs a local `Y.Doc` with the Actor.
 
 <Note>
-This guide uses a CRDT. Yjs merges edits in any order on any client, so the server only relays and stores updates and never has to understand them. The other approach is operational transformation (OT), where one server orders and rewrites every operation. It suits editors that need a single authoritative order, but the server has to implement a transform for every operation type and long offline sessions are hard to merge. See [Collaborative Text Editor (OT)](/guides/collaborative-text-editor-ot).
+This guide uses a CRDT. Yjs merges edits in any order on any client, so the server only relays and stores updates and never has to understand them. The other approach is operational transformation (OT), where one server orders and rewrites every operation. It suits editors that need a single authoritative order, but the server has to implement a transform for every operation type and long offline sessions are hard to merge.
 </Note>
 
 <Steps>
@@ -56,10 +58,10 @@ Each document is its own `document` Actor, keyed by `[workspaceId, documentId]`:
 
 <CodeSnippet file="examples/collaborative-document/src/index.ts" title="index.ts" region="document" />
 
-- The Actor's [SQLite](/actors/docs/sqlite) database holds one `document` row with the `title`, `created_at`, `updated_at`, and a `snapshot` of the Yjs document. `onCreate` runs once and saves the title from the creation [input](/actors/docs/input) that `documentList` passes in.
-- The live `Y.Doc` and its `Awareness` live in [vars](/actors/docs/state#ephemeral-state), because they are live class instances that are never saved. `createVars` rebuilds them every time the Actor starts by loading the `snapshot` column.
+- The Actor's [SQLite](/docs/actors/sqlite) database holds one `document` row with the `title`, `created_at`, `updated_at`, and a `snapshot` of the Yjs document. `onCreate` runs once and saves the title from the creation [input](/docs/actors/input) that `documentList` passes in.
+- The live `Y.Doc` and its `Awareness` live in [vars](/docs/actors/state), because they are live class instances that are never saved. `createVars` rebuilds them every time the Actor starts by loading the `snapshot` column.
 - `clientIdsByConn` in vars maps each connection's ID to its list of awareness client ids, which is used to clean up presence on disconnect.
-- The multi-part [key](/actors/docs/keys) scopes the document to its workspace, so two workspaces can never reach each other's documents by id.
+- The multi-part [key](/docs/actors/keys) scopes the document to its workspace, so two workspaces can never reach each other's documents by id.
 
 </Step>
 
@@ -70,7 +72,7 @@ Clients sync through one action and one event:
 <CodeSnippet file="examples/collaborative-document/src/index.ts" title="index.ts" region="relay" highlight="sync" />
 
 - `getContent` returns the whole merged document as one Yjs update. A client calls it once on connect to catch up.
-- `applyUpdate(update, "sync")` applies a client's change to the server's `Y.Doc` with origin `"client"` and broadcasts the same small update as the `sync` [event](/actors/docs/events). The server never transforms or orders edits. Yjs merges are commutative, so every client ends up with the same text no matter which update arrives first.
+- `applyUpdate(update, "sync")` applies a client's change to the server's `Y.Doc` with origin `"client"` and broadcasts the same small update as the `sync` [event](/docs/actors/events). The server never transforms or orders edits. Yjs merges are commutative, so every client ends up with the same text no matter which update arrives first.
 - Updates cross the action boundary as `number[]`, because action arguments are serialized. `toBytes` and `toNumbers` convert them back and forth on both sides.
 - The broadcast reaches the sender too. The client applies it with origin `"remote"`, which Yjs ignores because it already has the change, and the client's listener skips `"remote"` updates, so nothing is sent twice.
 
@@ -88,10 +90,17 @@ Names, colors, and cursor positions travel over the Yjs Awareness protocol, thro
 
 - `applyUpdate(update, "awareness", clientId)` applies the change to the server's `Awareness`, remembers `clientId` under that connection's ID in `clientIdsByConn`, and broadcasts the `awareness` event. Presence is never saved.
 - `getAwareness` returns everyone's current presence, so a client that joins late sees the other cursors right away.
-- `onDisconnect` removes every awareness client the connection asserted, drops the connection's entry from `clientIdsByConn`, and broadcasts the removal, so the cursor disappears even if the tab closed without saying goodbye. See [Connections](/actors/docs/connections).
+- `onDisconnect` removes every awareness client the connection asserted, drops the connection's entry from `clientIdsByConn`, and broadcasts the removal, so the cursor disappears even if the tab closed without saying goodbye. See [Connections](/docs/actors/connections).
 
 <Warning>
 The `clientId` comes from the client and is trusted as is, so one connection could remove another user's cursor by claiming its id. In production, check it against data the server owns for that connection.
+</Warning>
+
+<Warning>
+The example sends an awareness update on every cursor move, and the Actor accepts all of them. A fast mouse can send hundreds of updates per second per user. Throttle on both sides:
+
+- **Client**: send the latest state every 33 to 50ms (20 to 30Hz) and drop the moves in between. Always send the final position so cursors settle where they stopped.
+- **Actor**: keep the time of each connection's last accepted update in `c.vars` and drop updates that arrive faster than your cap. The client throttle is only a courtesy.
 </Warning>
 
 </Step>
@@ -107,7 +116,7 @@ Every `"sync"` update also saves the whole document:
 - Every keystroke rewrites the whole document. That is simple and fine for small and medium documents.
 
 <Warning>
-`getContent` returns the whole document in one action response, and responses are limited to 1 MiB by default (see [Limits](/actors/docs/limits)). The `number[]` encoding is larger than the raw bytes, so once a document approaches that size, new editors can no longer catch up.
+`getContent` returns the whole document in one action response, and responses are limited to 1 MiB by default (see [Limits](/docs/actors/limits)). The `number[]` encoding is larger than the raw bytes, so once a document approaches that size, new editors can no longer catch up.
 </Warning>
 
 <Note>
@@ -122,13 +131,13 @@ A `documentList` Actor per workspace creates documents and lists them. The regis
 
 <CodeSnippet file="examples/collaborative-document/src/index.ts" title="index.ts" region="list" />
 
-- This is the coordinator pattern from [Design Patterns](/actors/docs/design-patterns): `documentList` owns discovery, and each `document` Actor owns one document's realtime state.
+- This is the coordinator pattern from [Design Patterns](/docs/actors/design-patterns): `documentList` owns discovery, and each `document` Actor owns one document's realtime state.
 - `documentList` stores each document's summary in its own SQLite table.
-- `createDocument` creates the `document` Actor explicitly with `c.client<typeof registry>()` and passes `{ title, createdAt }` as input. See [Communicating Between Actors](/actors/docs/communicating-between-actors).
-- `deleteDocument` only removes the entry from the list. The `document` Actor and its snapshot stay behind. To delete a document for real, also [destroy](/actors/docs/destroy) the Actor.
+- `createDocument` creates the `document` Actor explicitly with `c.client<typeof registry>()` and passes `{ title, createdAt }` as input. See [Calling Other Actors](/docs/actors/actions#calling-other-actors).
+- `deleteDocument` only removes the entry from the list. The `document` Actor and its snapshot stay behind. To delete a document for real, also [destroy](/docs/actors/destroy) the Actor.
 
 <Warning>
-The example has no authentication. Anyone who knows a workspace id can list and open its documents, and connecting with a new workspace id creates an empty `documentList`. In production, authenticate connections and check that the user may open each `[workspaceId, documentId]`. See [Authentication](/guides/authentication) and [Permissions](/actors/docs/permissions).
+The example has no authentication. Anyone who knows a workspace id can list and open its documents, and connecting with a new workspace id creates an empty `documentList`. In production, authenticate connections and check that the user may open each `[workspaceId, documentId]`. See [Authentication](/docs/actors/authentication) and [Permissions](/docs/actors/permissions).
 </Warning>
 
 </Step>
@@ -169,8 +178,20 @@ Open `http://localhost:5173` in two tabs and change the **Name** in one of them.
 
 </Steps>
 
+## Presence without a document
+
+For live cursors on a canvas or any page without shared text, skip Yjs. Keep each cursor in [vars](/docs/actors/state) under the calling connection's ID and broadcast every move:
+
+<CodeSnippet file="examples/cursors/src/index.ts" title="index.ts" region="cursor" />
+
+- `onDisconnect` deletes the connection's entry and broadcasts the removal, so the cursor disappears when the tab closes. Vars are never saved, so stale cursors never pile up in storage.
+- A joining client calls one action that builds the cursor map from `c.vars`, which only holds live connections, then follows the move events.
+- Send positions in a fixed canvas space, not screen pixels, so cursors line up across window sizes.
+
+The full example, with saved text labels on the canvas, is in [examples/cursors](https://github.com/rivet-dev/rivet/tree/main/examples/cursors).
+
 ## Next steps
 
-- [Collaborative Text Editor (OT)](/guides/collaborative-text-editor-ot): the same editor with operational transformation.
-- [Live Cursors and Presence](/guides/live-cursors): cursors and presence without a document.
-- [Authentication](/guides/authentication): sign users in before they open a document.
+- [Chat Room](/guides/chat-room): the same one Actor per room pattern with saved message history.
+- [Connections](/docs/actors/connections): connection params, `onConnect`, and `onDisconnect`.
+- [Authentication](/docs/actors/authentication): sign users in before they open a document.

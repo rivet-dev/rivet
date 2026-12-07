@@ -5,6 +5,8 @@ description: "Build a party game with private lobbies, where a host creates a ro
 
 import ExampleLinkBar from "@/components/docs/ExampleLinkBar.astro";
 
+Build a party game with private lobbies, where a host creates a room, friends join with a party code, and the host starts the game.
+
 <ExampleLinkBar href="https://github.com/rivet-dev/rivet/tree/main/examples/multiplayer-game-patterns/src/actors/party" />
 
 <Diagram
@@ -52,10 +54,10 @@ One `partyMatchmaker` Actor, keyed `["main"]`, creates parties and hands out joi
 
 <CodeSnippet file="examples/multiplayer-game-patterns/src/actors/party/matchmaker.ts" title="matchmaker.ts" region="create-join" />
 
-- Every request is an [action](/actors/docs/actions): `createParty`, `joinParty`, `verifyJoin`, `updatePartySize`, and `closeParty`.
+- Every request is an [action](/docs/actors/actions): `createParty`, `joinParty`, `verifyJoin`, `updatePartySize`, and `closeParty`.
 - `createParty` creates the `partyMatch` Actor with the party code as input, saves a `parties` row and the host's ticket in one transaction, and returns a `joinToken` along with the code. Codes leave out I, O, 0, and 1 so they are easy to read aloud, and the `party_code` column is `UNIQUE`.
 - `joinParty` uppercases and trims the code, rejects an unknown code with `party_not_found` and a full party with `party_full` (`MAX_PARTY_SIZE` is 8), and issues a new ticket.
-- Actions run at the same time, so `joinParty` checks the size, counts the player, and saves the ticket in one [`c.db.transaction`](/actors/docs/sqlite#transactions). Two friends joining the last open slot at once can't both get in.
+- Actions run at the same time, so `joinParty` checks the size, counts the player, and saves the ticket in one [`c.db.transaction`](/docs/actors/sqlite#transactions). Two friends joining the last open slot at once can't both get in.
 - `joinParty` counts the player as soon as it issues the ticket, so the slot is held while they connect. The party corrects the count later with `updatePartySize`.
 
 </Step>
@@ -90,7 +92,7 @@ Nothing in a party lobby changes on its own, so there is no tick loop. Every cha
 - After each join and leave the match calls `updatePartySize`, so the matchmaker turns joiners away only when the party is really full.
 
 <Note>
-The `playing` phase is where your game goes. For a quiz or drawing game, add actions that only work while the phase is `playing`. For a realtime mini-game, start a tick loop from [`onWake`](/actors/docs/lifecycle) that only steps during `playing`, or create a separate match Actor such as an [arena match](/guides/arena-game) and send every member its id.
+The `playing` phase is where your game goes. For a quiz or drawing game, add actions that only work while the phase is `playing`. For a realtime mini-game, start a tick loop from [`onWake`](/docs/actors/lifecycle) that only steps during `playing`, or create a separate match Actor such as an [arena match](/guides/arena-game) and send every member its id.
 </Note>
 
 </Step>
@@ -142,5 +144,5 @@ Open `http://localhost:5173`, pick **Party**, and click **Create Party**. The lo
 ## Next steps
 
 - [Arena Game](/guides/arena-game): run a realtime match with teams and a tick loop.
-- [Connections](/actors/docs/connections): `onBeforeConnect`, connection params, and per-connection data.
-- [Authentication](/guides/authentication): replace join tickets with signed user tokens.
+- [Connections](/docs/actors/connections): `onBeforeConnect`, connection params, and per-connection data.
+- [Authentication](/docs/actors/authentication): replace join tickets with signed user tokens.

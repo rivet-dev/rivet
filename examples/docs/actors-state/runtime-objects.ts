@@ -1,7 +1,7 @@
 import { actor } from "rivetkit";
 
 const room = actor({
-  // EventTarget can't be serialized, so it lives in vars
+  // Build live objects on every start. They cannot be saved, so they live in vars.
   createVars: () => ({
     messages: [] as string[],
     events: new EventTarget(),

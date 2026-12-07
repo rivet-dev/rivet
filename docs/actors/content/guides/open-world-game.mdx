@@ -5,6 +5,8 @@ description: "Build a Minecraft-style open world that is split into chunks, with
 
 import ExampleLinkBar from "@/components/docs/ExampleLinkBar.astro";
 
+Build a Minecraft-style open world that is split into chunks, with one Rivet Actor per chunk and players walking between them.
+
 <ExampleLinkBar href="https://github.com/rivet-dev/rivet/tree/main/examples/multiplayer-game-patterns/src/actors/open-world" />
 
 <Diagram
@@ -60,7 +62,7 @@ Each chunk of the world is its own `openWorldChunk` Actor. A connection can watc
 - Positions are local to the chunk, from 0 to `CHUNK_SIZE` (1200). The world position is `chunkX * CHUNK_SIZE + x`.
 
 <Warning>
-The client chooses its `playerId` and its spawn point, so it can claim another player's id or enter any chunk at any spot. In production, issue the player id from your [authentication](/guides/authentication), and have the old chunk hand the player to the next one instead of trusting the client's position.
+The client chooses its `playerId` and its spawn point, so it can claim another player's id or enter any chunk at any spot. In production, issue the player id from your [authentication](/docs/actors/authentication), and have the old chunk hand the player to the next one instead of trusting the client's position.
 </Warning>
 
 </Step>
@@ -73,7 +75,7 @@ Each chunk simulates only its own players, in a background task that `onWake` la
 
 - `runChunk` ticks on `interval(TICK_MS)` until `c.aborted` is set. Every 100 ms it moves each player by `SPEED`, or 2.5 times that while sprinting, and clamps them to the chunk edges.
 - `onSleep` and `onDestroy` wait for the loop to save and exit. `onDestroy` needs the wait because the Actor closes its database right after `onDestroy` returns.
-- Load grows with the number of chunks in use, not the size of the world. A chunk nobody has visited has no Actor, and a chunk nobody is connected to [sleeps](/actors/docs/lifecycle#sleeping) after the idle timeout and resumes from its last save on the next connection.
+- Load grows with the number of chunks in use, not the size of the world. A chunk nobody has visited has no Actor, and a chunk nobody is connected to [sleeps](/docs/actors/lifecycle#sleeping) after the idle timeout and resumes from its last save on the next connection.
 - Ticks only change memory. Every `SNAPSHOT_INTERVAL_MS` (1 second), and once more when the Actor stops, `saveChunk` writes the tick and every player's name, color, and position in one `c.db.transaction`, so a crash loses at most about a second of movement. The loop removes a restored player whose client hasn't reconnected within `RECONNECT_GRACE_MS` (5 seconds).
 - `broadcastSnapshot` loops over `c.conns` and calls `conn.send` instead of `c.broadcast`, because each snapshot sets `selfPlayerId` only for the connection that controls that player.
 - Every snapshot holds the whole chunk: all players and all blocks. That is fine for a small chunk. For busy chunks, send a full snapshot when a client connects and only the changes after that.
@@ -95,7 +97,7 @@ Players build on a 24 by 24 grid in each chunk:
 - Both actions send a snapshot only when a block actually changed.
 
 <Note>
-Loading every block into memory works for a small grid per chunk. For bigger worlds, with many blocks or inventories, query the [SQLite](/actors/docs/sqlite) table by position instead of loading all of it on wake.
+Loading every block into memory works for a small grid per chunk. For bigger worlds, with many blocks or inventories, query the [SQLite](/docs/actors/sqlite) table by position instead of loading all of it on wake.
 </Note>
 
 </Step>
@@ -155,5 +157,5 @@ Open `http://localhost:5173`, choose **Open World**, and click **Enter World**. 
 ## Next steps
 
 - [2D Physics Game](/guides/physics-2d-game): run a physics engine in a world Actor's tick loop.
-- [Lifecycle](/actors/docs/lifecycle): when `onWake` and `onSleep` run.
-- [SQLite](/actors/docs/sqlite): store large chunk data with queries and indexes.
+- [Lifecycle](/docs/actors/lifecycle): when `onWake` and `onSleep` run.
+- [SQLite](/docs/actors/sqlite): store large chunk data with queries and indexes.

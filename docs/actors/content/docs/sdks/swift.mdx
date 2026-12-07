@@ -1,0 +1,407 @@
+---
+title: "Swift"
+seoTitle: "Swift SDK Client for Rivet Actors"
+description: "Connect Swift and SwiftUI applications to Rivet Actors with typed handles, actions, realtime events, connection lifecycle support, and the `@Actor` property wrapper."
+skill: true
+---
+
+The Swift SDK calls Rivet Actors from iOS, macOS and server-side Swift (Vapor, Hummingbird and so on). Define your Actors with the [TypeScript](/docs/sdks/typescript) or [Rust](/docs/sdks/rust) SDK.
+
+## Quickstart
+
+<Steps>
+<Step title="Add The Package">
+
+Add `rivetkit-swift` to `Package.swift`. It supports iOS 17, macOS 14, tvOS 17, watchOS 10 and visionOS 1 or later.
+
+```swift
+// Package.swift
+dependencies: [
+    .package(url: "https://github.com/rivet-dev/rivetkit-swift", from: "2.0.0")
+]
+
+targets: [
+    .target(
+        name: "MyApp",
+        dependencies: [
+            .product(name: "RivetKitClient", package: "rivetkit-swift")
+        ]
+    )
+]
+```
+
+For SwiftUI apps, depend on the `RivetKitSwiftUI` product instead. It re-exports `RivetKitClient` and `SwiftUI`, so one import covers both. See [SwiftUI](#swiftui).
+
+</Step>
+
+<Step title="Connect A Client">
+
+Start a backend first, such as the [TypeScript quickstart](/docs/sdks/typescript#quickstart), which serves a `counter` Actor through the control plane on `http://localhost:6420`. Then create a client:
+
+```swift
+import RivetKitClient
+
+let client = try RivetKitClient(endpoint: "http://localhost:6420")
+```
+
+</Step>
+
+<Step title="Call An Action">
+
+```swift
+let counter = client.getOrCreate("counter", ["my-counter"])
+let count: Int = try await counter.action("increment", 1)
+print("New count: \(count)")
+```
+
+</Step>
+</Steps>
+
+## Calling Actors
+
+The excerpts below assume this client. Call `dispose()` when you are done to close every connection it opened:
+
+```swift
+import RivetKitClient
+
+let client = try RivetKitClient(endpoint: "http://localhost:6420")
+
+// When finished:
+await client.dispose()
+```
+
+### Getting Actors
+
+A handle names one Actor. Getting a handle makes no request; the first call does.
+
+| Method | Options | Behavior |
+|---|---|---|
+| `client.getOrCreate(name, key, options:)` | `GetOrCreateOptions(params:createInRegion:createWithInput:)` | Creates the Actor on first use if it does not exist. |
+| `client.get(name, key, options:)` | `GetOptions(params:)` | Existing Actor only. Calls fail if it does not exist. |
+| `try await client.create(name, key, options:)` | `CreateOptions(params:region:input:)` | Creates a new Actor now. |
+| `client.getForId(name, actorId, options:)` | `GetWithIdOptions(params:)` | The Actor with this ID. |
+
+```swift
+struct GameInput: Encodable {
+    let mode: String
+}
+
+let room = client.getOrCreate("chatRoom", ["room-42"])
+let existing = client.get("chatRoom", ["room-42"])
+let game = try await client.create(
+    "game",
+    ["game-1"],
+    options: CreateOptions(input: GameInput(mode: "ranked"))
+)
+let byId = client.getForId("chatRoom", "actor-id")
+
+let actorId = try await room.resolve()
+```
+
+Keys are string arrays, such as `["org-acme", "general"]`. Use array parts instead of building keys with interpolation like `"org:\(userId)"` from user data, which allows key injection. See [Keys](/docs/actors/keys).
+
+### Actions
+
+A call on a handle is stateless: each action is its own request. Arguments are positional and typed. The result type comes from the annotation or from `as:`:
+
+```swift
+let handle = client.getOrCreate("counter", ["my-counter"])
+
+let count: Int = try await handle.action("getCount")
+let renamed: String = try await handle.action("rename", "new-name")
+let ok = try await handle.action("setScore", "user-1", 42, as: Bool.self)
+```
+
+To build arguments at runtime, pass `JSONValue`s with `args:`. Decode the result as `JSONValue` when you do not have a type for it:
+
+```swift
+let args: [JSONValue] = [.string("user-1"), .number(.int(42))]
+let ok: Bool = try await handle.action("setScore", args: args, as: Bool.self)
+
+let raw: JSONValue = try await handle.action("getRawPayload")
+```
+
+### Events and Connections
+
+`connect()` opens a WebSocket that receives events and carries actions. `ActorConnection` is a Swift `actor`, so its members are called with `await`. `events(_:as:)` returns an `AsyncStream`:
+
+```swift
+let conn = client.getOrCreate("chatRoom", ["general"]).connect()
+
+let messages = Task {
+    for await (from, body) in await conn.events("message", as: (String, String).self) {
+        print("\(from): \(body)")
+    }
+}
+
+_ = try await conn.action("sendMessage", "alice", "hi", as: Bool.self)
+
+messages.cancel()
+await conn.dispose()
+```
+
+To give up on a connection action, cancel the task that calls it. The call throws `CancellationError`. An action still queued while the connection opens or reconnects is never sent. An action already sent can still run on the Actor.
+
+Events decode 0 to 5 typed arguments (`as: Void.self` for none). For raw values or more arguments, `conn.events("message")` yields `[JSONValue]`. To handle one event only, `break` out of the loop.
+
+Connections reconnect automatically after a dropped connection until you call `dispose()`. Watch the connection with these streams:
+
+| Member | Yields |
+|---|---|
+| `conn.statusChanges()` | Each `ActorConnStatus`, starting with the current one. |
+| `conn.errors()` | Each `ActorError` on the connection. |
+| `conn.opens()` / `conn.closes()` | Each time the connection opens or closes. |
+| `conn.currentStatus` | The status now (a property, not a stream). |
+
+`ActorConnStatus` is `.idle`, `.connecting`, `.connected`, `.disconnected` (will reconnect) or `.disposed`.
+
+```swift
+let statusTask = Task {
+    for await status in await conn.statusChanges() {
+        print("status: \(status.rawValue)")
+    }
+}
+
+let errorTask = Task {
+    for await error in await conn.errors() {
+        print("error: \(error.group).\(error.code)")
+    }
+}
+```
+
+Pass connection parameters in the handle options. They are sent with the connection and with stateless calls from that handle. See [Connections](/docs/actors/connections) for reading them in the Actor:
+
+```swift
+struct ConnParams: Encodable {
+    let authToken: String
+}
+
+let chat = client.getOrCreate(
+    "chatRoom",
+    ["general"],
+    options: GetOrCreateOptions(params: ConnParams(authToken: "jwt-token-here"))
+)
+let conn = chat.connect()
+```
+
+### Errors
+
+An error thrown by the Actor arrives as `ActorError`, with `group`, `code`, `message` and `metadata`:
+
+```swift
+do {
+    _ = try await client.getOrCreate("user", ["user-123"])
+        .action("updateUsername", "ab", as: String.self)
+} catch let error as ActorError {
+    print("\(error.code): \(String(describing: error.metadata))")
+}
+```
+
+### Raw HTTP and WebSocket
+
+For Actors that handle raw HTTP or WebSocket requests (`onRequest` and `onWebSocket` in TypeScript), call them on the handle:
+
+```swift
+let handle = client.getOrCreate("chatRoom", ["general"])
+
+let response = try await handle.fetch("history")
+let history: [String] = try response.json([String].self)
+
+let websocket = try await handle.websocket(path: "stream")
+try await websocket.send(text: "hello")
+let message = try await websocket.receive()
+```
+
+`fetch` takes an optional `RawHTTPRequest(method:headers:body:)`. `handle.getGatewayUrl()` returns the Actor's gateway URL.
+
+## Configuration
+
+`RivetKitClient(endpoint:)` is shorthand for `RivetKitClient(config: ClientConfig(endpoint:))`. Use `ClientConfig` for the other options:
+
+```swift
+let config = try ClientConfig(
+    endpoint: "https://rivet.example.com",
+    namespace: "my-namespace",
+    token: "<scoped-token>"
+)
+let client = RivetKitClient(config: config)
+```
+
+| Option | Default | Description |
+|---|---|---|
+| `endpoint` | required | Control plane URL. Accepts URL auth syntax, `https://namespace:token@rivet.example.com`, to set the namespace and token in one value. See [Endpoints](/docs/endpoints#url-auth-syntax). |
+| `namespace` | `RIVET_NAMESPACE`, then `default` | Target namespace. |
+| `token` | `RIVET_TOKEN` | Token for the control plane. |
+| `headers` | `[:]` | Extra HTTP headers sent with each request. |
+| `disableMetadataLookup` | `false` | Skip the startup request in which the control plane can supply a different client endpoint, namespace and token. |
+{/* TODO(code): document `RIVET_POOL` here once the Swift client reads it; today it reads only its older pool variable. */}
+
+`ClientConfig` throws `ConfigurationError` if the endpoint is not a valid URL, has a query string or fragment, has a token without a namespace, or if a namespace or token is set both in the endpoint URL and separately (as an option or environment variable).
+
+## SwiftUI
+
+`RivetKitSwiftUI` connects views to Actors with the `@Actor` property wrapper and view modifiers.
+
+<CodeGroup workspace>
+```swift HelloWorldApp.swift
+import RivetKitSwiftUI
+import SwiftUI
+
+@main
+struct HelloWorldApp: App {
+    var body: some Scene {
+        WindowGroup {
+            ContentView()
+                .rivetKit(endpoint: "https://my-namespace@rivet.example.com")
+        }
+    }
+}
+```
+
+```swift ContentView.swift
+import RivetKitSwiftUI
+import SwiftUI
+
+struct ContentView: View {
+    @Actor("counter", key: ["my-counter"]) private var counter
+    @State private var count = 0
+
+    var body: some View {
+        VStack(spacing: 16) {
+            Text("\(count)")
+                .font(.system(size: 64, weight: .bold, design: .rounded))
+
+            Button("Increment") {
+                counter.send("increment", 1)
+            }
+            .disabled(!counter.isConnected)
+        }
+        .task {
+            count = (try? await counter.action("getCount")) ?? 0
+        }
+        .onActorEvent(counter, "newCount") { (newCount: Int) in
+            count = newCount
+        }
+    }
+}
+```
+</CodeGroup>
+
+### Configure The Client
+
+Call one of these once at the root of the view tree:
+
+- `.rivetKit(endpoint:)` creates a client and caches it per endpoint.
+- `.rivetKit(client:)` uses a client you configured with `ClientConfig`. Store that client as a property on `App`, not inside `body`, since SwiftUI can call `body` many times.
+
+```swift
+@main
+struct MyApp: App {
+    private let client = RivetKitClient(
+        config: try! ClientConfig(endpoint: "https://rivet.example.com", token: "<scoped-token>")
+    )
+
+    var body: some Scene {
+        WindowGroup {
+            ContentView()
+                .rivetKit(client: client)
+        }
+    }
+}
+```
+
+### The @Actor Property Wrapper
+
+`@Actor` always uses get-or-create and opens a connection.
+
+| Argument | Description |
+|---|---|
+| `name` | Actor name. Required. |
+| `key` | `String` or `[String]`. Required. |
+| `params` | Connection parameters (`Encodable`). |
+| `createWithInput` | Input used if the Actor is created. |
+| `createInRegion` | Region to create the Actor in. |
+| `enabled` | `false` closes the connection. Defaults to `true`. |
+
+```swift
+struct ChatView: View {
+    @Actor(
+        "chatRoom",
+        key: ["org-acme", "general"],
+        params: ConnParams(authToken: "jwt-token"),
+        enabled: true
+    ) private var chat
+
+    var body: some View {
+        Text("Chat: \(chat.connStatus.rawValue)")
+    }
+}
+```
+
+The wrapped value is an `ActorObservable`:
+
+| Member | Description |
+|---|---|
+| `action(name, args..., as:)` | Calls an action and returns its result. Also takes `args: [JSONValue]`. |
+| `send(name, args...)` | Calls an action and ignores the result and any error. |
+| `events(name, as:)` | `AsyncStream` of an event, for use in `.task`. |
+| `connStatus` / `isConnected` | Connection status. |
+| `error` | Most recent error, if any. |
+| `handle` / `connection` | The underlying `ActorHandle` and `ActorConnection`, once available. |
+
+View modifiers subscribe for the lifetime of the view:
+
+| Modifier | Description |
+|---|---|
+| `.onActorEvent(actor, event) { ... }` | Runs on each event, with 0 to 5 typed arguments. A closure taking `[JSONValue]` receives raw arguments. |
+| `.onActorError(actor) { error in ... }` | Runs on each `ActorError`. |
+
+```swift
+struct GameView: View {
+    @Actor("game", key: ["game-1"]) private var game
+    @State private var messages: [String] = []
+    @State private var isGameOver = false
+    @State private var errorMessage: String?
+
+    var body: some View {
+        List(messages, id: \.self) { Text($0) }
+            .task {
+                for await message in game.events("message", as: String.self) {
+                    messages.append(message)
+                }
+            }
+            .onActorEvent(game, "gameOver") {
+                isGameOver = true
+            }
+            .onActorError(game) { error in
+                errorMessage = "\(error.group).\(error.code): \(error.message)"
+            }
+    }
+}
+```
+
+To handle an error from one call instead, use `action` in a `Task` and catch `ActorError`.
+
+### Concurrency
+
+- `ActorObservable` is `@MainActor` and `@Observable`, so views update when `connStatus` or `error` change, and its members are called from the main actor.
+- Every `@Actor` with the same name, key and options shares one connection. The connection closes about 5 seconds after the last view using it goes away, so quick remounts reuse it.
+- `RivetKitClient` and `ActorHandle` are `Sendable` and can be passed between tasks. `ActorConnection` is a Swift `actor`.
+- `action` uses the open connection when there is one, so cancelling its task follows the rules in [Events and Connections](#events-and-connections).
+
+## API Reference
+
+| Type | Members |
+|---|---|
+| `RivetKitClient` | `init(config:)`, `init(endpoint:)`, `get`, `getOrCreate`, `getForId`, `create`, `dispose()` |
+| `ClientConfig` | `endpoint`, `namespace`, `token`, `headers`, `disableMetadataLookup` |
+| `ActorHandle` | `action`, `connect()`, `resolve()`, `getGatewayUrl()`, `fetch(_:request:)`, `websocket(path:)` |
+| `ActorConnection` | `action`, `events`, `statusChanges()`, `errors()`, `opens()`, `closes()`, `currentStatus`, `dispose()` |
+| `ActorConnStatus` | `.idle`, `.connecting`, `.connected`, `.disconnected`, `.disposed` |
+| `ActorError` | `group`, `code`, `message`, `metadata` |
+| `JSONValue` | Raw JSON value for untyped arguments and results |
+| `@Actor` | `(name, key:, params:, createWithInput:, createInRegion:, enabled:)` |
+| `ActorObservable` | `action`, `send`, `events`, `connStatus`, `isConnected`, `error`, `handle`, `connection` |
+| View modifiers | `.rivetKit(endpoint:)`, `.rivetKit(client:)`, `.onActorEvent`, `.onActorError` |
+
+Source: [rivetkit-swift on GitHub](https://github.com/rivet-dev/rivetkit-swift).

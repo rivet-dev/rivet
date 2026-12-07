@@ -63,4 +63,4 @@ Each `build` Actor owns one E2B sandbox. The first `run`, `saveFile`, or `readFi
 
 E2B ends a sandbox when its timeout runs out, so the provider creates sandboxes that pause on timeout and resume on the next call. `suspend` pauses the sandbox while the Actor sleeps, and `destroy` deletes it. After a timeout, `exec` returns empty `stdout` and `stderr`; `onData` has already received the output.
 
-The `Sandbox` API, lifecycle, and the other providers are in the [sandbox adapter guide](/guides/sandbox-adapter).
+The `Sandbox` API, lifecycle, and the other providers are in the [Sandbox Providers](/docs/actors/agents/sandbox-providers) page.

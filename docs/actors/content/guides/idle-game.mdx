@@ -5,6 +5,8 @@ description: "Build an idle game like Cookie Clicker, where each player's world 
 
 import ExampleLinkBar from "@/components/docs/ExampleLinkBar.astro";
 
+Build an idle game like Cookie Clicker, where each player's world Actor keeps producing resources while they are offline and a shared leaderboard ranks everyone.
+
 <ExampleLinkBar href="https://github.com/rivet-dev/rivet/tree/main/examples/multiplayer-game-patterns/src/actors/idle" />
 
 <Diagram
@@ -58,7 +60,7 @@ Each player gets an `idleWorld` Actor, keyed by their player id. Its SQLite data
 - Every change ends with `broadcastState`, which sends a `stateUpdate` with the full snapshot to every open tab.
 
 <Note>
-`build` throws a plain `Error`. Clients only get a generic internal error for those. To show "Not enough resources" in the UI, throw a [`UserError`](/actors/docs/errors) with a code instead.
+`build` throws a plain `Error`. Clients only get a generic internal error for those. To show "Not enough resources" in the UI, throw a [`UserError`](/docs/actors/errors) with a code instead.
 </Note>
 
 </Step>
@@ -69,7 +71,7 @@ An idle game has no tick loop. Each building gets its own fixed-interval job tha
 
 <CodeSnippet file="examples/multiplayer-game-patterns/src/actors/idle/world.ts" title="world.ts" highlight="collect,schedule" />
 
-- `c.cron.every` registers a job named `collect-production:<buildingId>` that runs at the building's `productionIntervalMs`. Schedules are stored with the Actor, so they keep firing after the player closes the tab. A [schedule](/actors/docs/schedule) wakes the Actor if it is asleep.
+- `c.cron.every` registers a job named `collect-production:<buildingId>` that runs at the building's `productionIntervalMs`. Schedules are stored with the Actor, so they keep firing after the player closes the tab. A [schedule](/docs/actors/schedule) wakes the Actor if it is asleep.
 - `collectProduction` does not assume it ran on time. It counts how many whole intervals passed since `last_collected_at` and pays for all of them, so a late run still pays the right amount.
 - It sets `last_collected_at` to now in the same transaction as the payout, which drops any partial interval and keeps two overlapping runs from paying twice. Advance it by `intervals * productionIntervalMs` instead if you want to keep the remainder.
 - `maxHistory: 0` turns off run history, so jobs that never end do not pile up records.
@@ -140,6 +142,6 @@ Open `http://localhost:5173`, pick **Idle**, and click **Start Playing**. You st
 
 ## Next steps
 
-- [Schedule & Cron](/actors/docs/schedule): one-shot, cron, and fixed-interval jobs that survive sleep.
+- [Schedule & Cron](/docs/actors/schedule): one-shot, cron, and fixed-interval jobs that survive sleep.
 - [Ranked Matchmaking](/guides/ranked-game): a per-player rating Actor and a leaderboard fed by matches.
-- [SQLite](/actors/docs/sqlite): store durable data in each Actor's own database.
+- [SQLite](/docs/actors/sqlite): store durable data in each Actor's own database.
