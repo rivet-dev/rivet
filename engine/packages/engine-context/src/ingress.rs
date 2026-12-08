@@ -1,6 +1,9 @@
 //! Admission and completion ownership for ingress that must finish before storage closes.
-use std::sync::{Arc, Mutex};
-use tokio::sync::Notify;
+use std::{
+	future::Future,
+	sync::{Arc, Mutex},
+};
+use tokio::sync::{Notify, watch};
 
 #[derive(Default)]
 struct State {
@@ -12,6 +15,7 @@ struct State {
 struct Inner {
 	state: Mutex<State>,
 	changed: Notify,
+	cancelled: watch::Sender<bool>,
 }
 
 /// Closing admission and reserving an owner are serialized. An accepted owner can
@@ -47,6 +51,19 @@ impl IngressDrain {
 			}
 			changed.await;
 		}
+	}
+
+	pub(crate) fn cancel(&self) {
+		self.0.state.lock().expect("ingress state poisoned").closed = true;
+		self.0.cancelled.send_replace(true);
+	}
+
+	pub async fn until_cancelled<T>(&self, work: impl Future<Output = T>) -> Option<T> {
+		let mut cancelled = self.0.cancelled.subscribe();
+		rivet_env::select_biased!("stop ingress work when its grace expires",
+			_ = cancelled.wait_for(|cancelled| *cancelled) => None,
+			result = work => Some(result),
+		)
 	}
 }
 

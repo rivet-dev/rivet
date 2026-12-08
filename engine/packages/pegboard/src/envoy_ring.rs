@@ -1224,14 +1224,12 @@ pub async fn send_heartbeats(
 	Ok(replies)
 }
 
-/// Extra load, drawn uniformly below this, added to each candidate's actor count before the
-/// comparison. Allocators reading the same counts a heartbeat old would otherwise all prefer
-/// the same envoy of a pair; a little noise spreads a burst between them.
+/// Random jitter keeps allocators with similar load estimates from all making the same pick.
 const COUNT_JITTER: u32 = 4;
 
 /// Picks an envoy for an actor of `name` in the pool by power of two choices: the candidate with
-/// the fewest actors, after jitter, of [`PICK_SAMPLES`] random ring positions, ties broken at
-/// random. `None` when no live ring envoy serves the name.
+/// the lowest estimated load, after jitter, of [`PICK_SAMPLES`] random ring positions.
+/// Ties are broken at random. `None` when no live ring envoy serves the name.
 pub async fn pick_envoy(
 	ctx: &EngineContext,
 	namespace: &str,
@@ -1259,7 +1257,16 @@ pub async fn pick_envoy(
 		Err(error) if crate::index::is_volume_not_found(&error) => return Ok(None),
 		Err(error) => return Err(error),
 	};
-	let chosen = choose_least_loaded(response.candidates, |bound| rng.gen_range(0..bound));
+	if response.candidates.is_empty() {
+		return Ok(None);
+	}
+	let window =
+		ctx.env().clock().boot_ms()? / ctx.config().pegboard().envoy_index_flush_interval();
+	let chosen = ctx.with_envoy_load_estimates(&volume, window, |estimates| {
+		choose_least_loaded(response.candidates, estimates, |bound| {
+			rng.gen_range(0..bound)
+		})
+	});
 	Ok(chosen.map(|candidate| crate::wire::ActorAllocation {
 		envoy_key: candidate.envoy_key,
 		worker_id: candidate.worker_id,
@@ -1267,16 +1274,20 @@ pub async fn pick_envoy(
 	}))
 }
 
-/// The candidate with the lowest actor count after adding `below(COUNT_JITTER)` to each, ties
-/// broken by `below(ties)`. `below(n)` must return a value in `0..n`.
-pub fn choose_least_loaded(
+/// Carry placements forward within the window and use the indexed count as a floor.
+fn choose_least_loaded(
 	candidates: Vec<pool_wire::PoolCandidate>,
+	estimates: &mut BTreeMap<String, u32>,
 	mut below: impl FnMut(u32) -> u32,
 ) -> Option<pool_wire::PoolCandidate> {
 	let mut scored: Vec<_> = candidates
 		.into_iter()
 		.map(|candidate| {
-			let score = u64::from(candidate.actor_count) + u64::from(below(COUNT_JITTER));
+			let estimate = estimates
+				.entry(candidate.envoy_key.to_string())
+				.or_default();
+			*estimate = (*estimate).max(candidate.actor_count);
+			let score = u64::from(*estimate) + u64::from(below(COUNT_JITTER));
 			(score, candidate)
 		})
 		.collect();
@@ -1286,5 +1297,8 @@ pub fn choose_least_loaded(
 	let index = usize::try_from(below(ties))
 		.unwrap_or(0)
 		.min(scored.len() - 1);
-	Some(scored.swap_remove(index).1)
+	let chosen = scored.swap_remove(index).1;
+	let estimate = estimates.entry(chosen.envoy_key.to_string()).or_default();
+	*estimate = estimate.saturating_add(1);
+	Some(chosen)
 }

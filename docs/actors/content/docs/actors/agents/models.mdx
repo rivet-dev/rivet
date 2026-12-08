@@ -9,6 +9,8 @@ The `model` option of `pi()` sets the starting model of new conversations, as `p
 
 A client switches the model of one conversation with `conversation.configure(id, { model: { provider, modelId } })`. List the models it may switch to in `scopedModels`. See [Configuration](/docs/actors/agents/configuration).
 
+Each `pi()` definition has its own `model`, so different agents can run on different models and providers. Define one agent per role and register them together in `setup()`. The [Multi-Agent System guide](/guides/multi-agent-system) runs an orchestrator, researchers and a reviewer on different models.
+
 ## Model access
 
 An agent calls the model from your node, so its keys stay in your backend and never enter the sandbox. It looks for a key in this order:
@@ -74,9 +76,41 @@ Pi reads the provider-named variable, such as `ANTHROPIC_API_KEY`, `OPENAI_API_K
 
 ## Keys in code
 
-Pass `apiKeys` to set keys by provider id in code, for example when they come from a secret manager or differ per deployment. The keys stay in the Actor's memory and win over every other source.
+Pass `apiKeys` to set keys by provider id in code, for example when they come from a secret manager or differ per deployment. The keys stay in the Actor's memory and win over every other source. Every agent of that definition uses the same keys. For a key per agent, or one that expires, use [short-lived keys](#short-lived-keys).
 
 <CodeSnippet product="agents" file="examples/docs/credentials/api-keys.ts" title="server.ts" />
+
+## Short-lived keys
+
+To keep a long-lived key such as `ANTHROPIC_API_KEY` off your nodes, fetch a key in `credentials`. The agent calls `read` before every model call, so each call gets a fresh key and none is stored. `c.key` tells you which agent is asking.
+
+```ts title="server.ts"
+import { createRegistry } from "@earendil-works/pi-durable";
+import { type PiProviderCredential, pi } from "@rivet-dev/pi";
+import { setup } from "rivetkit";
+
+// Ask your key broker for a key for this agent that expires soon.
+async function getShortLivedKey(agentKey: string[]): Promise<PiProviderCredential> {
+	const res = await fetch(`${process.env.KEY_BROKER_URL}/anthropic?agent=${agentKey.join("/")}`);
+	return { type: "api_key", key: await res.text() };
+}
+
+const agent = pi({
+	model: "anthropic/claude-opus-5-5",
+	registry: createRegistry(),
+	credentials: (c) => ({
+		list: async () => [{ providerId: "anthropic", type: "api_key" }],
+		read: () => getShortLivedKey(c.key),
+		refresh: () => getShortLivedKey(c.key),
+	}),
+});
+
+export const registry = setup({ use: { agent } });
+
+registry.start();
+```
+
+Errors from `read` reject the model call, so keep secrets out of their messages. Never put a key in a prompt, because conversations are stored.
 
 ## Custom providers
 

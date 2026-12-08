@@ -1,12 +1,14 @@
 use std::{
 	any::Any,
+	collections::BTreeMap,
 	sync::{Arc, OnceLock},
 };
 
 use anyhow::*;
 use depot_client::Client as DepotClient;
+use parking_lot::Mutex;
 use rivet_config::Config;
-use rivet_data::generated::pegboard_namespace_v1 as ns;
+use rivet_data::generated::{pegboard_namespace_v1 as ns, shared_depot_types_v1::VolumeKey};
 use rivet_topology::topology::Topology;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
@@ -92,6 +94,22 @@ pub struct EngineAdapters {
 	pub depot_databases: Arc<dyn rivet_env::capabilities::slatedb::SlateDbFactory>,
 }
 
+#[derive(Default)]
+struct EnvoyLoadEstimates {
+	window: u64,
+	pools: BTreeMap<VolumeKey, BTreeMap<String, u32>>,
+}
+
+impl EnvoyLoadEstimates {
+	fn for_pool(&mut self, pool: &VolumeKey, window: u64) -> &mut BTreeMap<String, u32> {
+		if window > self.window {
+			self.window = window;
+			self.pools.clear();
+		}
+		self.pools.entry(pool.clone()).or_default()
+	}
+}
+
 // Context clones share capabilities; EngineBackground owns process task lifetime.
 pub(crate) struct EngineContextInner {
 	pub(crate) env: Arc<dyn rivet_env::Env>,
@@ -106,6 +124,7 @@ pub(crate) struct EngineContextInner {
 	pub(crate) node_id: NodeId,
 	pub(crate) worker_identity: rivet_topology::worker::WorkerIdentity,
 	background_started: AtomicBool,
+	envoy_load_estimates: Mutex<EnvoyLoadEstimates>,
 	/// Namespace states by name. Names never change or disappear, so an entry is permanent;
 	/// its phase is re-read by the caller once it is older than the namespace status TTL.
 	namespaces: scc::HashMap<String, CachedNamespace>,
@@ -460,6 +479,7 @@ impl EngineContext {
 				node_id,
 				worker_identity,
 				background_started: AtomicBool::new(false),
+				envoy_load_estimates: Default::default(),
 				namespaces: Default::default(),
 				group_names: Default::default(),
 				legacy_backfill_names: Default::default(),
@@ -736,6 +756,16 @@ impl EngineContext {
 		entry
 	}
 
+	/// Shares one window of estimated loads among this process's picks for a pool.
+	pub fn with_envoy_load_estimates<T>(
+		&self,
+		pool: &VolumeKey,
+		window: u64,
+		pick: impl FnOnce(&mut BTreeMap<String, u32>) -> T,
+	) -> T {
+		pick(self.0.envoy_load_estimates.lock().for_pool(pool, window))
+	}
+
 	pub fn env(&self) -> &Arc<dyn rivet_env::Env> {
 		&self.0.env
 	}
@@ -916,6 +946,39 @@ impl EngineContext {
 				return self.depot();
 			}
 			ready.await;
+		}
+	}
+
+	/// Give accepted work time to finish, then cancel and join any remaining ingress.
+	pub async fn drain_ingress(&self, storage: bool) {
+		use std::time::Duration;
+		let runtime = &self.config().runtime;
+		let depot = self.config().depot();
+		let cleanup = Duration::from_millis(depot.volume_request_timeout_ms());
+		let budget = if storage {
+			// The stop permit deadline also starts at SIGTERM. Leave time for final writes to tier.
+			Duration::from_millis(
+				depot
+					.stop_timeout_ms()
+					.saturating_sub(depot.max_write_to_cold_age_ms()),
+			)
+		} else {
+			runtime.force_shutdown_duration()
+		};
+		let grace = runtime
+			.guard_shutdown_duration()
+			.min(budget - cleanup.min(budget / 2));
+		let ingress = self.ingress();
+		let drained = match self.shutdown().deadline(grace) {
+			std::result::Result::Ok(deadline) => {
+				rivet_env::timeout_at(self.env().clock().as_ref(), deadline, ingress.drain()).await
+			}
+			Err(error) => Err(rivet_env::TimeoutError::Clock(error)),
+		};
+		if let Err(error) = drained {
+			tracing::warn!(%error, "ending ingress drain; closing remaining connections");
+			ingress.cancel();
+			ingress.drain().await;
 		}
 	}
 

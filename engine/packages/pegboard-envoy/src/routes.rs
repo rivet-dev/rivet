@@ -527,7 +527,8 @@ pub async fn connect(
 		.on_upgrade(move |socket| async move {
 			let _connection_owner = connection_owner;
 			let _process_owner = process_owner;
-			if let Err(err) = connection::run(
+			let tasks = Arc::new(ctx.env().task_scope());
+			let connection = connection::run(
 				&ctx,
 				socket,
 				query.key,
@@ -536,9 +537,11 @@ pub async fn connect(
 				query.version,
 				service,
 				connection_id,
-			)
-			.await
-			{
+				tasks.clone(),
+			);
+			let result = ctx.ingress().until_cancelled(connection).await;
+			tasks.shutdown().await;
+			if let Some(Err(err)) = result {
 				if ended_by_shutdown_or_reconnect(&err) {
 					tracing::info!(%err, "envoy connection closed");
 				} else {

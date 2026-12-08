@@ -229,7 +229,14 @@ impl PubSub {
 		.await
 		.map_err(timeout_error)?
 		.map_err(endpoint_unresolved)?
-		.ok_or_else(|| errors::UnknownWorker.build())?;
+		.ok_or_else(|| {
+			// A KV command can retry this lookup miss at the edge because nothing was sent.
+			if class == RequestClass::DepotKvCommand {
+				errors::EndpointUnresolved.build()
+			} else {
+				errors::UnknownWorker.build()
+			}
+		})?;
 		check_peer_versions(&endpoint)?;
 		self.channel_request(
 			class,

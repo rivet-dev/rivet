@@ -5,11 +5,17 @@ use hyper::{
 	Request, Response,
 	body::Incoming,
 	header::{HeaderName, HeaderValue},
+	rt::Executor,
 };
 use rivet_engine_context::EngineContext;
+use rivet_env::TaskScope;
 use rivet_guard_core::{ProxyState, RequestContext, ResponseBody, X_RIVET_RAY_ID};
 use rivet_util::rng::RngStreamIdExt;
-use std::{net::SocketAddr, sync::Arc};
+use std::{
+	future::Future,
+	net::SocketAddr,
+	sync::{Arc, Weak},
+};
 use tokio_util::sync::CancellationToken;
 use tower::util::ServiceExt;
 use tracing::Instrument;
@@ -31,13 +37,35 @@ pub async fn start(ctx: EngineContext) -> Result<()> {
 	};
 	let envoys = pegboard_envoy::service(&ctx);
 	let _shutdown = envoys.shutdown_owner();
-	let result = serve(ctx, envoys.clone()).await;
+	let http_tasks = Arc::new(ctx.env().task_scope());
+	let result = ctx
+		.ingress()
+		.until_cancelled(serve(ctx.clone(), &envoys, Arc::downgrade(&http_tasks)))
+		.await;
+	http_tasks.shutdown().await;
 	// Error paths must also release and join accepted upgrades before storage closes.
 	envoys.drain_connections().await;
-	result
+	result.unwrap_or(Ok(()))?;
+	tracing::info!("guard shutdown complete");
+	Ok(())
 }
 
-async fn serve(ctx: EngineContext, envoys: pegboard_envoy::Service) -> Result<()> {
+#[derive(Clone)]
+struct HttpExecutor(Weak<TaskScope>);
+
+impl<F: Future<Output = ()> + Send + 'static> Executor<F> for HttpExecutor {
+	fn execute(&self, future: F) {
+		if let Some(tasks) = self.0.upgrade() {
+			tasks.spawn(future);
+		}
+	}
+}
+
+async fn serve(
+	ctx: EngineContext,
+	envoys: &pegboard_envoy::Service,
+	http_tasks: Weak<TaskScope>,
+) -> Result<()> {
 	// Shared state between all requests
 	let proxy_state = ProxyState::new(&ctx);
 	let start_waits = pegboard_gateway::start_waits(&ctx);
@@ -62,7 +90,7 @@ async fn serve(ctx: EngineContext, envoys: pegboard_envoy::Service) -> Result<()
 			&start_waits,
 			retry_budget.clone(),
 		))
-		.merge(pegboard_envoy::router(&ctx, &envoys))
+		.merge(pegboard_envoy::router(&ctx, envoys))
 		.merge(rivet_api_public_shim::router_with_retry_budget(
 			&ctx,
 			&start_waits,
@@ -73,13 +101,9 @@ async fn serve(ctx: EngineContext, envoys: pegboard_envoy::Service) -> Result<()
 	let http_addr: std::net::SocketAddr =
 		(ctx.config().guard().host(), ctx.config().guard().port()).into();
 	let listener = ctx.http_server().bind(http_addr).await?;
-	// hyper spawns a task per HTTP/2 stream through this executor; keep it on tokio so the
-	// request path is the same as before the listener moved behind `Env`.
-	#[allow(
-		clippy::disallowed_methods,
-		reason = "hyper's per-stream executor stays on tokio for the request hot path"
-	)]
-	let server = hyper_util::server::conn::auto::Builder::new(hyper_util::rt::TokioExecutor::new());
+	// HTTP/2 streams need the same cancellation and join as their HTTP connections.
+	let executor = HttpExecutor(http_tasks);
+	let server = hyper_util::server::conn::auto::Builder::new(executor.clone());
 	let graceful = Arc::new(hyper_util::server::graceful::GracefulShutdown::new());
 	let mut shutdown = ctx.shutdown();
 
@@ -96,9 +120,9 @@ async fn serve(ctx: EngineContext, envoys: pegboard_envoy::Service) -> Result<()
 				&router,
 				&server,
 				&graceful,
-				connection,
-				remote_addr,
-			)
+				(connection, remote_addr),
+				&executor,
+			);
 		})
 	};
 	let stopped = Box::pin(async move {
@@ -115,9 +139,6 @@ async fn serve(ctx: EngineContext, envoys: pegboard_envoy::Service) -> Result<()
 			tracing::warn!("guard connections still referenced at shutdown; not draining them")
 		}
 	}
-	envoys.drain_connections().await;
-
-	tracing::info!("guard shutdown complete");
 
 	Ok(())
 }
@@ -146,10 +167,10 @@ fn process_connection(
 	ctx: &EngineContext,
 	proxy_state: &ProxyState,
 	router: &Router,
-	server: &hyper_util::server::conn::auto::Builder<hyper_util::rt::TokioExecutor>,
+	server: &hyper_util::server::conn::auto::Builder<HttpExecutor>,
 	graceful: &hyper_util::server::graceful::GracefulShutdown,
-	connection: rivet_env::capabilities::http::Connection,
-	remote_addr: SocketAddr,
+	(connection, remote_addr): (rivet_env::capabilities::http::Connection, SocketAddr),
+	executor: &HttpExecutor,
 ) {
 	if ctx.config().guard().tcp_nodelay()
 		&& let Err(err) = connection.set_nodelay(true)
@@ -191,18 +212,18 @@ fn process_connection(
 	let conn = server.serve_connection_with_upgrades(io, service);
 	let conn = graceful.watch(conn.into_owned());
 
-	ctx.env().spawn(Box::pin(
+	let disconnected = client_disconnect_token.drop_guard();
+	executor.execute(
 		async move {
+			let _disconnected = disconnected;
 			if let Err(err) = conn.await {
 				tracing::warn!("HTTP connection error: {}", err);
 			}
 
-			client_disconnect_token.cancel();
-
 			tracing::debug!("HTTP connection dropped: {}", remote_addr);
 		}
 		.instrument(tracing::debug_span!(parent: None, "process_connection_task")),
-	));
+	);
 }
 
 async fn serve_request(

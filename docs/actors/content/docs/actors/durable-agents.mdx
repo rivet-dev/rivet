@@ -253,7 +253,7 @@ Agents are Actors, so you can add your own actions. They get the agent's harness
 
 ### Models & Keys
 
-Set the provider's key, such as `ANTHROPIC_API_KEY`, or pass `apiKeys` from your secret manager. Keys stay in your backend and never reach the sandbox.
+Set the provider's key, such as `ANTHROPIC_API_KEY`, or pass `apiKeys` from your secret manager. To fetch a [short-lived key](/docs/actors/agents/models#short-lived-keys) for each model call instead, pass a `credentials` source. Keys stay in your backend and never reach the sandbox. Each `pi()` definition picks its own `model`, so different agents can use different models. See [Configuration](/docs/actors/agents/configuration) for every option of `pi()`.
 
 <CodeSnippet product="agents" file="examples/docs/credentials/api-keys.ts" title="server.ts" />
 
@@ -302,6 +302,8 @@ An agent splits into two parts with different trust. The agent loop runs in an A
 
 Every run is traced with OpenTelemetry and keeps one trace ID across retries, sleeps and restarts. Prompts, tool arguments and tool results are never recorded.
 
+To look at an agent's state, queue and workflow from your AI client, connect [Rivet MCP](/docs/mcp).
+
 <DocsButton href="/docs/actors/agents/observability">Tracing docs</DocsButton>
 
 ## Common Patterns
@@ -336,5 +338,6 @@ A lead agent hands a focused task to a specialist with its own tools and waits f
 - **[Scheduled agents](/docs/actors/agents/design-patterns#scheduled-agents):** an agent wakes itself on a cron and sleeps between runs.
 - **[Background agents that must finish](/docs/actors/agents/design-patterns#background-agents-that-must-finish):** start a run from a webhook and make sure it completes once.
 - **[Credentials shared per tenant](/docs/actors/agents/design-patterns#credentials-shared-per-tenant):** every agent in a team uses the team's model login.
+- **[Multi-agent system](/guides/multi-agent-system):** an orchestrator, researchers and a reviewer, each on its own model.
 
 <DocsButton href="/docs/actors/agents/design-patterns">Design Patterns docs</DocsButton>

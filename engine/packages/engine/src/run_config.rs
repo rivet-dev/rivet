@@ -356,7 +356,9 @@ pub async fn start(
 		// Stop readiness may replay closes claimed by this process. Join its clients
 		// first so those conditional forgets cannot race accepted appends.
 		let prepare = async {
-			context.ingress().drain().await;
+			context
+				.drain_ingress(role == Some(WorkerRole::Storage))
+				.await;
 			prepare_shutdown(context.close_depot_clients(), permitted).await
 		};
 		let prepared = prepare.await;

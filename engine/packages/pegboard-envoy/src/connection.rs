@@ -148,6 +148,7 @@ pub async fn run(
 	envoy_version: u32,
 	service: crate::Service,
 	connection_id: Option<Uuid>,
+	tasks: Arc<TaskScope>,
 ) -> Result<()> {
 	tracing::debug!(%envoy_key, namespace = %scope.namespace, pool_name = %scope.pool_name, "envoy connecting");
 
@@ -272,8 +273,6 @@ pub async fn run(
 		version,
 		legacy_foreign_event_logged: AtomicBool::new(false),
 	});
-
-	let tasks = Arc::new(ctx.env().task_scope());
 
 	let mut incoming_sub = ctx
 		.ups()?

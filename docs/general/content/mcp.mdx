@@ -9,9 +9,32 @@ Connect your AI client to Rivet to inspect Actors, call actions, and open an Act
 
 ## Connect your client
 
-The hosted endpoint is `https://mcp.rivet.dev/mcp`. When a hosted client connects, Rivet opens a sign-in flow so you can choose and approve its access. The Local tab connects to Rivet already running on your machine and needs no sign-in.
+The hosted endpoint is `https://mcp.rivet.dev/mcp`. When a hosted client connects, Rivet opens a sign-in flow so you can choose and approve its access. The Local tab connects to Rivet already running on your machine and needs no sign-in. For a self-hosted control plane, see [Connect to a self-hosted control plane](#connect-to-a-self-hosted-control-plane).
 
 <ConnectMcp />
+
+### Connect to a self-hosted control plane
+
+The hosted endpoint reaches only Rivet Cloud, and the Local tab sends no token, so neither works with a self-hosted control plane that has `auth.admin_token` set. Run the MCP server yourself with the `direct` target, and pass an [endpoint URL](/docs/endpoints) with your namespace and token:
+
+```json
+{
+  "mcpServers": {
+    "rivet": {
+      "command": "npx",
+      "args": ["-y", "@rivet-dev/mcp", "--target", "direct"],
+      "env": {
+        "RIVET_ENDPOINT": "https://my-namespace:<token>@rivet.example.com"
+      }
+    }
+  }
+}
+```
+
+- Use your namespace slug and admin token. Keep the URL in `env`, not in `args`, so the token stays out of process listings.
+- The server must reach the control plane from where your client runs. For a private control plane, port-forward and use the forwarded address, such as `http://my-namespace:<token>@127.0.0.1:6420`.
+- A `direct` connection is read-only. Add `--allow-write` to `args` to let it call actions and change Actors.
+- Use `--target local` only for a control plane on your own machine with no authentication. It sends no token and allows writes.
 
 ## Control access
 
