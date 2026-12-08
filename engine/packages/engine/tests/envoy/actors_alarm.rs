@@ -1427,3 +1427,99 @@ fn alarm_overdue_during_sleep_transition_fires_via_reallocation() {
 		},
 	);
 }
+
+/// Actor that sets an alarm and sleeps on its first start, fails the alarm wake's start and
+/// the next two retries, and stays awake from generation 5 on.
+struct AlarmWakeStartFailsActor {
+	alarm_offset_ms: i64,
+	ready_tx: Arc<Mutex<Option<tokio::sync::oneshot::Sender<()>>>>,
+}
+
+#[async_trait]
+impl Actor for AlarmWakeStartFailsActor {
+	async fn on_start(&mut self, config: ActorConfig) -> anyhow::Result<ActorStartResult> {
+		let generation = config.generation;
+		tracing::info!(?config.actor_id, generation, "alarm wake start fails actor starting");
+
+		match generation {
+			1 => {
+				let alarm_time = get_current_timestamp_ms() + self.alarm_offset_ms;
+				config.send_set_alarm(alarm_time);
+				config.send_sleep_intent();
+
+				if let Some(tx) = self.ready_tx.lock().unwrap().take() {
+					let _ = tx.send(());
+				}
+
+				Ok(ActorStartResult::Running)
+			}
+			2..=4 => Ok(ActorStartResult::Crash {
+				code: 1,
+				message: "simulated failed start on alarm wake".to_string(),
+			}),
+			_ => Ok(ActorStartResult::Running),
+		}
+	}
+
+	async fn on_stop(&mut self) -> anyhow::Result<ActorStopResult> {
+		Ok(ActorStopResult::Success)
+	}
+
+	fn name(&self) -> &str {
+		"AlarmWakeStartFailsActor"
+	}
+}
+
+/// Starts woken by an alarm that fail before the actor reports running must not drop the
+/// alarm. The engine sets the alarm again after each failed start, waiting longer each time,
+/// until one succeeds, instead of leaving the actor asleep until a request reaches it. Several
+/// failures are needed because a wake that fires slightly before the alarm time used to get
+/// one immediate retry.
+#[test]
+fn alarm_wake_retries_after_failed_start() {
+	common::run(
+		common::TestOpts::new(1).with_timeout(60),
+		|ctx| async move {
+			let (namespace, _) = common::setup_test_namespace(ctx.leader_dc()).await;
+
+			let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
+			let ready_tx = Arc::new(Mutex::new(Some(ready_tx)));
+
+			let runner = common::setup_envoy(ctx.leader_dc(), &namespace, |builder| {
+				builder.with_actor_behavior("alarm-actor", move |_| {
+					let ready_tx = ready_tx.clone();
+					Box::new(AlarmWakeStartFailsActor {
+						alarm_offset_ms: 1000,
+						ready_tx,
+					})
+				})
+			})
+			.await;
+
+			let lifecycle_rx = runner.subscribe_lifecycle_events();
+
+			let res = common::create_actor(
+				ctx.leader_dc().guard_port(),
+				&namespace,
+				"alarm-actor",
+				runner.pool_name(),
+				rivet_types::actors::CrashPolicy::Sleep,
+			)
+			.await;
+
+			let actor_id = res.actor.actor_id.to_string();
+
+			ready_rx.await.expect("actor should send ready signal");
+
+			// Generation 2 is the alarm wake and generations 3 and 4 are retries, all of which
+			// fail. Generation 5 starts after the waits of three retries.
+			wait_for_actor_wake_from_alarm(lifecycle_rx, &actor_id, 5, 45)
+				.await
+				.expect("the alarm wake should be retried after the failed start");
+
+			wait_for_actor_wake_polling(ctx.leader_dc().guard_port(), &actor_id, &namespace, 10)
+				.await
+				.expect("actor should be awake after the retried start");
+		},
+	);
+}
