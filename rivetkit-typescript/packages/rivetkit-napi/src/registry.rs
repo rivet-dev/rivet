@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use napi::bindgen_prelude::{Buffer, Env, Promise};
+use napi::bindgen_prelude::{Env, Promise};
 use napi::threadsafe_function::{
 	ErrorStrategy, ThreadSafeCallContext, ThreadsafeFunction, ThreadsafeFunctionCallMode,
 };
@@ -12,7 +12,7 @@ use parking_lot::Mutex as ParkingMutex;
 use rivetkit_core::{
 	CoreRegistry as NativeCoreRegistry, CoreServerlessRuntime, EngineSpawnMode,
 	HTTP_BODY_STREAM_CHANNEL_CAPACITY, ServeConfig, ServerlessRequest,
-	registry::{CoreEnvoyHandle, ServingEnvoy},
+	registry::{CoreEnvoyHandle, ServingEnvoy, worker_pool::ActorWorkerPoolConfig},
 	serverless::ServerlessStreamError,
 	serverless_http::{
 		self, ApplicationFetch, ApplicationRequest, ApplicationResponse, ApplicationResponseBody,
@@ -22,9 +22,11 @@ use rivetkit_core::{
 use tokio::sync::{Mutex as TokioMutex, Notify, mpsc};
 use tokio_util::sync::CancellationToken as CoreCancellationToken;
 
-use crate::actor_factory::NapiActorFactory;
+use crate::actor_factory::{JsActorConfig, NapiActorFactory, actor_config_from_js};
+use crate::buffer::Buffer;
 use crate::cancellation_token::CancellationToken;
 use crate::http::HttpResponseBodyStream;
+use crate::worker_pool::{ListedWorkerPool, create_callbacks, lookup_pool, parse_worker_id};
 use crate::{NapiInvalidState, napi_anyhow_error};
 
 #[napi(object)]
@@ -112,6 +114,8 @@ enum ServerlessStreamEvent {
 ///
 /// Mode A (`serve`) and Mode B (`handle_serverless_request` -> `Serverless(...)`)
 /// are mutually exclusive per instance: both transition out of `Registering`.
+/// A worker thread's registry instead hands its factories to the main thread's
+/// worker pool with `attach_worker` and goes straight to `ShutDown`.
 /// `BuildingServerless` is a sentinel held across the `into_serverless_runtime`
 /// `.await` so a concurrent `shutdown()` can observe an in-flight build and
 /// either wait for it to settle into `Serverless(_)` (then tear it down) or
@@ -142,6 +146,8 @@ pub struct CoreRegistry {
 	/// a build wait for the build to settle and then re-check the fast path
 	/// instead of erroring with a misleading mode-conflict.
 	build_complete: Arc<Notify>,
+	/// The worker thread pool of a main-thread registry, listed so worker threads can attach.
+	worker_pool: Arc<ParkingMutex<Option<ListedWorkerPool>>>,
 }
 
 #[napi]
@@ -161,6 +167,7 @@ impl CoreRegistry {
 			route_package_version: Arc::new(ParkingMutex::new(None)),
 			shutdown_token: CoreCancellationToken::new(),
 			build_complete: Arc::new(Notify::new()),
+			worker_pool: Arc::new(ParkingMutex::new(None)),
 		}
 	}
 
@@ -185,6 +192,123 @@ impl CoreRegistry {
 			| RegistryState::ShuttingDown
 			| RegistryState::ShutDown => Err(registry_not_registering_error()),
 		}
+	}
+
+	/// Registers an actor that runs on worker threads. The main thread keeps only its
+	/// configuration; every worker thread registers the factory.
+	#[napi(js_name = "registerActorConfig")]
+	pub fn register_actor_config(&self, name: String, config: JsActorConfig) -> napi::Result<()> {
+		let config = actor_config_from_js(config)?;
+		let mut guard = self
+			.state
+			.try_lock()
+			.map_err(|_| registry_register_busy_error())?;
+		match &mut *guard {
+			RegistryState::Registering(registry) => {
+				registry.register_config(&name, config);
+				Ok(())
+			}
+			RegistryState::BuildingServerless
+			| RegistryState::Serving
+			| RegistryState::Serverless(_)
+			| RegistryState::ShuttingDown
+			| RegistryState::ShutDown => Err(registry_not_registering_error()),
+		}
+	}
+
+	/// Starts the worker thread pool that runs the actors registered with
+	/// `registerActorConfig`, and returns the id worker threads attach with.
+	/// `spawnWorker(workerId)` must start a thread that calls `attachWorker`, and report
+	/// its exit with `workerStopped`. `terminateWorker(workerId)` must stop a thread.
+	#[napi(
+		js_name = "startWorkerPool",
+		ts_args_type = "actorsPerThread: number, maxThreads: number, spawnWorker: (workerId: number) => void, terminateWorker: (workerId: number) => void"
+	)]
+	pub fn start_worker_pool(
+		&self,
+		env: Env,
+		actors_per_thread: u32,
+		max_threads: u32,
+		spawn_worker: JsFunction,
+		terminate_worker: JsFunction,
+	) -> napi::Result<String> {
+		let config = ActorWorkerPoolConfig::new(actors_per_thread as usize, max_threads as usize)
+			.map_err(napi_anyhow_error)?;
+		let callbacks = create_callbacks(&env, spawn_worker, terminate_worker)?;
+		let pool = {
+			let mut guard = self
+				.state
+				.try_lock()
+				.map_err(|_| registry_register_busy_error())?;
+			let RegistryState::Registering(registry) = &mut *guard else {
+				return Err(registry_not_registering_error());
+			};
+			registry
+				.enable_worker_pool(config, callbacks)
+				.map_err(napi_anyhow_error)?
+		};
+		let listed = ListedWorkerPool::list(pool.clone());
+		let pool_id = listed.pool_id().to_owned();
+		*self.worker_pool.lock() = Some(listed);
+		pool.start();
+		Ok(pool_id)
+	}
+
+	/// Hands this worker thread's actor factories to the main thread's pool. Consumes the
+	/// registry: from now on the pool runs actors through these factories.
+	#[napi(js_name = "attachWorker")]
+	pub fn attach_worker(&self, mut env: Env, pool_id: String, worker_id: f64) -> napi::Result<()> {
+		let worker_id = parse_worker_id(worker_id)?;
+		let pool = lookup_pool(&pool_id)?;
+		let registry = {
+			let mut guard = self
+				.state
+				.try_lock()
+				.map_err(|_| registry_register_busy_error())?;
+			match std::mem::replace(&mut *guard, RegistryState::ShutDown) {
+				RegistryState::Registering(registry) => registry,
+				other => {
+					*guard = other;
+					return Err(registry_not_registering_error());
+				}
+			}
+		};
+		let factories = match registry.into_worker_factories() {
+			Ok(factories) => factories,
+			Err(error) => {
+				pool.worker_stopped(worker_id, format!("{error:#}"));
+				return Err(napi_anyhow_error(error));
+			}
+		};
+		let registration = pool
+			.register_worker(worker_id, factories)
+			.map_err(napi_anyhow_error)?;
+		// Node runs environment cleanup hooks in reverse order of registration. The actor
+		// factories created their callbacks before this hook, so the pool fails this thread's
+		// actors before Node finalizes those callbacks.
+		if let Err(error) = env.add_env_cleanup_hook(registration.clone(), |registration| {
+			registration.environment_dropped();
+		}) {
+			registration.environment_dropped();
+			return Err(error);
+		}
+		Ok(())
+	}
+
+	/// Reports that a worker thread stopped, before or after it attached.
+	#[napi(js_name = "workerStopped")]
+	pub fn worker_stopped(&self, worker_id: f64, reason: String) -> napi::Result<()> {
+		let worker_id = parse_worker_id(worker_id)?;
+		let pool = self
+			.worker_pool
+			.lock()
+			.as_ref()
+			.map(|listed| listed.pool().clone());
+		// A thread can exit after serving ended and the pool was unlisted.
+		if let Some(pool) = pool {
+			pool.worker_stopped(worker_id, reason);
+		}
+		Ok(())
 	}
 
 	#[napi]
@@ -213,7 +337,12 @@ impl CoreRegistry {
 		let serve_config = serve_config_from_js(config, false, true);
 		*self.route_package_version.lock() = Some(serve_config.serverless_package_version.clone());
 		let metadata = metadata_response(registry.normal_metadata_payload(&serve_config))
-			.inspect_err(|_| self.active_actor_envoy.close())?;
+			.inspect_err(|_| {
+				self.active_actor_envoy.close();
+				if let Some(listed) = self.worker_pool.lock().take() {
+					listed.pool().shutdown();
+				}
+			})?;
 		*self.route_metadata.lock() = Some(metadata);
 
 		*self.serving_envoy.lock() = None;
@@ -233,6 +362,8 @@ impl CoreRegistry {
 			.await;
 		*self.serving_envoy.lock() = None;
 		self.active_actor_envoy.close();
+		// Core shut the pool down when serving ended. Unlist it so no thread can attach.
+		self.worker_pool.lock().take();
 		{
 			let mut guard = self.state.lock().await;
 			if matches!(*guard, RegistryState::Serving) {
@@ -299,6 +430,12 @@ impl CoreRegistry {
 			// A serving registry keeps reporting while it drains; `serve()` closes it on return.
 			if !matches!(previous, RegistryState::Serving) {
 				self.active_actor_envoy.close();
+			}
+			if matches!(previous, RegistryState::Registering(_)) {
+				// The registry never served, so nothing else shuts its pool down.
+				if let Some(listed) = self.worker_pool.lock().take() {
+					listed.pool().shutdown();
+				}
 			}
 			match previous {
 				RegistryState::Registering(_) | RegistryState::Serving => (None, false),

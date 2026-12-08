@@ -34,7 +34,7 @@ use url::Url;
 use vbare::Versioned;
 
 use crate::actor::action::ActionDispatchError;
-use crate::actor::config::CanHibernateWebSocket;
+use crate::actor::config::{ActorConfig, CanHibernateWebSocket};
 use crate::actor::connection::{ConnHandle, DisconnectOnDrop, HibernatableConnectionMetadata};
 use crate::actor::context::{ActorContext, InspectorAttachGuard};
 use crate::actor::factory::ActorFactory;
@@ -71,15 +71,47 @@ mod inspector_ws;
 mod runner_config;
 mod serving_envoy;
 mod websocket;
+#[cfg(feature = "native-runtime")]
+pub mod worker_pool;
 
 use inspector::build_actor_inspector;
 pub use serving_envoy::{ActiveActorCountChanges, ServingEnvoy};
+#[cfg(feature = "native-runtime")]
+use worker_pool::{
+	ActorFactoryLease, ActorWorkerPool, ActorWorkerPoolCallbacks, ActorWorkerPoolConfig,
+};
 
 const ENVOY_START_TIMEOUT: Duration = Duration::from_secs(30);
+/// How long an actor start may wait for a worker thread, counted from when the start was
+/// received. Half of the Engine's default 30 s actor start threshold, so the rest of startup
+/// (storage load and user hooks) still fits in the Engine's budget.
+#[cfg(feature = "native-runtime")]
+const WORKER_ACQUIRE_BUDGET: Duration = Duration::from_secs(15);
 
 #[derive(Default)]
 pub struct CoreRegistry {
 	factories: HashMap<String, Arc<ActorFactory>>,
+	actor_configs: HashMap<String, ActorConfig>,
+	#[cfg(feature = "native-runtime")]
+	worker_pool: Option<Arc<ActorWorkerPool>>,
+}
+
+/// Where a registry finds the factory that runs each actor generation.
+pub(crate) enum ActorFactoryProvider {
+	/// Factories registered on this registry, run in this runtime.
+	Static(HashMap<String, Arc<ActorFactory>>),
+	/// Factories registered by worker threads, one placement per generation.
+	#[cfg(feature = "native-runtime")]
+	WorkerPool(Arc<ActorWorkerPool>),
+}
+
+/// The factory for one generation, and its worker-thread placement when the registry uses
+/// a worker pool.
+struct ActorFactorySelection {
+	factory: Arc<ActorFactory>,
+	runtime_lost: Option<CancellationToken>,
+	#[cfg(feature = "native-runtime")]
+	lease: Option<ActorFactoryLease>,
 }
 
 #[derive(Clone)]
@@ -144,6 +176,9 @@ struct ActorTaskHandle {
 	generation: u32,
 	ctx: ActorContext,
 	factory: Arc<ActorFactory>,
+	/// Cancelled when the worker thread that hosts this generation exits. `None` for a
+	/// generation that runs in this runtime.
+	runtime_lost: Option<CancellationToken>,
 	inspector: Inspector,
 	lifecycle: mpsc::UnboundedSender<LifecycleCommand>,
 	dispatch: mpsc::UnboundedSender<DispatchCommand>,
@@ -186,6 +221,9 @@ struct PendingStop {
 struct StartingInstance {
 	generation: u32,
 	pending_stop: Mutex<Option<PendingStop>>,
+	/// Cancelled when a stop for this generation arrives or a newer generation replaces it.
+	/// Only a start still waiting for a worker thread observes it.
+	abandoned: CancellationToken,
 }
 
 fn newer_generation(candidate: u32, current: u32) -> bool {
@@ -205,7 +243,8 @@ enum TransitionResult {
 }
 
 pub(crate) struct RegistryDispatcher {
-	pub(crate) factories: HashMap<String, Arc<ActorFactory>>,
+	factory_provider: ActorFactoryProvider,
+	actor_configs: HashMap<String, ActorConfig>,
 	actor_instances: SccHashMap<String, ActorInstanceState>,
 	starting_instances: SccHashMap<String, Arc<StartingInstance>>,
 	pending_stops: SccHashMap<String, PendingStop>,
@@ -228,6 +267,14 @@ struct StartActorRequest {
 	actor_name: String,
 	input: Option<Vec<u8>>,
 	ctx: ActorContext,
+	#[cfg_attr(
+		not(feature = "native-runtime"),
+		allow(
+			dead_code,
+			reason = "only the native worker pool reads it, to bound how long a start waits for a worker thread"
+		)
+	)]
+	received_at: Instant,
 }
 
 #[derive(Clone, Debug)]
@@ -567,16 +614,64 @@ impl CoreRegistry {
 	}
 
 	pub fn register(&mut self, name: &str, factory: ActorFactory) {
-		self.factories.insert(name.to_owned(), Arc::new(factory));
+		self.register_shared(name, Arc::new(factory));
 	}
 
 	pub fn register_shared(&mut self, name: &str, factory: Arc<ActorFactory>) {
+		self.actor_configs
+			.insert(name.to_owned(), factory.config().clone());
 		self.factories.insert(name.to_owned(), factory);
+	}
+
+	/// Registers an actor that runs on worker threads. The main thread knows only its
+	/// configuration; each worker thread registers the factory.
+	pub fn register_config(&mut self, name: &str, config: ActorConfig) {
+		self.actor_configs.insert(name.to_owned(), config);
+	}
+
+	/// Runs every actor of this registry on a pool of worker threads. The registry must hold
+	/// only configurations registered with `register_config`. Call `ActorWorkerPool::start`
+	/// once the host can route worker threads to the returned pool.
+	#[cfg(feature = "native-runtime")]
+	pub fn enable_worker_pool(
+		&mut self,
+		config: ActorWorkerPoolConfig,
+		callbacks: ActorWorkerPoolCallbacks,
+	) -> Result<Arc<ActorWorkerPool>> {
+		anyhow::ensure!(
+			self.worker_pool.is_none(),
+			"actor worker pool is already configured"
+		);
+		anyhow::ensure!(
+			self.factories.is_empty(),
+			"a worker pool registry registers actor configurations, not factories"
+		);
+		let expected = self
+			.actor_configs
+			.iter()
+			.map(|(name, config)| (name.clone(), config.worker_pool_fingerprint()));
+		let pool = ActorWorkerPool::new(config, expected, callbacks);
+		self.worker_pool = Some(pool.clone());
+		Ok(pool)
+	}
+
+	/// Consumes a worker thread's registry into the factories it hands to the pool.
+	#[cfg(feature = "native-runtime")]
+	pub fn into_worker_factories(self) -> Result<HashMap<String, Arc<ActorFactory>>> {
+		anyhow::ensure!(
+			self.worker_pool.is_none(),
+			"a worker thread registry cannot host a worker pool"
+		);
+		anyhow::ensure!(
+			self.factories.len() == self.actor_configs.len(),
+			"a worker thread registry must register actor factories"
+		);
+		Ok(self.factories)
 	}
 
 	pub fn normal_metadata_payload(&self, config: &ServeConfig) -> ServerlessMetadataPayload {
 		serverless_metadata_payload(
-			build_actor_metadata_map_from_factories(&self.factories),
+			build_actor_metadata_map(&self.actor_configs),
 			config,
 			ServerlessMetadataEnvoyKind::Normal {},
 		)
@@ -584,7 +679,7 @@ impl CoreRegistry {
 
 	pub fn serverless_metadata_payload(&self, config: &ServeConfig) -> ServerlessMetadataPayload {
 		serverless_metadata_payload(
-			build_actor_metadata_map_from_factories(&self.factories),
+			build_actor_metadata_map(&self.actor_configs),
 			config,
 			ServerlessMetadataEnvoyKind::Serverless {},
 		)
@@ -605,6 +700,36 @@ impl CoreRegistry {
 	}
 
 	pub async fn serve_with_config_and_handle_observer(
+		self,
+		config: ServeConfig,
+		shutdown: CancellationToken,
+		on_handle: impl Fn(CoreEnvoyHandle) + Send + 'static,
+	) -> Result<()> {
+		#[cfg(feature = "native-runtime")]
+		let worker_pool = self.worker_pool.clone();
+		let serve = self.serve_until_shutdown(config, shutdown, on_handle);
+		#[cfg(feature = "native-runtime")]
+		let result = match &worker_pool {
+			Some(worker_pool) => {
+				tokio::select! {
+					result = serve => result,
+					never = worker_pool.enforce_boot_deadlines() => match never {},
+				}
+			}
+			None => serve.await,
+		};
+		#[cfg(not(feature = "native-runtime"))]
+		let result = serve.await;
+		// Every actor has stopped once serving ends, on every exit path, so the pool stops
+		// accepting starts and replacing threads. The host then terminates the threads.
+		#[cfg(feature = "native-runtime")]
+		if let Some(worker_pool) = worker_pool {
+			worker_pool.shutdown();
+		}
+		result
+	}
+
+	async fn serve_until_shutdown(
 		self,
 		config: ServeConfig,
 		shutdown: CancellationToken,
@@ -773,8 +898,16 @@ impl CoreRegistry {
 	}
 
 	fn into_dispatcher(self, config: &ServeConfig) -> Arc<RegistryDispatcher> {
+		#[cfg(feature = "native-runtime")]
+		let factory_provider = match self.worker_pool {
+			Some(pool) => ActorFactoryProvider::WorkerPool(pool),
+			None => ActorFactoryProvider::Static(self.factories),
+		};
+		#[cfg(not(feature = "native-runtime"))]
+		let factory_provider = ActorFactoryProvider::Static(self.factories);
 		Arc::new(RegistryDispatcher::new(
-			self.factories,
+			factory_provider,
+			self.actor_configs,
 			config.handle_inspector_http_in_runtime,
 		))
 	}
@@ -783,17 +916,24 @@ impl CoreRegistry {
 		self,
 		config: ServeConfig,
 	) -> Result<crate::serverless::CoreServerlessRuntime> {
+		#[cfg(feature = "native-runtime")]
+		anyhow::ensure!(
+			self.worker_pool.is_none(),
+			"actor worker threads are not supported in serverless mode"
+		);
 		crate::serverless::CoreServerlessRuntime::new(self.factories, config).await
 	}
 }
 
 impl RegistryDispatcher {
 	pub(crate) fn new(
-		factories: HashMap<String, Arc<ActorFactory>>,
+		factory_provider: ActorFactoryProvider,
+		actor_configs: HashMap<String, ActorConfig>,
 		handle_inspector_http_in_runtime: bool,
 	) -> Self {
 		Self {
-			factories,
+			factory_provider,
+			actor_configs,
 			actor_instances: SccHashMap::new(),
 			starting_instances: SccHashMap::new(),
 			pending_stops: SccHashMap::new(),
@@ -807,7 +947,71 @@ impl RegistryDispatcher {
 	}
 
 	pub(crate) fn build_actor_metadata_map(&self) -> HashMap<String, JsonValue> {
-		build_actor_metadata_map_from_factories(&self.factories)
+		build_actor_metadata_map(&self.actor_configs)
+	}
+
+	pub(crate) fn actor_config(&self, actor_name: &str) -> Option<&ActorConfig> {
+		self.actor_configs.get(actor_name)
+	}
+
+	/// Fails before any startup bookkeeping when no factory can ever run `actor_name`.
+	fn check_actor_registered(&self, actor_name: &str) -> Result<()> {
+		let registered = match &self.factory_provider {
+			ActorFactoryProvider::Static(factories) => factories.contains_key(actor_name),
+			#[cfg(feature = "native-runtime")]
+			ActorFactoryProvider::WorkerPool(_) => self.actor_configs.contains_key(actor_name),
+		};
+		if registered {
+			return Ok(());
+		}
+		Err(ActorRuntime::NotRegistered {
+			actor_name: actor_name.to_owned(),
+		}
+		.build())
+	}
+
+	/// Picks the factory for one generation. With a worker pool this reserves a place on a
+	/// worker thread, waiting at most until the start budget ends or the start is abandoned.
+	async fn select_factory(
+		&self,
+		request: &StartActorRequest,
+		starting: &StartingInstance,
+	) -> Result<ActorFactorySelection> {
+		match &self.factory_provider {
+			ActorFactoryProvider::Static(factories) => {
+				#[cfg(not(feature = "native-runtime"))]
+				let _ = starting;
+				let factory = factories.get(&request.actor_name).cloned().ok_or_else(|| {
+					ActorRuntime::NotRegistered {
+						actor_name: request.actor_name.clone(),
+					}
+					.build()
+				})?;
+				Ok(ActorFactorySelection {
+					factory,
+					runtime_lost: None,
+					#[cfg(feature = "native-runtime")]
+					lease: None,
+				})
+			}
+			#[cfg(feature = "native-runtime")]
+			ActorFactoryProvider::WorkerPool(pool) => {
+				let lease = pool
+					.acquire(
+						&request.actor_id,
+						request.generation,
+						&request.actor_name,
+						request.received_at + WORKER_ACQUIRE_BUDGET,
+						&starting.abandoned,
+					)
+					.await?;
+				Ok(ActorFactorySelection {
+					factory: lease.factory(),
+					runtime_lost: Some(lease.worker_lost()),
+					lease: Some(lease),
+				})
+			}
+		}
 	}
 }
 
@@ -844,13 +1048,10 @@ pub(crate) fn serverless_metadata_payload(
 	}
 }
 
-fn build_actor_metadata_map_from_factories(
-	factories: &HashMap<String, Arc<ActorFactory>>,
-) -> HashMap<String, JsonValue> {
-	factories
+fn build_actor_metadata_map(configs: &HashMap<String, ActorConfig>) -> HashMap<String, JsonValue> {
+	configs
 		.iter()
-		.map(|(actor_name, factory)| {
-			let config = factory.config();
+		.map(|(actor_name, config)| {
 			let mut metadata = serde_json::Map::new();
 			if let Some(icon) = &config.icon {
 				metadata.insert("icon".to_owned(), json!(icon));
@@ -865,19 +1066,26 @@ fn build_actor_metadata_map_from_factories(
 
 impl RegistryDispatcher {
 	async fn start_actor(self: &Arc<Self>, request: StartActorRequest) -> Result<()> {
-		let factory = self
-			.factories
-			.get(&request.actor_name)
-			.cloned()
-			.ok_or_else(|| {
-				ActorRuntime::NotRegistered {
-					actor_name: request.actor_name.clone(),
-				}
-				.build()
-			})?;
+		self.check_actor_registered(&request.actor_name)?;
 		let starting = self
 			.register_start(&request.actor_id, request.generation)
 			.await?;
+		// Selection runs inside the starting window, so a stop that arrives while the start
+		// waits for a worker thread parks here and abandons the wait.
+		let selection = match self.select_factory(&request, &starting).await {
+			Ok(selection) => selection,
+			Err(error) => {
+				self.abandon_start(&request.actor_id, request.generation, &starting)
+					.await;
+				return Err(error);
+			}
+		};
+		let ActorFactorySelection {
+			factory,
+			runtime_lost,
+			#[cfg(feature = "native-runtime")]
+			lease,
+		} = selection;
 		let (lifecycle_tx, lifecycle_rx) = mpsc::unbounded_channel();
 		let (dispatch_tx, dispatch_rx) = mpsc::unbounded_channel();
 		let (lifecycle_events_tx, lifecycle_events_rx) = mpsc::unbounded_channel();
@@ -911,7 +1119,19 @@ impl RegistryDispatcher {
 			factory.clone(),
 			request.ctx.clone(),
 			request.input,
-		);
+		)
+		.with_runtime_lost(runtime_lost.clone());
+		// The worker-thread lease lives exactly as long as the actor task, so a thread's place
+		// is never reused while a generation, even one whose start failed, still runs on it.
+		#[cfg(feature = "native-runtime")]
+		let join = RuntimeSpawner::spawn({
+			async move {
+				let result = task.run().await;
+				drop(lease);
+				result
+			}
+		});
+		#[cfg(not(feature = "native-runtime"))]
 		let join = RuntimeSpawner::spawn(task.run());
 
 		let (start_tx, start_rx) = oneshot::channel();
@@ -930,6 +1150,7 @@ impl RegistryDispatcher {
 				generation: request.generation,
 				ctx: request.ctx.clone(),
 				factory,
+				runtime_lost,
 				inspector,
 				lifecycle: lifecycle_tx,
 				dispatch: dispatch_tx,
@@ -1054,12 +1275,52 @@ impl RegistryDispatcher {
 			.pending_stops
 			.remove_if_async(actor_id, |stop| stop.generation == generation)
 			.await;
+		let abandoned = CancellationToken::new();
+		if parked.is_some() {
+			abandoned.cancel();
+		}
 		let starting = Arc::new(StartingInstance {
 			generation,
 			pending_stop: Mutex::new(parked.map(|(_, stop)| stop)),
+			abandoned,
 		});
+		if let SccEntry::Occupied(replaced) = &slot {
+			replaced.get().abandoned.cancel();
+		}
 		slot.insert_entry(starting.clone());
 		Ok(starting)
+	}
+
+	/// Ends a start that failed before its actor task existed. Stops parked for it complete,
+	/// since there is no instance left to stop.
+	async fn abandon_start(
+		&self,
+		actor_id: &str,
+		generation: u32,
+		starting: &Arc<StartingInstance>,
+	) {
+		// Hold the startup slot so no stop parks on this start while it is torn down.
+		let entry = self
+			.starting_instances
+			.get_async(actor_id)
+			.await
+			.filter(|entry| Arc::ptr_eq(entry.get(), starting));
+		if let Some(pending_stop) = starting.pending_stop.lock().take() {
+			let _ = pending_stop.stop_handle.complete();
+		}
+		let Some(entry) = entry else {
+			return;
+		};
+		if let Some((_, pending_stop)) = self
+			.pending_stops
+			.remove_if_async(actor_id, |stop| {
+				!newer_generation(stop.generation, generation)
+			})
+			.await
+		{
+			let _ = pending_stop.stop_handle.complete();
+		}
+		let _ = entry.remove_entry();
 	}
 
 	/// Stops a just-started instance for a stop that targeted its generation
@@ -1262,6 +1523,8 @@ impl RegistryDispatcher {
 						Some(pending_stop)
 					} else {
 						*parked = Some(pending_stop);
+						// A start still waiting for a worker thread gives up now.
+						starting.abandoned.cancel();
 						None
 					};
 					drop(parked);
@@ -1380,7 +1643,13 @@ impl RegistryDispatcher {
 			Err(error) => Err(error),
 		};
 
-		if matches!(task_stop_reason, ShutdownKind::Destroy) {
+		// In-flight work on a worker thread that exited can never finish, so there is
+		// nothing to drain.
+		let runtime_lost = instance
+			.runtime_lost
+			.as_ref()
+			.is_some_and(CancellationToken::is_cancelled);
+		if matches!(task_stop_reason, ShutdownKind::Destroy) && !runtime_lost {
 			let shutdown_deadline =
 				Instant::now() + instance.factory.config().effective_sleep_grace_period();
 			if !instance
@@ -1471,7 +1740,7 @@ impl RegistryDispatcher {
 		generation: u32,
 		actor_name: &str,
 		key: ActorKey,
-		factory: &ActorFactory,
+		config: &ActorConfig,
 	) -> Result<ActorContext> {
 		let formatted_key = format_actor_key(&key);
 		#[cfg_attr(not(feature = "sqlite-local"), allow(unused_mut))]
@@ -1480,8 +1749,8 @@ impl RegistryDispatcher {
 			actor_id.to_owned(),
 			Some(formatted_key),
 			Some(generation as u64),
-			factory.config().has_database,
-			factory.config().remote_sqlite,
+			config.has_database,
+			config.remote_sqlite,
 		)?;
 		#[cfg(feature = "sqlite-local")]
 		sql.set_worker_pool(self.sqlite_pool.clone());
@@ -1493,7 +1762,7 @@ impl RegistryDispatcher {
 			handle.namespace().to_owned(),
 			Some(generation),
 			handle.get_envoy_key().to_owned(),
-			factory.config().clone(),
+			config.clone(),
 			LegacyActorKv::new(handle.clone(), actor_id.to_owned()),
 			sql,
 		);

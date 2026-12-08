@@ -17,7 +17,7 @@ import {
 	RegistryConfigSchema,
 } from "./config";
 import { logger } from "./log";
-import { buildConfiguredRegistry } from "./native";
+import { attachWorkerThreadRegistry, buildConfiguredRegistry } from "./native";
 import { convertNativeHttpResponse } from "./native-http";
 import type {
 	CancellationTokenHandle,
@@ -26,6 +26,12 @@ import type {
 	RuntimeHttpResponseBodyStream,
 	RuntimeServerlessResponseHead,
 } from "./runtime";
+import {
+	ATTACH_WORKER_THREAD,
+	isActorWorkerThread,
+	type WorkerThreadData,
+	type WorkerThreadPool,
+} from "./worker-threads";
 
 type ShutdownSignal = "SIGINT" | "SIGTERM";
 
@@ -653,9 +659,24 @@ export class Registry<A extends RegistryActors> {
 	}
 
 	/**
+	 * Hands this registry's actors to the main thread's worker pool. Each actor
+	 * worker thread calls this after it imports `workerThreads.entrypoint`.
+	 *
+	 * @internal
+	 */
+	async [ATTACH_WORKER_THREAD](data: WorkerThreadData): Promise<void> {
+		await attachWorkerThreadRegistry(this.parseConfig(), data);
+	}
+
+	/**
 	 * Starts an actor envoy for standalone server deployments.
 	 */
 	#startEnvoy(config: RegistryConfig, printWelcome: boolean) {
+		if (isActorWorkerThread()) {
+			throw new Error(
+				"registry.start() must not run in an actor worker thread. Call it from a module only the main thread runs, and point workerThreads.entrypoint at the module that exports the registry.",
+			);
+		}
 		if (!this.#runtimeServePromise) {
 			const configuredEnvoyVersion = this.#config.node?.version;
 			const envoyVersionSource =
@@ -702,8 +723,19 @@ export class Registry<A extends RegistryActors> {
 				() => undefined,
 			);
 			this.#runtimeServeLifecyclePromise = configuredRegistryPromise.then(
-				async ({ runtime, registry, serveConfig }) => {
-					await runtime.serveRegistry(registry, serveConfig);
+				async ({
+					runtime,
+					registry,
+					serveConfig,
+					workerThreadPool,
+				}) => {
+					try {
+						await runtime.serveRegistry(registry, serveConfig);
+					} finally {
+						// Serving has ended on every path here, so no actor still needs a
+						// worker thread. Close the pool so a failed serve leaks no threads.
+						await workerThreadPool?.close();
+					}
 				},
 			);
 			this.#runtimeServePromise =
@@ -813,6 +845,7 @@ export class Registry<A extends RegistryActors> {
 		const modeAPromise = this.#runtimeServeConfiguredPromise;
 		const modeBPromise = this.#runtimeServerlessPromise;
 		const runtimes = new Set<CoreRuntime>();
+		const workerThreadPools = new Set<WorkerThreadPool>();
 
 		const localDevSignal =
 			signalDriven &&
@@ -842,8 +875,12 @@ export class Registry<A extends RegistryActors> {
 				registries.push(
 					(async () => {
 						try {
-							const { runtime, registry } = await modeAPromise;
+							const { runtime, registry, workerThreadPool } =
+								await modeAPromise;
 							runtimes.add(runtime);
+							if (workerThreadPool) {
+								workerThreadPools.add(workerThreadPool);
+							}
 							await runtime.shutdownRegistry(registry);
 						} catch (err) {
 							logger().warn(
@@ -889,6 +926,9 @@ export class Registry<A extends RegistryActors> {
 				setTimeout(resolve, gracePeriodMs).unref?.(),
 			),
 		]);
+		// Actors on worker threads have stopped once serving ended. Past the
+		// grace period this terminates threads whose actors did not stop.
+		await Promise.all([...workerThreadPools].map((pool) => pool.close()));
 		await Promise.all(
 			[...runtimes].map((runtime) => runtime.shutdownTelemetry?.()),
 		);

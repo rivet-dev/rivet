@@ -1,4 +1,4 @@
-use napi::bindgen_prelude::Buffer;
+use crate::buffer::Buffer;
 use napi::threadsafe_function::{
 	ErrorStrategy, ThreadSafeCallContext, ThreadsafeFunction, ThreadsafeFunctionCallMode,
 };
@@ -110,6 +110,9 @@ impl WebSocket {
 			},
 		)?;
 
+		// Share the function through an `Arc`: napi-rs panics when it clones a function whose
+		// environment is gone, and a socket can close after its worker thread exited.
+		let tsfn = std::sync::Arc::new(tsfn);
 		let message_tsfn = tsfn.clone();
 		self.inner
 			.configure_message_event_callback(Some(std::sync::Arc::new(

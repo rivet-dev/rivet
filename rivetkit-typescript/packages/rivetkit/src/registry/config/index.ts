@@ -57,6 +57,31 @@ export const WasmRuntimeConfigSchema = z.object({
 });
 export type WasmRuntimeConfig = z.infer<typeof WasmRuntimeConfigSchema>;
 
+const MAX_U32 = 0xffff_ffff;
+
+export const WorkerThreadsConfigSchema = z
+	.object({
+		/**
+		 * Module that exports this registry as `registry` or as the default
+		 * export, as a file URL or absolute path. Every worker thread imports it,
+		 * so it must not start servers or call `registry.start()`.
+		 */
+		entrypoint: z
+			.union([z.string().min(1), z.instanceof(URL)])
+			.transform((entrypoint) =>
+				typeof entrypoint === "string" ? entrypoint : entrypoint.href,
+			),
+		/**
+		 * Maximum number of actors on one worker thread, counting actors that
+		 * are starting or stopping.
+		 */
+		actorsPerThread: z.number().int().positive().max(MAX_U32),
+		/** Number of worker threads. Defaults to `os.availableParallelism()`. */
+		maxThreads: z.number().int().positive().max(MAX_U32).optional(),
+	})
+	.strict();
+export type WorkerThreadsConfig = z.infer<typeof WorkerThreadsConfigSchema>;
+
 export const SqliteConfigSchema = z
 	.union([
 		SqliteBackendSchema,
@@ -125,6 +150,15 @@ export const RegistryConfigSchema = z
 		 * WebAssembly runtime configuration.
 		 * */
 		wasm: WasmRuntimeConfigSchema.optional().default(() => ({})),
+
+		/**
+		 * @experimental
+		 *
+		 * Runs actor JavaScript on a fixed pool of worker threads instead of the
+		 * main thread. Requires the native runtime on Node.js or Bun and
+		 * `registry.start()`.
+		 * */
+		workerThreads: WorkerThreadsConfigSchema.optional(),
 
 		/**
 		 * @experimental
@@ -572,6 +606,33 @@ export const DocSqliteConfigSchema = z
 
 export const DocRegistryConfigSchema = z
 	.object({
+		workerThreads: z
+			.object({
+				entrypoint: z
+					.string()
+					.describe(
+						"Module that exports this registry as `registry` or as the default export, as a file URL or absolute path. Every worker thread imports it.",
+					),
+				actorsPerThread: z
+					.number()
+					.int()
+					.positive()
+					.describe(
+						"Maximum number of actors on one worker thread, counting actors that are starting or stopping.",
+					),
+				maxThreads: z
+					.number()
+					.int()
+					.positive()
+					.optional()
+					.describe(
+						"Number of worker threads. Default: os.availableParallelism()",
+					),
+			})
+			.optional()
+			.describe(
+				"Experimental. Runs actor JavaScript on a fixed pool of worker threads. Requires the native runtime on Node.js or Bun and registry.start().",
+			),
 		use: z
 			.record(z.string(), z.unknown())
 			.describe(

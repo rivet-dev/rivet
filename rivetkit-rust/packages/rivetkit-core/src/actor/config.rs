@@ -1,9 +1,11 @@
-use std::collections::HashMap;
+use std::collections::BTreeMap;
 use std::fmt;
+use std::fmt::Write as _;
 use std::sync::Arc;
 use std::time::Duration;
 
 use rivet_envoy_client::config::HttpRequest;
+use sha2::{Digest, Sha256};
 
 use crate::inspector::InspectorTabEntry;
 
@@ -355,7 +357,8 @@ pub struct ActorTracingConfig {
 	/// `None` defers to the process sampler from `OTEL_TRACES_SAMPLER`.
 	pub sampler: Option<f64>,
 	/// Keyed by flattened action name. Also covers scheduled runs of the action.
-	pub actions: HashMap<String, f64>,
+	/// Ordered so `ActorConfig::worker_pool_fingerprint` is the same in every thread.
+	pub actions: BTreeMap<String, f64>,
 }
 
 impl ActorTracingConfig {
@@ -456,6 +459,19 @@ pub struct ActorConfigInput {
 }
 
 impl ActorConfig {
+	/// Digest of the whole configuration. A worker thread evaluates the actor definitions
+	/// on its own, so the worker pool compares this digest with the main thread's before
+	/// it sends the worker any actor. Every field has a deterministic `Debug` form (no
+	/// hash maps), so equal configurations give equal digests in every thread.
+	pub fn worker_pool_fingerprint(&self) -> String {
+		let digest = Sha256::digest(format!("{self:#?}").as_bytes());
+		let mut encoded = String::with_capacity(digest.len() * 2);
+		for byte in digest {
+			let _ = write!(encoded, "{byte:02x}");
+		}
+		encoded
+	}
+
 	pub fn from_input(config: ActorConfigInput) -> Self {
 		let mut actor_config = Self {
 			name: config.name,

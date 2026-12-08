@@ -1,0 +1,5 @@
+{
+  "code": "worker_pool_full",
+  "group": "actor",
+  "message": "Every worker thread is at its actor limit."
+}

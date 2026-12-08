@@ -1,0 +1,92 @@
+---
+title: "Worker Threads"
+description: "Run actors on a fixed pool of Node.js or Bun worker threads so one busy actor does not block the others."
+skill: true
+---
+
+By default, every actor in a process runs on one JavaScript event loop, so a long synchronous task in one actor delays every other actor. With `workerThreads`, RivetKit runs actor JavaScript on a fixed pool of worker threads instead. Each thread has its own event loop.
+
+This feature is experimental. Its configuration can change without notice.
+
+## Setup
+
+Export the registry from its own module and set `workerThreads.entrypoint` to that module. Start the registry from a different module that only the main thread runs.
+
+```ts registry.ts @nocheck
+import { createHash } from "node:crypto";
+import { actor, setup } from "rivetkit";
+
+const hasher = actor({
+	actions: {
+		// CPU-heavy work blocks only the thread this actor runs on.
+		hash: (_c, input: string) =>
+			createHash("sha256").update(input).digest("hex"),
+	},
+});
+
+export const registry = setup({
+	use: { hasher },
+	workerThreads: {
+		entrypoint: import.meta.url,
+		actorsPerThread: 4,
+		maxThreads: 2,
+	},
+});
+```
+
+```ts server.ts @nocheck
+import { registry } from "./registry";
+
+registry.start();
+```
+
+Every worker thread imports `entrypoint` and uses the registry it exports as `registry` or as the default export. A worker thread never runs `server.ts`, so HTTP servers and other startup code there run only once.
+
+| Option | Description |
+|---|---|
+| `entrypoint` | Module that exports the registry, as a file URL or an absolute path. Usually `import.meta.url`. |
+| `actorsPerThread` | Maximum number of actors on one thread, counting actors that are starting or stopping. |
+| `maxThreads` | Number of threads. Default: `os.availableParallelism()`. |
+
+## Placement
+
+- RivetKit starts `maxThreads` threads when the registry starts.
+- A new actor goes to the thread with the fewest actors that has a free place. It stays on that thread until it sleeps or stops. A sleeping actor does not use a place.
+- A node hosts at most `maxThreads × actorsPerThread` actors. When every thread is full, the actor's start fails with `actor.worker_pool_full`, and the actor starts again on its next request. The Engine does not know this limit, so add nodes or raise the limits when you see this error.
+- One busy actor still delays the other actors on its own thread. Set `actorsPerThread: 1` to give every actor its own thread.
+
+## Requirements
+
+- Node.js or Bun with the native runtime, started with `registry.start()`. Deno, the WebAssembly runtime, and serverless deployments are not supported.
+- The entrypoint module must not start servers or call `registry.start()`. Calling `registry.start()` in a worker thread throws.
+- Configure the registry completely in the entrypoint module and in environment variables. Each worker thread builds its own copy of the registry from the entrypoint, so changes the main thread makes to `registry.config` after import do not reach it. RivetKit rejects a thread whose actor configuration differs from the main thread's with `actor.worker_spawn_failed`.
+- For TypeScript on Node.js, start the process with a loader that also runs in worker threads, such as `node --import tsx server.ts`. Bun runs TypeScript directly.
+
+## Isolation
+
+Each worker thread has its own module cache, globals, and module-level singletons. JavaScript objects are not shared between threads. Keep shared data in the actor's SQLite database (`c.db`), which works the same on every thread.
+
+## Failures
+
+| Situation | Result |
+|---|---|
+| The entrypoint throws on import. | Starts that need the thread fail with `actor.worker_spawn_failed` and the error. RivetKit tries again after a backoff that doubles from 1 second to 30 seconds. |
+| A thread does not register within 30 seconds. | RivetKit terminates it and counts it as a failed start. |
+| A start waits for a thread that is still booting. | It waits at most 15 seconds, then fails with `actor.worker_acquire_timed_out`. |
+| A thread exits, for example through `process.exit()`. | Its actors stop as crashed with `actor.worker_thread_lost` and start again on their next request. RivetKit starts a replacement thread. If the thread exited within 10 seconds of registering and no actor finished on it, RivetKit counts it as a failed start and replaces it after the backoff. Actors on other threads are not affected. |
+| The registry shuts down. | Actors on every thread stop normally and run `onSleep`. Then RivetKit terminates the threads. |
+
+## Metrics
+
+| Metric | Description |
+|---|---|
+| `rivetkit_actor_worker_threads` | Threads that are registered and accept actors. |
+| `rivetkit_actor_worker_threads_capacity` | Configured `maxThreads`. |
+| `rivetkit_actor_worker_leases` | Actors placed on a thread. |
+| `rivetkit_actor_worker_leases_capacity` | `maxThreads × actorsPerThread`. |
+| `rivetkit_actor_worker_events_total` | Pool events by `event`, such as `spawn_failed`, `lost`, and `start_rejected_full`. |
+
+## Related
+
+- [Registry Configuration](/docs/actors/registry-configuration): All registry options
+- [Limits](/docs/actors/limits): Timeouts and size limits

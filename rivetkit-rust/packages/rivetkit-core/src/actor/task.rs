@@ -336,6 +336,11 @@ pub struct ActorTask {
 	pub lifecycle: LifecycleState,
 	pub factory: Arc<ActorFactory>,
 	pub ctx: ActorContext,
+	/// Cancelled when the foreign runtime that hosts this generation's callbacks, such as a
+	/// worker thread, goes away. Nothing in that runtime can answer afterwards.
+	runtime_lost: Option<CancellationToken>,
+	/// Set once `runtime_lost` fired. Shutdown then skips every wait on the runtime.
+	runtime_gone: bool,
 
 	// === STARTUP ===
 	pub start_input: Option<Vec<u8>>,
@@ -450,6 +455,8 @@ impl ActorTask {
 			lifecycle: LifecycleState::default(),
 			factory,
 			ctx,
+			runtime_lost: None,
+			runtime_gone: false,
 			start_input,
 			fork_start_held: false,
 			actor_event_tx: Some(actor_event_tx),
@@ -468,6 +475,12 @@ impl ActorTask {
 			deferred_workflow_flushes: VecDeque::new(),
 			explicit_transaction_wait: None,
 		}
+	}
+
+	/// Fails this generation promptly when `runtime_lost` is cancelled.
+	pub fn with_runtime_lost(mut self, runtime_lost: Option<CancellationToken>) -> Self {
+		self.runtime_lost = runtime_lost;
+		self
 	}
 
 	#[tracing::instrument(
@@ -527,6 +540,11 @@ impl ActorTask {
 			self.record_inbox_depths();
 			tokio::select! {
 				biased;
+				_ = Self::wait_for_runtime_lost(self.runtime_lost.as_ref()), if self.runtime_lost.is_some() && !self.runtime_gone => {
+					if let Some(exit) = self.on_runtime_lost() {
+						return exit;
+					}
+				}
 				lifecycle_command = self.lifecycle_inbox.recv() => {
 					match lifecycle_command {
 						Some(command) => {
@@ -701,6 +719,11 @@ impl ActorTask {
 				self.register_shutdown_reply(command, command_reason, reply);
 				self.drain_accepted_dispatch().await;
 				self.begin_grace(reason).await;
+				if self.runtime_gone {
+					// No hook can run in a runtime that is gone, so there is nothing to wait for.
+					self.sleep_grace = None;
+					return Some(LiveExit::Shutdown { reason });
+				}
 				self.try_finish_grace()
 			}
 			LifecycleState::SleepGrace | LifecycleState::DestroyGrace => {
@@ -772,7 +795,9 @@ impl ActorTask {
 			ShutdownKind::Destroy => LifecycleState::DestroyGrace,
 		});
 		self.start_grace(reason);
-		self.emit_grace_events(reason);
+		if !self.runtime_gone {
+			self.emit_grace_events(reason);
+		}
 	}
 
 	fn emit_grace_events(&mut self, reason: ShutdownKind) {
@@ -1243,6 +1268,11 @@ impl ActorTask {
 	}
 
 	fn dispatch_lifecycle_error(&self) -> Option<anyhow::Error> {
+		if self.runtime_gone {
+			// The generation is stopping after its runtime crashed. Clients retry this error
+			// and reach the next generation once the Engine restarts the actor.
+			return Some(ActorLifecycleError::Stopping.build());
+		}
 		// TODO: Share admission policy with RegistryDispatcher::active_actor.
 		if self.ctx.destroy_requested() {
 			self.ctx.warn_work_sent_to_stopping_instance("dispatch");
@@ -1858,10 +1888,26 @@ impl ActorTask {
 			startup_ready: startup_ready_tx,
 		};
 		let factory = self.factory.clone();
+		let runtime_lost = self.runtime_lost.clone();
 		let run_dispatch = tracing::dispatcher::get_default(Clone::clone);
 		self.run_handle = Some(RuntimeSpawner::spawn(
 			async move {
-				match AssertUnwindSafe(factory.start(start)).catch_unwind().await {
+				let run = AssertUnwindSafe(factory.start(start)).catch_unwind();
+				// Dropping the adapter future is the only way to release work that waits on
+				// a runtime that is gone; its callbacks can never answer.
+				let outcome = match runtime_lost {
+					Some(runtime_lost) => {
+						tokio::select! {
+							biased;
+							_ = runtime_lost.cancelled() => {
+								return Err(ActorRuntime::WorkerThreadLost.build());
+							}
+							outcome = run => outcome,
+						}
+					}
+					None => run.await,
+				};
+				match outcome {
 					Ok(result) => result,
 					Err(_) => Err(ActorRuntime::Panicked {
 						operation: "run handler".to_owned(),
@@ -1873,10 +1919,18 @@ impl ActorTask {
 			.with_subscriber(run_dispatch),
 		));
 		if let Some(startup_ready_rx) = startup_ready_rx {
-			startup_ready_rx
-				.await
-				.context("receive runtime startup ready reply")?
-				.context("runtime startup preamble")?;
+			match startup_ready_rx.await {
+				Ok(result) => result.context("runtime startup preamble")?,
+				Err(_)
+					if self
+						.runtime_lost
+						.as_ref()
+						.is_some_and(CancellationToken::is_cancelled) =>
+				{
+					return Err(ActorRuntime::WorkerThreadLost.build());
+				}
+				Err(error) => return Err(error).context("receive runtime startup ready reply"),
+			}
 		}
 		Ok(())
 	}
@@ -2087,6 +2141,46 @@ impl ActorTask {
 	fn close_actor_event_channel(&mut self) {
 		self.actor_event_tx = None;
 		self.ctx.configure_actor_events(None);
+	}
+
+	async fn wait_for_runtime_lost(runtime_lost: Option<&CancellationToken>) {
+		match runtime_lost {
+			Some(runtime_lost) => runtime_lost.cancelled().await,
+			None => future::pending().await,
+		}
+	}
+
+	/// The runtime hosting this generation's callbacks is gone. Work routed to it fails with
+	/// the retryable `actor.stopping`, waits on it end now, and a generation in its stop grace
+	/// finishes at once. A started generation is already reported to the Engine as crashed
+	/// by its run handler, which returns `actor.worker_thread_lost`.
+	fn on_runtime_lost(&mut self) -> Option<LiveExit> {
+		self.runtime_gone = true;
+		tracing::warn!(
+			actor_id = %self.ctx.actor_id(),
+			lifecycle = ?self.lifecycle,
+			"actor runtime was lost; failing the actor generation"
+		);
+		self.ctx.cancel_actor_abort_signal();
+		self.ctx.cancel_sleep_timer();
+		self.ctx.reset_sleep_timer();
+		self.ctx.cancel_shutdown_deadline();
+		self.ctx.mark_shutdown_deadline_reached();
+		self.sleep_deadline = None;
+		self.state_save_deadline = None;
+		self.inspector_serialize_state_deadline = None;
+		self.close_actor_event_channel();
+		match self.lifecycle {
+			LifecycleState::SleepGrace | LifecycleState::DestroyGrace => {
+				let reason = self.sleep_grace.take()?.reason;
+				Some(LiveExit::Shutdown { reason })
+			}
+			LifecycleState::Loading
+			| LifecycleState::Started
+			| LifecycleState::SleepFinalize
+			| LifecycleState::Destroying
+			| LifecycleState::Terminated => None,
+		}
 	}
 
 	fn start_grace(&mut self, reason: ShutdownKind) {
@@ -2419,6 +2513,13 @@ impl ActorTask {
 	}
 
 	async fn save_final_state(&mut self) -> Result<()> {
+		if self.runtime_gone {
+			tracing::debug!(
+				actor_id = %self.ctx.actor_id(),
+				"actor runtime was lost; prior persisted state retained"
+			);
+			return Ok(());
+		}
 		// Capture the revision before serializing, so a save requested while the snapshot is
 		// in flight is not reported as written by a snapshot that predates it.
 		let save_request_revision = self.ctx.save_request_revision();

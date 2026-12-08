@@ -288,6 +288,26 @@
 					"code": "stopping",
 					"message": "Actor is stopping.",
 					"statuses": []
+				},
+				{
+					"code": "worker_acquire_timed_out",
+					"message": "Timed out waiting for a worker thread to start.",
+					"statuses": []
+				},
+				{
+					"code": "worker_pool_full",
+					"message": "Every worker thread is at its actor limit.",
+					"statuses": []
+				},
+				{
+					"code": "worker_spawn_failed",
+					"message": "A worker thread failed to start.",
+					"statuses": []
+				},
+				{
+					"code": "worker_thread_lost",
+					"message": "The worker thread hosting this actor exited.",
+					"statuses": []
 				}
 			]
 		},

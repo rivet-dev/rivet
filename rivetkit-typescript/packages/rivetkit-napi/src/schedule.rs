@@ -1,6 +1,6 @@
 use std::time::Duration;
 
-use napi::bindgen_prelude::Buffer;
+use crate::buffer::Buffer;
 use napi_derive::napi;
 use rivetkit_core::ActorContext as CoreActorContext;
 use rivetkit_core::actor::schedule::{

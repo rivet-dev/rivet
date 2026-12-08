@@ -1,5 +1,6 @@
 pub mod actor_context;
 pub mod actor_factory;
+pub mod buffer;
 pub mod cancellation_token;
 pub mod connection;
 pub mod database;
@@ -12,6 +13,7 @@ pub mod schedule;
 mod telemetry;
 pub mod types;
 pub mod websocket;
+mod worker_pool;
 
 use std::sync::Once;
 

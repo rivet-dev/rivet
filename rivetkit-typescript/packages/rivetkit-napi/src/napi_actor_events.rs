@@ -89,6 +89,21 @@ impl Drop for DispatchCancelGuard {
 	}
 }
 
+/// Aborts the detached `run` task when the adapter future is dropped. Core drops the whole
+/// adapter when the worker thread hosting the actor exits, and the `run` task must not
+/// outlive it while it holds the actor context and JavaScript callbacks.
+struct RunHandlerAbortGuard {
+	run_handler: RunHandlerSlot,
+}
+
+impl Drop for RunHandlerAbortGuard {
+	fn drop(&mut self) {
+		if let Some(handle) = self.run_handler.lock().take() {
+			handle.abort();
+		}
+	}
+}
+
 static ACTION_TIMED_OUT_SCHEMA: RivetErrorSchema = RivetErrorSchema {
 	group: "actor",
 	code: "action_timed_out",
@@ -169,6 +184,10 @@ pub(crate) async fn run_adapter_loop(
 			}
 			return Err(error);
 		}
+	};
+
+	let _run_handler_abort_guard = RunHandlerAbortGuard {
+		run_handler: run_handler.clone(),
 	};
 
 	run_event_loop(

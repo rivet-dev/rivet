@@ -256,6 +256,13 @@ pub enum ActorRuntime {
 		"Actor task panicked while running {operation}."
 	)]
 	Panicked { operation: String },
+
+	#[error(
+		"worker_thread_lost",
+		"The worker thread hosting this actor exited.",
+		"The worker thread hosting this actor exited. The actor restarts on its next request."
+	)]
+	WorkerThreadLost,
 }
 
 #[derive(RivetError, Debug, Clone, Deserialize, Serialize)]

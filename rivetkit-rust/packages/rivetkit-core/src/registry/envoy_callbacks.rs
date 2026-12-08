@@ -35,10 +35,10 @@ impl EnvoyCallbacks for RegistryCallbacks {
 		let actor_name = config.name.clone();
 		let key = actor_key_from_protocol(config.key.clone().map(Into::into));
 		let input = config.input.clone();
-		let factory = dispatcher.factories.get(&*actor_name).cloned();
+		let actor_config = dispatcher.actor_config(&actor_name).cloned();
 
 		Box::pin(async move {
-			let factory = factory.ok_or_else(|| {
+			let actor_config = actor_config.ok_or_else(|| {
 				ActorRuntime::NotRegistered {
 					actor_name: actor_name.clone().to_string(),
 				}
@@ -50,7 +50,7 @@ impl EnvoyCallbacks for RegistryCallbacks {
 				generation,
 				&actor_name,
 				key,
-				factory.as_ref(),
+				&actor_config,
 			)?;
 			ctx.set_new_actor_storage(new_actor_storage);
 			ctx.set_start_received_at(received_at);
@@ -63,6 +63,7 @@ impl EnvoyCallbacks for RegistryCallbacks {
 					actor_name: actor_name.to_string(),
 					input: input.map(Into::into),
 					ctx: ctx.clone(),
+					received_at,
 				})
 				.await;
 			if result.is_err()

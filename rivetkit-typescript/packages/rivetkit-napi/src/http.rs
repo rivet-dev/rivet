@@ -1,10 +1,7 @@
 use std::{collections::HashMap, sync::Arc};
 
 use anyhow::Result;
-use napi::{
-	Env, JsObject,
-	bindgen_prelude::{Buffer, Promise},
-};
+use napi::{Env, JsObject, bindgen_prelude::Promise};
 use napi_derive::napi;
 use rivetkit_core::{
 	ActorContext as CoreActorContext, ActorHttpResponse, HTTP_BODY_STREAM_CHANNEL_CAPACITY,
@@ -16,6 +13,7 @@ use tokio::sync::{Mutex, mpsc};
 use crate::{
 	actor_context::ActorContext,
 	actor_factory::{CallbackTsfn, TsfnPayloadSummary, callback_error, log_tsfn_invocation},
+	buffer::Buffer,
 	cancellation_token::CancellationToken,
 };
 

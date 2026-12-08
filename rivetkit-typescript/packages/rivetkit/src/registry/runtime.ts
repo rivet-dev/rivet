@@ -483,14 +483,52 @@ export type RuntimeWebSocketEvent =
 			wasClean: boolean;
 	  };
 
+export interface CreateRegistryOptions {
+	/**
+	 * Routes the process-wide telemetry exporter's warnings to this thread's
+	 * logger. Default: true. Worker-thread registries pass false so they never
+	 * replace the main thread's sink.
+	 */
+	telemetryLogSink?: boolean;
+}
+
 export interface CoreRuntime {
 	readonly kind: "napi" | "wasm";
 
-	createRegistry(): RegistryHandle;
+	createRegistry(options?: CreateRegistryOptions): RegistryHandle;
 	registerActor(
 		registry: RegistryHandle,
 		name: string,
 		factory: ActorFactoryHandle,
+	): void;
+	/** Registers an actor whose factory lives on worker threads. */
+	registerActorConfig?(
+		registry: RegistryHandle,
+		name: string,
+		config: RuntimeActorConfig,
+	): void;
+	/**
+	 * Starts the worker thread pool for actors registered with
+	 * `registerActorConfig`. Returns the id worker threads attach with.
+	 */
+	startWorkerPool?(
+		registry: RegistryHandle,
+		actorsPerThread: number,
+		maxThreads: number,
+		spawnWorker: (workerId: number) => void,
+		terminateWorker: (workerId: number) => void,
+	): string;
+	/** Hands a worker thread's actor factories to the main thread's pool. */
+	attachWorker?(
+		registry: RegistryHandle,
+		poolId: string,
+		workerId: number,
+	): void;
+	/** Reports that a worker thread stopped, before or after it attached. */
+	workerStopped?(
+		registry: RegistryHandle,
+		workerId: number,
+		reason: string,
 	): void;
 	serveRegistry(
 		registry: RegistryHandle,

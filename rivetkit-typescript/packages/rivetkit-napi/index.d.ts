@@ -572,6 +572,25 @@ export declare class QueueMessage {
 export declare class CoreRegistry {
   constructor()
   register(name: string, factory: NapiActorFactory): void
+  /**
+   * Registers an actor that runs on worker threads. The main thread keeps only its
+   * configuration; every worker thread registers the factory.
+   */
+  registerActorConfig(name: string, config: JsActorConfig): void
+  /**
+   * Starts the worker thread pool that runs the actors registered with
+   * `registerActorConfig`, and returns the id worker threads attach with.
+   * `spawnWorker(workerId)` must start a thread that calls `attachWorker`, and report
+   * its exit with `workerStopped`. `terminateWorker(workerId)` must stop a thread.
+   */
+  startWorkerPool(actorsPerThread: number, maxThreads: number, spawnWorker: (workerId: number) => void, terminateWorker: (workerId: number) => void): string
+  /**
+   * Hands this worker thread's actor factories to the main thread's pool. Consumes the
+   * registry: from now on the pool runs actors through these factories.
+   */
+  attachWorker(poolId: string, workerId: number): void
+  /** Reports that a worker thread stopped, before or after it attached. */
+  workerStopped(workerId: number, reason: string): void
   serve(config: JsServeConfig): Promise<void>
   /**
    * Wait until the serverful envoy has completed its Engine registration.

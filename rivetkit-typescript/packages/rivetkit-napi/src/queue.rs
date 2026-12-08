@@ -1,6 +1,8 @@
 use std::time::Duration;
 
-use napi::bindgen_prelude::{BigInt, Buffer};
+use napi::bindgen_prelude::BigInt;
+
+use crate::buffer::Buffer;
 use napi_derive::napi;
 use parking_lot::Mutex;
 use rivetkit_core::{

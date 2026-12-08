@@ -1,4 +1,4 @@
-use napi::bindgen_prelude::Buffer;
+use crate::buffer::Buffer;
 use napi_derive::napi;
 use rivetkit_core::ConnHandle as CoreConnHandle;
 

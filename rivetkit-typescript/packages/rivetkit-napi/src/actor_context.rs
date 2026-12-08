@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, LazyLock, Weak};
 
 use anyhow::Error;
-use napi::bindgen_prelude::{Buffer, Promise};
+use napi::bindgen_prelude::Promise;
 use napi::threadsafe_function::{
 	ErrorStrategy, ThreadSafeCallContext, ThreadsafeFunction, ThreadsafeFunctionCallMode,
 };
@@ -29,6 +29,7 @@ use tokio::sync::mpsc::UnboundedSender;
 use tokio_util::sync::CancellationToken as CoreCancellationToken;
 
 use crate::actor_factory::{BridgeRivetErrorContext, anyhow_error_from_js_reason};
+use crate::buffer::Buffer;
 use crate::connection::ConnHandle;
 use crate::database::{JsActorStateTransaction, JsNativeDatabase, transaction_timeout};
 use crate::kv::Kv;

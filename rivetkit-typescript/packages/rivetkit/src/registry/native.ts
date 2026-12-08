@@ -131,6 +131,7 @@ import type {
 } from "./runtime";
 import { servicesBinaryUnavailable } from "./runtime";
 import { loadWasmRuntime } from "./wasm-runtime";
+import type { WorkerThreadData, WorkerThreadPool } from "./worker-threads";
 import {
 	createWriteThroughProxy,
 	unwrapWriteThroughProxy,
@@ -267,11 +268,44 @@ export async function loadAutoRuntime(
 	}
 }
 
+/**
+ * Worker threads need the native runtime, a Node.js or Bun host, and a registry
+ * that hosts an envoy. Deno and edge hosts cannot load the native addon into
+ * worker threads.
+ */
+function assertWorkerThreadsSupported(
+	config: RegistryConfig,
+	loaders: RuntimeLoaders,
+): void {
+	const unsupported = (reason: string) =>
+		new RivetError(
+			"config",
+			"worker_threads_unsupported",
+			`workerThreads is not supported here: ${reason}`,
+			{ public: true, statusCode: 400 },
+		);
+	if (resolveRuntimeKind(config.runtime) === "wasm") {
+		throw unsupported("it requires the native runtime, not wasm.");
+	}
+	const globalScope = globalThis as typeof globalThis & { Deno?: unknown };
+	if (
+		loaders.detectHost() !== "node-like" ||
+		globalScope.Deno !== undefined
+	) {
+		throw unsupported("it requires Node.js or Bun.");
+	}
+}
+
 export async function loadConfiguredRuntime(
 	config: RegistryConfig,
 	loaders: RuntimeLoaders = defaultRuntimeLoaders,
 ): Promise<CoreRuntime> {
 	const requested = resolveRuntimeKind(config.runtime);
+
+	if (config.workerThreads !== undefined) {
+		assertWorkerThreadsSupported(config, loaders);
+		return (await loaders.loadNative()).runtime;
+	}
 
 	if (requested === "native") {
 		return (await loaders.loadNative()).runtime;
@@ -5902,14 +5936,11 @@ export async function buildServeConfig(
 	return serveConfig;
 }
 
-export async function buildRegistryWithRuntime(
+/** Process setup every thread needs before it builds actor configurations. */
+function prepareActorRegistration(
 	config: RegistryConfig,
 	runtime: CoreRuntime,
-): Promise<{
-	runtime: CoreRuntime;
-	registry: RegistryHandle;
-	serveConfig: RuntimeServeConfig;
-}> {
+): void {
 	if (
 		config.test?.enabled &&
 		getEnvUniversal("_RIVET_TEST_INSPECTOR_TOKEN") === undefined
@@ -5923,28 +5954,96 @@ export async function buildRegistryWithRuntime(
 	if (runtime.kind === "napi") {
 		importNodeDependencies();
 	}
+}
+
+export async function buildRegistryWithRuntime(
+	config: RegistryConfig,
+	runtime: CoreRuntime,
+): Promise<{
+	runtime: CoreRuntime;
+	registry: RegistryHandle;
+	serveConfig: RuntimeServeConfig;
+	workerThreadPool?: WorkerThreadPool;
+}> {
+	prepareActorRegistration(config, runtime);
 
 	const registry = runtime.createRegistry();
+	const serveConfig = await buildServeConfig(config, runtime.kind === "napi");
+	let workerThreadPool: WorkerThreadPool | undefined;
 
-	for (const [name, definition] of Object.entries(config.use)) {
-		runtime.registerActor(
+	if (config.workerThreads !== undefined) {
+		// The main thread keeps only configurations. Every worker thread builds
+		// the factories from the same entrypoint and core checks they match.
+		if (!runtime.registerActorConfig) {
+			throw new Error(
+				"workerThreads requires the native RivetKit runtime with worker thread support",
+			);
+		}
+		for (const [name, definition] of Object.entries(config.use)) {
+			runtime.registerActorConfig(
+				registry,
+				name,
+				buildActorConfig(definition, config, runtime.kind),
+			);
+		}
+		const { startWorkerThreadPool } = await import("./worker-threads");
+		workerThreadPool = await startWorkerThreadPool(
+			runtime,
 			registry,
-			name,
-			buildNativeFactory(runtime, config, definition),
+			config.workerThreads,
 		);
+	} else {
+		for (const [name, definition] of Object.entries(config.use)) {
+			runtime.registerActor(
+				registry,
+				name,
+				buildNativeFactory(runtime, config, definition),
+			);
+		}
 	}
 
 	return {
 		runtime,
 		registry,
-		serveConfig: await buildServeConfig(config, runtime.kind === "napi"),
+		serveConfig,
+		workerThreadPool,
 	};
+}
+
+/**
+ * Builds this worker thread's copy of the registry and hands its actor
+ * factories to the main thread's worker pool. Runs the same registration
+ * setup as the main thread, but never serves and never replaces the main
+ * thread's telemetry sink.
+ */
+export async function attachWorkerThreadRegistry(
+	config: RegistryConfig,
+	data: WorkerThreadData,
+): Promise<void> {
+	const { runtime } = await loadNapiRuntime();
+	const normalized = normalizeRuntimeConfigForKind(config, "native");
+	prepareActorRegistration(normalized, runtime);
+	const registry = runtime.createRegistry({ telemetryLogSink: false });
+	for (const [name, definition] of Object.entries(normalized.use)) {
+		runtime.registerActor(
+			registry,
+			name,
+			buildNativeFactory(runtime, normalized, definition),
+		);
+	}
+	if (!runtime.attachWorker) {
+		throw new Error(
+			"workerThreads requires the native RivetKit runtime with worker thread support",
+		);
+	}
+	runtime.attachWorker(registry, data.poolId, data.workerId);
 }
 
 export async function buildNativeRegistry(config: RegistryConfig): Promise<{
 	runtime: CoreRuntime;
 	registry: RegistryHandle;
 	serveConfig: RuntimeServeConfig;
+	workerThreadPool?: WorkerThreadPool;
 }> {
 	const { runtime } = await loadNapiRuntime();
 	return buildRegistryWithRuntime(
@@ -5957,6 +6056,7 @@ export async function buildConfiguredRegistry(config: RegistryConfig): Promise<{
 	runtime: CoreRuntime;
 	registry: RegistryHandle;
 	serveConfig: RuntimeServeConfig;
+	workerThreadPool?: WorkerThreadPool;
 }> {
 	const runtime = await loadConfiguredRuntime(config);
 	return buildRegistryWithRuntime(

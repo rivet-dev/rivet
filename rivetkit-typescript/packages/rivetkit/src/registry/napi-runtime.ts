@@ -23,6 +23,7 @@ import type {
 	CancellationTokenHandle,
 	ConnHandle,
 	CoreRuntime,
+	CreateRegistryOptions,
 	RegistryHandle,
 	RuntimeActorConfig,
 	RuntimeApplicationFetch,
@@ -299,7 +300,10 @@ export class NapiCoreRuntime implements CoreRuntime {
 		return this.#actorContextForOperation(ctx).sql();
 	}
 
-	createRegistry(): RegistryHandle {
+	createRegistry(options: CreateRegistryOptions = {}): RegistryHandle {
+		if (options.telemetryLogSink === false) {
+			return asRegistryHandle(new this.#bindings.CoreRegistry());
+		}
 		this.#bindings.setTelemetryLogSink(
 			(event: {
 				name: string;
@@ -324,6 +328,45 @@ export class NapiCoreRuntime implements CoreRuntime {
 		factory: ActorFactoryHandle,
 	): void {
 		asNativeRegistry(registry).register(name, asNativeFactory(factory));
+	}
+
+	registerActorConfig(
+		registry: RegistryHandle,
+		name: string,
+		config: RuntimeActorConfig,
+	): void {
+		asNativeRegistry(registry).registerActorConfig(name, config);
+	}
+
+	startWorkerPool(
+		registry: RegistryHandle,
+		actorsPerThread: number,
+		maxThreads: number,
+		spawnWorker: (workerId: number) => void,
+		terminateWorker: (workerId: number) => void,
+	): string {
+		return asNativeRegistry(registry).startWorkerPool(
+			actorsPerThread,
+			maxThreads,
+			spawnWorker,
+			terminateWorker,
+		);
+	}
+
+	attachWorker(
+		registry: RegistryHandle,
+		poolId: string,
+		workerId: number,
+	): void {
+		asNativeRegistry(registry).attachWorker(poolId, workerId);
+	}
+
+	workerStopped(
+		registry: RegistryHandle,
+		workerId: number,
+		reason: string,
+	): void {
+		asNativeRegistry(registry).workerStopped(workerId, reason);
 	}
 
 	async serveRegistry(

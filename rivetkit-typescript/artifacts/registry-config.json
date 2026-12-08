@@ -2,6 +2,33 @@
   "description": "Configuration schema for RivetKit registry. This is typically passed to the setup() function.",
   "type": "object",
   "properties": {
+    "workerThreads": {
+      "description": "Experimental. Runs actor JavaScript on a fixed pool of worker threads. Requires the native runtime on Node.js or Bun and registry.start().",
+      "type": "object",
+      "properties": {
+        "entrypoint": {
+          "description": "Module that exports this registry as `registry` or as the default export, as a file URL or absolute path. Every worker thread imports it.",
+          "type": "string"
+        },
+        "actorsPerThread": {
+          "description": "Maximum number of actors on one worker thread, counting actors that are starting or stopping.",
+          "type": "integer",
+          "exclusiveMinimum": 0,
+          "maximum": 9007199254740991
+        },
+        "maxThreads": {
+          "description": "Number of worker threads. Default: os.availableParallelism()",
+          "type": "integer",
+          "exclusiveMinimum": 0,
+          "maximum": 9007199254740991
+        }
+      },
+      "required": [
+        "entrypoint",
+        "actorsPerThread"
+      ],
+      "additionalProperties": false
+    },
     "use": {
       "description": "Actor definitions. Keys are actor names, values are actor definitions.",
       "type": "object",

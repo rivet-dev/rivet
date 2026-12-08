@@ -3,7 +3,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::Result;
-use napi::bindgen_prelude::{Buffer, Promise};
+use napi::bindgen_prelude::Promise;
 use napi::threadsafe_function::{ErrorStrategy, ThreadSafeCallContext, ThreadsafeFunction};
 use napi::{Env, JsFunction, JsObject};
 use napi_derive::napi;
@@ -16,6 +16,7 @@ use rivetkit_core::{
 };
 
 use crate::actor_context::{ActorContext, StateDeltaPayload};
+use crate::buffer::Buffer;
 use crate::cancellation_token::CancellationToken;
 use crate::connection::ConnHandle;
 use crate::http::{HttpRequestPayload, build_http_request_payload, build_request_object};
@@ -23,7 +24,29 @@ use crate::napi_actor_events::run_adapter_loop;
 use crate::websocket::WebSocket;
 use crate::{BRIDGE_RIVET_ERROR_PREFIX, NapiInvalidArgument, napi_anyhow_error};
 
-pub(crate) type CallbackTsfn<T> = ThreadsafeFunction<T, ErrorStrategy::CalleeHandled>;
+/// A JavaScript callback shared by every task of one actor.
+///
+/// Clones share one N-API function through an `Arc`. napi-rs panics when it clones a
+/// function whose environment is gone, which happens when a worker thread exits while its
+/// actors still have work queued. Calls on such a function return `Status::Closing` instead.
+pub(crate) struct CallbackTsfn<T: 'static>(
+	Arc<ThreadsafeFunction<T, ErrorStrategy::CalleeHandled>>,
+);
+
+impl<T: 'static> Clone for CallbackTsfn<T> {
+	fn clone(&self) -> Self {
+		Self(Arc::clone(&self.0))
+	}
+}
+
+impl<T: 'static> CallbackTsfn<T> {
+	pub(crate) async fn call_async<D: 'static + napi::bindgen_prelude::FromNapiValue>(
+		&self,
+		value: napi::Result<T>,
+	) -> napi::Result<D> {
+		self.0.call_async(value).await
+	}
+}
 
 pub(crate) trait TsfnPayloadSummary {
 	fn payload_summary(&self) -> String;
@@ -403,10 +426,7 @@ impl NapiActorFactory {
 		let adapter_config = Arc::new(AdapterConfig::from_js_config(&js_config));
 		let adapter_bindings = Arc::clone(&bindings);
 		let loop_config = Arc::clone(&adapter_config);
-		let actor_config = ActorConfig::from_input(ActorConfigInput::from(js_config));
-		// Reject malformed config (empty ids/labels, duplicate ids, custom
-		// tabs colliding with built-in ids, etc.) before the actor starts.
-		actor_config.validate().map_err(napi_anyhow_error)?;
+		let actor_config = actor_config_from_js(js_config)?;
 		let inner = Arc::new(
 			CoreActorFactory::new_with_manual_startup_ready(actor_config, move |start| {
 				let bindings = Arc::clone(&adapter_bindings);
@@ -421,6 +441,15 @@ impl NapiActorFactory {
 			inner,
 		})
 	}
+}
+
+/// Converts and validates a JavaScript actor configuration. Rejects malformed config (empty
+/// ids or labels, duplicate ids, custom tabs colliding with built-in ids, and so on) before
+/// any actor starts.
+pub(crate) fn actor_config_from_js(js_config: JsActorConfig) -> napi::Result<ActorConfig> {
+	let actor_config = ActorConfig::from_input(ActorConfigInput::from(js_config));
+	actor_config.validate().map_err(napi_anyhow_error)?;
+	Ok(actor_config)
 }
 
 impl Drop for NapiActorFactory {
@@ -564,9 +593,10 @@ where
 	F: Fn(&Env, T) -> napi::Result<Vec<napi::JsUnknown>> + Send + Sync + 'static,
 {
 	let build_args = Arc::new(build_args);
-	callback.create_threadsafe_function(0, move |ctx: ThreadSafeCallContext<T>| {
+	let tsfn = callback.create_threadsafe_function(0, move |ctx: ThreadSafeCallContext<T>| {
 		build_args(&ctx.env, ctx.value)
-	})
+	})?;
+	Ok(CallbackTsfn(Arc::new(tsfn)))
 }
 
 #[allow(dead_code)]
@@ -1192,7 +1222,7 @@ impl From<JsActorTracingConfig> for ActorTracingConfig {
 	fn from(value: JsActorTracingConfig) -> Self {
 		Self {
 			sampler: value.sampler,
-			actions: value.actions.unwrap_or_default(),
+			actions: value.actions.unwrap_or_default().into_iter().collect(),
 		}
 	}
 }
