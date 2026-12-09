@@ -601,6 +601,6 @@ mod issue_6036 {
 			"commit prefetch should purge once the row cache evicts during lookup rounds, got {} depot lookups during commit planning",
 			report.commit_lookups
 		);
-		h.leak_check("issue_6036_mass_update");
+		h.leak_check("issue_6036_mass_delete");
 	}
 }
