@@ -7,6 +7,7 @@ pub(crate) fn snapshot(state: &MaintainerState) -> SignalSnapshot {
 	let index = state.operations.index();
 	let learner = super::catch_up::learner(state);
 	SignalSnapshot {
+		deletions: state.deletion_drive.sample,
 		above_cold_bytes: state
 			.filesystem
 			.unflushed_total()

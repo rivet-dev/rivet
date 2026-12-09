@@ -43,6 +43,12 @@ lazy_static::lazy_static! {
 		&["command", "result"],
 		*rivet_metrics::REGISTRY
 	).unwrap();
+	pub(crate) static ref POOL_COMMAND_DURATION: HistogramVec = register_histogram_vec_with_registry!(
+		HistogramOpts::new("depot_node_pool_command_duration_seconds", "Typed node pool command latency with the exact two-second cutoff for self-host alerts.")
+			.buckets(vec![2.0]),
+		&["command", "result"],
+		*rivet_metrics::REGISTRY
+	).unwrap();
 	pub(crate) static ref COMMAND_REJECTIONS: IntCounterVec = register_int_counter_vec_with_registry!(
 		Opts::new("depot_client_command_rejections_total", "Typed command attempts the storage host refused or transport failed, by reason. A not_maintainer attempt follows the refreshed route; every other reason returns to the caller. Volume requests (command volume_*) and their answers (volume_*_answer) count here with reason version_pending when the version their receiver or sender reads cannot carry them."),
 		&["command", "reason"],

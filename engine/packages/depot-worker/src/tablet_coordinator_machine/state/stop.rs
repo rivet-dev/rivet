@@ -10,7 +10,7 @@ use rivet_data::generated::{
 		TabletCoordinatorResponse as Response,
 	},
 	depot_tablet_manifest_v1::{Tablet, TabletManifest, WorkerStop},
-	shared_depot_types_v1::TabletPhase,
+	shared_depot_types_v1::{StorageWorkerDisk, TabletPhase},
 };
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -40,6 +40,25 @@ fn single_replica_owner(tablet: &Tablet, worker: &[u8; 16]) -> bool {
 		&& tablet.replica_set.members.as_slice() == [*worker]
 }
 
+fn split_pending(manifest: &TabletManifest) -> bool {
+	manifest.tablets.iter().any(|tablet| tablet.split.is_some())
+		|| manifest.retired_tablets.iter().any(|parent| {
+			parent
+				.children
+				.iter()
+				.any(|child| !parent.log_imported_by.contains(child))
+		})
+}
+
+fn retirement_ready(manifest: &TabletManifest, target: &StorageWorkerDisk) -> bool {
+	!manifest.tablets.is_empty()
+		&& !split_pending(manifest)
+		&& manifest.tablets.iter().all(|tablet| {
+			single_replica_owner(tablet, &target.worker_id)
+				&& tablet.replica_set.disks.as_slice() == std::slice::from_ref(target)
+		})
+}
+
 impl State {
 	pub(super) fn request_stop(&mut self, command: Command, effects: &mut Effects) {
 		let Phase::Ready(stored) = &self.phase else {
@@ -49,7 +68,7 @@ impl State {
 		let Request::RequestStop(request) = &command.request else {
 			unreachable!()
 		};
-		let Some(topology) = &command.topology else {
+		let Some((topology, retire)) = &command.topology else {
 			reject(command.request_id, Reject::InvalidCommand, effects);
 			return;
 		};
@@ -71,6 +90,33 @@ impl State {
 				.get(&entry.worker_id)
 				.is_none_or(|instance| instance == &entry.instance_id)
 		});
+		let retire_target = if *retire {
+			let successor = topology.workers.keys().find(|id| {
+				topology.workers.len() == 2
+					&& **id != request.worker_id
+					&& !manifest
+						.stopping
+						.iter()
+						.any(|entry| entry.worker_id == **id)
+			});
+			let Some(target) = successor.and_then(|worker| {
+				self.verified_disk(worker, topology)
+					.map(|disk_incarnation| StorageWorkerDisk {
+						worker_id: *worker,
+						disk_incarnation,
+					})
+			}) else {
+				reject(
+					command.request_id,
+					Reject::ReconfigurationInProgress,
+					effects,
+				);
+				return;
+			};
+			Some(target)
+		} else {
+			None
+		};
 		self.stop_rounds.retain(|worker, round| {
 			let keep = manifest.stopping.iter().any(|entry| {
 				entry.worker_id == *worker && entry.instance_id == round.check.request.instance_id
@@ -92,10 +138,13 @@ impl State {
 				permitted_at: None,
 			});
 		}
-		let already_permitted = manifest
-			.stopping
-			.iter()
-			.any(|entry| entry.worker_id == request.worker_id && entry.permitted_at.is_some());
+		let already_permitted = retire_target
+			.as_ref()
+			.is_none_or(|target| retirement_ready(&manifest, target))
+			&& manifest
+				.stopping
+				.iter()
+				.any(|entry| entry.worker_id == request.worker_id && entry.permitted_at.is_some());
 		let mut check = None;
 		let response = if already_permitted {
 			Response::StopPermitted
@@ -194,7 +243,12 @@ impl State {
 					topology,
 					None,
 					true,
-				);
+				)
+				.filter(|candidate| {
+					retire_target.as_ref().is_none_or(|target| {
+						target.worker_id == *candidate && tablet.replica_set.disks.contains(target)
+					})
+				});
 				if let Some(target) = target {
 					if grant_authorized(
 						&mut manifest,
@@ -210,12 +264,40 @@ impl State {
 					}
 				}
 			}
-			// A stop never shrinks a replica set. A stopping worker may be restarting on its
-			// disk, so a reduction here would turn every rolling restart into a leave and a
-			// second stop before the first worker qualifies again into a single replica.
-			// Sizes follow the balancer, which shrinks a set only for a member gone past
-			// the missing-worker grace. A stop that would cost a majority waits instead.
+			// Start the existing Learning/Joint shrink only after the handoff to B is durable.
+			// A still serves its old vote until that transition is committed.
+			if let Some(target) = &retire_target
+				&& !split_pending(&manifest)
+				&& let Some(tablet) = stored.manifest.tablets.iter().find(|tablet| {
+					tablet.maintainer == Some(target.worker_id)
+						&& tablet.replica_set.phase == TabletPhase::Stable
+						&& tablet.replica_set.disks.len() == 2
+						&& tablet.replica_set.members.contains(&request.worker_id)
+						&& tablet.replica_set.disks.contains(target)
+						&& super::versions::check(tablet, &target.worker_id, Some(topology)).is_ok()
+				}) && let Err(reason) = reconfiguration::resize(
+				&mut manifest,
+				&tablet.id,
+				vec![target.worker_id],
+				None,
+				command.requested_at,
+			) {
+				reject(command.request_id, reason, effects);
+				return;
+			}
 			let tablets = affected(&manifest, &request.worker_id);
+			if tablets.is_empty()
+				&& retire_target
+					.as_ref()
+					.is_some_and(|target| !retirement_ready(&manifest, target))
+			{
+				reject(
+					command.request_id,
+					Reject::ReconfigurationInProgress,
+					effects,
+				);
+				return;
+			}
 			let mut candidate = StopCheck {
 				purpose: StopCheckPurpose::Permit,
 				request: request.clone(),
@@ -233,7 +315,9 @@ impl State {
 			};
 			let mut blockers = Vec::new();
 			for tablet in &tablets {
-				let reason = if matches!(&tablet.replica_set.phase,
+				let reason = if retire_target.is_some() {
+					Some(Reason::PeerStopping)
+				} else if matches!(&tablet.replica_set.phase,
 					TabletPhase::Learning(phase)
 					if phase.next.contains(&request.worker_id))
 				{
@@ -320,11 +404,12 @@ impl State {
 						);
 					}
 				}
-			} else if !waiting_handoff {
+			} else if !waiting_handoff && retire_target.is_none() {
 				// One tablet's missing peer must not prevent other maintainers from
 				// closing this worker's released volumes. These replies are progress
 				// evidence only: clearing blockers changes the check's purpose and
 				// requires fresh permission evidence even if every reply was Ready.
+				// Retirement still serves traffic, so it leaves volumes open until handoff.
 				candidate.purpose = StopCheckPurpose::Progress;
 				// A process can hold a client without storing that volume's replicas.
 				// Visit affected tablets first; only progress checks include the others.

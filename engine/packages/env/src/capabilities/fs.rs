@@ -46,10 +46,12 @@ pub trait FileHandle: AsyncRead + AsyncWrite + AsyncSeek + Unpin + Send + Sync {
 /// Where an exclusive lock excludes other holders: one running kernel and one locked file.
 ///
 /// A lock taken through [`FileHandle::try_lock`] is kernel state that lasts until its holder
-/// closes the handle or exits. So when a process takes a lock and finds the scope it reports
-/// equal to the scope a previous holder reported, that previous holder no longer holds the
-/// lock, because it held it under the same kernel on the same file. A different scope, such
-/// as the same disk attached to another machine or after a reboot, proves nothing.
+/// closes the handle or exits. Acquiring the same lock under the same kernel proves the
+/// previous holder released it. A different scope, such as the same disk attached to another
+/// machine or after a reboot, provides no such evidence.
+///
+/// Linux OverlayFS can report the same scope for different directories. Callers that use
+/// scope equality as evidence of release on OverlayFS must ensure they open the original directory.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct LockScope {
 	/// Random per kernel boot: Linux's `/proc/sys/kernel/random/boot_id` or macOS's
@@ -149,11 +151,20 @@ impl Fs {
 			truncate: false,
 			create: false,
 			create_new: false,
+			regular_file: false,
 		}
 	}
 
 	pub async fn open(&self, path: impl AsRef<Path>) -> io::Result<File> {
 		self.open_options().read(true).open(path).await
+	}
+
+	/// Opens a regular file for reading and rejects special files such as named pipes.
+	pub async fn open_regular(&self, path: impl AsRef<Path>) -> io::Result<File> {
+		let mut options = self.open_options();
+		options.read = true;
+		options.regular_file = true;
+		options.open(path).await
 	}
 
 	pub async fn read(&self, path: impl AsRef<Path>) -> io::Result<Vec<u8>> {
@@ -205,6 +216,7 @@ pub struct OpenOptions {
 	pub truncate: bool,
 	pub create: bool,
 	pub create_new: bool,
+	pub regular_file: bool,
 }
 
 impl OpenOptions {

@@ -74,6 +74,28 @@ pub fn create_object_stores(config: &Config) -> Result<ObjectStores> {
 	})
 }
 
+/// Opens the primary store for observation without taking ownership of a filesystem store.
+pub fn create_diagnostic_object_stores(config: &Config) -> Result<ObjectStores> {
+	let storage = config.object_storage();
+	let primary: Arc<dyn ObjectStore> = match &storage.primary {
+		ObjectStoreBackend::FileSystem(local) => Arc::new(
+			object_store::local::LocalFileSystem::new_with_prefix(&local.path)?,
+		),
+		backend => build_object_store(
+			backend,
+			RequestPolicy::SingleAttempt {
+				timeout: Duration::from_secs(5),
+			},
+		)?,
+	};
+	let primary = depot_worker::object_store_metrics::InstrumentedObjectStore::wrap(primary);
+	Ok(ObjectStores {
+		lease: primary.clone(),
+		primary,
+		migrate_from_v2_backup: None,
+	})
+}
+
 fn first_attempt_deadlines(storage: &ObjectStorageConfig) -> FirstAttemptDeadlines {
 	FirstAttemptDeadlines {
 		read: storage.read_first_attempt_ms().map(Duration::from_millis),

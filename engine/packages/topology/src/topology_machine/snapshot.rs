@@ -26,11 +26,14 @@ pub struct TopologySnapshot {
 	/// Desired local phase, not confirmation of a persisted write; Draining denies new work.
 	/// Observer and Fenced project None. Releasing and Stopped project Released even when no release PUT has confirmed.
 	pub heartbeat_state: Option<HeartbeatState>,
-	/// Active, unexpired storage workers. Excludes this worker while it drains.
+	/// Active storage workers, excluding this worker while it drains. Discovery can retain
+	/// an expired observation pending a listing issued after that observation expired.
 	pub storage_workers: Vec<Worker>,
 	/// First instant the view could be wrong: the earliest entry expiry, capped by the lease
 	/// deadline. `Topology::storage_workers` refreshes once it passes.
 	pub valid_until_boot_ms: u64,
+	/// A listing issued before an observation expired can still retain that observation.
+	pub(crate) awaiting_expiry_evidence: bool,
 	/// Per-family read floor over the Active and Draining storage workers discovery retains.
 	/// Unlike `storage_workers`, version selection keeps using it past `valid_until_boot_ms`;
 	/// see `version_for`.
@@ -53,6 +56,11 @@ pub struct TopologySnapshot {
 }
 
 impl TopologySnapshot {
+	/// Whether all listed storage workers have unexpired observations at this boot time.
+	pub fn storage_workers_are_unexpired(&self, now_boot_ms: u64) -> bool {
+		!self.awaiting_expiry_evidence && now_boot_ms < self.valid_until_boot_ms
+	}
+
 	/// Data-path admission requires Active and an unexpired local lease.
 	/// Check the latest snapshot with a fresh clock before starting work.
 	pub fn may_admit(&self, now_boot_ms: u64) -> bool {

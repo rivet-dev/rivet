@@ -8,6 +8,18 @@ use serde::{Deserialize, Serialize};
 pub enum MaintainerEvent {
 	/// **When**
 	///
+	/// The runner requests a periodic sample of local deletion progress.
+	///
+	/// **State**
+	///
+	/// Refreshes the read-only deletion summary for the current maintainer grant.
+	///
+	/// **Effects**
+	///
+	/// None.
+	SampleDeletions,
+	/// **When**
+	///
 	/// A live worker asks whether its replicas have caught up before reporting Ready.
 	///
 	/// **State**
@@ -1107,6 +1119,7 @@ pub enum MaintainerEvent {
 impl rivet_state_machine::EventBody for MaintainerEvent {
 	fn name(&self) -> &'static str {
 		match self {
+			Self::SampleDeletions => "sample_deletions",
 			Self::ReplicaReadinessRequest { .. } => "replica_readiness_request",
 			Self::FilesystemAlarmApplyResponse { .. } => "filesystem_apply_response",
 			Self::AlarmResponse { .. } => "alarm_response",

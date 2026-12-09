@@ -16,9 +16,12 @@ anyhow.workspace = true
 base64.workspace = true
 chrono.workspace = true
 clap = { workspace = true, features = ["env"] }
+crossterm.workspace = true
 dirs.workspace = true
+flate2.workspace = true
 inquire.workspace = true
 futures-util.workspace = true
+hex.workspace = true
 md5.workspace = true
 reqwest = { workspace = true, features = ["stream"] }
 reqwest-eventsource.workspace = true
@@ -27,11 +30,14 @@ rpassword.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 serde_yaml.workspace = true
+sha2.workspace = true
+tar.workspace = true
 tempfile.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread", "signal", "process", "fs", "io-std", "net"] }
 tracing.workspace = true
 tracing-subscriber.workspace = true
 url.workspace = true
+zip.workspace = true
 
 [target.'cfg(unix)'.dependencies]
 libc.workspace = true

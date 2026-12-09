@@ -14,9 +14,9 @@
 //! The load creates the replica in `Repairing` status at the cold position of an in-sync
 //! member, fenced by that member's claimed client. It never votes until the serving client
 //! matches its suffix and marks it in sync through the client's own repair.
-//! A completed stop barrier may instead prove an exact-cold quorum and reload an absent
-//! survivor at the durable row with the newest known fence. That load remains Repairing;
-//! stop readiness must observe its result in another fresh barrier before counting it.
+//! A readiness barrier can reload an absent survivor at the exact durable cold row with
+//! the newest observed fence. Startup matches a returning voter only after a later
+//! barrier proves both installed voters cover the row.
 
 use super::{MaintainerPhase, MaintainerState, Operation, lifecycle::ReplicaOpenStep};
 use crate::tablet_maintainer_machine::types::MEMBER_REPAIR_MAX_BACKOFF_MS;
@@ -33,7 +33,7 @@ use rivet_topology::worker::WorkerId;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, VecDeque};
 
-/// Members being reloaded, with the queue of those waiting for a load slot.
+/// Members being repaired, with the queue of those waiting for a load slot.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub(crate) struct MemberRepairs {
 	entries: BTreeMap<(VolumeLogKey, WorkerId), MemberRepair>,
@@ -43,19 +43,19 @@ pub(crate) struct MemberRepairs {
 	loading: u32,
 }
 
-/// The repair of one missing member. `attempt` counts failed loads and sets the backoff.
+/// The repair of one member. `attempt` counts failed loads and sets the backoff.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 enum MemberRepair {
 	/// Queued in `ready` until a load slot frees.
 	Ready { attempt: u32 },
-	/// A `LoadVolumeRequest` is in flight as operation `op_id`.
+	/// A load or exact-cold match is in flight as operation `op_id`.
 	Loading { attempt: u32, op_id: OpId },
 	/// The last load failed; `MemberRepairRetry` requeues it.
 	Waiting { attempt: u32 },
 }
 
-/// Whether lifecycle ownership permits a missing-member load, independently of its source.
-fn may_reload(state: &MaintainerState, key: &VolumeLogKey, worker: &WorkerId) -> bool {
+/// Whether lifecycle ownership permits a member repair, independently of its source.
+fn may_repair(state: &MaintainerState, key: &VolumeLogKey, worker: &WorkerId) -> bool {
 	// Repair runs while the replica set changes too, so a member an open could not reload, or
 	// one a cancelled close forgot after the open answered, does not stay missing until the
 	// change ends. A Learning-only destination is not a voter yet; catch-up fills it.
@@ -71,8 +71,7 @@ fn may_reload(state: &MaintainerState, key: &VolumeLogKey, worker: &WorkerId) ->
 	};
 	// An open loads every member itself, and unloads, deletions, operator repairs and
 	// learner copies own the volume's replicas while they run.
-	if volume.members.contains_key(worker)
-		|| volume.unacknowledged_cold_open.is_some()
+	if volume.unacknowledged_cold_open.is_some()
 		|| volume
 			.creation
 			.as_ref()
@@ -103,10 +102,13 @@ fn eligible<'a>(
 	key: &VolumeLogKey,
 	worker: &WorkerId,
 ) -> Option<&'a rivet_data::generated::depot_log_shard_v1::VolumeLogReplicaState> {
-	if !may_reload(state, key, worker) {
+	if !may_repair(state, key, worker) {
 		return None;
 	}
 	let volume = state.loaded_volumes.get(key)?;
+	if volume.members.contains_key(worker) {
+		return None;
+	}
 	// Only a volume a quorum serves is missing a member; a minority is orphan cleanup's.
 	let in_sync = |w: &WorkerId| {
 		volume
@@ -137,8 +139,7 @@ pub(super) struct LoadSource {
 	pub claimed_holder: Option<rivet_data::generated::shared_depot_types_v1::VolumeHolder>,
 }
 
-/// Uses a complete stop barrier's exact-cold proof to restore an absent survivor as Repairing.
-/// The proof is used immediately, never queued: when slots are full a later barrier retries.
+/// Uses a readiness barrier's cold proof immediately. A later barrier retries if slots are full.
 pub(super) fn absent_at_cold(
 	state: &mut MaintainerState,
 	key: VolumeLogKey,
@@ -146,19 +147,77 @@ pub(super) fn absent_at_cold(
 	source: LoadSource,
 	fx: &mut Effects,
 ) {
-	if !matches!(
-		state.tablet.replica_set.phase,
-		rivet_data::generated::shared_depot_types_v1::TabletPhase::Stable
-	) || !may_reload(state, &key, &worker)
-		|| state
-			.member_repairs
-			.entries
-			.contains_key(&(key.clone(), worker.clone()))
-		|| state.member_repairs.loading >= state.config.tuning().max_member_repair_loads
+	if !available(state, &key, &worker) || state.loaded_volumes[&key].members.contains_key(&worker)
 	{
 		return;
 	}
 	begin_load(state, key, worker, 0, source, fx);
+}
+
+/// Matches the exact replica, tail and claim that startup proved. The shard checks them
+/// under the maintainer grant, so a newer writer or replacement replica vetoes the match.
+pub(super) fn match_at_cold(
+	state: &mut MaintainerState,
+	key: VolumeLogKey,
+	worker: WorkerId,
+	replica: rivet_data::generated::depot_log_shard_v1::VolumeLogReplicaState,
+	source: LoadSource,
+	fx: &mut Effects,
+) {
+	if !available(state, &key, &worker)
+		|| state.loaded_volumes[&key].members.get(&worker) != Some(&replica)
+	{
+		return;
+	}
+	let cold_epoch = replica.cold.client_epoch;
+	let (client, holder) = if let Some(client) = source.claimed_client.filter(|client| {
+		replica.claimed_client.as_ref() == Some(client) || client.client_epoch > cold_epoch
+	}) {
+		(client, source.claimed_holder)
+	} else {
+		// A shard cannot install a different claim at or below its cold epoch.
+		let Some(client_epoch) = cold_epoch
+			.checked_add(1)
+			.and_then(|min| super::claim_epochs::issue(state, min))
+		else {
+			return;
+		};
+		// The grant-issued epoch uniquely identifies this internal claim for the volume.
+		(
+			rivet_data::generated::shared_depot_types_v1::ClientIdentity {
+				client_epoch,
+				client_incarnation: key.0.volume_incarnation,
+			},
+			None,
+		)
+	};
+	let already_claimed = replica.claimed_client.as_ref() == Some(&client);
+	let header =
+		wire::ReplicaRequestHeader::GrantClientRequestHeader(wire::GrantClientRequestHeader {
+			volume_log_key: key.0.clone(),
+			tablet_grant: state.grant(),
+			client,
+		});
+	let request = if already_claimed {
+		Request::MarkInSyncRequest(wire::MarkInSyncRequest {
+			header,
+			replica_incarnation: replica.replica_incarnation,
+			expected_appended: replica.appended,
+		})
+	} else {
+		// Recheck both voters in a new round after copying or installing the fence.
+		Request::ClaimRequest(wire::ClaimRequest { header, holder })
+	};
+	begin_repair(state, key, worker, 0, request, fx);
+}
+
+fn available(state: &MaintainerState, key: &VolumeLogKey, worker: &WorkerId) -> bool {
+	state.member_repairs.loading < state.config.tuning().max_member_repair_loads
+		&& !state
+			.member_repairs
+			.entries
+			.contains_key(&(key.clone(), worker.clone()))
+		&& may_repair(state, key, worker)
 }
 
 /// The in-sync member a reload of `worker` for `key` would copy, with its cold position, when
@@ -238,8 +297,7 @@ fn loading_member(state: &MaintainerState, key: &VolumeLogKey, worker: &WorkerId
 	})
 }
 
-/// Whether a repair load of `key` is in flight. An unload waits for it, so the load
-/// cannot recreate a replica behind the unload's forget.
+/// Whether a repair mutation of `key` is in flight. An unload waits for it before forgetting.
 pub(crate) fn loading(state: &MaintainerState, key: &VolumeLogKey) -> bool {
 	state
 		.member_repairs
@@ -310,9 +368,24 @@ fn begin_load(
 		status: Status::Repairing,
 		initial_entries: Vec::new(),
 	});
+	begin_repair(state, key, worker, attempt, request, fx);
+}
+
+fn begin_repair(
+	state: &mut MaintainerState,
+	key: VolumeLogKey,
+	worker: WorkerId,
+	attempt: u32,
+	request: Request,
+	fx: &mut Effects,
+) {
+	let step = match request {
+		Request::MarkInSyncRequest(_) | Request::ClaimRequest(_) => ReplicaOpenStep::ColdMatch,
+		_ => ReplicaOpenStep::MissingMember,
+	};
 	let op_id = state.begin(
 		Operation::Load {
-			step: ReplicaOpenStep::MissingMember,
+			step,
 			worker: worker.clone(),
 			key: key.clone(),
 		},
@@ -331,13 +404,14 @@ fn begin_load(
 	});
 }
 
-/// Applies the reply or timeout of repair load `op_id`. A loaded replica becomes a member
-/// observation; a failure waits a bounded backoff before the member is tried again.
+/// Applies the reply or timeout of repair operation `op_id`. A synced result becomes a member
+/// observation. Failed ordinary loads back off. Cold repairs need another readiness round.
 pub(crate) fn loaded(
 	state: &mut MaintainerState,
 	op_id: OpId,
 	key: VolumeLogKey,
 	worker: WorkerId,
+	step: ReplicaOpenStep,
 	result: Result<Response, String>,
 	fx: &mut Effects,
 ) {
@@ -365,6 +439,12 @@ pub(crate) fn loaded(
 		_ => None,
 	};
 	match replica {
+		Some(_) if step == ReplicaOpenStep::ColdMatch => {
+			state.member_repairs.entries.remove(&id);
+			// A delayed match reply must not replace a newer replica observation. Poll
+			// for coverage under the current assignment instead.
+			super::poll::request(state, key, fx);
+		}
 		Some(replica) => {
 			state.member_repairs.entries.remove(&id);
 			crate::metrics::record_member_repair("loaded");

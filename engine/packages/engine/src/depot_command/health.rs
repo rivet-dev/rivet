@@ -11,7 +11,7 @@ use rivet_data::generated::{
 	shared_depot_types_v1::{TabletPhase, VolumeLogKey, VolumeLogReplicaStatus},
 };
 use rivet_engine_context::EngineContext;
-use rivet_topology::worker::WorkerId;
+use rivet_topology::{LeaseStatus, worker::WorkerId};
 use serde_json::{Value, json};
 use std::{
 	collections::{BTreeMap, BTreeSet},
@@ -35,12 +35,13 @@ struct Observation {
 
 pub(crate) async fn execute(ctx: &EngineContext, selected: Option<Uuid>) -> Result<Value> {
 	// A failed or expired sample is never a healthy observation. No retries hide outages.
-	rivet_env::timeout(
-		ctx.env().clock().as_ref(),
-		TOTAL_TIMEOUT,
-		sample(ctx, selected),
-	)
-	.await?
+	let clock = ctx.env().clock();
+	let started = clock.observe()?.unix_ms;
+	let mut sample =
+		rivet_env::timeout(clock.as_ref(), TOTAL_TIMEOUT, sample(ctx, selected)).await??;
+	sample["sampleStartedAtUnixMs"] = json!(started);
+	sample["sampleFinishedAtUnixMs"] = json!(clock.observe()?.unix_ms);
+	Ok(sample)
 }
 
 async fn sample(ctx: &EngineContext, selected: Option<Uuid>) -> Result<Value> {
@@ -85,7 +86,13 @@ async fn sample(ctx: &EngineContext, selected: Option<Uuid>) -> Result<Value> {
 		},
 		Duration::from_millis(ctx.config().depot().volume_request_timeout_ms())
 			.min(Duration::from_secs(5)),
-		Arc::new(move || topology.may_admit().unwrap_or(false)),
+		// This process is an unregistered topology observer. These two unfenced reads
+		// still go through the target worker's normal transport and serving checks.
+		Arc::new(move || {
+			topology
+				.snapshot()
+				.is_ok_and(|s| s.status == LeaseStatus::Observer)
+		}),
 	)?;
 	// UPS resolves only each exact worker ID, under its ordinary lease and reply checks.
 	let observations: BTreeMap<_, _> = stream::iter(workers)
@@ -198,9 +205,21 @@ fn report(
 			let observed = observation.and_then(|o| o.disk.as_ref()).and_then(|disk| disk.as_ref().ok());
 			let disk_matches = expected.len() == 1 && expected[0].disk_incarnation != [0; 16]
 				&& observed == Some(&expected[0].disk_incarnation);
-			let status = observation.and_then(|o| o.logs.get(&tablet.id));
+			let status = observation.filter(|_| disk_matches).and_then(|o| o.logs.get(&tablet.id));
 			let synced = disk_matches && matches!(status, Some(Ok(VolumeLogStatus::BelowCold(reply)))
 				if reply.state.status == VolumeLogReplicaStatus::InSync && !reply.state.lost_entries);
+			let log = match status {
+				Some(Ok(VolumeLogStatus::BelowCold(reply))) => json!({
+					"status": reply.state.status,
+					"coldPosition": reply.state.cold,
+					"appendedPosition": reply.state.appended,
+					"lostEntries": reply.state.lost_entries,
+				}),
+				Some(Ok(VolumeLogStatus::VolumeLogReplicaDeleted(_))) => json!({"status": "deleted"}),
+				Some(Ok(VolumeLogStatus::VolumeNotLoaded)) => json!({"status": "not_loaded"}),
+				Some(Ok(VolumeLogStatus::NotServing)) => json!({"status": "not_serving"}),
+				Some(Err(_)) | None => json!({"status": "unknown"}),
+			};
 			if disk_matches { available.insert(worker); }
 			if synced { in_sync.insert(worker); }
 			json!({
@@ -209,6 +228,7 @@ fn report(
 				"observedDiskIncarnation": observed.map(|disk| Uuid::from_bytes(*disk)),
 				"membershipAvailable": disk_matches,
 				"maintainerLogInSync": synced,
+				"maintainerLog": log,
 				"diskError": observation.and_then(|o| o.disk.as_ref()).and_then(|disk| disk.as_ref().err()),
 				"maintainerLogStatus": match status {
 					Some(Ok(status)) => json!(status),
@@ -228,15 +248,30 @@ fn report(
 			TabletPhase::Learning(phase) => count(&phase.next),
 			TabletPhase::Joint(phase) => count(&phase.next),
 		};
+		let observed_quorum = |metric: &str| {
+			let majority = |counts: &Value| {
+				counts[metric].as_u64().unwrap_or(0) > counts["assigned"].as_u64().unwrap_or(0) / 2
+			};
+			coherent.then(|| {
+				majority(&members)
+					&& (!matches!(tablet.replica_set.phase, TabletPhase::Joint(_)) || majority(&next))
+			})
+		};
 		let stable = matches!(tablet.replica_set.phase, TabletPhase::Stable) && tablet.split.is_none();
 		let tablet_healthy = coherent && stable && members["membershipAvailable"].as_u64().unwrap_or(0) >= 3
 			&& members["maintainerLogInSync"].as_u64().unwrap_or(0) >= 3;
 		healthy &= tablet_healthy;
 		json!({"partitionId": Uuid::from_bytes(tablet.id), "partitionReplicaSetVersion": tablet.replica_set.tablet_replica_set_version,
 			"phase": tablet.replica_set.phase, "stable": stable, "healthy": tablet_healthy,
+			"maintainer": tablet.maintainer.map(Uuid::from_bytes),
+			"partitionGrantEpoch": tablet.tablet_grant_epoch,
+			"phaseStartedAtUnixMs": tablet.phase_started_at,
+			"diskQuorumObserved": observed_quorum("membershipAvailable"),
+			"maintainerLogQuorumObserved": observed_quorum("maintainerLogInSync"),
 			"members": members, "next": next, "workers": workers})
 	}).collect();
 	json!({"scope": "assigned disks and maintainer logs; not all application volumes", "healthy": healthy,
 		"manifestCoherent": coherent, "partitionManifestVersion": before.tablet_manifest_version,
-		"afterPartitionManifestVersion": after.tablet_manifest_version, "partitions": tablets})
+		"afterPartitionManifestVersion": after.tablet_manifest_version, "stoppingWorkers": super::stop_intents_view(before),
+		"partitions": tablets})
 }

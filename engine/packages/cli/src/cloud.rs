@@ -163,10 +163,20 @@ enum RefreshSource {
 	},
 }
 
+/// How long a Cloud API connection may take to open.
+const CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// How long one buffered Cloud API call may take in full, so an unanswered call fails rather than
+/// hanging.
+const REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
+
 impl CloudClient {
 	pub fn new(base: &str, token: String) -> Result<Self> {
 		Ok(Self {
-			http: reqwest::Client::new(),
+			http: reqwest::Client::builder()
+				.connect_timeout(CONNECT_TIMEOUT)
+				.build()
+				.context("set up the Cloud API client")?,
 			base: Url::parse(base).context("invalid Cloud API endpoint")?,
 			token: tokio::sync::RwLock::new(token),
 			refresh: None,
@@ -303,7 +313,9 @@ impl CloudClient {
 			.http
 			.request(method, url)
 			.bearer_auth(token)
-			.header("Content-Type", "application/json");
+			.header("Content-Type", "application/json")
+			// Streams (`get_builder`) have no overall limit; these JSON calls do.
+			.timeout(REQUEST_TIMEOUT);
 		if let Some(organization) = &self.organization {
 			request = request.header(ORGANIZATION_HEADER, organization);
 		}

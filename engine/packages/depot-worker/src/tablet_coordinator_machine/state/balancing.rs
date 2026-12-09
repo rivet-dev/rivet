@@ -534,6 +534,18 @@ impl State {
 		});
 		before != manifest.stopping.len()
 	}
+	/// A verified disk is valid only for the process that answered the balancer's probe.
+	pub(super) fn verified_disk(&self, worker: &Id, topology: &super::StopTopology) -> Option<Id> {
+		let observed = self.balancing.as_ref()?.workers.get(worker)?;
+		if topology.workers.get(worker) != Some(&observed.instance) {
+			return None;
+		}
+		match observed.probe {
+			Probe::Verified { disk } => Some(disk),
+			_ => None,
+		}
+	}
+
 	pub(in crate::tablet_coordinator_machine) fn prepare_balancing(
 		&mut self,
 		manifest: &TabletManifest,

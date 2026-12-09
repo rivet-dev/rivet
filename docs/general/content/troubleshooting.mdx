@@ -28,7 +28,50 @@ For a single control plane process, set `RIVET__OBJECT_STORAGE__PRIMARY__FILE_SY
 
 If logs report `a volume has no stored record but a replica reports a cold position above zero` and requests fail with `depot.corrupt`, the primary object store is missing data that the surviving log shards expect. This can happen after restarting with an in-memory primary store, or after pointing an existing deployment at an empty store.
 
-Preserve the log directory and any remaining object storage before attempting recovery. If the original durable object store still exists, check its configured location, bucket or container, and prefix. Pointing at a new empty store does not recover existing data. Storage inspection and repair cannot reconstruct cold data that has already been lost and trimmed from the log shards. Contact support with the configuration and logs before changing stored data.
+Preserve the log directory and any remaining object storage before attempting recovery. If the original durable object store still exists, check its configured location, bucket or container, and prefix. Pointing at a new empty store does not recover existing data. Storage inspection and repair cannot reconstruct cold data that has already been lost and trimmed from the log shards. Contact support with a redacted configuration summary and relevant log excerpts before changing stored data.
+
+## The control plane responds, but storage-backed requests fail
+
+1. Record the time, control plane instance, version, affected namespace or node pool, and the error and latency of a read-only request against the affected scope. `/health` confirms process liveness and reports the version. `/ready` reports startup readiness. Check the storage-backed request even when both return `200`, since startup can finish with an unavailable volume.
+2. From a host that can reach the cluster's object store and peer addresses, use the same primary store and prefix as the affected cluster. Check command availability with `rivet-engine --help` on the version you are running. The read-only commands in this guide can run on a host that already serves the control plane. They use the configured storage credentials and existing peer addresses.
+
+   ```sh
+   rivet-engine --config operator.json storage partition health
+   rivet-engine --config operator.json storage coordinator show
+   ```
+
+   Pass a partition UUID after `health` when you know it. If live probes are unavailable, use `rivet-engine --config operator.json storage partition show` for the durable assignments, stop intents, and alarm index initialization phases. When you have the affected volume's hex address, use `rivet-engine --config operator.json storage volume inspect <hex-address>` to read its stored pointer and the maintainer's observations of loaded incarnations.
+3. Check `manifestCoherent` before interpreting quorum. If it is false, placement changed during the sample. Repeat for the affected partition. Compare assigned and observed disk incarnations, `members` and `next`, and the maintainer and grant epoch. A joint phase needs a majority in each voter set. `diskQuorumObserved` and `maintainerLogQuorumObserved` describe one sample. The overall `healthy` field uses a stricter check that requires three in-sync replicas in a stable partition. An unreachable instance and a responding instance with a different disk incarnation are different findings. Preserve original disks and object storage while investigating either one.
+
+### Interpret the evidence
+
+| Symptom and evidence | Next check |
+| --- | --- |
+| After a log directory was replaced, the assigned instance is absent or reports a different disk incarnation. The original bucket is still reachable. | Locate the original log directory and confirm its identity. If it is gone, preserve the original bucket and escalate with the manifest, exact storage error, and evidence of any offloaded data. [Issue #5994](https://github.com/rivet-dev/rivet/issues/5994) |
+| Two original disks in a three-voter set are confirmed missing and only one assigned voter remains. | Check both voter sets if the partition is joint. Report the surviving disk identities and sampled maintainer log positions to support for quorum recovery. A finite probe timeout alone cannot establish that a disk is permanently lost. |
+| A planned replacement starts, but the original instance has no stop permit for its current process instance. | Compare the replacement's `/health`, `/ready`, and storage-backed read with the partition's maintainer, voter membership, and catch-up. Check `stoppingWorkers` for the original instance's request and check its stop-pending logs for the reported blocker. Keep it in service until the handoff is confirmed for that process instance. |
+| A restart on overlayfs follows `SIGKILL` and the log says it is waiting out the previous process's lease. | Measure elapsed time until a storage-backed read succeeds. Confirm the filesystem behind `storage.log_directory`. For persistent logs on Linux, use a persistent mount backed by a supported local filesystem such as ext4, XFS, or Btrfs. [Issue #6068](https://github.com/rivet-dev/rivet/issues/6068) |
+| Requests wait to open, or handlers are slow while outstanding apply wait grows. | Compare `open_wait` and `handler` in `rivet_depot_kv_command_phase_duration_seconds`. Take two samples from the same instance and check `rivet_depot_busiest_tablet_apply_wait_seconds` and the L0 stall counter. A rising apply wait identifies storage work still outstanding. Check the affected partition and correlate with cold-store pressure. |
+| After an upgrade, placement and registration time out in one node pool while namespace reads still work. Handler time is high, open wait is short, and outstanding apply wait stays low. | Investigate legacy node pool index reconciliation. If your version reports its phase, page count, and last progress, compare those across two samples from the instance serving the pool. Share the exact placement and registration errors and whether pages are advancing. A low L0 count can coexist with a slow scan of older sorted runs. |
+| A missing cold record error names a volume. | Verify the original bucket or container and prefix. Use volume inspection, available logs, and prior metrics to compare the stored pointer, reported cold positions, and evidence that writes were offloaded. An unavailable maintainer leaves those observations unknown. Follow the missing-record guidance above before attempting recovery. |
+| Startup after a downgrade reports `IncompatibleVersion` or `incompatible_version`. | Preserve the original storage and record the versions that last wrote and tried to start. Persisted schema upgrades are forward-only. Resume with a version that can read the stored data, or contact support if the last writer is unclear. |
+| A volume delete appears stuck. | Run volume inspection twice for the same incarnation. `WAITING_REPLAY` and `WAITING_COVER` mean the maintainer is waiting for log replay or durability coverage. `WAITING_REPLICA` calls for a disk and replica check. `HELD` means a read session, fork, or checkpoint is preserving data. `STAGED` or `SWEEPING` calls for cold-store progress checks. `REMOVED` or `GONE` indicates the delete has reached cleanup. If support considers moving the partition, first verify stable placement and quorum and use the normal handoff checks. |
+| An already provisioned cluster logs an auto-provision skip, or an older operator CLI leaves a stateless process ID behind. | Confirm the manifest has the expected assignments and a coordinator lease. An expected skip means the layout already exists. A temporary stateless CLI identity adds no storage voter. Compare any suspect ID with the assigned storage IDs before treating it as a missing voter. |
+
+When a maintainer disappears from storage discovery, check changes in `rivet_depot_coordinator_regrants_total` on the coordinator. `result="no_member"` counts tablets where the coordinator found no live member to take the grant. `result="granted"` counts tablets assigned to a live member. Use the partition manifest and logs to identify which tablets were affected.
+
+### Collect a support bundle
+
+Export a fresh metrics scrape and recent control plane logs from the affected instance if available. Use the same profile as the observation commands above.
+
+```sh
+rivet-engine --config operator.json debug bundle \
+  --log-file control-plane.log --metrics-file metrics.txt > support.json
+```
+
+The bundle includes the collector version, a configuration summary without credentials, partition health, storage discovery, and the coordinator lease. It also samples the durable manifest independently, so assignments, stop intents, and alarm index initialization phases are available when worker discovery fails and the manifest is readable. Compare manifest versions before correlating the two samples. Use `--partition` to restrict the manifest view and probes. The input files are optional and unavailable sections are marked in the JSON. `--metrics-captured-at-unix-ms` records a known scrape time and calculates its age at collection. If the scrape age is unknown or the scrape predates the incident, capture a fresh one. Compare progress using two scrapes from the same instance.
+
+The bundle includes up to 32 redacted excerpts and selected metrics samples. It retains the latest excerpt per event, partition, or node pool, with severity and event time when available. With `--partition`, stop-pending and no-member excerpts are scoped to that partition. Check event times against the incident window and review namespace and pool names and metrics labels before sharing. Add the affected instance's version, scope, error, and relevant log excerpts after removing secrets and customer data.
 
 ## Reporting Issues
 

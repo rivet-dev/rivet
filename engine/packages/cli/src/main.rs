@@ -7,9 +7,13 @@ mod cluster_env;
 mod commands;
 mod credentials;
 mod engine_runner;
+mod last_choice;
+mod picker;
+mod progress;
 mod target;
 mod templates;
 mod terminal;
+mod text_prompt;
 mod util;
 
 pub(crate) const DEFAULT_CLOUD_API: &str = "https://cloud-api.rivet.dev";
@@ -44,7 +48,7 @@ enum Commands {
 	Cluster(commands::cluster::Opts),
 	/// Prepare cluster builds to roll out later.
 	Build(commands::build::Opts),
-	/// Install and run a BYOC cluster from an extracted BYOC kit.
+	/// Create and run a BYOC cluster in your own cloud account.
 	Byoc(commands::byoc::Opts),
 	/// Build and deploy the current project to Rivet Cloud.
 	Deploy(commands::deploy::Opts),

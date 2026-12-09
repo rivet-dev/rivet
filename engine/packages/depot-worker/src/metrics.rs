@@ -2,6 +2,10 @@
 //! and one scrape-time info series per worst-tablet signal. Open completions aggregate
 //! across all local maintainers, including those that have stopped.
 
+use crate::tablet_maintainer_machine::{
+	DeletePhase,
+	state::deletion::{DeletionSnapshot, SAMPLE_INTERVAL_MS},
+};
 use parking_lot::Mutex;
 use rivet_metrics::{
 	GaugeGuardExt,
@@ -14,9 +18,14 @@ use std::{
 		Arc,
 		atomic::{AtomicU64, Ordering},
 	},
+	time::Duration,
 };
 
 lazy_static::lazy_static! {
+	static ref STORAGE_IDENTITY: IntGaugeVec = register_int_gauge_vec_with_registry!(
+		Opts::new("depot_storage_identity", "Two 32-bit words of the persisted storage worker or disk identity fingerprint, by kind and part. Compare within a stable scrape slot."),
+		&["kind", "part"], *rivet_metrics::REGISTRY
+	).unwrap();
 	pub(crate) static ref STARTUP_READINESS_CHECKS_TOTAL: IntCounterVec = register_int_counter_vec_with_registry!(
 		Opts::new("depot_startup_readiness_checks_total", "Completed startup tablet checks by Depot reply or local error."),
 		&["result"], *rivet_metrics::REGISTRY
@@ -41,6 +50,18 @@ lazy_static::lazy_static! {
 		"depot_startup_readiness_duration_seconds", "Real time from the start of the readiness task to publication of storage readiness.",
 		rivet_metrics::LIFETIME_BUCKETS.to_vec(), *rivet_metrics::REGISTRY
 	).unwrap();
+}
+
+pub(crate) fn observe_storage_identity(worker: &[u8; 16], disk: &[u8; 16]) {
+	use sha2::Digest;
+	for (kind, id) in [("worker", worker), ("disk", disk)] {
+		let digest = sha2::Sha256::digest(id);
+		for (part, bytes) in ["0", "1"].into_iter().zip(digest.as_chunks::<4>().0) {
+			STORAGE_IDENTITY
+				.with_label_values(&[kind, part])
+				.set(i64::from(u32::from_be_bytes(*bytes)));
+		}
+	}
 }
 
 lazy_static::lazy_static! {
@@ -373,6 +394,48 @@ lazy_static::lazy_static! {
 	).unwrap();
 }
 
+lazy_static::lazy_static! {
+	static ref COMPACTION_STORES: Mutex<BTreeMap<u64, (slatedb::Db, usize)>> = {
+		let oldest = Gauge::new(
+			"depot_cold_store_l0_backlog_oldest_timestamp_seconds",
+			"Unix timestamp of the oldest L0 SST in a tree at the configured compaction minimum, or zero when no tree qualifies.",
+		).unwrap();
+		rivet_metrics::REGISTRY.register(Box::new(CompactionBacklog(oldest))).unwrap();
+		Mutex::default()
+	};
+}
+
+struct CompactionBacklog(Gauge);
+
+impl Collector for CompactionBacklog {
+	fn desc(&self) -> Vec<&core::Desc> {
+		self.0.desc()
+	}
+
+	fn collect(&self) -> Vec<proto::MetricFamily> {
+		// Read cached manifests so a completed compaction shows up even on idle tablets.
+		let stores = COMPACTION_STORES.lock();
+		let oldest = stores
+			.values()
+			.filter_map(|(db, minimum)| {
+				let status = db.status();
+				if status.close_reason.is_some() {
+					return None;
+				}
+				let manifest = status.current_manifest;
+				std::iter::once(manifest.l0())
+					.chain(manifest.segments().iter().map(|segment| segment.l0()))
+					.filter(|tree| tree.len() >= *minimum)
+					.flat_map(|tree| tree.iter())
+					.map(|view| view.sst.id.value().timestamp_ms())
+					.min()
+			})
+			.min();
+		self.0.set(oldest.unwrap_or(0) as f64 / 1_000.0);
+		self.0.collect()
+	}
+}
+
 static NEXT_OBSERVER: AtomicU64 = AtomicU64::new(1);
 
 /// One manifest observation; these values never control writes, admission or retry behavior.
@@ -480,6 +543,12 @@ impl ColdStoreObserver {
 		observer
 	}
 
+	pub(crate) fn track_compaction(&self, db: &slatedb::Db, minimum: usize) {
+		COMPACTION_STORES
+			.lock()
+			.insert(self.id, (db.clone(), minimum));
+	}
+
 	/// Samples the manifest of `db`, replacing this handle's last sample, and publishes the
 	/// shared cache usage. Warns once per upward pressure transition; sampling a low count
 	/// rearms the warning.
@@ -526,6 +595,7 @@ impl ColdStoreObserver {
 
 impl Drop for ColdStoreObserver {
 	fn drop(&mut self) {
+		COMPACTION_STORES.lock().remove(&self.id);
 		let mut stores = STORES.lock();
 		stores.remove(self.id);
 		publish(&stores);
@@ -721,7 +791,7 @@ impl StoreObservations {
 
 /// Telemetry uses real time and never feeds the deterministic state machine.
 #[allow(clippy::disallowed_methods, reason = "real-time telemetry only")]
-fn telemetry_now_ms() -> u64 {
+pub(crate) fn telemetry_now_ms() -> u64 {
 	std::time::SystemTime::now()
 		.duration_since(std::time::UNIX_EPOCH)
 		.unwrap_or_default()
@@ -1739,11 +1809,31 @@ pub(crate) struct TabletLoad {
 	buckets: Mutex<(LoadBucket, LoadBucket)>,
 	waits: Mutex<TabletWaits>,
 	health: Mutex<TabletHealth>,
+	deletions: Mutex<Option<DeletionObservation>>,
 	/// Empty for loads outside a maintainer, which record no labelled series.
 	tablet_label: String,
 }
 
 impl TabletLoad {
+	pub(crate) fn observe_deletions(
+		&self,
+		snapshot: Option<DeletionSnapshot>,
+		now_boot_ms: u64,
+		guard: &Arc<dyn rivet_env::MutationGuard>,
+	) {
+		let mut observed = self.deletions.lock();
+		if observed.as_ref().map(|observation| observation.snapshot) != snapshot {
+			*observed = snapshot.map(|snapshot| DeletionObservation {
+				snapshot,
+				published_at: telemetry_elapsed(),
+				delivery_lag: Duration::from_millis(
+					now_boot_ms.saturating_sub(snapshot.sampled_at_boot_ms),
+				),
+				guard: guard.clone(),
+			});
+		}
+	}
+
 	/// Counts one finished volume open of this tablet by its reply label.
 	pub(crate) fn record_open_completed(&self, result: &'static str) {
 		if self.tablet_label.is_empty() {
@@ -2058,9 +2148,55 @@ impl Drop for TabletLoadHandle {
 struct BusiestTabletLoad {
 	sample: TabletLoadSample,
 	tablets: [Option<String>; TABLET_LOAD_SIGNALS.len()],
+	deletions: [DeletionMetrics; DeletePhase::LABELS.len()],
+	observed_deletion_maintainers: i64,
+}
+
+struct DeletionObservation {
+	snapshot: DeletionSnapshot,
+	/// Maps the maintainer's boot-clock sample onto the real telemetry clock once.
+	published_at: Duration,
+	delivery_lag: Duration,
+	guard: Arc<dyn rivet_env::MutationGuard>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct DeletionMetrics {
+	count: u32,
+	oldest_age: Duration,
 }
 
 impl BusiestTabletLoad {
+	fn observe_deletions(&mut self, load: &TabletLoad, elapsed: Duration) {
+		let observed = load.deletions.lock();
+		let Some(observation) = observed.as_ref() else {
+			return;
+		};
+		let sample_age = elapsed
+			.saturating_sub(observation.published_at)
+			.saturating_add(observation.delivery_lag);
+		if sample_age > Duration::from_millis(3 * SAMPLE_INTERVAL_MS)
+			|| !observation.guard.may_send()
+		{
+			return;
+		}
+		self.observed_deletion_maintainers += 1;
+		for (combined, local) in self.deletions.iter_mut().zip(observation.snapshot.phases) {
+			combined.count = combined.count.saturating_add(local.count);
+			if let Some(started) = local.oldest_boot_ms {
+				let age_at_sample = Duration::from_millis(
+					observation
+						.snapshot
+						.sampled_at_boot_ms
+						.saturating_sub(started),
+				);
+				combined.oldest_age = combined
+					.oldest_age
+					.max(age_at_sample.saturating_add(sample_age));
+			}
+		}
+	}
+
 	fn observe(&mut self, load: &TabletLoad, sample: TabletLoadSample) {
 		let mut values = self.sample.values();
 		for (index, value) in sample.values().into_iter().enumerate() {
@@ -2097,6 +2233,7 @@ fn busiest_tablet_load_at(
 		let sample = load.load_at(elapsed);
 		load.observe_health(sample);
 		busiest.observe(&load, sample);
+		busiest.observe_deletions(&load, elapsed);
 	}
 	busiest
 }
@@ -2126,12 +2263,27 @@ struct BusiestTabletCollector {
 	store_busy_ratio: Gauge,
 	apply_rate: Gauge,
 	cold_get_seconds: Gauge,
+	deleting_volumes: IntGaugeVec,
+	oldest_deletion_seconds: GaugeVec,
+	observed_deletion_maintainers: IntGauge,
 }
 
 impl BusiestTabletCollector {
 	fn new() -> Self {
 		Self {
 			scrape: Mutex::new(()),
+			deleting_volumes: IntGaugeVec::new(
+				Opts::new("depot_deleting_volumes", "Volume incarnations deleting across observed local maintainers, by current phase."),
+				&["phase"],
+			).expect("valid gauge"),
+			oldest_deletion_seconds: GaugeVec::new(
+				Opts::new("depot_oldest_deletion_seconds", "Age of the longest local deletion observation in each phase. Recovered work starts a fresh observation on the successor."),
+				&["phase"],
+			).expect("valid gauge"),
+			observed_deletion_maintainers: IntGauge::new(
+				"depot_deletion_observed_maintainers",
+				"Local maintainers with current grant authority contributing deletion observations.",
+			).expect("valid gauge"),
 			info: worst_tablet_info(),
 			oldest_waiting_open_seconds: Gauge::new(
 				"depot_busiest_tablet_oldest_waiting_open_seconds",
@@ -2191,6 +2343,9 @@ impl core::Collector for BusiestTabletCollector {
 		descs.extend(self.store_busy_ratio.desc());
 		descs.extend(self.apply_rate.desc());
 		descs.extend(self.cold_get_seconds.desc());
+		descs.extend(self.deleting_volumes.desc());
+		descs.extend(self.oldest_deletion_seconds.desc());
+		descs.extend(self.observed_deletion_maintainers.desc());
 		descs
 	}
 
@@ -2242,6 +2397,22 @@ impl BusiestTabletCollector {
 		families.extend(self.store_busy_ratio.collect());
 		families.extend(self.apply_rate.collect());
 		families.extend(self.cold_get_seconds.collect());
+		self.observed_deletion_maintainers
+			.set(busiest.observed_deletion_maintainers);
+		families.extend(self.observed_deletion_maintainers.collect());
+		if busiest.observed_deletion_maintainers > 0 {
+			for (phase, observation) in DeletePhase::LABELS.into_iter().zip(busiest.deletions) {
+				let labels = &[phase];
+				self.deleting_volumes
+					.with_label_values(labels)
+					.set(i64::from(observation.count));
+				self.oldest_deletion_seconds
+					.with_label_values(labels)
+					.set(observation.oldest_age.as_secs_f64());
+			}
+			families.extend(self.deleting_volumes.collect());
+			families.extend(self.oldest_deletion_seconds.collect());
+		}
 		families
 	}
 }

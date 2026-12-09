@@ -13,7 +13,14 @@ use depot_types::{
 use rivet_env::{Env, fs::File};
 use rivet_keys::keys::codec::KeyAddress;
 use rivet_topology::{heartbeat::DirectoryLock, worker::WorkerIdentity};
-use std::{io::ErrorKind, path::Path, sync::Arc};
+use std::{
+	io::ErrorKind,
+	path::{Path, PathBuf},
+	sync::Arc,
+};
+
+const RETIRING: &str = "retiring";
+const RETIRED: &str = "retired";
 
 /// Retained by process bootstrap until the shard and its filesystem tasks have joined.
 /// Dropping it releases the directory lock, including after an abrupt process exit.
@@ -32,7 +39,9 @@ pub struct StorageDirectory {
 	pub lock: Option<DirectoryLock>,
 	/// The shard limits the directory was opened with, including its resolved disk capacity.
 	pub limits: LogShardConfig,
-	_directory: File,
+	pub retirement_pending: bool,
+	root: PathBuf,
+	directory: File,
 }
 
 impl StorageDirectory {
@@ -52,6 +61,13 @@ impl StorageDirectory {
 			.try_lock()
 			.await
 			.context("Depot log_directory is already in use or cannot be locked")?;
+		let retirement_pending = match fs.open(root.join(RETIRED)).await {
+			Ok(_) => anyhow::bail!("this Depot log directory has been permanently retired"),
+			Err(error) if error.kind() == ErrorKind::NotFound => {
+				marker_exists(&fs, &root.join(RETIRING)).await?
+			}
+			Err(error) => return Err(error.into()),
+		};
 		let lock = match directory.lock_scope().await {
 			Ok(scope) => Some(DirectoryLock {
 				kernel_boot_id: scope.kernel_boot_id,
@@ -70,32 +86,74 @@ impl StorageDirectory {
 		// Never replace malformed or foreign-version storage with a fresh identity.
 		let mut identity = WorkerIdentity::new(&mut env.rng("depot.identity"));
 		let format_path = root.join(LogShardKey::new(LogShardFile::Format).pack());
-		match fs.read(&format_path).await {
+		let disk_incarnation = match fs.read(&format_path).await {
 			Ok(bytes) => {
-				identity.worker_id = read_format(&bytes, &config.read_versions)?.worker_id;
+				let format = read_format(&bytes, &config.read_versions)?;
+				identity.worker_id = format.worker_id;
 				fs.open(&format_path).await?.sync_all().await?;
+				format.disk_incarnation
 			}
 			Err(error) if error.kind() == ErrorKind::NotFound => {
+				let disk_incarnation = env.rng("depot.disk-incarnation").uuid_v4();
 				LogShardExecutor::create(
 					fs,
 					root.to_owned(),
 					&identity.worker_id,
-					env.rng("depot.disk-incarnation").uuid_v4(),
+					disk_incarnation,
 					config.max_batch_bytes as usize,
 					config.segment_bytes,
 				)
 				.await?;
+				disk_incarnation
 			}
 			Err(error) => return Err(error.into()),
-		}
+		};
 
-		tracing::info!(worker_id = %identity.worker_id, "selected storage worker identity");
+		crate::metrics::observe_storage_identity(
+			identity.worker_id.as_bytes(),
+			disk_incarnation.as_bytes(),
+		);
+		tracing::info!(worker_id = %identity.worker_id, %disk_incarnation, "selected storage worker identity");
 		Ok(Self {
 			identity,
 			lock,
 			limits: config.clone(),
-			_directory: directory,
+			retirement_pending,
+			root: root.to_owned(),
+			directory,
 		})
+	}
+
+	/// A restart of this directory must resume the request if the process exits midway.
+	pub async fn begin_retirement(&self, fs: &rivet_env::fs::Fs) -> Result<()> {
+		let path = self.root.join(RETIRING);
+		let marker = fs
+			.open_options()
+			.write(true)
+			.create(true)
+			.open(path)
+			.await?;
+		marker.sync_all().await?;
+		self.directory.sync_all().await?;
+		Ok(())
+	}
+
+	/// Fence a same-disk restart before allowing this process to exit with its stop permit.
+	pub async fn finish_retirement(&self, fs: &rivet_env::fs::Fs) -> Result<()> {
+		let retired = self.root.join(RETIRED);
+		if !marker_exists(fs, &retired).await? {
+			fs.rename(self.root.join(RETIRING), retired).await?;
+		}
+		self.directory.sync_all().await?;
+		Ok(())
+	}
+}
+
+async fn marker_exists(fs: &rivet_env::fs::Fs, path: &Path) -> Result<bool> {
+	match fs.open(path).await {
+		Ok(_) => Ok(true),
+		Err(error) if error.kind() == ErrorKind::NotFound => Ok(false),
+		Err(error) => Err(error.into()),
 	}
 }
 

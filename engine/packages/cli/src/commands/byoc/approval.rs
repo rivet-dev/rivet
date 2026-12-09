@@ -168,7 +168,7 @@ pub fn describe(command: &Command, now: DateTime<Utc>) -> Vec<String> {
 	match command.kind.as_str() {
 		"engine_upgrade" | "update_operator" => {
 			let what = if command.kind == "engine_upgrade" {
-				"Installs Engine"
+				"Installs control plane"
 			} else {
 				"Replaces the operator with"
 			};

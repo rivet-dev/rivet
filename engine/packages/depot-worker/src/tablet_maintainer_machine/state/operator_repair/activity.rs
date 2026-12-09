@@ -3,12 +3,7 @@
 
 use super::{RepairOperation, calls::CallStep, claims::ClaimPhase};
 use crate::tablet_maintainer_machine::{
-	state::{
-		MaintainerState, OpenStep, Operation,
-		alarms::Attempt,
-		deletion::{ColdProgress, DeleteStep},
-		filesystem::FlushStage,
-	},
+	state::{MaintainerState, OpenStep, Operation, alarms::Attempt, filesystem::FlushStage},
 	types::OpId,
 };
 use depot_types::{VolumeKey, VolumeLogKey};
@@ -168,23 +163,7 @@ fn summaries(state: &MaintainerState, key: &VolumeLogKey) -> Vec<(u64, RepairAct
 		add(1, "unload", phase, None);
 	}
 	if let Some(delete) = state.deleting.get(key) {
-		let phase = match &delete.step {
-			DeleteStep::ReadingRow { .. } => "READING_ROW",
-			DeleteStep::WaitingForReplay { .. } => "WAITING_REPLAY",
-			DeleteStep::WaitingForCover { .. } => "WAITING_COVER",
-			DeleteStep::Pinning { .. } => "PINNING",
-			DeleteStep::Active(progress) => match progress.cold {
-				ColdProgress::WaitingForReplica => "WAITING_REPLICA",
-				ColdProgress::WaitingForRow => "WAITING_ROW",
-				ColdProgress::Staged { .. } => "STAGED",
-				ColdProgress::Ready => "READY",
-				ColdProgress::Held => "HELD",
-				ColdProgress::Sweeping => "SWEEPING",
-				ColdProgress::Removed { .. } => "REMOVED",
-				ColdProgress::Gone => "GONE",
-			},
-		};
-		add(2, "delete", phase, None);
+		add(2, "delete", delete.step.phase().as_str(), None);
 	}
 	if let Some(job) = state.forks.job(name) {
 		add(3, "fork", job.activity_phase(), Some(job.spec.operation_id));

@@ -26,6 +26,15 @@ pub struct TabletCoordinatorSubject {
 	subject: Vec<u8>,
 }
 
+/// Uses the coordinator's existing RequestStop payload with permanent retirement semantics.
+#[derive(Clone, Debug, PartialEq, Eq, rivet_keys::UpsSubject)]
+#[ups(subject = [DEPOT, RETIRE_WORKER, worker_id])]
+pub struct RetireWorkerSubject {
+	worker_id: WorkerId,
+	#[subject]
+	subject: Vec<u8>,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, rivet_keys::UpsSubject)]
 #[ups(subject = [DEPOT, KV_COMMAND, worker_id])]
 pub struct KvCommandSubject {

@@ -22,7 +22,8 @@ use tokio::{
 };
 
 use super::{
-	EngineForward, NODE_TOKEN_SECRET, kits, reach_cluster, read_deploy_info_with, tool_output,
+	ClusterArgs, EngineForward, NODE_TOKEN_SECRET, reach_cluster, read_deploy_info_with,
+	tool_output,
 };
 
 /// The largest request head the proxy reads before giving up on a connection.
@@ -31,7 +32,7 @@ const MAX_HEAD: usize = 64 * 1024;
 #[derive(Parser)]
 pub struct TunnelOpts {
 	#[command(flatten)]
-	target: kits::ClusterArgs,
+	target: ClusterArgs,
 	/// Local port to listen on, on 127.0.0.1.
 	#[arg(long, default_value_t = 6420)]
 	port: u16,
@@ -43,14 +44,17 @@ pub struct TunnelOpts {
 
 impl TunnelOpts {
 	pub async fn execute(self) -> Result<()> {
-		let target = self.target.resolve()?;
+		let target = self.target.resolve(true).await?;
 		let flag = target.flag.clone();
 		let (kube, node_ns, found) = reach_cluster(&target).await?;
+		// The tunnel stays open until Ctrl+C; the cluster's checkout is not needed past here, so
+		// its lock goes now and other rivet byoc commands can run meanwhile.
+		drop(target);
 		let info = read_deploy_info_with(&kube, &node_ns).await?;
 		if let Some(found) = &found {
 			if info.cluster != found.identity.cluster {
 				bail!(
-					"the Kubernetes cluster {} holds Rivet cluster {}, not {}; check which kit you meant",
+					"the Kubernetes cluster {} holds Rivet cluster {}, not {}; check which cluster you meant",
 					found.kubernetes_cluster,
 					info.cluster,
 					found.display_name()
@@ -80,7 +84,7 @@ impl TunnelOpts {
 			let token = token.trim().to_owned();
 			if token.is_empty() {
 				bail!(
-					"the cluster has no admin token for the tunnel; run rivet byoc apply{flag}, which creates it, or pass --no-auth"
+					"the cluster has no admin token for the tunnel; run rivet byoc setup{flag}, which creates it, or pass --no-auth"
 				);
 			}
 			Some(Arc::new(token))
@@ -98,7 +102,7 @@ impl TunnelOpts {
 
 		let unreachable = || {
 			format!(
-				"the Engine is not reachable. Rivet installs it within a few minutes of the cluster being created; check it with: rivet byoc doctor{flag}"
+				"the control plane is not reachable. Rivet installs it within a few minutes of the cluster being created; check it with: rivet byoc doctor{flag}"
 			)
 		};
 		let mut forward = EngineForward::open(&kube, &info.engine_namespace)
@@ -117,16 +121,39 @@ impl TunnelOpts {
 			"without adding a token"
 		};
 		eprintln!(
-			"Engine of {cluster} at http://127.0.0.1:{} ({auth}). Open until Ctrl+C.",
+			"Control plane of {cluster} at http://127.0.0.1:{} ({auth}). Open until Ctrl+C.",
 			self.port
 		);
 
 		tokio::select! {
 			result = serve(listener, upstream, token) => result,
 			_ = forward.exited() => bail!("lost the connection to the cluster; run rivet byoc tunnel{flag} again"),
-			_ = tokio::signal::ctrl_c() => Ok(()),
+			_ = stop_signal() => Ok(()),
 		}
 	}
+}
+
+/// Waits for Ctrl+C, or on Unix for SIGTERM or SIGHUP (a `kill` or a closed terminal), so the
+/// tunnel stops its port-forward and removes its kubeconfig on each.
+async fn stop_signal() {
+	#[cfg(unix)]
+	{
+		use tokio::signal::unix::{SignalKind, signal};
+		let (Ok(mut term), Ok(mut hangup)) = (
+			signal(SignalKind::terminate()),
+			signal(SignalKind::hangup()),
+		) else {
+			tokio::signal::ctrl_c().await.ok();
+			return;
+		};
+		tokio::select! {
+			_ = tokio::signal::ctrl_c() => {}
+			_ = term.recv() => {}
+			_ = hangup.recv() => {}
+		}
+	}
+	#[cfg(not(unix))]
+	tokio::signal::ctrl_c().await.ok();
 }
 
 /// Checks that the Engine answers its health check at `upstream`.
@@ -136,10 +163,10 @@ async fn engine_health(upstream: SocketAddr) -> Result<()> {
 		.timeout(std::time::Duration::from_secs(10))
 		.send()
 		.await
-		.context("ask the Engine for its health")?;
+		.context("ask the control plane for its health")?;
 	if !response.status().is_success() {
 		bail!(
-			"the Engine's health check answered HTTP {}",
+			"the control plane's health check answered HTTP {}",
 			response.status()
 		);
 	}
@@ -214,7 +241,7 @@ async fn proxy(
 				.write_all(b"HTTP/1.1 502 Bad Gateway\r\nconnection: close\r\ncontent-length: 0\r\n\r\n")
 				.await
 				.ok();
-				return Err(error).context("connect to the Engine");
+				return Err(error).context("connect to the control plane");
 			}
 		};
 	server.write_all(rewritten.as_bytes()).await?;

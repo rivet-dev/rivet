@@ -126,7 +126,8 @@ pub(crate) fn completed_envelope(
 pub async fn read(store: &dyn ObjectStore) -> ReadResult {
 	read_inner(store, false).await
 }
-pub(crate) async fn read_alarm(store: &dyn ObjectStore) -> ReadResult {
+/// Reads the manifest together with its alarm index initialization state.
+pub async fn read_alarm(store: &dyn ObjectStore) -> ReadResult {
 	read_inner(store, true).await
 }
 async fn read_inner(store: &dyn ObjectStore, alarms: bool) -> ReadResult {

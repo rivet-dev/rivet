@@ -102,8 +102,13 @@ pub struct ActiveEnvoyIndexVersionPrefix {
 	pub version: DescendingU64,
 }
 
-// Pre-version allocation rows remain readable during rolling upgrades. Their value uses the
-// same versioned codec; only the key lacks the version component.
+/// Legacy route layout that 3.0.0 wrote and still lists: the heartbeat follows the actor name
+/// directly, with no envoy version between them. The current layout is [`ActiveEnvoyIndexKey`].
+/// A route is written here instead while the fleet's `pegboard.actor` write version is below
+/// the one that carries envoy versions, so a 3.0.0 worker may still serve the pool. Listings
+/// read these routes, and deletes remove them, only for envoy state at
+/// `ENVOY_VERSION_BEFORE_VERSIONS`, the version such a state reads back as. The value uses the
+/// same versioned codec as the current layout.
 #[derive(Clone, Debug, PartialEq, Eq, rivet_keys::VolumeKvKey)]
 #[kv(key = [ENVOY, name, heartbeat_unix_ms, envoy_key], value = vbare_selected(rivet_data::versioned::ActiveEnvoyIndexEntry))]
 pub struct LegacyActiveEnvoyIndexKey {

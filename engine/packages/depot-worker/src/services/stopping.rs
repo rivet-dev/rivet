@@ -5,7 +5,7 @@ use anyhow::Result;
 use futures_util::FutureExt;
 use rivet_config::Config;
 use rivet_data::generated::depot_tablet_coordinator_protocol_v1::{
-	RequestStop, StopPending, TabletCoordinatorRequest, TabletCoordinatorResponse,
+	RequestStop, StopPending, TabletCoordinatorResponse,
 };
 use rivet_env::capabilities::shutdown::Shutdown;
 use rivet_singleton_coordinator::{
@@ -161,6 +161,28 @@ pub async fn wait_for_permit(
 			.saturating_sub(settings.stop_teardown_ms())
 			.saturating_sub(handover_reserve_ms),
 	);
+	wait(config, pubsub, topology, store, Some(deadline)).await
+}
+
+/// Retirement keeps serving until the coordinator has moved every vote to a successor.
+pub async fn wait_for_retirement(
+	config: &Config,
+	pubsub: PubSub,
+	topology: Arc<Topology>,
+	store: Arc<dyn object_store::ObjectStore>,
+) -> Result<()> {
+	wait(config, pubsub, topology, store, None).await
+}
+
+async fn wait(
+	config: &Config,
+	pubsub: PubSub,
+	topology: Arc<Topology>,
+	store: Arc<dyn object_store::ObjectStore>,
+	deadline: Option<u64>,
+) -> Result<()> {
+	let settings = config.depot();
+	let retire = deadline.is_none();
 	let clock = pubsub.env().clock();
 	let mut phase = Stopping::new(clock.observe()?.boot_ms);
 	let request = RequestStop {
@@ -179,41 +201,38 @@ pub async fn wait_for_permit(
 		Duration::from_millis(settings.volume_request_timeout_ms()),
 	)?;
 	tracing::info!(
-		deadline_boot_ms = deadline,
+		?deadline,
+		retire,
 		"storage worker waiting for stop permit; admission remains active"
 	);
-	loop {
-		let now = clock.observe()?.boot_ms;
-		if now >= deadline {
-			break;
-		}
-		let response = rivet_env::timeout_at(
-			clock.as_ref(),
-			deadline,
-			requests.request(TabletCoordinatorRequest::RequestStop(request.clone())),
-		)
-		.await;
-		match response {
-			Ok(Ok(TabletCoordinatorResponse::StopPermitted)) => {
-				phase.result = "permitted";
-				tracing::info!("storage worker received durable stop permit");
-				return Ok(());
+	let poll = async {
+		loop {
+			match requests.request_stop(request.clone(), retire).await {
+				Ok(TabletCoordinatorResponse::StopPermitted) => {
+					phase.result = "permitted";
+					tracing::info!(retire, "storage worker received durable stop permit");
+					return Ok(());
+				}
+				Ok(TabletCoordinatorResponse::StopPending(pending)) => {
+					phase.observe(pending, clock.observe()?.boot_ms);
+				}
+				other => {
+					tracing::warn!(retire, result = ?other, "stop request failed; retrying while serving")
+				}
 			}
-			Ok(Ok(TabletCoordinatorResponse::StopPending(pending))) => {
-				phase.observe(pending, clock.observe()?.boot_ms)
-			}
-			other => tracing::warn!(result = ?other, "stop request failed; retrying while serving"),
-		}
-		phase.warn(clock.observe()?.boot_ms);
-		let _ = rivet_env::timeout_at(
-			clock.as_ref(),
-			deadline,
+			phase.warn(clock.observe()?.boot_ms);
 			rivet_env::sleep(
 				clock.as_ref(),
 				Duration::from_millis(settings.stop_poll_ms()),
-			),
-		)
-		.await;
+			)
+			.await?;
+		}
+	};
+	let Some(deadline) = deadline else {
+		return poll.await;
+	};
+	if let Ok(result) = rivet_env::timeout_at(clock.as_ref(), deadline, poll).await {
+		return result;
 	}
 	phase.result = "timeout";
 	if let Some(pending) = &phase.pending {

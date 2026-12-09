@@ -178,9 +178,24 @@ pub async fn resolve_auth(flag: Option<&str>, cloud_api: &str) -> Result<Auth> {
 		});
 	}
 
-	bail!(
-		"not signed in to Rivet Cloud; run `rivet login`, or pass --token / set RIVET_CLOUD_TOKEN for CI"
-	)
+	bail!("{NOT_SIGNED_IN}")
+}
+
+/// What [`resolve_auth`] fails with when there is no login, token or saved token at all.
+pub const NOT_SIGNED_IN: &str = "not signed in to Rivet Cloud; run `rivet login`, or pass --token / set RIVET_CLOUD_TOKEN for CI";
+
+/// Whether `error` is [`resolve_auth`] finding no login at all, rather than one that failed.
+pub fn is_not_signed_in(error: &anyhow::Error) -> bool {
+	error.to_string() == NOT_SIGNED_IN
+}
+
+/// What a `rivet login` session fails with when Rivet Cloud no longer refreshes it, which also
+/// removes it.
+pub const SESSION_EXPIRED: &str = "your Rivet Cloud session expired; run `rivet login` again";
+
+/// Whether `error` is the saved `rivet login` session having expired or been revoked.
+pub fn is_session_expired(error: &anyhow::Error) -> bool {
+	error.to_string() == SESSION_EXPIRED
 }
 
 /// The access token of the saved `rivet login` session for `cloud_api`,
@@ -268,6 +283,26 @@ pub async fn login(
 	open_browser: bool,
 	extra_scopes: &[String],
 ) -> Result<Session> {
+	start_login(cloud_api, open_browser, extra_scopes)
+		.await?
+		.wait()
+		.await
+}
+
+/// A device-flow sign-in whose code is shown, waiting for approval in the browser.
+pub struct PendingLogin {
+	http: reqwest::Client,
+	cloud_api: String,
+	device: DeviceCodeResponse,
+}
+
+/// The first half of [`login`]: requests the code and shows it, opening the browser when
+/// `open_browser` and it can.
+pub async fn start_login(
+	cloud_api: &str,
+	open_browser: bool,
+	extra_scopes: &[String],
+) -> Result<PendingLogin> {
 	let mut scopes: Vec<&str> = BASE_SCOPES.to_vec();
 	for scope in extra_scopes {
 		if !scopes.contains(&scope.as_str()) {
@@ -308,45 +343,62 @@ pub async fn login(
 	eprintln!();
 	eprintln!("waiting for approval...");
 
-	let deadline = SystemTime::now() + Duration::from_secs(device.expires_in);
-	let mut interval = Duration::from_secs(device.interval.max(1));
-	loop {
-		sleep(interval).await;
-		if SystemTime::now() > deadline {
-			bail!("the sign-in code expired; run `rivet login` again");
-		}
+	Ok(PendingLogin {
+		http,
+		cloud_api: cloud_api.to_owned(),
+		device,
+	})
+}
 
-		let response = http
-			.post(endpoint(cloud_api, "api/auth/device/token")?)
-			.json(&json!({
-				"grant_type": "urn:ietf:params:oauth:grant-type:device_code",
-				"device_code": device.device_code,
-				"client_id": CLIENT_ID,
-			}))
-			.send()
-			.await
-			.context("poll device token")?;
-		let status = response.status();
-		let text = response.text().await.unwrap_or_default();
-		if status.is_success() {
-			let token: TokenResponse =
-				serde_json::from_str(&text).context("invalid token response")?;
-			let session = session_from(token);
-			save_session(cloud_api, Some(&session))?;
-			return Ok(session);
-		}
+impl PendingLogin {
+	/// The second half of [`login`]: waits for approval, then saves the session.
+	pub async fn wait(self) -> Result<Session> {
+		let PendingLogin {
+			http,
+			cloud_api,
+			device,
+		} = self;
+		let cloud_api = cloud_api.as_str();
+		let deadline = SystemTime::now() + Duration::from_secs(device.expires_in);
+		let mut interval = Duration::from_secs(device.interval.max(1));
+		loop {
+			sleep(interval).await;
+			if SystemTime::now() > deadline {
+				bail!("the sign-in code expired; run `rivet login` again");
+			}
 
-		let error: OAuthError = serde_json::from_str(&text)
-			.with_context(|| format!("sign-in failed ({status}): {text}"))?;
-		match error.error.as_str() {
-			"authorization_pending" => {}
-			"slow_down" => interval += Duration::from_secs(5),
-			"access_denied" => bail!("sign-in was denied in the browser"),
-			"expired_token" => bail!("the sign-in code expired; run `rivet login` again"),
-			_ => bail!(
-				"sign-in failed: {}",
-				error.error_description.unwrap_or(error.error)
-			),
+			let response = http
+				.post(endpoint(cloud_api, "api/auth/device/token")?)
+				.json(&json!({
+					"grant_type": "urn:ietf:params:oauth:grant-type:device_code",
+					"device_code": device.device_code,
+					"client_id": CLIENT_ID,
+				}))
+				.send()
+				.await
+				.context("poll device token")?;
+			let status = response.status();
+			let text = response.text().await.unwrap_or_default();
+			if status.is_success() {
+				let token: TokenResponse =
+					serde_json::from_str(&text).context("invalid token response")?;
+				let session = session_from(token);
+				save_session(cloud_api, Some(&session))?;
+				return Ok(session);
+			}
+
+			let error: OAuthError = serde_json::from_str(&text)
+				.with_context(|| format!("sign-in failed ({status}): {text}"))?;
+			match error.error.as_str() {
+				"authorization_pending" => {}
+				"slow_down" => interval += Duration::from_secs(5),
+				"access_denied" => bail!("sign-in was denied in the browser"),
+				"expired_token" => bail!("the sign-in code expired; run `rivet login` again"),
+				_ => bail!(
+					"sign-in failed: {}",
+					error.error_description.unwrap_or(error.error)
+				),
+			}
 		}
 	}
 }
@@ -390,7 +442,7 @@ async fn refresh(cloud_api: &str, session: &Session) -> Result<Session> {
 	}
 	if status.is_client_error() {
 		save_session(cloud_api, None)?;
-		bail!("your Rivet Cloud session expired; run `rivet login` again");
+		bail!("{SESSION_EXPIRED}");
 	}
 	bail!("could not refresh Rivet Cloud session ({status}): {text}")
 }

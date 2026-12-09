@@ -9,8 +9,8 @@
 //! fresh quorum evidence and permission still requires a later observation of the target.
 
 use super::{
-	LoadedVolume, MaintainerPhase, MaintainerState, filesystem, membership, poll, repair, stop,
-	unload,
+	LoadedVolume, MaintainerPhase, MaintainerState, filesystem, member_repair, membership, poll,
+	repair, stop, unload,
 };
 use crate::tablet_maintainer_machine::{
 	Effects,
@@ -264,6 +264,13 @@ pub(super) fn completed(state: &mut MaintainerState, fx: &mut Effects) {
 			.remove(&worker)
 			.expect("startup session");
 		let warn = state.now_boot_ms >= session.next_warning_at_boot_ms;
+		let set = &state.tablet.replica_set;
+		let stable_pair = set.members.len() == 2
+			&& set.phase == TabletPhase::Stable
+			&& state.config.tuning().max_member_repair_loads > 0;
+		let retained_voter = set.members.len() == 2
+			&& matches!(&set.phase, TabletPhase::Learning(phase)
+				if phase.next.as_slice() == [*worker.as_bytes()]);
 		let mut sample = Vec::new();
 		session.remaining.retain(|key, goal| {
 			let Some(volume) = state.loaded_volumes.get(key) else {
@@ -312,6 +319,13 @@ pub(super) fn completed(state: &mut MaintainerState, fx: &mut Effects) {
 				}
 				return false;
 			}
+			// Complete an exact-cold match before a two-voter startup session can finish.
+			// Learning may start after the returning worker stops sending readiness checks.
+			let cold_repair = if cold_observed && (stable_pair || retained_voter) {
+				cold_repair_source(state, key, &worker, &goal.committed)
+			} else {
+				None
+			};
 			let ready = observed.is_some_and(|replica| {
 				if !covers_floor(&replica.appended, &goal.committed) {
 					return false;
@@ -322,6 +336,8 @@ pub(super) fn completed(state: &mut MaintainerState, fx: &mut Effects) {
 						history_order(&replica.appended) >= history_order(bound)
 					});
 				hot || cold_observed
+					&& (!(retained_voter || cold_repair.is_some())
+						|| replica.status == VolumeLogReplicaStatus::InSync)
 					&& stop::covered_by_cold(
 						state,
 						key,
@@ -365,7 +381,11 @@ pub(super) fn completed(state: &mut MaintainerState, fx: &mut Effects) {
 			});
 			// An intact cold replica can load its record and reconstruct an absent joiner
 			// even before a quorum answers. Log matching requires a fresh voting quorum.
-			stop::recover_replica(state, key, &worker, fx);
+			if let Some(repair) = cold_repair {
+				apply_cold_repair(state, key, &worker, observed.cloned(), repair, fx);
+			} else {
+				stop::recover_replica(state, key, &worker, fx);
+			}
 			if needs_repair {
 				repairs.push((
 					goal.next_repair_at_boot_ms,
@@ -413,6 +433,63 @@ pub(super) fn completed(state: &mut MaintainerState, fx: &mut Effects) {
 			break;
 		}
 		repair_stale(state, &key, &worker, started_at_boot_ms, fx);
+	}
+}
+
+/// Repair needs a live source at the durable row. Matching also needs a fresh proof
+/// from both installed voters. An absent replica can only be loaded as Repairing.
+fn cold_repair_source(
+	state: &MaintainerState,
+	key: &VolumeLogKey,
+	worker: &WorkerId,
+	committed: &VolumeLogPosition,
+) -> Option<member_repair::LoadSource> {
+	let volume = &state.loaded_volumes[key];
+	let observations = state.stop_checks.startup.observations.get(key)?;
+	let target = observations.get(worker);
+	if target.is_some_and(|replica| replica.status != VolumeLogReplicaStatus::Repairing) {
+		return None;
+	}
+	let source = stop::cold_reload_source(state, key, volume, Some(observations), true)?;
+	if !covers_floor(&source.cold, committed)
+		|| !covers_floor(&source.cold, &filesystem::committed_prefix(state, key))
+	{
+		return None;
+	}
+	target
+		.is_none_or(|replica| {
+			stop::covered_by_cold(
+				state,
+				key,
+				volume,
+				Some(observations),
+				*worker.as_bytes(),
+				replica,
+			)
+		})
+		.then_some(source)
+}
+
+fn apply_cold_repair(
+	state: &mut MaintainerState,
+	key: &VolumeLogKey,
+	worker: &WorkerId,
+	target: Option<VolumeLogReplicaState>,
+	source: member_repair::LoadSource,
+	fx: &mut Effects,
+) {
+	if state.operations.index().loads.contains_key(key)
+		|| state.operations.index().forget_orphans.contains_key(key)
+		|| super::forks::holds_key(state, &key.0.volume_key)
+		|| super::maintainer_log::replay::pending_for(state, &key.0.volume_key)
+		|| super::operator_repair::claims::holds(state, key)
+	{
+		return;
+	}
+	if let Some(replica) = target {
+		member_repair::match_at_cold(state, key.clone(), worker.clone(), replica, source, fx);
+	} else {
+		member_repair::absent_at_cold(state, key.clone(), worker.clone(), source, fx);
 	}
 }
 

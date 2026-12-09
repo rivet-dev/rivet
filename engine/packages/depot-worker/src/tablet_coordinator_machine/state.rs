@@ -66,6 +66,8 @@ pub struct State {
 	pub(crate) alarms: alarms::AlarmManifestState,
 	pub stop_rounds: std::collections::BTreeMap<[u8; 16], StopRound>,
 	pub phase: Phase,
+	/// Last confirmed assignment for read-only telemetry while the next CAS is in flight.
+	pub(super) confirmed_manifest: Option<std::sync::Arc<TabletManifest>>,
 	pub queued: VecDeque<Command>,
 	pub max_requests: usize,
 	pub operation_timeout_ms: u64,
@@ -94,6 +96,7 @@ impl Default for State {
 			phase: Phase::Waiting {
 				context: ReadContext::Takeover,
 			},
+			confirmed_manifest: None,
 			queued: VecDeque::new(),
 			max_requests: 128,
 			stop_rounds: Default::default(),
@@ -157,6 +160,7 @@ impl State {
 	/// Authority loss rejects callers without treating cancellation as rollback of a sent CAS.
 	pub(super) fn stop(&mut self, effects: &mut Effects) {
 		let previous = std::mem::replace(&mut self.phase, Phase::Stopped);
+		self.confirmed_manifest = None;
 		self.stop_rounds.clear();
 		match previous {
 			Phase::Reading { operation, context } => {
@@ -386,6 +390,7 @@ impl State {
 				completion,
 			} => self.stop_confirmed(request_id, completion, effects),
 		}
+		self.confirmed_manifest = Some(std::sync::Arc::new(write.manifest.clone()));
 		self.phase = Phase::Ready(StoredManifest {
 			manifest: write.manifest,
 			etag,

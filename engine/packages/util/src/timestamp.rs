@@ -39,6 +39,10 @@ pub fn to_string(ts: i64) -> Result<String> {
 	Ok(to_chrono(ts)?.to_rfc3339_openapi())
 }
 
+pub fn from_rfc3339(timestamp: &str) -> Result<i64> {
+	Ok(DateTime::parse_from_rfc3339(timestamp)?.timestamp_millis())
+}
+
 pub trait DateTimeExt {
 	fn to_rfc7231(&self) -> String;
 	fn to_rfc3339_openapi(&self) -> String;

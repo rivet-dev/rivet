@@ -2,7 +2,7 @@
 
 use crate::tablet_maintainer_machine::runner::{SplitReportFuture, SplitReporter};
 use anyhow::{Result, bail, ensure};
-use depot_types::keys::pubsub::TabletCoordinatorSubject;
+use depot_types::keys::pubsub::{RetireWorkerSubject, TabletCoordinatorSubject};
 use rivet_data::{
 	generated::depot_tablet_coordinator_protocol_v1::{
 		AlarmCoordinatorRequest, AlarmIndexReady, AlarmSplitPrepared, SplitPrepared,
@@ -76,6 +76,28 @@ impl CoordinatorRequests {
 		&self,
 		request: AlarmCoordinatorRequest,
 	) -> Result<TabletCoordinatorResponse> {
+		self.send(request, false).await
+	}
+
+	pub(crate) async fn request_stop(
+		&self,
+		request: rivet_data::generated::depot_tablet_coordinator_protocol_v1::RequestStop,
+		retire: bool,
+	) -> Result<TabletCoordinatorResponse> {
+		self.send(
+			AlarmCoordinatorRequest::TabletCoordinatorRequest(
+				TabletCoordinatorRequest::RequestStop(request),
+			),
+			retire,
+		)
+		.await
+	}
+
+	async fn send(
+		&self,
+		request: AlarmCoordinatorRequest,
+		retire: bool,
+	) -> Result<TabletCoordinatorResponse> {
 		let clock = self.pubsub.env().clock();
 		let deadline = rivet_env::deadline_after(clock.as_ref(), self.timeout)?;
 		ensure!(
@@ -90,7 +112,13 @@ impl CoordinatorRequests {
 			}
 		};
 
-		let subject = TabletCoordinatorSubject::new(worker.clone());
+		let subject = if retire {
+			RetireWorkerSubject::new(worker.clone()).as_ref().to_vec()
+		} else {
+			TabletCoordinatorSubject::new(worker.clone())
+				.as_ref()
+				.to_vec()
+		};
 		let _reservation = self.pubsub.reserve_request_subject(
 			&subject,
 			universalpubsub::RequestClass::DepotCoordinator,

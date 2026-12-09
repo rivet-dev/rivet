@@ -35,9 +35,8 @@
 //! found. Legacy entries carry no actor count, so they are candidates only when the ring has none
 //! at that version.
 use crate::index::{
-	active_envoy_window_start, bound_slice, defer_queued_heartbeat_for_reconciliation,
-	delete_active_envoy_entries, ensure_active_envoy_versions, oldest_eligible_heartbeat,
-	prepare_active_envoy_index, prepare_active_envoy_index_with_budget, read_active_envoy_state,
+	active_envoy_window_start, bound_slice, delete_active_envoy_entries,
+	ensure_active_envoy_versions, oldest_eligible_heartbeat, read_active_envoy_state,
 	shrink_index_page,
 };
 use crate::keys::kv::{
@@ -653,11 +652,9 @@ pub(crate) async fn heartbeats_handler(
 		"too many heartbeats in one command"
 	);
 	let _lock = lock_pool(&db).await?;
-	defer_queued_heartbeat_for_reconciliation(&db).await?;
 
 	// A heartbeat is the envoy's admission, so it lands only in a pool that exists here. A pool
 	// whose configuration is still in the namespace catalog is moved by the caller first.
-	let read_started = clock.boot_ms()?;
 	let mut txn = db.begin().await?;
 	let record = read_record(&mut txn).await?;
 	drop(txn);
@@ -681,16 +678,6 @@ pub(crate) async fn heartbeats_handler(
 			unmigrated: false,
 		});
 	}
-
-	// The legacy rows a heartbeat replaces must be in their reconciled layout first.
-	let record_read_ms = clock.boot_ms()?.saturating_sub(read_started);
-	let reconciliation_budget_ms = db.admitted_budget_ms().saturating_sub(record_read_ms);
-	prepare_active_envoy_index_with_budget(
-		&db,
-		db.write_version(VersionFamily::PEGBOARD_ACTOR)?,
-		reconciliation_budget_ms,
-	)
-	.await?;
 
 	// Version catalogs are monotonic hints a pick walks, published before any entry under them.
 	let mut names_by_version = BTreeMap::<u32, BTreeSet<String>>::new();
@@ -896,6 +883,10 @@ async fn walk_from(
 /// Up to one live legacy envoy of `name` at `version` per pivot, each pivot choosing among the
 /// first [`PICK_MAX_SCAN`] entries of the version's eligibility window. Legacy entries have no
 /// actor count, so every candidate reports zero.
+///
+/// 3.0.0's unversioned route layout is never read here: a pick finds versions through stamps,
+/// which exist only once every storage worker reads `pegboard.pool`, so no 3.0.0 worker is live,
+/// and every route a later worker writes has a versioned copy.
 async fn legacy_candidates(
 	snapshot: &mut Transaction,
 	name: &str,
@@ -961,9 +952,6 @@ pub(crate) async fn pick_handler(
 		PICK_SAMPLES * 4
 	);
 
-	// The legacy entries a pick may fall back to must be in their reconciled layout. After the
-	// opening's first reconciliation this only takes the opening's lock.
-	prepare_active_envoy_index(&db, db.write_version(VersionFamily::PEGBOARD_ACTOR)?).await?;
 	let now_unix_ms = clock.observe()?.unix_ms;
 	let oldest_eligible = oldest_eligible_heartbeat(now_unix_ms);
 	let lost_before = now_unix_ms.saturating_sub(lost_threshold_ms);

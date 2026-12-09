@@ -14,7 +14,9 @@ use rivet_data::generated::{
 		StopReadinessResponse as Response,
 	},
 	shared_depot_fs_v2::FsVolumeStatus,
-	shared_depot_types_v1::{TabletPhase, VolumeBlocker, VolumeLogReplicaStatus},
+	shared_depot_types_v1::{
+		ClientIdentity, TabletPhase, VolumeBlocker, VolumeHolder, VolumeLogReplicaStatus,
+	},
 };
 use rivet_topology::worker::WorkerId;
 use serde::{Deserialize, Serialize};
@@ -418,7 +420,8 @@ pub(crate) fn completed(state: &mut MaintainerState, effects: &mut Effects) {
 				}
 				if observed.is_none()
 					&& matches!(request.purpose, ReadinessPurpose::Stop)
-					&& let Some(source) = cold_reload_source(state, key, volume, observations)
+					&& let Some(source) =
+						cold_reload_source(state, key, volume, observations, false)
 				{
 					reloads.insert((key.clone(), WorkerId::from_bytes(*worker)), source);
 				}
@@ -540,7 +543,7 @@ pub(super) fn recover_replica(
 		.and_then(|answers| answers.get(worker))
 		.is_none()
 	{
-		cold_reload_source(state, key, volume, observations)
+		cold_reload_source(state, key, volume, observations, false)
 	} else {
 		None
 	};
@@ -561,13 +564,14 @@ pub(super) fn recover_replica(
 /// A durable row and a fresh intact replica authorize nonvoting reconstruction only. Existing
 /// replicas are returned unchanged by Load, including an unseen suffix. Only the later fresh
 /// quorum proof in `covered_by_cold` may count the reconstructed replica for permission.
-fn cold_reload_source(
+pub(super) fn cold_reload_source(
 	state: &MaintainerState,
 	key: &VolumeLogKey,
 	volume: &super::LoadedVolume,
 	observations: Option<&BTreeMap<WorkerId, VolumeLogReplicaState>>,
+	for_voter_repair: bool,
 ) -> Option<super::member_repair::LoadSource> {
-	if !matches!(state.tablet.replica_set.phase, TabletPhase::Stable) {
+	if !for_voter_repair && state.tablet.replica_set.phase != TabletPhase::Stable {
 		return None;
 	}
 	let observations = observations?;
@@ -589,6 +593,9 @@ fn cold_reload_source(
 		return None;
 	}
 	let cold_quorum = observations.iter().any(|(worker, replica)| {
+		if for_voter_repair {
+			return false;
+		}
 		covered_by_cold(
 			state,
 			key,
@@ -609,23 +616,29 @@ fn cold_reload_source(
 	if !cold_quorum && !in_sync_source {
 		return None;
 	}
-	let mut fence = None;
+	let mut fence: Option<(&ClientIdentity, Option<&VolumeHolder>)> = None;
 	for replica in volume.members.values().chain(observations.values()) {
 		let Some(client) = replica.claimed_client.as_ref() else {
 			continue;
 		};
+		let observed_holder = replica.claimed_holder.as_ref();
 		if let Some((previous, holder)) = fence {
-			let previous: &rivet_data::generated::shared_depot_types_v1::ClientIdentity = previous;
-			if previous.client_epoch == client.client_epoch
-				&& (previous != client || holder != replica.claimed_holder.as_ref())
-			{
-				return None;
+			if previous.client_epoch == client.client_epoch {
+				// A trim can copy the seal without its holder. Keep the known holder
+				// when repairing a voter, and reject conflicting identities or holders.
+				let holder_conflict = holder != observed_holder
+					&& (!for_voter_repair || holder.is_some() && observed_holder.is_some());
+				if previous != client || holder_conflict {
+					return None;
+				}
+				fence = Some((client, holder.or(observed_holder)));
+				continue;
 			}
 			if previous.client_epoch > client.client_epoch {
 				continue;
 			}
 		}
-		fence = Some((client, replica.claimed_holder.as_ref()));
+		fence = Some((client, observed_holder));
 	}
 	Some(super::member_repair::LoadSource {
 		cold: volume.stored_row.as_deref()?.cold.clone(),
@@ -643,8 +656,7 @@ fn cold_reload_source(
 /// stored cold row, no observed member holds or knows a commit above it, and the replica ends
 /// exactly at that row without lost entries. An acknowledged entry above the row would be on one
 /// of that quorum, so every entry acknowledged by then is in the cold store and on this replica.
-/// For a Repairing replica only its status keeps it from voting, and the next open
-/// of the volume promotes it.
+/// A Repairing replica still needs an exact-tail match before voting.
 ///
 /// The round fences no client, as for an in-sync survivor: a live client may still commit above
 /// the row afterwards on its in-sync members and must bring this member in sync itself before it

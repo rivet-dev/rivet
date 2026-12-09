@@ -53,6 +53,8 @@ pub enum Event {
 		request_id: u64,
 		request: rivet_data::generated::depot_tablet_coordinator_protocol_v1::RequestStop,
 		topology: super::types::StopTopology,
+		/// Require the successor to be sole voter before issuing the stop permit.
+		retire: bool,
 	},
 	/// **When**
 	///

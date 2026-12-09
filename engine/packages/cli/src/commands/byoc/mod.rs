@@ -1,40 +1,57 @@
-//! `rivet byoc`: install and run a BYOC cluster from an extracted BYOC kit, and deploy actor nodes
-//! to it. Every subcommand wraps what the kit's `docs/MANUAL_DEPLOYMENT.md` does by hand with
-//! Terraform, Helm and kubectl.
+//! `rivet byoc`: install and run a BYOC cluster, and deploy actor nodes to it. A cluster is one
+//! Terraform root of the BYOC kit (`gcp/` or `aws/`) plus its state; the cluster's state bucket, in
+//! the customer's cloud, holds the shared copy of both, so every command works from any machine
+//! (see `work`). Every subcommand wraps what the Terraform quickstart
+//! (<https://rivet.dev/docs/deploy/byoc/guide/terraform/>) and the kit's `docs/TERRAFORM.md`
+//! do by hand with Terraform, Helm and kubectl.
 
-use std::io::{IsTerminal, Write};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand, ValueEnum};
 use tokio::io::AsyncReadExt;
 
+use crate::progress;
 use crate::terminal::is_interactive;
 
+mod api;
 mod approval;
+mod bucket;
 mod cluster;
+mod docker;
 mod doctor;
-mod kits;
+mod endpoints;
+mod install_code;
 mod nodes;
 mod secret;
+mod token;
+mod tools;
 mod tunnel;
-mod update;
+mod upgrade;
 mod wizard;
+mod work;
 
+use api::Rivet;
+use bucket::{Bucket, Lookup};
 use cluster::Kube;
+use work::ClusterArgs;
 
-/// The install code variable the kit's Terraform reads on the first apply.
+/// The install code variable the kit's Terraform reads when the cluster has no token yet. Agents
+/// set it with a code from `createInstallCode`; otherwise apply creates one with the Rivet login.
 const INSTALL_CODE: &str = "RIVET_BYOC_INSTALL_CODE";
 
-/// Set to 1 in Terraform's environment, with the install code, when apply replaces the cluster
-/// token: the kit's token helper then overwrites the token Secrets instead of keeping them.
+/// Set to 1 in Terraform's environment, with the install code, when `setup --rotate-token`
+/// replaces the cluster token: the kit's token helper then overwrites the token Secrets instead of
+/// keeping them.
 const REPLACE_TOKEN: &str = "RIVET_BYOC_REPLACE_TOKEN";
 
 #[derive(Parser)]
+#[command(after_help = tools::help())]
 pub struct Opts {
 	#[command(subcommand)]
 	command: Commands,
@@ -42,36 +59,43 @@ pub struct Opts {
 
 #[derive(Subcommand)]
 enum Commands {
-	/// Create or update the cluster with the kit's Terraform (`terraform init` and `apply`).
-	Apply(ApplyOpts),
-	/// Bring a newer kit into the kit folder, keeping the cluster's settings and state. Run
-	/// `apply` afterwards.
-	Update(update::UpdateOpts),
-	/// Enterprise edition: review and approve the commands Rivet sends to your operator.
+	/// Create or reconcile your cluster in your cloud account
+	Setup(SetupOpts),
+	/// Update your cluster in place to the latest Rivet release
+	Upgrade(upgrade::UpgradeOpts),
+	/// Export your cluster's Terraform files and state into a folder for manual use
+	Export(ExportOpts),
+	/// Delete your cluster and everything it created in your cloud account
+	Destroy(DestroyOpts),
+	/// Enterprise edition: review and approve the commands Rivet sends to your operator
 	#[command(subcommand)]
 	Ee(EeCommands),
-	/// Build and roll out your RivetKit app as a pool of actor nodes in the cluster of a BYOC kit.
-	/// Same as `rivet byoc nodes deploy`.
+	/// Build and deploy your RivetKit app as Actor nodes to your cluster. Alias for `rivet byoc
+	/// nodes deploy`
 	Deploy(DeployOpts),
-	/// Check a BYOC kit's cluster: the Engine, the operator and the actor nodes, with what to do
-	/// about each problem found. Only reads.
+	/// Diagnose problems in your cluster with read-only checks of the control plane, operator, and
+	/// Actor nodes
 	Doctor(doctor::DoctorOpts),
-	/// Set, list or delete the secrets your app reads, given to it with `rivet byoc deploy
-	/// --secret`. Values are never shown.
+	/// Set, list, or delete secrets your cluster's Actor nodes read
 	Secret(secret::SecretOpts),
-	/// Deploy, list or delete the node pools of actor nodes in the cluster.
+	/// Deploy, list, or delete Actor nodes in your cluster
 	Nodes(nodes::NodesOpts),
-	/// Reach the cluster's Engine from this machine at a local address, signed in with the
-	/// cluster's admin token. Stays open until Ctrl+C.
+	/// Reach your cluster's control plane with your cluster's admin token
 	Tunnel(tunnel::TunnelOpts),
+	/// Access your cluster's admin token
+	Token(token::TokenOpts),
+	/// Show your cluster's addresses and desired DNS records
+	Endpoints(endpoints::EndpointsOpts),
+	/// Create an install code for manual Helm or Terraform deployments
+	InstallCode(install_code::InstallCodeOpts),
 }
 
 #[derive(Subcommand)]
 enum EeCommands {
-	/// List the commands Rivet sent to the enterprise operator, waiting or done.
+	/// List the commands Rivet queued to your cluster
 	#[command(visible_alias = "cmds")]
 	Commands(CommandsOpts),
-	/// Approve a command waiting for approval, so the enterprise operator runs it.
+	/// Approve a command waiting for approval
 	Approve(ApproveOpts),
 }
 
@@ -90,61 +114,153 @@ impl Cloud {
 		}
 	}
 
+	/// The cloud's Terraform root in the BYOC kit.
 	fn root(self) -> &'static str {
 		match self {
-			Cloud::Aws => "terraform/byoc-aws",
-			Cloud::Gcp => "terraform/byoc-gcp",
+			Cloud::Aws => "aws",
+			Cloud::Gcp => "gcp",
+		}
+	}
+
+	/// The input naming the AWS account or Google Cloud project the cluster runs in.
+	/// The cloud an account names: AWS for a 12-digit account id, Google Cloud for a project id
+	/// (6 to 30 lowercase letters, digits and hyphens, starting with a letter).
+	pub fn of_account(account: &str) -> Option<Self> {
+		let bytes = account.as_bytes();
+		if bytes.len() == 12 && bytes.iter().all(u8::is_ascii_digit) {
+			return Some(Self::Aws);
+		}
+		let project = (6..=30).contains(&bytes.len())
+			&& bytes[0].is_ascii_lowercase()
+			&& bytes
+				.iter()
+				.all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || *byte == b'-')
+			&& bytes[bytes.len() - 1] != b'-';
+		project.then_some(Self::Gcp)
+	}
+
+	fn account_key(self) -> &'static str {
+		match self {
+			Cloud::Aws => "aws_account_id",
+			Cloud::Gcp => "gcp_project_id",
 		}
 	}
 }
 
 #[derive(Parser)]
-pub struct ApplyOpts {
-	/// The cloud the cluster runs in. Asked for when the kit has not been applied yet.
+pub struct SetupOpts {
+	/// First setup only: the cloud to create the cluster in. Left out, it follows --account (a
+	/// 12-digit AWS account id, else a Google Cloud project id) or --state-bucket, or is asked for.
 	#[arg(long, value_enum)]
 	cloud: Option<Cloud>,
-	/// The path to the BYOC kit folder. Defaults to the kit you are in, then the one
-	/// .rivet/project.json remembers.
-	#[arg(long, conflicts_with = "cluster")]
-	kit: Option<PathBuf>,
-	/// The cluster by name, when .rivet/project.json remembers several.
-	#[arg(long)]
+	/// The cluster by name. Defaults to the cluster of the folder you're in, or asks.
+	#[arg(long, env = "RIVET_CLUSTER")]
 	cluster: Option<String>,
-	/// Apply without asking, even when the changes delete the cluster or its data. Apply asks only
-	/// then; without a terminal it stops instead unless this is given.
+	/// The cluster's state bucket, as gs://<name> or s3://<name>. A bucket you name must already
+	/// exist. Leave it out and the first setup creates rivet-byoc-<cluster>-<id>.
+	#[arg(long, env = "RIVET_BYOC_STATE_BUCKET", value_name = "BUCKET")]
+	state_bucket: Option<String>,
+	/// The Rivet organization, when your login belongs to several.
+	#[arg(long, env = "RIVET_ORG")]
+	org: Option<String>,
+	/// Set up without asking, even when the changes delete the cluster or its data. A later setup
+	/// shows what it changes and asks only then; without a terminal it stops instead unless this
+	/// is given. The first setup never asks once its settings are confirmed.
 	#[arg(long)]
-	auto_approve: bool,
-	/// First apply only: the AWS account id or Google Cloud project id. Defaults to your login's.
+	yes: bool,
+	/// From an exported folder: set up even when the state bucket holds newer files than it.
+	#[arg(long)]
+	force: bool,
+	/// Replace the cluster token: setup creates an install code with your Rivet login (or uses
+	/// RIVET_BYOC_INSTALL_CODE) and puts its new token in the cluster. The old token stops working
+	/// and the operator and the metrics export restart.
+	#[arg(long)]
+	rotate_token: bool,
+	/// First setup only: the AWS account id or Google Cloud project id. Defaults to your login's.
 	#[arg(long)]
 	account: Option<String>,
-	/// First apply only: the region the cluster runs in.
+	/// First setup only: the region the cluster runs in.
 	#[arg(long)]
 	region: Option<String>,
-	/// First apply only: reach Rivet over HTTPS at this hostname, which you add DNS records for.
+	/// First setup only: reach Rivet over HTTPS at this hostname, which you add DNS records for.
+	/// Setup also creates a regional hostname next to it, its first label plus -<region>:
+	/// rivet.example.com gets rivet-us-east1.example.com in us-east1 (rivet-primary.example.com
+	/// for a region name over 20 characters).
 	#[arg(long, value_name = "HOSTNAME")]
 	public: Option<String>,
-	/// First apply only: reach Rivet only from inside your cloud network.
+	/// First setup only: reach Rivet only from inside your cloud network.
 	#[arg(long)]
 	private: bool,
-	/// First apply only: the Rivet Cloud API to install against, for a Rivet test environment
-	/// such as https://cloud-api.staging.rivet.dev. Saved in the kit. Defaults to production.
-	#[arg(long, value_name = "URL")]
+	/// The Rivet Cloud API, for a Rivet test environment. The first setup installs against it and
+	/// saves it in the cluster's folder; later runs use it to find the cluster. Defaults to
+	/// production.
+	#[arg(long, value_name = "URL", hide = true)]
+	cloud_api: Option<String>,
+	/// First setup only: the BYOC kit to create the cluster from, as a downloaded kit archive or
+	/// its HTTPS link. Defaults to the latest standard kit; the enterprise edition takes the
+	/// enterprise kit link Rivet sent you.
+	#[arg(long, value_name = "LINK_OR_ARCHIVE")]
+	kit: Option<String>,
+}
+
+#[derive(Parser)]
+pub struct ExportOpts {
+	/// The folder to copy the cluster's Terraform files into. It must be new or empty.
+	folder: PathBuf,
+	/// The cluster by name, or asks.
+	#[arg(long, env = "RIVET_CLUSTER")]
+	cluster: Option<String>,
+	/// The cluster's state bucket, as gs://<name> or s3://<name>, when it is not the one Rivet
+	/// Cloud has.
+	#[arg(long, env = "RIVET_BYOC_STATE_BUCKET", value_name = "BUCKET")]
+	state_bucket: Option<String>,
+	/// The Rivet organization, when your login belongs to several.
+	#[arg(long, env = "RIVET_ORG")]
+	org: Option<String>,
+	/// The Rivet Cloud API, for a Rivet test environment.
+	#[arg(long, value_name = "URL", hide = true)]
+	cloud_api: Option<String>,
+}
+
+#[derive(Parser)]
+pub struct DestroyOpts {
+	/// The cluster by name. Defaults to the cluster of the folder you're in, or asks.
+	#[arg(long, env = "RIVET_CLUSTER")]
+	cluster: Option<String>,
+	/// The cluster's state bucket, as gs://<name> or s3://<name>, when it is not the one Rivet
+	/// Cloud has.
+	#[arg(long, env = "RIVET_BYOC_STATE_BUCKET", value_name = "BUCKET")]
+	state_bucket: Option<String>,
+	/// The Rivet organization, when your login belongs to several.
+	#[arg(long, env = "RIVET_ORG")]
+	org: Option<String>,
+	/// Keep the state bucket. Without it, a destroy that finishes deletes the bucket setup created,
+	/// never one you named with --state-bucket or one holding files rivet byoc did not write.
+	#[arg(long)]
+	keep_state: bool,
+	/// Destroy without asking to type the cluster's name. Without a terminal it stops unless this
+	/// is given.
+	#[arg(long)]
+	yes: bool,
+	/// The Rivet Cloud API, for a Rivet test environment. Inside a Terraform folder, the folder's
+	/// own setting is used.
+	#[arg(long, value_name = "URL", hide = true)]
 	cloud_api: Option<String>,
 }
 
 #[derive(Parser)]
 pub struct CommandsOpts {
 	#[command(flatten)]
-	target: kits::ClusterArgs,
+	target: ClusterArgs,
 	/// The operator's namespace, when it is not the default `rivet-operator`.
 	#[arg(long, default_value = "rivet-operator")]
-	namespace: String,
+	operator_namespace: String,
 }
 
 #[derive(Parser)]
 pub struct ApproveOpts {
 	#[command(flatten)]
-	target: kits::ClusterArgs,
+	target: ClusterArgs,
 	/// The command's number, as `rivet byoc ee commands` lists it, such as `3` or `command-3`.
 	command: String,
 	/// Approve without asking to confirm, after reviewing the command with `rivet byoc ee commands`.
@@ -152,14 +268,16 @@ pub struct ApproveOpts {
 	yes: bool,
 	/// The operator's namespace, when it is not the default `rivet-operator`.
 	#[arg(long, default_value = "rivet-operator")]
-	namespace: String,
+	operator_namespace: String,
 }
 
 impl Opts {
 	pub async fn execute(self) -> Result<()> {
 		match self.command {
-			Commands::Apply(opts) => opts.execute().await,
-			Commands::Update(opts) => opts.execute().await,
+			Commands::Setup(opts) => opts.execute().await,
+			Commands::Upgrade(opts) => opts.execute().await,
+			Commands::Export(opts) => opts.execute().await,
+			Commands::Destroy(opts) => opts.execute().await,
 			Commands::Ee(EeCommands::Commands(opts)) => opts.execute().await,
 			Commands::Ee(EeCommands::Approve(opts)) => opts.execute().await,
 			Commands::Deploy(opts) => opts.execute().await,
@@ -167,6 +285,9 @@ impl Opts {
 			Commands::Secret(opts) => opts.execute().await,
 			Commands::Nodes(opts) => opts.execute().await,
 			Commands::Tunnel(opts) => opts.execute().await,
+			Commands::Token(opts) => opts.execute().await,
+			Commands::Endpoints(opts) => opts.execute().await,
+			Commands::InstallCode(opts) => opts.execute().await,
 		}
 	}
 }
@@ -213,11 +334,14 @@ fn read_chart_targets(root: &Path) -> Result<ChartTargets> {
 	chart_targets(&tfvars)
 }
 
-/// Runs a tool the kit's docs use, failing with what to install when it is missing.
+/// Runs a tool the kit's docs use, failing with what to install when it is missing. Its output
+/// goes to stderr, as stdout is kept for results.
 async fn tool(program: &str, args: &[&str]) -> Result<()> {
-	let status = tokio::process::Command::new(program)
+	let status = tools::command(program)
+		.await?
 		.args(args)
 		.env_remove(INSTALL_CODE)
+		.stdout(std::io::stderr())
 		.status()
 		.await
 		.map_err(|error| match error.kind() {
@@ -316,27 +440,21 @@ pub fn values_differ(
 /// template change reaches the cluster even when the kit's chart version was not bumped. An
 /// upgrade that changes nothing restarts nothing. It says what changed only for a newer chart or
 /// other values than the values files apply wrote. The charts keep the images Rivet set.
-async fn upgrade_charts(kit: &Path, root: &Path, cloud: Cloud) -> Result<()> {
-	if cluster::read_identity(root)?.is_none() {
-		return Ok(());
-	}
-	let found = cluster::load(kit, Some(cloud))?;
-	let kube = Kube::open(&found).await?;
+async fn upgrade_charts(root: &Path, found: &cluster::Cluster, rerun: &str) -> Result<()> {
+	let kube = Kube::open(found).await?;
 	let targets = read_chart_targets(root)?;
 	let releases = [
 		("rivet-engine", targets.engine_namespace.as_str()),
 		("rivet-operator", targets.operator_namespace.as_str()),
 	];
-	for (upgrade, (release, namespace)) in
-		helm_upgrades(kit, root, &targets).into_iter().zip(releases)
-	{
+	for (upgrade, (release, namespace)) in helm_upgrades(root, &targets).into_iter().zip(releases) {
 		let list = tool_output(
 			"helm",
 			&kube.helm(&["list", "--namespace", namespace, "-o", "json"]),
 			None,
 		)
 		.await?;
-		let chart_dir = kit.join("charts").join(release);
+		let chart_dir = root.join("charts").join(release);
 		let Some(installed) = installed_chart_version(&list, release, &chart_name(&chart_dir)?)
 		else {
 			continue;
@@ -368,18 +486,31 @@ async fn upgrade_charts(kit: &Path, root: &Path, cloud: Cloud) -> Result<()> {
 		} else {
 			Vec::new()
 		};
+		if release == "rivet-operator" {
+			adopt_deploy_info(&kube, &found.actor_node_namespace, namespace).await?;
+		}
 		let newer = chart_is_newer(&wanted, &installed);
 		let settings_changed = values_differ(&values_yaml, &installed_values, &set)?;
 		let args: Vec<&str> = upgrade.iter().map(String::as_str).collect();
 		// Helm's output (its summary, the chart's notes for people running Helm themselves, and
 		// cluster warnings) is shown only when the upgrade fails, followed by the refusal in
 		// plain words.
-		let mut helm = tokio::process::Command::new("helm");
+		// The release's own container, whose image `chart_updated` reports when it changed.
+		let container = if release == "rivet-operator" {
+			"operator"
+		} else {
+			"rivet-engine"
+		};
+		let image_before = release_image(&kube, namespace, container).await;
+		let mut helm = tools::command("helm").await?;
 		helm.args(kube.helm(&args))
 			.env_remove(INSTALL_CODE)
 			.stdin(Stdio::null());
-		// A Ctrl-C does not stop Helm part way through an upgrade.
-		shield_from_ctrl_c(&mut helm);
+		// A Ctrl-C does not stop Helm part way through an upgrade: Helm runs in its own process
+		// group, so the terminal's Ctrl+C does not reach it, and apply, which outlasts Ctrl+C
+		// (see `outlast_interrupts`), stops after it.
+		#[cfg(unix)]
+		helm.process_group(0);
 		let output = helm.output().await.context("run helm")?;
 		if !output.status.success() {
 			let dim = dim_tool_output();
@@ -394,46 +525,161 @@ async fn upgrade_charts(kit: &Path, root: &Path, cloud: Cloud) -> Result<()> {
 			let errors = String::from_utf8_lossy(&output.stderr);
 			bail!("{}", chart_upgrade_failure(release, &errors));
 		}
-		if newer || settings_changed {
+		let image_after = release_image(&kube, namespace, container).await;
+		// Only an image read both times counts as changed.
+		let new_image =
+			image_after.filter(|after| image_before.as_ref().is_some_and(|before| before != after));
+		if newer || settings_changed || new_image.is_some() {
 			eprintln!(
 				"{}",
 				chart_updated(
 					release,
-					newer.then_some((installed.as_str(), wanted.as_str()))
+					newer.then_some((installed.as_str(), wanted.as_str())),
+					new_image.as_deref(),
 				)
 			);
+		}
+		if INTERRUPTED.load(Ordering::SeqCst) {
+			bail!("{}", stopped_message(rerun));
 		}
 	}
 	Ok(())
 }
 
+/// Earlier kits' Terraform wrote the rivet-byoc ConfigMap itself; the operator chart renders it
+/// now, and Helm refuses to take over an object it did not create. So before the operator upgrade
+/// such a ConfigMap gets Helm's ownership metadata for the operator release in `release_namespace`,
+/// and the upgrade adopts it in place. It is never deleted, so deploy can read it throughout, and
+/// a failed upgrade leaves it as it was.
+async fn adopt_deploy_info(kube: &Kube, namespace: &str, release_namespace: &str) -> Result<()> {
+	let config_map = tool_output(
+		"kubectl",
+		&kube.kubectl(&[
+			"get",
+			"configmap",
+			DEPLOY_INFO,
+			"--namespace",
+			namespace,
+			"--ignore-not-found",
+			"-o",
+			"json",
+		]),
+		None,
+	)
+	.await?;
+	if !deploy_info_predates_chart(&config_map) {
+		return Ok(());
+	}
+	let [annotate, label] = adopt_args(namespace, release_namespace);
+	for args in [annotate, label] {
+		let args: Vec<&str> = args.iter().map(String::as_str).collect();
+		tool_output("kubectl", &kube.kubectl(&args), None)
+			.await
+			.context("let the operator chart take over the rivet-byoc ConfigMap")?;
+	}
+	Ok(())
+}
+
+/// The kubectl commands that give the rivet-byoc ConfigMap in `namespace` the metadata Helm
+/// checks before adopting an existing object into the `rivet-operator` release in
+/// `release_namespace`: its release annotations, then its managed-by label.
+pub fn adopt_args(namespace: &str, release_namespace: &str) -> [Vec<String>; 2] {
+	let common = |verb: &str| {
+		vec![
+			verb.to_owned(),
+			"configmap".to_owned(),
+			DEPLOY_INFO.to_owned(),
+			"--namespace".to_owned(),
+			namespace.to_owned(),
+			"--overwrite".to_owned(),
+		]
+	};
+	let mut annotate = common("annotate");
+	annotate.push("meta.helm.sh/release-name=rivet-operator".to_owned());
+	annotate.push(format!(
+		"meta.helm.sh/release-namespace={release_namespace}"
+	));
+	let mut label = common("label");
+	label.push("app.kubernetes.io/managed-by=Helm".to_owned());
+	[annotate, label]
+}
+
+/// Whether `kubectl get -o json` printed a rivet-byoc ConfigMap that no Helm release owns: one an
+/// earlier kit's Terraform wrote.
+pub fn deploy_info_predates_chart(config_map: &str) -> bool {
+	let Ok(config_map) = serde_json::from_str::<serde_json::Value>(config_map) else {
+		return false;
+	};
+	config_map
+		.pointer("/metadata/annotations/meta.helm.sh~1release-name")
+		.is_none()
+		&& config_map.pointer("/metadata/name").is_some()
+}
+
+/// The images of the container `container` in the Deployments and StatefulSets of `namespace`,
+/// one per line, or `None` when they cannot be read or there are none.
+async fn release_image(kube: &Kube, namespace: &str, container: &str) -> Option<String> {
+	let template = format!(
+		"jsonpath={{range .items[*]}}{{.spec.template.spec.containers[?(@.name==\"{container}\")].image}}{{\"\\n\"}}{{end}}"
+	);
+	let images = tool_output(
+		"kubectl",
+		&kube.kubectl(&[
+			"get",
+			"deployments,statefulsets",
+			"--namespace",
+			namespace,
+			"-o",
+			&template,
+		]),
+		None,
+	)
+	.await
+	.ok()?;
+	let images: Vec<&str> = images
+		.lines()
+		.map(str::trim)
+		.filter(|image| !image.is_empty())
+		.collect();
+	(!images.is_empty()).then(|| images.join(", "))
+}
+
 /// What apply says after upgrading `release`: from one chart version to another when `versions`
 /// is set, or for changed values (the user's settings or the kit's) with the same chart.
-pub fn chart_updated(release: &str, versions: Option<(&str, &str)>) -> String {
-	match versions {
-		Some((from, to)) => {
-			format!("Updated {release} from chart {from} to {to}. It keeps the image Rivet set.")
-		}
-		None => format!("Updated {release}'s settings. It keeps the image Rivet set."),
+/// `new_image` is the image the upgrade moved the release to, when it changed it.
+pub fn chart_updated(
+	release: &str,
+	versions: Option<(&str, &str)>,
+	new_image: Option<&str>,
+) -> String {
+	let what = match versions {
+		Some((from, to)) => format!("Updated {release} from chart {from} to {to}."),
+		None => format!("Updated {release}'s settings."),
+	};
+	match new_image {
+		Some(image) => format!("{what} Its image is now {image}."),
+		None => format!("{what} It keeps the image Rivet set."),
 	}
 }
 
-/// The error apply shows when the cluster refuses an Engine or operator chart upgrade.
+/// The error apply shows when the cluster refuses a control plane or operator chart upgrade, which
+/// runs after Terraform applied and saved its changes.
 pub fn chart_upgrade_failure(release: &str, error: &str) -> String {
 	let part = match release {
-		"rivet-engine" => "the Engine",
+		"rivet-engine" => "the control plane",
 		"rivet-operator" => "the operator",
 		other => other,
 	};
 	format!(
-		"the cluster did not accept the update to {part}: {}. Nothing else changed; run rivet byoc apply again, or run rivet byoc doctor to see why",
+		"the cluster did not accept the update to {part}: {}. The rest of setup was applied and saved; run rivet byoc setup again to retry the update, or run rivet byoc doctor to see why",
 		explain_chart_refusal(error)
 	)
 }
 
-/// The `helm upgrade` commands of the docs' Upgrades step, from the kit at `kit` and its root.
-pub fn helm_upgrades(kit: &Path, root: &Path, targets: &ChartTargets) -> Vec<Vec<String>> {
-	let path = |relative: &str| kit.join(relative).display().to_string();
+/// The `helm upgrade` commands of the docs' Upgrades step, from the Terraform root `root`, which
+/// holds the charts.
+pub fn helm_upgrades(root: &Path, targets: &ChartTargets) -> Vec<Vec<String>> {
+	let path = |relative: &str| root.join(relative).display().to_string();
 	vec![
 		vec![
 			"upgrade".into(),
@@ -460,7 +706,7 @@ pub fn helm_upgrades(kit: &Path, root: &Path, targets: &ChartTargets) -> Vec<Vec
 
 impl CommandsOpts {
 	async fn execute(self) -> Result<()> {
-		let target = self.target.resolve()?;
+		let target = self.target.resolve(true).await?;
 		let (kube, _, _) = reach_cluster(&target).await?;
 		let output = tool_output(
 			"kubectl",
@@ -468,7 +714,7 @@ impl CommandsOpts {
 				"get",
 				"rivetcommands",
 				"--namespace",
-				&self.namespace,
+				&self.operator_namespace,
 				"-o",
 				"json",
 			]),
@@ -498,7 +744,7 @@ impl ApproveOpts {
 	async fn execute(self) -> Result<()> {
 		let idx = approval::parse_idx(&self.command)?;
 		let name = format!("command-{idx}");
-		let target = self.target.resolve()?;
+		let target = self.target.resolve(true).await?;
 		let (kube, _, _) = reach_cluster(&target).await?;
 		let flag = target.flag.clone();
 
@@ -510,7 +756,7 @@ impl ApproveOpts {
 				"rivetcommand",
 				&name,
 				"--namespace",
-				&self.namespace,
+				&self.operator_namespace,
 				"--ignore-not-found",
 				"-o",
 				"json",
@@ -534,12 +780,18 @@ impl ApproveOpts {
 					"no terminal to confirm on; review the command above, then pass --yes to approve it"
 				);
 			}
-			let confirmed = inquire::Confirm::new(&format!(
+			let confirmed = match inquire::Confirm::new(&format!(
 				"Approve command {idx}? It runs right away and cannot be undone."
 			))
 			.with_default(false)
 			.prompt()
-			.context("confirm the approval")?;
+			{
+				Err(error) if prompt_cancelled(&error) => {
+					eprintln!("Nothing was changed.");
+					return Ok(());
+				}
+				confirmed => confirmed.context("confirm the approval")?,
+			};
 			if !confirmed {
 				eprintln!("Not approved. It stays waiting until it expires.");
 				return Ok(());
@@ -558,7 +810,7 @@ impl ApproveOpts {
 				"rivetcommand",
 				&name,
 				"--namespace",
-				&self.namespace,
+				&self.operator_namespace,
 				"--type",
 				"merge",
 				"-p",
@@ -584,26 +836,29 @@ impl ApproveOpts {
 	}
 }
 
-/// The Terraform root of `cloud` in the kit at `kit`, refusing a directory that is not a BYOC kit.
-pub fn terraform_root(kit: &Path, cloud: Cloud) -> Result<PathBuf> {
-	if !kit.join("release.json").is_file() || !kit.join("charts/rivet-operator").is_dir() {
-		bail!(
-			"{} is not an extracted BYOC kit (no release.json and charts/rivet-operator); run this from the kit's directory or pass --kit",
-			kit.display()
-		);
+/// The cloud of the BYOC Terraform root at `dir`, or `None` when `dir` is not one: the kit's
+/// Terraform code with its charts and `release.json`, whose settings name the cloud.
+pub fn root_cloud(dir: &Path) -> Option<Cloud> {
+	if !dir.join("main.tf").is_file()
+		|| !dir.join("release.json").is_file()
+		|| !dir.join("charts/rivet-operator").is_dir()
+	{
+		return None;
 	}
-	let root = kit.join(cloud.root());
-	if !root.join("main.tf").is_file() {
-		bail!("the kit has no {}", cloud.root());
-	}
-	Ok(root)
+	let tfvars = read_tfvars(dir).ok()?;
+	[Cloud::Gcp, Cloud::Aws]
+		.into_iter()
+		.find(|cloud| tfvars.get(cloud.account_key()).is_some())
 }
 
 /// The DNS records to add for public access, from a `deployment` output's `dns_records`, as lines
 /// of type, name and value (one line per value), or `None` when there are none (private access).
 pub fn dns_records_text(deployment: &serde_json::Value) -> Option<String> {
 	let records = deployment.get("dns_records")?.as_array()?;
-	let mut text = String::from("\nAdd these DNS records at your DNS provider:\n");
+	let mut text = format!(
+		"\n{}\n",
+		yellow("Add these DNS records at your DNS provider:")
+	);
 	text.push_str(&records_table(records)?);
 	text.push_str("HTTPS starts working once they validate.");
 	Some(text)
@@ -619,13 +874,14 @@ pub fn certificate_records_text(line: &str) -> Option<String> {
 	}
 	let event: serde_json::Value =
 		serde_json::from_str(plain.get(plain.find('{')?..)?.trim()).ok()?;
-	let mut text = String::from(
-		"\nAdd these DNS records at your DNS provider now, and keep them: the certificate for HTTPS needs them.\n",
+	let mut text = format!(
+		"\n{}\n",
+		yellow(
+			"Add these DNS records at your DNS provider now, and keep them: the certificate for HTTPS needs them."
+		)
 	);
 	text.push_str(&records_table(event.get("records")?.as_array()?)?);
-	text.push_str(
-		"The apply waits until they validate, up to 75 minutes, then goes on by itself.\n",
-	);
+	text.push_str("Setup waits until they validate, up to 75 minutes, then goes on by itself.\n");
 	Some(text)
 }
 
@@ -661,12 +917,6 @@ fn records_table(records: &[serde_json::Value]) -> Option<String> {
 		));
 	}
 	Some(text)
-}
-
-/// Asks Rivet, at the root's `cloud_api_url`, which cluster `code` is for.
-async fn describe_code(root: &Path, code: &str) -> Result<cluster::Identity> {
-	let cloud_api_url = cloud_api_url(root)?;
-	cluster::describe_install_code(&cloud_api_url, code).await
 }
 
 /// The Cloud API the root applies with, by Terraform's precedence: a `*.auto.tfvars.json` file
@@ -710,7 +960,7 @@ pub const CLOUD_API_FILE: &str = "rivet.auto.tfvars.json";
 /// default. The dashboard's `cluster-config.ts` holds the same list.
 const METRICS_ENDPOINTS: &[(&str, &str)] = &[(
 	"https://cloud-api.staging.rivet.dev",
-	"https://byoc-otel.staging.rivet.dev",
+	"https://otel.staging.rivet.dev",
 )];
 
 /// The origin of a `--cloud-api` URL: HTTPS, or plain HTTP to this machine, without a path.
@@ -722,7 +972,7 @@ pub fn cloud_api_origin(url: &str) -> Result<String> {
 		|| parsed.query().is_some()
 		|| !parsed.username().is_empty()
 	{
-		bail!("--cloud-api takes an https:// origin such as https://cloud-api.staging.rivet.dev");
+		bail!("--cloud-api takes an https:// origin, without a path");
 	}
 	Ok(parsed.origin().ascii_serialization())
 }
@@ -750,96 +1000,18 @@ pub fn write_cloud_api(root: &Path, url: &str) -> Result<()> {
 		.with_context(|| format!("write {}", path.display()))
 }
 
-/// Fails unless `identity` is the cluster `rivet_cluster` names.
-fn check_cluster(identity: &cluster::Identity, rivet_cluster: &str) -> Result<()> {
-	if identity.cluster != rivet_cluster {
-		bail!(
-			"the install code is for cluster {}, but terraform.tfvars.json has rivet_cluster {rivet_cluster}; use that cluster's install code or fix rivet_cluster",
-			identity.cluster
-		);
-	}
-	Ok(())
-}
-
-/// The cloud of an apply without `--cloud`: the kit's only root whose settings are filled in, else
-/// asked for.
-fn apply_cloud(kit: &Path, interactive: bool) -> Result<Cloud> {
-	let mut set_up = Vec::new();
-	for cloud in [Cloud::Aws, Cloud::Gcp] {
-		let root = terraform_root(kit, cloud)?;
-		if root.join("terraform.tfvars.json").is_file()
-			&& !wizard::needs_setup(&read_tfvars(&root)?)
-		{
-			set_up.push(cloud);
-		}
-	}
-	match set_up.as_slice() {
-		[only] => Ok(*only),
-		[] if interactive => wizard::ask_cloud(),
-		[] => bail!("pass --cloud aws or --cloud gcp"),
-		_ => bail!("the kit has settings for both clouds; pass --cloud"),
-	}
-}
-
-/// The install code for this apply: `RIVET_BYOC_INSTALL_CODE`, else, when `ask` is set, asked
-/// for on a terminal. Only an apply that has not created the cluster yet asks.
-async fn install_code(ask: bool) -> Result<Option<String>> {
-	if let Ok(code) = std::env::var(INSTALL_CODE) {
-		let code = code.trim().to_owned();
-		return Ok((!code.is_empty()).then_some(code));
-	}
-	if !ask || !is_interactive() {
-		return Ok(None);
-	}
-	// Masked rather than hidden, so a paste visibly lands; the code itself is never echoed.
-	let code = inquire::Password::new("Install code (create one in the Rivet dashboard):")
-		.with_display_mode(inquire::PasswordDisplayMode::Masked)
-		.without_confirmation()
-		.with_help_message("On your cluster's page, click Create install code.")
-		.prompt()
-		.context("read the install code")?;
-	let code = code.trim().to_owned();
-	Ok((!code.is_empty()).then_some(code))
-}
-
-/// What apply fails with when a first apply has no install code.
-const NO_INSTALL_CODE: &str = "the cluster has not been created yet: create an install code on its page in the Rivet dashboard and paste it, or set RIVET_BYOC_INSTALL_CODE";
-
-/// An install code a new cluster's apply asked for and Rivet checked before any other question.
-struct EarlyCode {
-	code: String,
-	cloud_api_url: String,
-	identity: cluster::Identity,
-}
-
-/// The Cloud API that checks a new cluster's install code before the cloud may be known:
-/// `--cloud-api`, else the known cloud's root, else the first of the kit's roots that names a
-/// Cloud API other than production, else production.
-fn first_cloud_api_url(kit: &Path, cloud: Option<Cloud>, flag: Option<&str>) -> Result<String> {
-	if let Some(url) = flag {
-		return cloud_api_origin(url);
-	}
-	let clouds = match cloud {
-		Some(cloud) => vec![cloud],
-		None => vec![Cloud::Aws, Cloud::Gcp],
-	};
-	for cloud in clouds {
-		let root = kit.join(cloud.root());
-		if !root.is_dir() {
-			continue;
-		}
-		let url = cloud_api_url(&root)?;
-		if url.trim_end_matches('/') != crate::DEFAULT_CLOUD_API.trim_end_matches('/') {
-			return Ok(url);
-		}
-	}
-	Ok(crate::DEFAULT_CLOUD_API.to_owned())
+/// `RIVET_BYOC_INSTALL_CODE`, when set: an install code an agent created for the cluster.
+fn install_code() -> Option<String> {
+	std::env::var(INSTALL_CODE)
+		.ok()
+		.map(|code| code.trim().to_owned())
+		.filter(|code| !code.is_empty())
 }
 
 /// Runs `terraform -chdir=<root> <args>`, with the install code in its environment when given.
-/// `args` starts with the subcommand. Its output is shown as [`stream_tool`] shows it.
+/// `args` starts with the subcommand. Its output is shown as [`run_terraform`] shows it.
 pub async fn terraform(root: &Path, args: &[&str], code: Option<&str>) -> Result<()> {
-	let streamed = run_terraform(root, args, code, false).await?;
+	let streamed = run_terraform(root, args, code, false, false).await?;
 	if !streamed.status.success() {
 		bail!(
 			"terraform {} failed ({})",
@@ -850,27 +1022,30 @@ pub async fn terraform(root: &Path, args: &[&str], code: Option<&str>) -> Result
 	Ok(())
 }
 
-/// Runs `terraform -chdir=<root> apply <args>` like [`terraform_changes`].
-pub async fn terraform_apply(
-	root: &Path,
-	args: &[&str],
-	code: Option<&str>,
-	replace_token: bool,
-) -> Result<()> {
-	let mut apply = vec!["apply"];
-	apply.extend_from_slice(args);
-	terraform_changes(root, &apply, code, replace_token).await
+/// [`terraform`] without showing its output unless it fails, for `terraform init`, whose report
+/// tells the user nothing when it works.
+pub async fn terraform_quiet(root: &Path, args: &[&str]) -> Result<()> {
+	let streamed = run_terraform(root, args, None, false, true).await?;
+	if !streamed.status.success() {
+		bail!(
+			"terraform {} failed ({})",
+			args.first().unwrap_or(&""),
+			streamed.status
+		);
+	}
+	Ok(())
 }
 
 /// Runs Terraform's `plan` or `apply` like [`terraform`]. When render.py refused the chart
-/// values, it fails with that reason in plain words after Terraform's own error.
+/// values, it fails with that reason in plain words after Terraform's own error. With
+/// `replace_token` and a code, the token helper replaces the cluster token with the code's.
 async fn terraform_changes(
 	root: &Path,
 	args: &[&str],
 	code: Option<&str>,
 	replace_token: bool,
 ) -> Result<()> {
-	let streamed = run_terraform(root, args, code, replace_token).await?;
+	let streamed = run_terraform(root, args, code, replace_token, false).await?;
 	if streamed.status.success() {
 		return Ok(());
 	}
@@ -878,36 +1053,128 @@ async fn terraform_changes(
 	let errors = String::from_utf8_lossy(&streamed.stderr);
 	let output = String::from_utf8_lossy(&without_colors(&streamed.stdout)).into_owned();
 	let planning_failed = output.contains(PLANNING_FAILED) || output.contains(PLANNED_BUT_FAILED);
-	if let Some(message) = chart_values_refusal(&errors, planning_failed) {
-		bail!("{message}");
+	let locked = errors.contains(STATE_LOCKED) || output.contains(STATE_LOCKED);
+	let message = match chart_values_refusal(&errors, planning_failed) {
+		Some(message) => message,
+		None if locked => {
+			let backend = std::fs::read_to_string(root.join(".terraform/terraform.tfstate"))
+				.unwrap_or_default();
+			state_locked_message(&format!("{errors}\n{output}"), &backend)
+		}
+		None if errors.contains(UNFINISHED_INSTALL_MARKER) => UNFINISHED_INSTALL.to_owned(),
+		None => format!(
+			"terraform {} failed ({})",
+			args.first().unwrap_or(&""),
+			streamed.status
+		),
+	};
+	if planning_failed || locked {
+		return Err(BeforeChanges(message).into());
 	}
-	if errors.contains(UNFINISHED_INSTALL_MARKER) {
-		bail!("{UNFINISHED_INSTALL}");
-	}
-	bail!(
-		"terraform {} failed ({})",
-		args.first().unwrap_or(&""),
-		streamed.status
-	);
+	Err(anyhow::anyhow!("{message}"))
 }
 
-/// Runs Terraform through [`stream_tool`], without its own colors when the output is dimmed so
-/// its color resets do not end the dimming. With `replace_token` and a code, the token helper
-/// replaces the cluster token with the code's.
+/// How Terraform starts its error when another run holds the state lock.
+const STATE_LOCKED: &str = "Error acquiring the state lock";
+
+/// The value of the field `name` (such as `Who`) in the `Lock Info:` block Terraform prints with
+/// a lock error, when it is there and not empty.
+fn lock_field<'a>(output: &'a str, name: &str) -> Option<&'a str> {
+	let label = format!("{name}:");
+	output
+		.lines()
+		.map(str::trim)
+		.find_map(|line| line.strip_prefix(label.as_str()))
+		.map(str::trim)
+		.filter(|value| !value.is_empty())
+}
+
+/// The command that deletes the state lock of the backend Terraform set up, from the text of the
+/// root's `.terraform/terraform.tfstate`: the gcs backend's `<prefix>/default.tflock` object, or
+/// the s3 backend's `<key>.tflock` object with `use_lockfile`.
+pub fn unlock_command(backend: &str) -> Option<String> {
+	let file: serde_json::Value = serde_json::from_str(backend).ok()?;
+	let config = &file["backend"]["config"];
+	let bucket = config["bucket"]
+		.as_str()
+		.filter(|bucket| !bucket.is_empty())?;
+	match file.pointer("/backend/type")?.as_str()? {
+		"gcs" => {
+			let prefix = config["prefix"].as_str().unwrap_or("").trim_matches('/');
+			let object = if prefix.is_empty() {
+				"default.tflock".to_owned()
+			} else {
+				format!("{prefix}/default.tflock")
+			};
+			Some(format!("gcloud storage rm gs://{bucket}/{object}"))
+		}
+		"s3" if config["use_lockfile"].as_bool() == Some(true) => {
+			let key = config["key"].as_str().filter(|key| !key.is_empty())?;
+			Some(format!("aws s3 rm s3://{bucket}/{key}.tflock"))
+		}
+		_ => None,
+	}
+}
+
+/// How [`state_locked_message`] starts.
+const LOCK_HELD: &str = "another rivet byoc run holds this cluster's lock";
+
+/// What a run fails with when another run holds the cluster's state lock: Terraform's `output`
+/// names who took it and when, and `backend` is the text of the root's
+/// `.terraform/terraform.tfstate`, which says where the lock is.
+pub fn state_locked_message(output: &str, backend: &str) -> String {
+	let held = match (lock_field(output, "Who"), lock_field(output, "Created")) {
+		(Some(who), Some(created)) => format!(" (taken by {who} at {created})"),
+		(Some(who), None) => format!(" (taken by {who})"),
+		(None, Some(created)) => format!(" (taken at {created})"),
+		(None, None) => String::new(),
+	};
+	let unlock = match unlock_command(backend) {
+		Some(command) => format!("delete the lock with: {command}"),
+		None => "delete the lock in the cluster's Terraform backend".to_owned(),
+	};
+	format!(
+		"{LOCK_HELD}{held}, so nothing was changed. Wait for it to finish, then run this again. If no run is going, as when one was stopped part way, {unlock}"
+	)
+}
+
+/// A Terraform failure before it changed anything: planning failed, or the state was locked.
+/// The bucket then gets no snapshot, as the folder applied nothing.
+#[derive(Debug)]
+pub struct BeforeChanges(pub String);
+
+impl std::fmt::Display for BeforeChanges {
+	fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+		formatter.write_str(&self.0)
+	}
+}
+
+impl std::error::Error for BeforeChanges {}
+
+/// Whether Terraform got past planning before `error`, so the folder may have changed the cloud.
+pub fn past_planning(error: &anyhow::Error) -> bool {
+	error.downcast_ref::<BeforeChanges>().is_none()
+}
+
+/// Runs Terraform, all its output on stderr (dimmed on a terminal), without its own colors so its
+/// color resets do not end the dimming and its log file stays plain. What it prints that users
+/// have no use for is left out (see [`TerraformFilter`]); with `quiet`, nothing is shown unless it
+/// fails. Its full output also goes to the run's log file, whose path a failure prints. With a
+/// code, the token helper redeems it for the cluster token when the cluster has none, or, with
+/// `replace_token`, in place of its token.
 async fn run_terraform(
 	root: &Path,
 	args: &[&str],
 	code: Option<&str>,
 	replace_token: bool,
+	quiet: bool,
 ) -> Result<Streamed> {
 	let dim = dim_tool_output();
-	let mut command = tokio::process::Command::new("terraform");
+	let mut command = tools::command("terraform").await?;
 	command.arg(format!("-chdir={}", root.display()));
 	if let Some((subcommand, rest)) = args.split_first() {
 		command.arg(subcommand);
-		if dim {
-			command.arg("-no-color");
-		}
+		command.arg("-no-color");
 		command.args(rest);
 	}
 	match code {
@@ -923,11 +1190,218 @@ async fn run_terraform(
 	} else {
 		command.env_remove(REMOVE_UNFINISHED_VARIABLE);
 	}
-	let streamed = stream_tool_watching("terraform", &mut command, dim, true).await?;
+	let log = open_terraform_log(args);
+	let streamed = stream(
+		"terraform",
+		&mut command,
+		Shown {
+			dim,
+			certificates: true,
+			terraform: true,
+			quiet,
+			label: terraform_label(
+				args.first().copied().unwrap_or_default(),
+				RESUMING.load(Ordering::SeqCst),
+			),
+		},
+		log,
+	)
+	.await?;
+	if !streamed.status.success() {
+		if quiet {
+			let mut stderr = std::io::stderr();
+			for text in [&streamed.stdout, &streamed.stderr] {
+				if dim {
+					stderr.write_all(&dimmed(text))?;
+				} else {
+					stderr.write_all(text)?;
+				}
+			}
+		}
+		if let Some(path) = TERRAFORM_LOG.get() {
+			eprintln!("{}", terraform_log_line(path));
+		}
+	}
 	if INTERRUPTED.load(Ordering::SeqCst) {
 		bail!("{STOPPED}");
 	}
 	Ok(streamed)
+}
+
+/// Whether this run continues a first setup that stopped part way: the state holds resources,
+/// but not the finished cluster.
+static RESUMING: AtomicBool = AtomicBool::new(false);
+
+/// The step line for the Terraform `subcommand`, or empty for one shown without it. A first
+/// setup that stopped part way says it resumes rather than plans.
+pub fn terraform_label(subcommand: &str, resuming: bool) -> &'static str {
+	match subcommand {
+		"plan" if resuming => "Resuming cluster provisioning",
+		"plan" => "Planning the changes",
+		"apply" => "Applying the changes",
+		_ => "",
+	}
+}
+
+/// The file this run of `rivet byoc` writes Terraform's full output to, once
+/// [`start_terraform_log`] named it.
+static TERRAFORM_LOG: OnceLock<PathBuf> = OnceLock::new();
+
+/// Where a run started at `at` writes Terraform's full output for cluster `cluster`, under the
+/// cache folder `cache`: `<cache>/rivet/byoc/<cluster>/logs/<timestamp>.log`.
+pub fn terraform_log_path(
+	cache: &Path,
+	cluster: &str,
+	at: chrono::DateTime<chrono::Utc>,
+) -> PathBuf {
+	cache
+		.join("rivet")
+		.join("byoc")
+		.join(cluster)
+		.join("logs")
+		.join(format!("{}.log", at.format("%Y%m%d-%H%M%S")))
+}
+
+/// What a failed Terraform run says about the log file at `path`.
+pub fn terraform_log_line(path: &Path) -> String {
+	format!("The full Terraform output is in {}", path.display())
+}
+
+/// Names this run's Terraform log file, for cluster `cluster`. The first call wins, so an upgrade
+/// and the setup it runs share one file. Without a cache folder there is no log.
+fn start_terraform_log(cluster: &str) {
+	let Some(cache) =
+		dirs::cache_dir().or_else(|| dirs::home_dir().map(|home| home.join(".cache")))
+	else {
+		return;
+	};
+	let _ = TERRAFORM_LOG.set(terraform_log_path(&cache, cluster, chrono::Utc::now()));
+}
+
+/// The run's log file, opened to append one Terraform run with the command as its header, or
+/// None when there is no log or it cannot be written. The log holds what Terraform printed, so
+/// only the user can read it.
+fn open_terraform_log(args: &[&str]) -> Option<std::fs::File> {
+	let path = TERRAFORM_LOG.get()?;
+	let directory = path.parent()?;
+	std::fs::create_dir_all(directory).ok()?;
+	let mut options = std::fs::OpenOptions::new();
+	options.create(true).append(true);
+	#[cfg(unix)]
+	{
+		use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+		let _ = std::fs::set_permissions(directory, std::fs::Permissions::from_mode(0o700));
+		options.mode(0o600);
+	}
+	let mut file = options.open(path).ok()?;
+	writeln!(file, "\n$ terraform {}", args.join(" ")).ok()?;
+	Some(file)
+}
+
+/// Drops, from Terraform's standard output, what it prints that users of `rivet byoc` have no use
+/// for, line by line: the hint to apply the saved plan by hand (`rivet byoc` applies it), and the
+/// dumps of the root's outputs, both the plan's "Changes to Outputs:" and the "Outputs:" an apply
+/// ends with. The plan's resource changes and summary and the apply's progress stay. It works on
+/// Terraform's plain output (`-no-color`), ignoring any color codes.
+#[derive(Default)]
+pub struct TerraformFilter {
+	/// The start of a line whose end has not arrived yet.
+	partial: Vec<u8>,
+	/// A separator line and the blank lines after it, held until the next line shows whether the
+	/// saved plan's hint, which they introduce, follows.
+	held: Vec<Vec<u8>>,
+	skip: Skip,
+}
+
+/// What [`TerraformFilter`] is leaving out.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Skip {
+	#[default]
+	Nothing,
+	/// "Saved the plan to: ..." up to its `terraform apply "<plan>"` line.
+	SavedPlan,
+	/// A plan's "Changes to Outputs:" block: its blank and indented lines.
+	PlannedOutputs,
+	/// An apply's "Outputs:", which ends its output.
+	Outputs,
+}
+
+impl TerraformFilter {
+	/// Takes Terraform's next bytes and returns the whole lines among them to show.
+	pub fn feed(&mut self, bytes: &[u8]) -> Vec<u8> {
+		self.partial.extend_from_slice(bytes);
+		let mut shown = Vec::new();
+		while let Some(end) = self.partial.iter().position(|byte| *byte == b'\n') {
+			let line: Vec<u8> = self.partial.drain(..=end).collect();
+			self.line(line, &mut shown);
+		}
+		shown
+	}
+
+	/// What is left to show once Terraform is done.
+	pub fn finish(&mut self) -> Vec<u8> {
+		let mut shown = Vec::new();
+		if !self.partial.is_empty() {
+			let line = std::mem::take(&mut self.partial);
+			self.line(line, &mut shown);
+		}
+		if self.skip == Skip::Nothing {
+			for held in self.held.drain(..) {
+				shown.extend_from_slice(&held);
+			}
+		}
+		shown
+	}
+
+	fn line(&mut self, line: Vec<u8>, shown: &mut Vec<u8>) {
+		let plain = String::from_utf8_lossy(&without_colors(&line)).into_owned();
+		let text = plain.trim_end();
+		match self.skip {
+			Skip::Outputs => return,
+			Skip::SavedPlan => {
+				if text.trim_start().starts_with("terraform apply") {
+					self.skip = Skip::Nothing;
+				}
+				return;
+			}
+			Skip::PlannedOutputs => {
+				if text.is_empty() || text.starts_with(char::is_whitespace) {
+					return;
+				}
+				self.skip = Skip::Nothing;
+			}
+			Skip::Nothing => {}
+		}
+		if text.starts_with("Saved the plan to:") {
+			self.held.clear();
+			self.skip = Skip::SavedPlan;
+			return;
+		}
+		if text == "Changes to Outputs:" || text == "Outputs:" {
+			self.held.clear();
+			self.skip = if text == "Outputs:" {
+				Skip::Outputs
+			} else {
+				Skip::PlannedOutputs
+			};
+			return;
+		}
+		if text.starts_with('─') {
+			for held in self.held.drain(..) {
+				shown.extend_from_slice(&held);
+			}
+			self.held.push(line);
+			return;
+		}
+		if text.is_empty() && !self.held.is_empty() {
+			self.held.push(line);
+			return;
+		}
+		for held in self.held.drain(..) {
+			shown.extend_from_slice(&held);
+		}
+		shown.extend_from_slice(&line);
+	}
 }
 
 /// What the kit's chart install helper prints when a chart's first install never finished.
@@ -951,17 +1425,63 @@ static INTERRUPTED: AtomicBool = AtomicBool::new(false);
 const STOPPED: &str = "stopped part way";
 
 /// What apply says once Terraform has stopped after a Ctrl+C, with the command that continues:
-/// `rerun`, such as `rivet byoc apply --cluster prod`.
+/// `rerun`, such as `rivet byoc setup --cluster prod`.
 pub fn stopped_message(rerun: &str) -> String {
 	format!("stopped part way. Run {rerun} again to continue")
 }
 
 /// What apply says when Terraform failed with `error`: how to continue, with `rerun`, such as
-/// `rivet byoc apply --cluster prod`.
+/// `rivet byoc setup --cluster prod`.
 pub fn failed_message(error: &str, rerun: &str) -> String {
+	// A held lock says what to do itself; nothing was created to continue from.
+	if error.contains(LOCK_HELD) {
+		return error.to_owned();
+	}
 	format!(
-		"{error}\n\nFix the problem reported above, then run {rerun} again; it continues from what was already created. The kit's docs/FAQ_AND_DEBUGGING.md lists common failures."
+		"{error}\n\nFix the problem reported above, then run {rerun} again; it continues from what was already created. Once the cluster exists, rivet byoc doctor checks it and says what to do."
 	)
+}
+
+/// Fails with [`STOPPED`] once Ctrl+C was pressed, so a run stops before its next step.
+fn check_not_interrupted() -> Result<()> {
+	if INTERRUPTED.load(Ordering::SeqCst) {
+		bail!("{STOPPED}");
+	}
+	Ok(())
+}
+
+/// A file's content as it was read, written back by [`KeptFile::restore`] or, on any other way
+/// out, when dropped.
+pub struct KeptFile {
+	path: PathBuf,
+	contents: Vec<u8>,
+	restored: bool,
+}
+
+impl KeptFile {
+	pub fn read(path: &Path) -> Result<Self> {
+		let contents = std::fs::read(path).with_context(|| format!("read {}", path.display()))?;
+		Ok(Self {
+			path: path.to_owned(),
+			contents,
+			restored: false,
+		})
+	}
+
+	/// Writes the content back now.
+	pub fn restore(mut self) -> Result<()> {
+		self.restored = true;
+		std::fs::write(&self.path, &self.contents)
+			.with_context(|| format!("write {}", self.path.display()))
+	}
+}
+
+impl Drop for KeptFile {
+	fn drop(&mut self) {
+		if !self.restored && std::fs::write(&self.path, &self.contents).is_err() {
+			eprintln!("Could not put {} back as it was.", self.path.display());
+		}
+	}
 }
 
 /// From now on, Ctrl+C no longer ends this process. Terraform, which gets the Ctrl+C from the
@@ -1003,10 +1523,10 @@ static DEPLOY_FLAG: OnceLock<String> = OnceLock::new();
 pub const DEPLOY_STOPPED_BEFORE: &str = "Stopped. Nothing in the cluster was changed.";
 
 /// What deploy says when it stops after installing the actor nodes, before they are ready. `flag`
-/// names the cluster as [`kits::Resolved::flag`] does.
+/// names the cluster as [`work::Target::flag`] does.
 pub fn deploy_stopped_after_install(flag: &str) -> String {
 	format!(
-		"Stopped. The new deploy is installed and its actor nodes keep starting; check them with: rivet byoc nodes list{flag}"
+		"Stopped. The new deploy is installed and its Actor nodes keep starting; check them with: rivet byoc nodes list{flag}"
 	)
 }
 
@@ -1035,6 +1555,10 @@ fn watch_deploy_interrupts(flag: &str) {
 					} else {
 						eprintln!("\n{DEPLOY_STOPPED_BEFORE}");
 					}
+					// Exiting skips destructors, so the registry login and the private checkout
+					// go now.
+					docker::remove_active();
+					work::remove_active_read();
 					std::process::exit(130);
 				}
 				if !DEPLOY_STOPPING.swap(true, Ordering::SeqCst) {
@@ -1043,6 +1567,8 @@ fn watch_deploy_interrupts(flag: &str) {
 				}
 				interrupt_shielded_child();
 				eprintln!("\n{DEPLOY_STOPPED_NOW}");
+				docker::remove_active();
+				work::remove_active_read();
 				std::process::exit(130);
 			}
 		});
@@ -1105,15 +1631,48 @@ const PLANNING_FAILED: &str = "Planning failed.";
 const PLANNED_BUT_FAILED: &str =
 	"Terraform planned the following actions, but then encountered a problem:";
 
-/// What apply says before the questions of a first apply.
-pub const NEW_CLUSTER: &str = "New cluster detected! For more details on setting up your BYOC cluster, see https://rivet.dev/docs/deploy/byoc/quickstart";
+/// What apply says before the questions of a first setup.
+pub const NEW_CLUSTER: &str = "New cluster detected!";
 
-/// Whether an apply has created the cluster in any of the kit's clouds.
-fn kit_has_cluster(kit: &Path) -> bool {
-	[Cloud::Aws, Cloud::Gcp].into_iter().any(|cloud| {
-		std::fs::read_to_string(kit.join(cloud.root()).join(cluster::STATE_FILE))
-			.is_ok_and(|state| cluster_created(&state))
-	})
+/// The docs line printed under [`NEW_CLUSTER`].
+pub const NEW_CLUSTER_DOCS: &str = "Cluster setup docs: https://rivet.dev/docs/deploy/byoc/guide";
+
+/// `text` dimmed on a terminal that takes colors, else as is.
+pub(crate) fn dim(text: &str) -> String {
+	if crate::util::stderr_color_enabled() {
+		format!("\x1b[2m{text}\x1b[0m")
+	} else {
+		text.to_owned()
+	}
+}
+
+/// What a tool such as gcloud or kubectl printed, for the end of an error of ours: on its own new
+/// line, prefixed with the tool's name and dimmed on a terminal that takes colors, so it reads as
+/// the tool's and not ours. Empty when the tool printed nothing.
+pub fn tool_said(program: &str, text: &str) -> String {
+	let text = text.trim();
+	if text.is_empty() {
+		return String::new();
+	}
+	let name = Path::new(program)
+		.file_name()
+		.map(|name| name.to_string_lossy().into_owned())
+		.unwrap_or_else(|| program.to_owned());
+	format!("\n{}", dim(&format!("{name}: {text}")))
+}
+
+/// `text` in green on a terminal that takes colors, else as is.
+fn green(text: &str) -> String {
+	if crate::util::stderr_color_enabled() {
+		format!("\x1b[32m{text}\x1b[0m")
+	} else {
+		text.to_owned()
+	}
+}
+
+/// `text` in yellow on a terminal that takes colors, else as is.
+fn yellow(text: &str) -> String {
+	doctor::paint(text, "33", crate::util::stderr_color_enabled())
 }
 
 /// `text` in bold on a terminal that takes colors, else as is.
@@ -1125,9 +1684,10 @@ fn bold(text: &str) -> String {
 	}
 }
 
-/// Whether tool output is shown dimmed: only on a terminal, and not with `NO_COLOR` set.
+/// Whether tool output, all of it on stderr, is shown dimmed: only on a terminal, and not with
+/// `NO_COLOR` set.
 fn dim_tool_output() -> bool {
-	crate::util::stderr_color_enabled() && std::io::stdout().is_terminal()
+	crate::util::stderr_color_enabled()
 }
 
 /// What a tool run by [`stream_tool`] wrote, kept to explain a failure.
@@ -1137,33 +1697,62 @@ pub struct Streamed {
 	stderr: Vec<u8>,
 }
 
-/// Runs `command`, the tool `program`, passing its output and error output on as they arrive,
-/// dimmed when `dim` is set, so a prompt such as Terraform's approval shows before its line
-/// ends. Stdin stays the user's, for that prompt.
+/// Runs `command`, the tool `program`, passing its output and error output on to stderr as they
+/// arrive, dimmed when `dim` is set, so a prompt shows before its line ends. Stdout is kept for
+/// results. Stdin stays the user's, for that prompt.
 async fn stream_tool(
 	program: &str,
 	command: &mut tokio::process::Command,
 	dim: bool,
 ) -> Result<Streamed> {
-	stream_tool_watching(program, command, dim, false).await
+	stream(
+		program,
+		command,
+		Shown {
+			dim,
+			..Shown::default()
+		},
+		None,
+	)
+	.await
 }
 
-/// [`stream_tool`], also showing, undimmed, the DNS records for the AWS certificate as soon as
-/// Terraform prints them when `certificates` is set.
-async fn stream_tool_watching(
+/// How [`stream`] shows a tool's output.
+#[derive(Clone, Copy, Debug, Default)]
+struct Shown {
+	/// Dimmed, on a terminal.
+	dim: bool,
+	/// Also show, undimmed, the DNS records for the AWS certificate as soon as Terraform prints
+	/// them.
+	certificates: bool,
+	/// Terraform's output, left out as [`TerraformFilter`] says.
+	terraform: bool,
+	/// Show nothing; the caller shows what it kept if the tool fails.
+	quiet: bool,
+	/// The step the tool runs for, such as `Applying the changes`. When set, a terminal shows it
+	/// with a spinner and the tool's last lines in a rolling window under it.
+	label: &'static str,
+}
+
+/// [`stream_tool`] as `shown` says, also writing everything the tool printed to `log`.
+async fn stream(
 	program: &str,
 	command: &mut tokio::process::Command,
-	dim: bool,
-	certificates: bool,
+	shown: Shown,
+	log: Option<std::fs::File>,
 ) -> Result<Streamed> {
+	let error_log = log.as_ref().and_then(|file| file.try_clone().ok());
+	let labelled = !shown.quiet && !shown.label.is_empty();
+	let live = (labelled && shown.dim).then(|| Arc::new(crate::progress::Live::new(shown.label)));
+	let started = std::time::Instant::now();
+	if labelled && live.is_none() {
+		eprintln!("{}.", shown.label);
+	}
 	let mut child = command
 		.stdout(Stdio::piped())
 		.stderr(Stdio::piped())
 		.spawn()
 		.map_err(|error| match error.kind() {
-			std::io::ErrorKind::NotFound if program == "terraform" => anyhow::anyhow!(
-				"terraform is not installed or not on PATH; install Terraform 1.9 or later, below 2.0"
-			),
 			std::io::ErrorKind::NotFound => {
 				anyhow::anyhow!("{program} is not installed or not on PATH")
 			}
@@ -1172,11 +1761,42 @@ async fn stream_tool_watching(
 
 	let stdout = child.stdout.take().context("tool stdout unavailable")?;
 	let stderr = child.stderr.take().context("tool stderr unavailable")?;
-	let (stdout, stderr) = tokio::try_join!(
-		pass_on(stdout, std::io::stdout(), dim, certificates),
-		pass_on(stderr, std::io::stderr(), dim, false),
-	)?;
-	let status = child.wait().await?;
+	// Terraform's errors are shown as they are.
+	let errors = Shown {
+		certificates: false,
+		terraform: false,
+		..shown
+	};
+	let ticker = live.clone().map(|live| {
+		tokio::spawn(async move {
+			let mut ticks = tokio::time::interval(std::time::Duration::from_millis(80));
+			loop {
+				ticks.tick().await;
+				live.tick().await;
+			}
+		})
+	});
+	let passed = tokio::try_join!(
+		pass_on(stdout, shown, log, live.clone()),
+		pass_on(stderr, errors, error_log, live.clone()),
+	);
+	let status = child.wait().await;
+	if let Some(ticker) = ticker {
+		ticker.abort();
+	}
+	let success = matches!(&status, Ok(status) if status.success()) && passed.is_ok();
+	if let Some(live) = &live {
+		live.finish(success).await;
+	} else if labelled {
+		let elapsed = crate::progress::elapsed_text(started.elapsed());
+		if success {
+			eprintln!("{} finished ({elapsed}).", shown.label);
+		} else {
+			eprintln!("{} failed ({elapsed}).", shown.label);
+		}
+	}
+	let (stdout, stderr) = passed?;
+	let status = status?;
 	Ok(Streamed {
 		status,
 		stdout,
@@ -1184,18 +1804,23 @@ async fn stream_tool_watching(
 	})
 }
 
-/// Copies `from` to `to` as it arrives, dimmed when `dim` is set, and returns all of it. With
-/// `certificates` set, the AWS certificate's DNS records follow undimmed once a line holds them.
+/// Copies `from` to stderr as it arrives, as `shown` says, and to `log` as it is, and returns all
+/// of it. With `shown.certificates`, the AWS certificate's DNS records follow undimmed once a line
+/// holds them.
 async fn pass_on(
 	mut from: impl tokio::io::AsyncRead + Unpin,
-	mut to: impl Write,
-	dim: bool,
-	certificates: bool,
+	shown: Shown,
+	mut log: Option<std::fs::File>,
+	live: Option<Arc<crate::progress::Live>>,
 ) -> Result<Vec<u8>> {
+	let mut to = std::io::stderr();
 	let mut all = Vec::new();
 	let mut line_start = 0;
 	let mut dimmer = Dimmer::default();
+	let mut filter = shown.terraform.then(TerraformFilter::default);
 	let mut chunk = [0u8; 8192];
+	// The start of a UTF-8 character whose last bytes are still to come, for the window.
+	let mut pending = Vec::new();
 	loop {
 		let read = from.read(&mut chunk).await?;
 		if read == 0 {
@@ -1203,26 +1828,63 @@ async fn pass_on(
 		}
 		let bytes = &chunk[..read];
 		all.extend_from_slice(bytes);
-		if dim {
+		if let Some(file) = &mut log
+			&& file.write_all(bytes).is_err()
+		{
+			log = None;
+		}
+		if shown.quiet {
+			continue;
+		}
+		let kept;
+		let bytes = match &mut filter {
+			Some(filter) => {
+				kept = filter.feed(bytes);
+				kept.as_slice()
+			}
+			None => bytes,
+		};
+		if let Some(live) = &live {
+			pending.extend_from_slice(bytes);
+			let rest = pending.split_off(complete_utf8_len(&pending));
+			let ready = std::mem::replace(&mut pending, rest);
+			live.feed(&String::from_utf8_lossy(&ready)).await;
+		} else if shown.dim {
 			to.write_all(&dimmer.feed(bytes))?;
 		} else {
 			to.write_all(bytes)?;
 		}
-		if certificates {
+		if shown.certificates {
 			while let Some(end) = all[line_start..].iter().position(|byte| *byte == b'\n') {
 				let line = String::from_utf8_lossy(&all[line_start..line_start + end]).into_owned();
 				line_start += end + 1;
 				if let Some(records) = certificate_records_text(&line) {
-					to.write_all(records.as_bytes())?;
+					match &live {
+						Some(live) => live.print_above(&records).await,
+						None => to.write_all(records.as_bytes())?,
+					}
 				}
 			}
 		}
 		to.flush()?;
 	}
-	if dim {
-		to.write_all(&dimmer.finish())?;
-		to.flush()?;
+	if shown.quiet {
+		return Ok(all);
 	}
+	let rest = filter
+		.as_mut()
+		.map(TerraformFilter::finish)
+		.unwrap_or_default();
+	if let Some(live) = &live {
+		pending.extend_from_slice(&rest);
+		live.feed(&String::from_utf8_lossy(&pending)).await;
+	} else if shown.dim {
+		to.write_all(&dimmer.feed(&rest))?;
+		to.write_all(&dimmer.finish())?;
+	} else {
+		to.write_all(&rest)?;
+	}
+	to.flush()?;
 	Ok(all)
 }
 
@@ -1387,7 +2049,7 @@ fn created_resources(state: &str, tainted: bool) -> Vec<(String, String)> {
 }
 
 /// Whether the state file's text shows the cluster created: its token from the install code is
-/// in the cluster. Until then every apply is a first apply: it asks for the install code and
+/// in the cluster. Until then every apply is a first setup: it asks for the install code and
 /// the settings again.
 pub fn cluster_created(state: &str) -> bool {
 	created_resources(state, false)
@@ -1395,9 +2057,33 @@ pub fn cluster_created(state: &str) -> bool {
 		.any(|(kind, name)| kind == "terraform_data" && name == "byoc_token_secrets")
 }
 
+/// The `rivet_cluster_id` output in the state file's text: the cluster id the first setup set, or
+/// `None` while the state has none.
+pub fn state_cluster_id(state: &str) -> Option<String> {
+	serde_json::from_str::<serde_json::Value>(state)
+		.ok()?
+		.pointer("/outputs/rivet_cluster_id/value")?
+		.as_str()
+		.filter(|id| !id.is_empty())
+		.map(str::to_owned)
+}
+
+/// Fails when the state file's text is another cluster's: its `rivet_cluster_id` output is set and
+/// is not `record`'s cluster id. Nothing is ever run against another cluster's state.
+pub fn check_state_cluster(state: &str, record: &cluster::Record) -> Result<()> {
+	match state_cluster_id(state) {
+		Some(id) if !id.eq_ignore_ascii_case(&record.identity.cluster_id) => bail!(
+			"this Terraform state is cluster {id}'s, not cluster {} ({}); nothing was changed",
+			record.identity.cluster,
+			record.identity.cluster_id
+		),
+		_ => Ok(()),
+	}
+}
+
 /// The addresses of the token helper's instances in the state file's text, such as
-/// `module.byoc.terraform_data.byoc_token_secrets["us-east-1"]`, which apply replaces to replace
-/// the cluster token.
+/// `module.byoc.terraform_data.byoc_token_secrets["us-east-1"]`, which `setup --rotate-token`
+/// replaces to replace the cluster token.
 pub fn token_secrets_addresses(state: &str) -> Vec<String> {
 	let Ok(state) = serde_json::from_str::<serde_json::Value>(state) else {
 		return Vec::new();
@@ -1410,19 +2096,100 @@ pub fn token_secrets_addresses(state: &str) -> Vec<String> {
 		{
 			continue;
 		}
-		let prefix = match resource["module"].as_str() {
-			Some(module) => format!("{module}.terraform_data.byoc_token_secrets"),
-			None => "terraform_data.byoc_token_secrets".to_owned(),
-		};
+		let prefix = resource_address(resource);
 		for instance in resource["instances"].as_array().into_iter().flatten() {
-			// String keys are quoted like JSON, number keys bare.
-			addresses.push(match &instance["index_key"] {
-				serde_json::Value::Null => prefix.clone(),
-				key => format!("{prefix}[{key}]"),
-			});
+			addresses.push(instance_address(&prefix, instance));
 		}
 	}
 	addresses
+}
+
+/// The address of a managed resource in the state, such as
+/// `module.byoc.google_container_cluster.region`.
+fn resource_address(resource: &serde_json::Value) -> String {
+	let kind = resource["type"].as_str().unwrap_or_default();
+	let name = resource["name"].as_str().unwrap_or_default();
+	match resource["module"].as_str() {
+		Some(module) => format!("{module}.{kind}.{name}"),
+		None => format!("{kind}.{name}"),
+	}
+}
+
+/// The address of one instance of the resource at `prefix`. String keys are quoted like JSON,
+/// number keys bare.
+fn instance_address(prefix: &str, instance: &serde_json::Value) -> String {
+	match &instance["index_key"] {
+		serde_json::Value::Null => prefix.to_owned(),
+		key => format!("{prefix}[{key}]"),
+	}
+}
+
+/// Whether a resource of type `kind` whose state attributes are `attributes` still has the kit's
+/// deletion protection on, which makes `terraform destroy` fail part way or keep what it holds:
+/// clusters with `deletion_protection`, storage buckets and image repositories that are not
+/// emptied on delete, and AWS secrets kept for a recovery window (so their names stay taken).
+/// `None` for the types deletion protection does not touch. An attribute the state lacks counts
+/// as on.
+fn deletion_protected(kind: &str, attributes: &serde_json::Value) -> Option<bool> {
+	let is = |key: &str, off: serde_json::Value| attributes.get(key) != Some(&off);
+	Some(match kind {
+		"google_container_cluster" | "aws_eks_cluster" => {
+			is("deletion_protection", serde_json::Value::Bool(false))
+		}
+		"google_storage_bucket" | "aws_s3_bucket" => is("force_destroy", true.into()),
+		"aws_ecr_repository" => is("force_delete", true.into()),
+		"aws_secretsmanager_secret" => is("recovery_window_in_days", 0.into()),
+		_ => return None,
+	})
+}
+
+/// What destroy runs before `terraform destroy` to turn the kit's deletion protection off, from
+/// the state file's text. Only the resources that still have it on are applied, never the whole
+/// root, which would finish a setup that stopped part way.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Unprotect {
+	/// Tainted instances among them, untainted first: apply replaces a tainted instance rather
+	/// than updating it, and cannot delete it while it is protected.
+	pub untaint: Vec<String>,
+	/// The resources to apply with `-target`, which have an instance with protection on.
+	pub targets: Vec<String>,
+}
+
+pub fn unprotect_plan(state: &str) -> Unprotect {
+	let mut plan = Unprotect::default();
+	let Ok(state) = serde_json::from_str::<serde_json::Value>(state) else {
+		return plan;
+	};
+	for resource in state["resources"].as_array().into_iter().flatten() {
+		if resource["mode"] != "managed" {
+			continue;
+		}
+		let kind = resource["type"].as_str().unwrap_or_default();
+		let address = resource_address(resource);
+		let mut protected = false;
+		for instance in resource["instances"].as_array().into_iter().flatten() {
+			if deletion_protected(kind, &instance["attributes"]) != Some(true) {
+				continue;
+			}
+			protected = true;
+			if instance["status"] == "tainted" {
+				plan.untaint.push(instance_address(&address, instance));
+			}
+		}
+		if protected {
+			plan.targets.push(address);
+		}
+	}
+	plan
+}
+
+/// The `terraform apply` arguments that apply only `targets` (and what they depend on).
+pub fn unprotect_apply_args(targets: &[String]) -> Vec<String> {
+	let mut args: Vec<String> = ["apply", "-input=false", "-auto-approve"]
+		.map(str::to_owned)
+		.to_vec();
+	args.extend(targets.iter().map(|target| format!("-target={target}")));
+	args
 }
 
 /// Whether the state file's text holds nothing Terraform created yet.
@@ -1441,8 +2208,8 @@ pub struct PlanSummary {
 	pub protected: Vec<String>,
 	/// Whether only Terraform's saved outputs change, nothing in the cloud.
 	pub outputs_only: bool,
-	/// Whether apply asked to replace the token helper, which replaces the cluster token with the
-	/// install code's.
+	/// Whether apply asked to replace the token helper (`--rotate-token`), which replaces the
+	/// cluster token with the install code's.
 	pub replaces_token: bool,
 }
 
@@ -1571,7 +2338,7 @@ pub fn leave_it_running(cloud: Cloud, creating: bool) -> &'static str {
 }
 
 /// Whether apply asks before applying a plan summed up as `summary`: only when it deletes the
-/// cluster or its data, and never with `--auto-approve`.
+/// cluster or its data, and never with `--yes`.
 pub fn asks_before_applying(auto_approve: bool, summary: &PlanSummary) -> bool {
 	!auto_approve && !summary.protected.is_empty()
 }
@@ -1591,23 +2358,23 @@ enum Planned {
 	Applied,
 }
 
-/// Plans the cluster's changes into a private file, shows what they are and applies them, asking
-/// first only when they delete the cluster or its data (see `asks_before_applying`).
+/// Plans the cluster's changes into a private file and applies them. With `ask`, it shows what
+/// they are first and asks when they delete the cluster or its data (see
+/// `asks_before_applying`); the creation flow applies without either, its settings confirmed.
 /// `replace_token` lists the token helper's addresses to replace, to replace the cluster token
-/// with `code`'s. `cluster` is the Rivet cluster's name, which the user types to confirm.
+/// with `code`'s. `cluster` is the Rivet cluster's name, which the user types to confirm. A
+/// failure while planning is a [`BeforeChanges`].
 async fn apply_planned(
 	root: &Path,
 	cloud: Cloud,
 	code: Option<&str>,
 	replace_token: &[String],
-	auto_approve: bool,
+	ask: Option<bool>,
 	cluster: &str,
 ) -> Result<Planned> {
 	// The plan holds the settings in full, secrets too, so it stays in a private directory that
 	// is deleted afterwards.
-	let directory = tempfile::Builder::new()
-		.prefix("rivet-byoc-plan-")
-		.tempdir()?;
+	let directory = work::private_dir("rivet-byoc-plan-")?;
 	let plan_file = directory
 		.path()
 		.join("cluster.tfplan")
@@ -1621,7 +2388,12 @@ async fn apply_planned(
 	let mut plan = vec!["plan", "-input=false", out.as_str()];
 	plan.extend(replace.iter().map(String::as_str));
 	let replacing = !replace_token.is_empty();
-	terraform_changes(root, &plan, code, replacing).await?;
+	terraform_changes(root, &plan, code, replacing)
+		.await
+		.map_err(|error| match error.downcast::<BeforeChanges>() {
+			Ok(before) => anyhow::Error::new(before),
+			Err(error) => anyhow::Error::new(BeforeChanges(format!("{error:#}"))),
+		})?;
 	#[cfg(unix)]
 	{
 		use std::os::unix::fs::PermissionsExt;
@@ -1645,6 +2417,7 @@ async fn apply_planned(
 		// Only Terraform's saved outputs change, which deploy reads: save them without showing
 		// Terraform's output, as nothing in the cloud changes.
 		if summary.outputs_only {
+			APPLY_COMMITTED.store(true, Ordering::SeqCst);
 			tool_output(
 				"terraform",
 				&[
@@ -1662,308 +2435,1023 @@ async fn apply_planned(
 		return Ok(Planned::Unchanged);
 	}
 
-	for line in summary.lines() {
-		eprintln!("{line}");
-	}
-	if asks_before_applying(auto_approve, &summary) {
-		if !is_interactive() {
-			bail!(
-				"this apply deletes the cluster's data; run it in a terminal to confirm, or pass --auto-approve"
-			);
+	// `ask` is `Some(auto_approve)` for every apply but the creation flow's.
+	let creating = ask.is_none();
+	if let Some(auto_approve) = ask {
+		for line in summary.lines() {
+			eprintln!("{line}");
 		}
-		let typed = inquire::Text::new(&format!("Type the cluster name ({cluster}) to continue:"))
-			.prompt()
-			.context("confirm the deletion")?;
-		if !confirms_deletion(&typed, cluster) {
-			return Ok(Planned::Declined);
+		if asks_before_applying(auto_approve, &summary) {
+			if !is_interactive() {
+				return Err(BeforeChanges(
+					"this setup deletes the cluster's data; run it in a terminal to confirm, or pass --yes"
+						.to_owned(),
+				)
+				.into());
+			}
+			let typed =
+				inquire::Text::new(&format!("Type the cluster name ({cluster}) to continue:"))
+					.prompt();
+			let typed = match typed {
+				Err(error) if prompt_cancelled(&error) => return Ok(Planned::Declined),
+				typed => typed.context("confirm the deletion")?,
+			};
+			if !confirms_deletion(&typed, cluster) {
+				eprintln!("The name did not match.");
+				return Ok(Planned::Declined);
+			}
 		}
 	}
-	eprintln!("{}", leave_it_running(cloud, false));
-	terraform_apply(root, &["-input=false", &plan_file], code, replacing).await?;
+	eprintln!("{}", leave_it_running(cloud, creating));
+	APPLY_COMMITTED.store(true, Ordering::SeqCst);
+	terraform_changes(
+		root,
+		&["apply", "-input=false", &plan_file],
+		code,
+		replacing,
+	)
+	.await?;
 	Ok(Planned::Applied)
 }
 
-impl ApplyOpts {
-	async fn execute(self) -> Result<()> {
-		let interactive = is_interactive();
-		eprintln!("{}", bold("Rivet BYOC"));
-		let cwd = std::env::current_dir()?;
-		let resolved = kits::resolve_in(
-			&cwd,
-			&kits::ClusterArgs {
-				kit: self.kit.clone(),
-				cluster: self.cluster.clone(),
-				cloud: self.cloud,
-				kube_context: None,
-			},
-			true,
-		)?;
-		let kit = resolved
-			.kit
-			.clone()
-			.context("pass --kit <path to the kit folder>")?;
-		// A kit with no cluster created in either cloud is a new cluster: say so before the
-		// first question.
-		let new_cluster = !kit_has_cluster(&kit);
-		if new_cluster {
-			eprintln!("{NEW_CLUSTER}");
-		}
+/// Whether a prompt ended because the user pressed Esc or Ctrl+C, which answers no.
+pub fn prompt_cancelled(error: &inquire::InquireError) -> bool {
+	matches!(
+		error,
+		inquire::InquireError::OperationCanceled | inquire::InquireError::OperationInterrupted
+	)
+}
 
-		// Missing tools are reported before any question: the cloud's CLI too when the cloud is
-		// known, else only the ones both clouds need, and the cloud's CLI once it is asked for.
-		let known_cloud = self.cloud.or(resolved.cloud);
-		cluster::check_apply_tools(known_cloud).await?;
+/// What setup fails with when a later setup is given first-setup settings.
+const FIRST_APPLY_ONLY: &str = "--account, --region, --public, --private, --cloud and --kit are for a cluster's first setup, which saved them, and setup never changes them: run rivet byoc setup again without them. To take a newer kit, run rivet byoc upgrade --kit <kit link>. To change the project or account, region or access (--public or --private), run rivet byoc destroy first, then delete the cluster in the Rivet dashboard and create it again";
 
-		// A new cluster's install code is the first question, and Rivet checks it right away, so
-		// a wrong or expired code stops the apply before the cloud and settings questions.
-		let early = if new_cluster {
-			let cloud_api_url = first_cloud_api_url(&kit, known_cloud, self.cloud_api.as_deref())?;
-			let Some(code) = install_code(true).await? else {
-				bail!("{NO_INSTALL_CODE}");
-			};
-			let identity = cluster::describe_install_code(&cloud_api_url, &code).await?;
-			Some(EarlyCode {
-				code,
-				cloud_api_url,
-				identity,
+/// Whether this run's apply got to the point where the cluster or its bucket may have changed:
+/// Terraform started applying, or the folder is being saved. Before it, an upgrade can put the
+/// folder back as it was.
+pub static APPLY_COMMITTED: AtomicBool = AtomicBool::new(false);
+
+/// The checks before an apply in `cloud` with `account`: the tools, Google's application default
+/// credentials, and the cloud login, whose errors from Terraform itself are hard to read.
+pub async fn apply_checks(cloud: Cloud, account: &str) -> Result<()> {
+	cluster::check_apply_tools(Some(cloud)).await?;
+	if cloud == Cloud::Gcp {
+		cluster::check_gcp_application_default().await?;
+	}
+	cluster::check_login(cloud, account).await
+}
+
+/// The kit release the cluster runs, from the `kit_version` its operator chart writes into the
+/// rivet-byoc ConfigMap, or `None` when the cluster or the ConfigMap cannot be read. Fails only
+/// when the cluster refuses the user's cloud login, which the apply's own kubectl calls would hit
+/// too with a far less clear error.
+async fn cluster_kit_version(record: &cluster::Record, state: &str) -> Result<Option<String>> {
+	let Ok(found) = cluster::load(record, state) else {
+		return Ok(None);
+	};
+	let Ok(kube) = Kube::open(&found).await else {
+		return Ok(None);
+	};
+	check_cluster_access(&kube, &found).await?;
+	Ok(cluster_kit_version_with(&kube, &found).await)
+}
+
+/// [`cluster_kit_version`] once the cluster is reached.
+async fn cluster_kit_version_with(kube: &Kube, found: &cluster::Cluster) -> Option<String> {
+	let config_map = tool_output(
+		"kubectl",
+		&kube.kubectl(&[
+			"get",
+			"configmap",
+			DEPLOY_INFO,
+			"--namespace",
+			&found.actor_node_namespace,
+			"--ignore-not-found",
+			"--request-timeout=20s",
+			"-o",
+			"json",
+		]),
+		None,
+	)
+	.await
+	.ok()?;
+	deploy_info_kit_version(&config_map)
+}
+
+/// The `kit_version` in the cluster.json of a rivet-byoc ConfigMap (`kubectl get -o json`).
+pub fn deploy_info_kit_version(config_map: &str) -> Option<String> {
+	let config_map: serde_json::Value = serde_json::from_str(config_map).ok()?;
+	let cluster: serde_json::Value =
+		serde_json::from_str(config_map.pointer("/data/cluster.json")?.as_str()?).ok()?;
+	cluster
+		.get("kit_version")?
+		.as_str()
+		.map(str::to_owned)
+		.filter(|version| !version.is_empty())
+}
+
+/// Whether `version` is a kit release version, a timestamp such as `2026-11-30-125352`, which
+/// orders as text. The chart's own version stands in when no kit set one, and is not compared.
+fn is_release_version(version: &str) -> bool {
+	version.len() == 17
+		&& version
+			.bytes()
+			.enumerate()
+			.all(|(index, byte)| match index {
+				4 | 7 | 10 => byte == b'-',
+				_ => byte.is_ascii_digit(),
 			})
-		} else {
-			None
-		};
+}
 
-		let cloud = match known_cloud {
-			Some(cloud) => cloud,
-			None => apply_cloud(&kit, interactive)?,
-		};
-		let root = terraform_root(&kit, cloud)?;
-		if known_cloud.is_none() {
-			cluster::check_apply_tools(Some(cloud)).await?;
+/// Fails when the folder's kit release `folder` is older than the one the cluster runs,
+/// `running`. `flag` names the cluster for the commands shown.
+pub fn check_kit_not_older(running: &str, folder: &str, flag: &str) -> Result<()> {
+	if is_release_version(running) && is_release_version(folder) && folder < running {
+		bail!(
+			"this cluster's folder is kit {folder}, but the cluster runs kit {running}, set up from a newer folder that was not saved; applying this one would move the cluster back, so nothing was changed. Take kit {running} or newer with rivet byoc upgrade{flag} --kit <kit link>"
+		);
+	}
+	Ok(())
+}
+
+/// How an apply runs, whichever folder it runs in.
+pub struct ApplyRun {
+	pub auto_approve: bool,
+	/// Apply a Terraform folder even when the bucket holds newer code.
+	pub force: bool,
+	/// Replace the cluster token with a new install code's (`--rotate-token`).
+	pub rotate_token: bool,
+	/// The Rivet organization, for the Rivet login. Defaults to the cluster record's.
+	pub org: Option<String>,
+	/// What hints add after `rivet byoc setup` to reach the same cluster.
+	pub flag: String,
+	/// The creation flow's first setup, which applies without showing the plan or asking.
+	pub creating: bool,
+	/// The tool, cloud login and Rivet Cloud checks already ran (see [`apply_checks`]), as
+	/// upgrade runs them before it changes the folder.
+	pub checked: bool,
+}
+
+impl SetupOpts {
+	fn cluster_args(&self) -> ClusterArgs {
+		ClusterArgs {
+			cluster: self.cluster.clone(),
+			state_bucket: self.state_bucket.clone(),
+			org: self.org.clone(),
+			cloud_api: self.cloud_api.clone(),
+			kube_context: None,
 		}
+	}
+
+	fn settings_given(&self) -> bool {
+		self.account.is_some()
+			|| self.region.is_some()
+			|| self.public.is_some()
+			|| self.private
+			|| self.cloud.is_some()
+			|| self.kit.is_some()
+	}
+
+	fn run(&self, flag: String, creating: bool) -> ApplyRun {
+		ApplyRun {
+			auto_approve: self.yes,
+			force: self.force,
+			rotate_token: self.rotate_token,
+			org: self.org.clone(),
+			flag,
+			creating,
+			checked: false,
+		}
+	}
+
+	async fn execute(self) -> Result<()> {
+		eprintln!("{}", bold("Rivet BYOC Setup"));
+		let cwd = std::env::current_dir()?;
+		let args = self.cluster_args();
+
+		// Inside a Terraform folder: apply that folder as it is, with whatever backend it has.
+		if let Some(root) = work::find_root(&cwd) {
+			if self.state_bucket.is_some() {
+				bail!("{}", work::IN_FOLDER);
+			}
+			if self.settings_given() {
+				bail!("{FIRST_APPLY_ONLY}");
+			}
+			let record = cluster::read_record(&root)?.context("read the cluster record")?;
+			work::check_named(&args, &record)?;
+			return apply_in(work::local(root, record), &self.run(String::new(), false))
+				.await
+				.map(drop);
+		}
+
+		let who = args.who().await?;
+		match args.outside(&who, None, true).await? {
+			work::Outside::Snapshot(work) => {
+				if self.settings_given() {
+					bail!("{FIRST_APPLY_ONLY}");
+				}
+				apply_in(work, &self.run(args.flag(), false))
+					.await
+					.map(drop)
+			}
+			work::Outside::Empty(found) => self.create(&args, who, found).await,
+		}
+	}
+
+	/// The cloud of the creation flow: the state bucket's, else --cloud, else the cloud --account
+	/// names, else asked for.
+	fn first_cloud(&self, found: Option<&Bucket>, interactive: bool) -> Result<Cloud> {
+		let named = self
+			.cloud
+			.or(self.account.as_deref().and_then(Cloud::of_account));
+		match (found, named) {
+			(Some(found), Some(cloud)) if cloud != found.cloud => bail!(
+				"the state bucket {} is in {}, not {}",
+				found.url(),
+				found.cloud.name(),
+				cloud.name()
+			),
+			(Some(found), _) => Ok(found.cloud),
+			(None, Some(cloud)) => Ok(cloud),
+			(None, None) if interactive => wizard::ask_cloud(),
+			(None, None) => bail!("pass --cloud aws or --cloud gcp"),
+		}
+	}
+
+	/// The creation flow, for a cluster whose bucket holds no snapshot yet (`found`) or that has
+	/// no bucket at all: the settings, the state bucket (`found`, else
+	/// `rivet-byoc-<cluster>-<id>` created now) saved to Rivet Cloud before Terraform runs, the
+	/// root rendered from the kit, then the first setup.
+	async fn create(
+		&self,
+		args: &ClusterArgs,
+		who: work::Who,
+		found: Option<Bucket>,
+	) -> Result<()> {
+		let identity = who.identity.clone().context(work::NO_WHO)?;
+		let interactive = is_interactive();
+		eprintln!("\n{}\n{NEW_CLUSTER_DOCS}", green(NEW_CLUSTER));
+
+		let cloud = self.first_cloud(found.as_ref(), interactive)?;
+		let kit = match &self.kit {
+			Some(kit) => kit.clone(),
+			None if who.tier.as_deref() == Some("enterprise") => bail!(
+				"cluster {} runs the enterprise edition; pass --kit with the enterprise kit link Rivet sent you",
+				identity.cluster
+			),
+			None => upgrade::STANDARD_KIT_URL.to_owned(),
+		};
+		cluster::check_apply_tools(Some(cloud)).await?;
 		if cloud == Cloud::Gcp {
 			cluster::check_gcp_application_default().await?;
 		}
-		let tfvars = read_tfvars(&root)?;
-		let state = match std::fs::read_to_string(root.join(cluster::STATE_FILE)) {
-			Ok(state) => state,
-			Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
-			Err(error) => return Err(error).context("read the kit's terraform.tfstate"),
-		};
-		// Until an apply has created the cluster, each one is a first apply.
-		let first = !cluster_created(&state);
-		let given_settings = self.account.is_some()
-			|| self.region.is_some()
-			|| self.public.is_some()
-			|| self.private;
-		if !first && given_settings {
-			bail!(
-				"--account, --region, --public and --private are for a first apply; change {} instead",
-				root.join("terraform.tfvars.json").display()
-			);
+		// Download Terraform, Helm and kubectl now, on first use, rather than between questions.
+		tools::install_all().await?;
+		let (root, lock) = work::fresh_checkout(&identity, cloud)?;
+		upgrade::fetch_root(&kit, cloud, &root).await?;
+		if self.cloud_api.is_some() {
+			write_cloud_api(&root, &who.cloud_api)?;
 		}
-		if let Some(url) = &self.cloud_api {
-			let url = cloud_api_origin(url)?;
-			let current = cloud_api_url(&root)?;
-			if current.trim_end_matches('/') != url {
-				if !first {
+
+		// The settings.
+		let tfvars = read_tfvars(&root)?;
+		let given = wizard::Given {
+			account: self.account.clone(),
+			region: self.region.clone(),
+			public_hostname: self.public.clone(),
+			private: self.private,
+		};
+		let saved = wizard::saved(cloud, &tfvars);
+		let settings =
+			wizard::settings(cloud, &identity.cluster, given, saved, interactive).await?;
+		if interactive && !wizard::confirm(cloud, &settings, &tfvars)? {
+			eprintln!("Nothing was changed.");
+			return Ok(());
+		}
+		let mut filled = wizard::fill_tfvars(&tfvars, cloud, &settings);
+		filled["rivet_cluster_id"] = identity.cluster_id.clone().into();
+		let path = root.join("terraform.tfvars.json");
+		std::fs::write(&path, serde_json::to_string_pretty(&filled)? + "\n")
+			.with_context(|| format!("write {}", path.display()))?;
+		progress::step(
+			"Checking your cloud login",
+			"Checked your cloud login",
+			cluster::check_login(cloud, &settings.account),
+		)
+		.await?;
+
+		// The state bucket: a named one must exist; only the cluster's own is created.
+		let named = found.is_some();
+		let mut found = found.unwrap_or_else(|| {
+			Bucket::new(
+				cloud,
+				&bucket::auto_name(&identity.cluster, &identity.cluster_id),
+			)
+		});
+		let lookup = progress::step(
+			"Looking for the state bucket",
+			"Looked for the state bucket",
+			found.lookup(),
+		)
+		.await?;
+		match lookup {
+			// The cluster's own bucket from an earlier run: filled only while it holds nothing of
+			// a cluster yet, as a named one is.
+			Lookup::Found if !named => {
+				if found.version(bucket::FOLDER_KEY).await?.is_some() {
 					bail!(
-						"this cluster was installed against {current}; --cloud-api is for a first apply"
+						"{} already holds a cluster's Terraform folder, but Rivet Cloud has no state bucket for cluster {}; nothing was changed. Run rivet byoc setup --state-bucket {} to continue from it",
+						found.url(),
+						identity.cluster,
+						found.url()
 					);
 				}
-				write_cloud_api(&root, &url)?;
-			}
-		}
-		let code = match &early {
-			Some(early) => Some(early.code.clone()),
-			None => install_code(first).await?,
-		};
-		if first && code.is_none() {
-			bail!("{NO_INSTALL_CODE}");
-		}
-
-		// Check the code before applying, record which cluster this is, and on a first apply ask
-		// for the settings, starting from those an earlier attempt saved.
-		if let Some(code) = &code {
-			// The code checked at the start is reused unless the root applies with another
-			// Cloud API than the one that checked it.
-			let checked = early.filter(|early| {
-				cloud_api_url(&root).is_ok_and(|url| {
-					url.trim_end_matches('/') == early.cloud_api_url.trim_end_matches('/')
-				})
-			});
-			let identity = match checked {
-				Some(early) => early.identity,
-				None => describe_code(&root, code).await.map_err(|error| {
-					if !first && error.to_string() == cluster::INVALID_CODE {
-						anyhow::anyhow!(
-							"{error}; if you are not replacing the cluster token, unset {INSTALL_CODE}"
-						)
-					} else {
-						error
-					}
-				})?,
-			};
-			if first {
-				let given = wizard::Given {
-					account: self.account.clone(),
-					region: self.region.clone(),
-					public_hostname: self.public.clone(),
-					private: self.private,
-				};
-				let saved = wizard::saved(cloud, &tfvars);
-				let settings =
-					wizard::settings(cloud, &identity.cluster, given, saved, interactive).await?;
-				if interactive && !wizard::confirm(cloud, &settings, &tfvars)? {
-					bail!("stopped; nothing was changed");
+				if found.holds_state().await? {
+					bail!("{}", bucket::state_without_snapshot_message(&found));
 				}
-				let filled = wizard::fill_tfvars(&tfvars, cloud, &settings);
-				let path = root.join("terraform.tfvars.json");
-				std::fs::write(&path, serde_json::to_string_pretty(&filled)? + "\n")
-					.with_context(|| format!("write {}", path.display()))?;
-			} else {
-				let rivet_cluster = read_chart_targets(&root)?.cluster;
-				check_cluster(&identity, &rivet_cluster)?;
 			}
-			cluster::write_identity(&root, &identity)?;
+			Lookup::Found => {}
+			Lookup::Missing if named => bail!("{}", bucket::missing_message(&found)),
+			Lookup::Missing => {
+				let url = found.url();
+				progress::step(
+					&format!("Creating state bucket {url}"),
+					&format!("Created state bucket {url}"),
+					found.create(&settings.account, &settings.region),
+				)
+				.await?;
+			}
+			Lookup::NoAccess => bail!(
+				"the state bucket {} exists, but your login cannot read it; bucket names are global, so it may belong to someone else. Nothing was changed",
+				found.url()
+			),
+		}
+		progress::step(
+			"Securing the state bucket",
+			"Secured the state bucket",
+			async {
+				found
+					.check_owned(&settings.account, Some(&identity.cluster_id))
+					.await?;
+				found.secure(&settings.account).await
+			},
+		)
+		.await?;
+		if who.recorded.is_none() {
+			progress::step(
+				"Saving the state bucket in Rivet Cloud",
+				"Saved the state bucket in Rivet Cloud",
+				save_state_bucket(&who, &identity, &found),
+			)
+			.await?;
 		}
 
-		// The kit is remembered before Terraform starts, so an apply stopped part way can be run
-		// again from the same folder without --kit.
-		let identity = cluster::read_identity(&root)?;
-		let rerun = match &identity {
-			Some(identity) => {
-				if let Some(line) = kits::record_kit(&cwd, &identity.cluster, &kit)? {
-					eprintln!("{line}");
+		let backend = root.join(work::BACKEND_FILE);
+		std::fs::write(&backend, work::backend_tf(&found, &settings.region))
+			.with_context(|| format!("write {}", backend.display()))?;
+		let record = cluster::Record {
+			identity,
+			cloud,
+			region: settings.region.clone(),
+			release_version: upgrade::kit_version(&root)?,
+			applied_revision: 0,
+			applied_at: None,
+		};
+		cluster::write_record(&root, &record)?;
+		let mut work = work::created(root, record, found, lock);
+		// Saved before Terraform runs, so any later run, from any machine, continues from it with
+		// the plan shown first. On S3 it is also the first conditional write, so an AWS CLI too
+		// old for them stops the run here, before anything is created.
+		progress::step(
+			"Uploading the cluster's folder and operator image",
+			"Uploaded the cluster's folder and operator image",
+			work.upload_first(),
+		)
+		.await?;
+		apply_in(work, &self.run(args.flag(), true)).await.map(drop)
+	}
+}
+
+/// Saves the creation flow's state bucket in Rivet Cloud, before Terraform runs: with the Rivet
+/// login, once the cluster's id is checked, else with the install code alone.
+async fn save_state_bucket(
+	who: &work::Who,
+	identity: &cluster::Identity,
+	found: &Bucket,
+) -> Result<()> {
+	match (&who.rivet, &who.code) {
+		(Some(rivet), _) => {
+			rivet.verify(identity).await?;
+			rivet
+				.set_state_bucket(&identity.cluster, &found.url())
+				.await
+		}
+		(None, Some(code)) => {
+			api::set_state_bucket_with_code(&who.cloud_api, code, &identity.cluster, &found.url())
+				.await
+		}
+		(None, None) => bail!("{}", work::NO_WHO),
+	}
+}
+
+/// The `terraform init` of an apply or destroy, shown only if it fails, which also names the run's
+/// Terraform log file, then the bucket the run uploads to: a checkout's
+/// (reconfigured, as its `.terraform` may be from another bucket), or a Terraform folder's
+/// backend bucket when it holds this cluster. `upgrade` takes newer providers a new kit may need.
+async fn init_work(work: &mut work::Work, upgrade: bool) -> Result<()> {
+	let mut init = vec!["init", "-input=false"];
+	if upgrade {
+		init.push("-upgrade");
+	}
+	if !work.local {
+		init.push("-reconfigure");
+	}
+	start_terraform_log(&work.record.identity.cluster);
+	progress::step(
+		"Preparing Terraform",
+		"Prepared Terraform",
+		terraform_quiet(&work.root, &init),
+	)
+	.await
+	.context("prepare the cluster's Terraform")?;
+	// A record an earlier run could not save goes to the backend before anything else reads it.
+	let root = work.root.clone();
+	work::push_errored_state(&root, || async {
+		let streamed = run_terraform(
+			&root,
+			&["state", "push", work::ERRORED_STATE],
+			None,
+			false,
+			true,
+		)
+		.await?;
+		let output = format!(
+			"{}{}",
+			String::from_utf8_lossy(&streamed.stdout),
+			String::from_utf8_lossy(&streamed.stderr)
+		);
+		Ok((streamed.status.success(), output))
+	})
+	.await?;
+	work.attach_backend().await?;
+	work.read_seen().await
+}
+
+/// Applies the cluster's root in `work`: `terraform init`, the stale check, Terraform, then the
+/// upload of the root and its record to the bucket and the chart upgrades.
+async fn apply_in(mut work: work::Work, run: &ApplyRun) -> Result<bool> {
+	let interactive = is_interactive();
+	let cloud = work.cloud();
+	let root = work.root.clone();
+	let cloud_api = cloud_api_url(&root)?;
+	let account = work.account()?;
+	if !run.checked {
+		progress::step(
+			"Checking your tools and cloud login",
+			"Checked your tools and cloud login",
+			apply_checks(cloud, &account),
+		)
+		.await?;
+	}
+	let rerun = format!("rivet byoc setup{}", run.flag);
+	let stopped = |error: anyhow::Error| {
+		if INTERRUPTED.load(Ordering::SeqCst) {
+			anyhow::anyhow!("{}", stopped_message(&rerun))
+		} else {
+			anyhow::anyhow!("{}", failed_message(&format!("{error:#}"), &rerun))
+		}
+	};
+
+	// A run that is sure to need the Rivet login signs in before Ctrl+C is held back for the steps
+	// below, as signing in changes nothing: a new cluster or --rotate-token without a given code.
+	let identity = work.record.identity.clone();
+	let organization = run
+		.org
+		.clone()
+		.unwrap_or_else(|| identity.organization.clone());
+	let mut signed_in = match (run.creating || run.rotate_token) && install_code().is_none() {
+		true => {
+			Some(Rivet::require(&cloud_api, Some(&organization), Some(&identity.cluster)).await?)
+		}
+		false => None,
+	};
+
+	outlast_interrupts();
+	init_work(&mut work, true).await.map_err(stopped)?;
+	work.check_stale(run.force)?;
+
+	// A code is redeemed only while the cluster has no token, or with --rotate-token in place of
+	// its token: the given one, else one created with the Rivet login. A given code is described
+	// every run and must be this cluster's.
+	let state = work.state().await?;
+	check_state_cluster(&state, &work.record)?;
+	let first = !cluster_created(&state);
+	RESUMING.store(first && !nothing_created(&state), Ordering::SeqCst);
+	// A folder older than the kit the cluster runs would move it back, such as one whose newer
+	// copy never reached the bucket.
+	if !first && let Some(running) = cluster_kit_version(&work.record, &state).await? {
+		check_kit_not_older(&running, &upgrade::kit_version(&root)?, &run.flag)?;
+	}
+	let mut given = install_code();
+	if let Some(code) = given.clone() {
+		match cluster::describe_install_code(&cloud_api, &code).await {
+			Ok(described) if described.identity.cluster_id != identity.cluster_id => bail!(
+				"RIVET_BYOC_INSTALL_CODE is for cluster {} ({}), but this is cluster {} ({})",
+				described.identity.cluster,
+				described.identity.cluster_id,
+				identity.cluster,
+				identity.cluster_id
+			),
+			Ok(_) => {}
+			// Used up or expired: only a first setup and --rotate-token need one.
+			Err(error)
+				if error.to_string() == cluster::INVALID_CODE && !first && !run.rotate_token =>
+			{
+				eprintln!("{}", work::IGNORED_CODE);
+				given = None;
+			}
+			Err(error) => return Err(error),
+		}
+	}
+	let code = match (first || run.rotate_token, given) {
+		(false, _) => None,
+		(true, Some(code)) => Some(code),
+		(true, None) => {
+			let rivet = match signed_in.take() {
+				Some(rivet) => rivet,
+				None => {
+					Rivet::require(&cloud_api, Some(&organization), Some(&identity.cluster)).await?
 				}
-				format!(
-					"rivet byoc apply{}",
-					kits::recorded_flag(&cwd, &identity.cluster)?
-				)
-			}
-			None => format!("rivet byoc apply{}", resolved.flag),
-		};
-		let stopped = |error: anyhow::Error| {
-			if INTERRUPTED.load(Ordering::SeqCst) {
-				anyhow::anyhow!("{}", stopped_message(&rerun))
-			} else {
-				anyhow::anyhow!("{}", failed_message(&format!("{error:#}"), &rerun))
-			}
-		};
-
-		// Terraform's own errors about a cloud login are hard to read.
-		let account_key = match cloud {
-			Cloud::Aws => "aws_account_id",
-			Cloud::Gcp => "gcp_project_id",
-		};
-		let account = read_tfvars(&root)?
-			.get(account_key)
-			.and_then(serde_json::Value::as_str)
-			.map(str::to_owned)
-			.with_context(|| format!("terraform.tfvars.json has no {account_key}"))?;
-		cluster::check_login(cloud, &account).await?;
-
-		outlast_interrupts();
-		// -upgrade: a kit brought in by `rivet byoc update` may need newer providers.
-		terraform(&root, &["init", "-input=false", "-upgrade"], None)
-			.await
-			.context("prepare the kit's Terraform")
-			.map_err(stopped)?;
-		let outcome = loop {
-			let attempt = if nothing_created(&state) {
-				// The wizard's confirmation, or --auto-approve, already agreed to create the
-				// cluster.
-				eprintln!("{}", leave_it_running(cloud, true));
-				terraform_apply(
-					&root,
-					&["-input=false", "-auto-approve"],
-					code.as_deref(),
-					false,
-				)
-				.await
-				.map(|()| Planned::Applied)
-			} else {
-				// A later apply given an install code replaces the cluster token with the code's.
-				let replace_token = match (&code, first) {
-					(Some(_), false) => token_secrets_addresses(&state),
-					_ => Vec::new(),
-				};
-				let rivet_cluster = read_chart_targets(&root)?.cluster;
-				apply_planned(
-					&root,
-					cloud,
-					code.as_deref(),
-					&replace_token,
-					self.auto_approve,
-					&rivet_cluster,
-				)
-				.await
 			};
+			rivet.verify(&identity).await?;
+			Some(rivet.create_install_code(&identity.cluster).await?)
+		}
+	};
+	// --rotate-token on a cluster with a token replaces the token helper, which then replaces the
+	// token with the code's; a cluster without one just gets the code's.
+	let replace_token = if run.rotate_token && !first {
+		token_secrets_addresses(&state)
+	} else {
+		Vec::new()
+	};
 
-			// A chart's first install that never finished blocks every apply until it is removed.
-			match attempt {
-				Err(error)
-					if error.to_string() == UNFINISHED_INSTALL
-						&& !INTERRUPTED.load(Ordering::SeqCst)
-						&& !REMOVE_UNFINISHED.load(Ordering::SeqCst) =>
-				{
-					if !interactive {
-						bail!(
-							"{UNFINISHED_INSTALL}. Run {rerun} in a terminal to remove it and install it again"
+	let ask = match run.creating {
+		true => None,
+		false => Some(run.auto_approve),
+	};
+	let outcome = loop {
+		let attempt = apply_planned(
+			&root,
+			cloud,
+			code.as_deref(),
+			&replace_token,
+			ask,
+			&identity.cluster,
+		)
+		.await;
+
+		// A chart's first install that never finished blocks every apply until it is removed.
+		match attempt {
+			Err(error)
+				if error.to_string() == UNFINISHED_INSTALL
+					&& !INTERRUPTED.load(Ordering::SeqCst)
+					&& !REMOVE_UNFINISHED.load(Ordering::SeqCst) =>
+			{
+				if !interactive {
+					bail!(
+						"{UNFINISHED_INSTALL}. Run {rerun} in a terminal to remove it and install it again"
+					);
+				}
+				let remove = inquire::Confirm::new(
+					"The first install of Rivet in your cluster didn't finish last time. Remove it and install it again?",
+				)
+				.with_default(true)
+				.with_help_message("Nothing is lost: the control plane's disks are kept.")
+				.prompt();
+				let remove = match remove {
+					Err(error) if prompt_cancelled(&error) => break Ok(Planned::Declined),
+					remove => remove.context("read the answer")?,
+				};
+				if !remove {
+					bail!("{UNFINISHED_INSTALL}; nothing was changed");
+				}
+				REMOVE_UNFINISHED.store(true, Ordering::SeqCst);
+			}
+			attempt => break attempt,
+		}
+	};
+
+	// The bucket gets the root even after a failed apply that changed something, so a retry from
+	// any machine continues from it.
+	let release_version = upgrade::kit_version(&root)?;
+	let outcome = match outcome {
+		Ok(Planned::Declined) => {
+			eprintln!("Nothing was changed.");
+			return Ok(false);
+		}
+		Ok(outcome) => {
+			APPLY_COMMITTED.store(true, Ordering::SeqCst);
+			work.upload(&release_version).await?;
+			outcome
+		}
+		Err(error) => {
+			if past_planning(&error)
+				&& let Err(upload) = work.upload(&release_version).await
+			{
+				eprintln!("The cluster's folder was not saved to its bucket: {upload:#}");
+			}
+			if work.keep_errored_state().await {
+				let error = stopped(error);
+				return Err(anyhow::anyhow!(
+					"{error:#}\n\n{}",
+					work::errored_state_message(&root, &rerun)
+				));
+			}
+			return Err(stopped(error));
+		}
+	};
+
+	let name = format!("{}/{}", identity.organization, identity.cluster);
+	let saved = match &work.bucket {
+		Some(found) => format!(
+			"Any machine can run rivet byoc commands on it: its Terraform folder and state are in {}",
+			found.url()
+		),
+		None => format!(
+			"Keep {}: it holds the cluster's Terraform folder, and rivet byoc commands run from it.",
+			root.display()
+		),
+	};
+	// Public access needs DNS records whose values exist only now.
+	let state = work.state().await?;
+	if let Ok(deployment) = cluster::deployment_from_state(&state)
+		&& let Some(records) = dns_records_text(&deployment)
+	{
+		eprintln!("{records}");
+	}
+	let found = cluster::load(&work.record, &state)?;
+	upgrade_charts(&root, &found, &rerun).await?;
+
+	match outcome {
+		Planned::Unchanged => eprintln!("Cluster {name} is already up to date."),
+		Planned::Applied if first => eprintln!(
+			"\n{}\n\n{}",
+			green(&format!("Created cluster {name}.")),
+			created_next_steps(
+				upgrade::is_enterprise(&root),
+				&run.flag,
+				&cluster_dashboard_url(&cloud_api, &identity.organization, &identity.cluster),
+			)
+		),
+		Planned::Applied => eprintln!("Updated cluster {name}. {saved}"),
+		Planned::Declined => {}
+	}
+	Ok(true)
+}
+
+/// The deploy guide's section on deploying your app.
+pub const DEPLOY_APP_GUIDE: &str = "https://rivet.dev/docs/deploy/byoc/guide/#deploy";
+
+/// The cluster's page in the Rivet dashboard that belongs to `cloud_api`: `cloud-api.<domain>`
+/// maps to `dashboard.<domain>`, and anything else to the production dashboard.
+pub fn cluster_dashboard_url(cloud_api: &str, organization: &str, cluster: &str) -> String {
+	let host = cloud_api
+		.trim_end_matches('/')
+		.strip_prefix("https://cloud-api.")
+		.map(|domain| format!("https://dashboard.{domain}"))
+		.unwrap_or_else(|| "https://dashboard.rivet.dev".to_owned());
+	format!("{host}/orgs/{organization}/clusters/{cluster}")
+}
+
+/// What the first setup says once the cluster exists: Rivet installs the control plane on its own
+/// (on the enterprise edition once approved), then where to manage the cluster and how to deploy.
+/// `flag` names the cluster for the commands shown.
+pub fn created_next_steps(enterprise: bool, flag: &str, dashboard: &str) -> String {
+	let install = if enterprise {
+		format!(
+			"Rivet now sends the control plane install, which waits for your approval: list it with `rivet byoc ee commands{flag}` and approve it with `rivet byoc ee approve <number>{flag}`. Rivet then installs it within a few minutes."
+		)
+	} else {
+		"Rivet installs the control plane within a few minutes.".to_owned()
+	};
+	format!(
+		"You may now manage it with `rivet byoc` commands. {install}\n\nNext:\n- Manage your cluster on its dashboard page\n  {dashboard}\n- Begin deploying Actor nodes\n  {DEPLOY_APP_GUIDE}\n"
+	)
+}
+
+impl ExportOpts {
+	async fn execute(self) -> Result<()> {
+		if self.folder.exists() {
+			let empty = std::fs::read_dir(&self.folder)
+				.with_context(|| format!("read {}", self.folder.display()))?
+				.next()
+				.is_none();
+			if !empty {
+				bail!(
+					"{} is not empty; export into a new or empty folder",
+					self.folder.display()
+				);
+			}
+		}
+		let args = ClusterArgs {
+			cluster: self.cluster.clone(),
+			state_bucket: self.state_bucket.clone(),
+			org: self.org.clone(),
+			cloud_api: self.cloud_api.clone(),
+			kube_context: None,
+		};
+		let who = args.who().await?;
+		std::fs::create_dir_all(&self.folder)
+			.with_context(|| format!("create {}", self.folder.display()))?;
+		let work = match args.outside(&who, Some(&self.folder), true).await? {
+			work::Outside::Snapshot(work) => work,
+			work::Outside::Empty(_) => bail!("{}", work::NOT_APPLIED),
+		};
+		let bucket = work.bucket.as_ref().map(Bucket::url).unwrap_or_default();
+		eprintln!(
+			"Exported cluster {} (revision {}) to {}. Its backend.tf points at the state in {bucket}; run rivet byoc commands from that folder.",
+			work.record.identity.cluster,
+			work.record.applied_revision,
+			self.folder.display()
+		);
+		Ok(())
+	}
+}
+
+impl DestroyOpts {
+	async fn execute(self) -> Result<()> {
+		eprintln!("{}", bold("Rivet BYOC"));
+		let args = ClusterArgs {
+			cluster: self.cluster.clone(),
+			state_bucket: self.state_bucket.clone(),
+			org: self.org.clone(),
+			cloud_api: self.cloud_api.clone(),
+			kube_context: None,
+		};
+		let cwd = std::env::current_dir()?;
+		let (mut work, flag) = match work::find_root(&cwd) {
+			Some(root) => {
+				if self.state_bucket.is_some() {
+					bail!("{}", work::IN_FOLDER);
+				}
+				let record = cluster::read_record(&root)?.context("read the cluster record")?;
+				work::check_named(&args, &record)?;
+				(work::local(root, record), String::new())
+			}
+			None => {
+				let who = args.who().await?;
+				// Without the operator image archive: destroy never runs a full apply, so never
+				// imports it.
+				match args.outside(&who, None, false).await? {
+					work::Outside::Snapshot(work) => (work, args.flag()),
+					work::Outside::Empty(Some(found)) => {
+						eprintln!(
+							"Nothing to destroy: {} holds no Terraform state for this cluster.",
+							found.url()
 						);
+						return Ok(());
 					}
-					let remove = inquire::Confirm::new(
-						"The first install of Rivet in your cluster didn't finish last time. Remove it and install it again?",
-					)
-					.with_default(true)
-					.with_help_message("Nothing is lost: the Engine's disks are kept.")
-					.prompt()
-					.context("read the answer")?;
-					if !remove {
-						bail!("{UNFINISHED_INSTALL}; nothing was changed");
-					}
-					REMOVE_UNFINISHED.store(true, Ordering::SeqCst);
+					work::Outside::Empty(None) => bail!("{}", work::NOT_APPLIED),
 				}
-				attempt => break attempt.map_err(stopped)?,
 			}
 		};
-		match (outcome, identity) {
-			(Planned::Declined, _) => {
+		let root = work.root.clone();
+		let cloud = work.cloud();
+		let account = work.account()?;
+		let cluster_name = work.record.identity.cluster.clone();
+
+		// Destroying loses every Actor's data, so it is always confirmed.
+		if !self.yes {
+			if !is_interactive() {
+				bail!(
+					"destroying deletes the cluster and all its data; run it in a terminal to confirm, or pass --yes"
+				);
+			}
+			let own_bucket = work
+				.bucket
+				.as_ref()
+				.is_some_and(|found| is_own_bucket(found, &work.record.identity));
+			let what = if !self.keep_state && own_bucket {
+				"the cluster, all its data and its state bucket"
+			} else {
+				"the cluster and all its data"
+			};
+			let typed = match inquire::Text::new(&format!(
+				"This deletes {what}. Type the cluster name ({cluster_name}) to continue:"
+			))
+			.prompt()
+			{
+				Err(error) if prompt_cancelled(&error) => {
+					eprintln!("Nothing was changed.");
+					return Ok(());
+				}
+				typed => typed.context("confirm the destroy")?,
+			};
+			if !confirms_deletion(&typed, &cluster_name) {
 				eprintln!("The name did not match, so nothing was changed.");
 				return Ok(());
 			}
-			(Planned::Unchanged, Some(identity)) => eprintln!(
-				"Cluster {}/{} is already up to date.",
-				identity.organization, identity.cluster
-			),
-			(Planned::Unchanged, None) => eprintln!("The cluster is already up to date."),
-			(Planned::Applied, Some(identity)) if first => eprintln!(
-				"Created cluster {}/{}. Commit {} to Git now: the kit is the cluster's only record of what was created, and your team runs rivet byoc commands from it. Deploy your app from its folder with: rivet byoc deploy{}.",
-				identity.organization,
-				identity.cluster,
-				kits::commit_paths(&cwd, &identity.cluster, &kit)?,
-				kits::recorded_flag(&cwd, &identity.cluster)?
-			),
-			(Planned::Applied, Some(identity)) => eprintln!(
-				"Applied to cluster {}/{}. Commit {} to Git now: the kit is the cluster's only record of what was created.",
-				identity.organization,
-				identity.cluster,
-				kits::commit_paths(&cwd, &identity.cluster, &kit)?
-			),
-			(Planned::Applied, None) => eprintln!(
-				"Applied. To deploy with rivet byoc deploy, run rivet byoc apply once with an install code from the Rivet dashboard in {INSTALL_CODE}."
-			),
 		}
 
-		// Public access needs DNS records whose values exist only now.
-		let state_path = root.join(cluster::STATE_FILE);
-		if let Ok(state) = std::fs::read_to_string(&state_path)
-			&& let Ok(deployment) = cluster::deployment_from_state(&state)
-			&& let Some(records) = dns_records_text(&deployment)
-		{
-			eprintln!("{records}");
+		cluster::check_destroy_tools(cloud).await?;
+		cluster::check_login(cloud, &account).await?;
+		let rerun = format!("rivet byoc destroy{flag}");
+		outlast_interrupts();
+		init_work(&mut work, false).await?;
+		// Checked after init, which tells the bucket the state is really in.
+		let found = work.bucket.clone();
+		let kept = match &found {
+			Some(found) => {
+				keep_reason(self.keep_state, found, &work.record.identity, &account).await?
+			}
+			None => None,
+		};
+		let state = work.state().await?;
+		check_state_cluster(&state, &work.record)?;
+
+		if nothing_created(&state) {
+			eprintln!(
+				"Nothing to destroy: the Terraform state of cluster {cluster_name} holds no cloud resources."
+			);
+			if let Some(found) = found.filter(|_| kept.is_none()) {
+				found.delete(&account).await?;
+				eprintln!(
+					"Deleted state bucket: {}\n{}",
+					found.url(),
+					bucket::DELETE_IN_DASHBOARD
+				);
+			}
+			return Ok(());
 		}
 
-		upgrade_charts(&kit, &root, cloud).await?;
+		// The operator goes first, so it does not act on the cluster while it is torn down.
+		let uninstalled = match cluster::load(&work.record, &state) {
+			Ok(found) => match Kube::open(&found).await {
+				Ok(kube) => {
+					let namespace = read_chart_targets(&root)?.operator_namespace;
+					tool_output(
+						"helm",
+						&kube.helm(&[
+							"uninstall",
+							"rivet-operator",
+							"--namespace",
+							&namespace,
+							"--ignore-not-found",
+						]),
+						None,
+					)
+					.await
+					.map(|_| ())
+				}
+				Err(error) => Err(error),
+			},
+			Err(error) => Err(error),
+		};
+		match uninstalled {
+			Ok(()) => {}
+			// A setup that stopped part way may have no operator, or no cluster to reach.
+			Err(_) if !cluster_created(&state) => {
+				eprintln!("Setup did not finish, so there is no operator to remove first.")
+			}
+			Err(error) => {
+				eprintln!("Could not remove the operator first ({error:#}); destroying anyway.")
+			}
+		}
+
+		eprintln!(
+			"Destroying cluster {cluster_name}. Leave it running until it finishes; run {rerun} again to continue if it stops."
+		);
+		let destroyed = async {
+			// A Ctrl+C while the operator was removed stops here, before Terraform changes
+			// anything.
+			if INTERRUPTED.load(Ordering::SeqCst) {
+				return Err(BeforeChanges(STOPPED.to_owned()).into());
+			}
+			// Deletion protection makes destroy fail half way, so it is turned off first, on only
+			// the resources that hold it. A full apply would instead finish a setup that stopped
+			// part way: create what is missing, import the operator image and ask for an install
+			// code. The settings file gets its own content back right after, and on every way out
+			// (`kept` restores it when dropped), so the saved settings keep protection on.
+			let path = root.join("terraform.tfvars.json");
+			let kept = KeptFile::read(&path)?;
+			let mut tfvars = read_tfvars(&root)?;
+			tfvars["deletion_protection"] = false.into();
+			std::fs::write(&path, serde_json::to_string_pretty(&tfvars)? + "\n")
+				.with_context(|| format!("write {}", path.display()))?;
+			let unprotect = unprotect_plan(&state);
+			for address in &unprotect.untaint {
+				check_not_interrupted()?;
+				terraform(&root, &["untaint", address], None).await?;
+			}
+			if !unprotect.targets.is_empty() {
+				check_not_interrupted()?;
+				let args = unprotect_apply_args(&unprotect.targets);
+				let args: Vec<&str> = args.iter().map(String::as_str).collect();
+				terraform_changes(&root, &args, None, false).await?;
+			}
+			kept.restore()?;
+			check_not_interrupted()?;
+			terraform_changes(
+				&root,
+				&["destroy", "-input=false", "-auto-approve"],
+				None,
+				false,
+			)
+			.await
+		}
+		.await;
+		let release_version = upgrade::kit_version(&root)?;
+		if let Err(error) = destroyed {
+			if past_planning(&error)
+				&& let Err(upload) = work.upload(&release_version).await
+			{
+				eprintln!("The cluster's folder was not saved to its bucket: {upload:#}");
+			}
+			if work.keep_errored_state().await {
+				eprintln!("{}", work::errored_state_message(&root, &rerun));
+			}
+			if INTERRUPTED.load(Ordering::SeqCst) {
+				return Err(anyhow::anyhow!("{}", stopped_message(&rerun)));
+			}
+			return Err(anyhow::anyhow!(
+				"{}",
+				failed_message(&format!("{error:#}"), &rerun)
+			));
+		}
+
+		// Only a destroy that ran to the end may delete the bucket.
+		match (found, kept) {
+			(Some(found), None) => {
+				found.delete(&account).await?;
+				eprintln!(
+					"Destroyed cluster {cluster_name} and deleted state bucket: {}\n{}",
+					found.url(),
+					bucket::DELETE_IN_DASHBOARD
+				);
+			}
+			(Some(found), Some(reason)) => {
+				work.upload(&release_version).await?;
+				eprintln!(
+					"Destroyed cluster {cluster_name}. {}",
+					kept_message(&found, &reason, &flag)
+				);
+			}
+			(None, _) => eprintln!("Destroyed cluster {cluster_name}."),
+		}
 		Ok(())
+	}
+}
+
+/// Why a destroy keeps the cluster's state bucket instead of deleting it.
+#[derive(Debug, PartialEq, Eq)]
+pub enum KeepReason {
+	/// `--keep-state` was given.
+	Asked,
+	/// The bucket was named with `--state-bucket` at setup, so it is the user's.
+	Named,
+	/// The bucket holds this object, which rivet byoc did not write.
+	Others(String),
+}
+
+/// Whether `found` is the bucket setup created for the cluster, rather than one the user named.
+pub fn is_own_bucket(found: &bucket::Bucket, identity: &cluster::Identity) -> bool {
+	found.name == bucket::auto_name(&identity.cluster, &identity.cluster_id)
+}
+
+/// Why the destroy keeps `found`, or None when it may delete it once the destroy finished.
+async fn keep_reason(
+	keep_state: bool,
+	found: &bucket::Bucket,
+	identity: &cluster::Identity,
+	account: &str,
+) -> Result<Option<KeepReason>> {
+	if keep_state {
+		return Ok(Some(KeepReason::Asked));
+	}
+	if !is_own_bucket(found, identity) {
+		return Ok(Some(KeepReason::Named));
+	}
+
+	let other = found
+		.keys(account)
+		.await?
+		.into_iter()
+		.find(|key| !bucket::is_cluster_object(key));
+	Ok(other.map(KeepReason::Others))
+}
+
+/// What a destroy that kept the state bucket tells the user.
+pub fn kept_message(found: &bucket::Bucket, reason: &KeepReason, flag: &str) -> String {
+	let url = found.url();
+	match reason {
+		KeepReason::Asked => {
+			format!("Kept state bucket: {url}\nDelete it with: rivet byoc destroy{flag}")
+		}
+		KeepReason::Named => format!(
+			"Kept state bucket {url}, which you named at setup. Delete it yourself when you no longer need it"
+		),
+		KeepReason::Others(other) => format!(
+			"Kept state bucket {url}: it holds {other}, which rivet byoc did not write. Delete it yourself when you no longer need it"
+		),
 	}
 }
 
@@ -1983,13 +3471,84 @@ pub const DEFAULT_APP_PORT: u16 = 3000;
 /// The app's route that returns `registry.routes.health()`: 200 while connected to the Engine.
 pub const HEALTH_PATH: &str = "/health";
 
+/// The variables the actor node chart sets itself (`rivet-actor-node`'s `deployment.yaml`), plus
+/// the two older names its `env` check also refuses (`_helpers.tpl`). `--env` and `--secret`
+/// refuse them unless `--dangerously-override-preset-env` is given.
+pub const PRESET_ENV: [&str; 8] = [
+	"RIVET_ENDPOINT",
+	"RIVET_NAMESPACE",
+	"RIVET_POOL",
+	"RIVET_TOKEN",
+	"RIVET_NODE_VERSION",
+	"RIVETKIT_METRICS_PORT",
+	"RIVET_ENGINE",
+	"RIVET_ENVOY_VERSION",
+];
+
+/// The actor node chart value that lets its `env` replace the variables it sets itself.
+const OVERRIDE_PRESET_ENV_VALUE: &str = "dangerouslyOverridePresetEnv";
+
+/// The largest value of one `--env` variable or `rivet byoc secret`, in bytes.
+pub const MAX_ENV_VALUE_BYTES: usize = 32 * 1024;
+
+/// The largest total of a deploy's `--env` names and values, in bytes. Secrets don't count.
+pub const MAX_ENV_TOTAL_BYTES: usize = 256 * 1024;
+
+/// `bytes` in KiB, rounded up, so a value just over a limit never reads as at the limit.
+pub fn kib(bytes: usize) -> usize {
+	bytes.div_ceil(1024)
+}
+
+/// Checks the `--env` and `--secret` flags of one deploy: no variable in [`PRESET_ENV`] unless
+/// `override_preset`, and the `--env` sizes within [`MAX_ENV_VALUE_BYTES`] and
+/// [`MAX_ENV_TOTAL_BYTES`]. Returns the preset variables overridden.
+pub fn check_env_args(
+	env: &[(String, String)],
+	secrets: &[(String, String)],
+	override_preset: bool,
+) -> Result<Vec<String>> {
+	let mut overridden = Vec::new();
+	let names = env
+		.iter()
+		.map(|(name, _)| (name, "--env"))
+		.chain(secrets.iter().map(|(variable, _)| (variable, "--secret")));
+	for (name, flag) in names {
+		if PRESET_ENV.contains(&name.as_str()) {
+			if !override_preset {
+				bail!("{name} is set by Rivet; it can't be passed with {flag}");
+			}
+			overridden.push(name.clone());
+		}
+	}
+
+	let mut total = 0;
+	for (name, value) in env {
+		if value.len() > MAX_ENV_VALUE_BYTES {
+			bail!(
+				"--env {name} is {} KiB; values can be at most {} KiB. Put large data in a file or your own storage.",
+				kib(value.len()),
+				MAX_ENV_VALUE_BYTES / 1024
+			);
+		}
+		total += name.len() + value.len();
+	}
+	if total > MAX_ENV_TOTAL_BYTES {
+		bail!(
+			"--env values total {} KiB; they can be at most {} KiB together.",
+			kib(total),
+			MAX_ENV_TOTAL_BYTES / 1024
+		);
+	}
+	Ok(overridden)
+}
+
 /// Deploys to a linked cluster, through a private kubeconfig built from the user's cloud login.
 /// Everything else about the cluster comes from the `rivet-byoc` ConfigMap the kit's Terraform
 /// writes.
 #[derive(Parser)]
 pub struct DeployOpts {
 	#[command(flatten)]
-	target: kits::ClusterArgs,
+	target: ClusterArgs,
 	/// Push the built image to this repository instead of the cluster's app registry, for example
 	/// `123456789012.dkr.ecr.us-east-1.amazonaws.com/my-app`. The cluster's machines must be able
 	/// to pull from it, and you must be signed in to it with docker login.
@@ -2005,38 +3564,53 @@ pub struct DeployOpts {
 	#[arg(long, default_value = ".", conflicts_with = "image")]
 	build_context: PathBuf,
 	/// Image tag. Defaults to the current git short SHA and the time, or a timestamp outside git. In the
-	/// cluster's app registry the tag is prefixed with the pool, as `<pool>-<tag>`.
+	/// cluster's app registry the tag is prefixed with the namespace and pool, as
+	/// `<namespace>-<pool>-<tag>`.
 	#[arg(long, conflicts_with = "image")]
 	tag: Option<String>,
 	/// Node pool to deploy: lowercase letters, digits and hyphens.
 	#[arg(long, default_value = crate::POOL_NAME)]
 	pool: String,
-	/// Rivet namespace the actor nodes serve. Defaults to the last deploy's, else `default`.
-	#[arg(long)]
-	namespace: Option<String>,
-	/// Environment variable of the actor nodes, repeatable as KEY=VAL. Giving any replaces the
-	/// variables the last deploy set. To drop them all, delete the pool's actor nodes with `rivet
-	/// byoc nodes delete` and deploy it again.
+	/// Rivet namespace the Actor nodes serve. Each namespace has its own pools, so the same --pool
+	/// in two namespaces is two pools with their own settings.
+	#[arg(long, default_value = nodes::DEFAULT_NAMESPACE)]
+	namespace: String,
+	/// Environment variable of the Actor nodes, repeatable as KEY=VAL. Giving any replaces the
+	/// variables the last deploy set, after asking if that drops any. To drop them all, delete the pool's Actor nodes with `rivet
+	/// byoc nodes delete` and deploy it again. Each value can be at most 32 KiB, and all names and
+	/// values together 256 KiB. The variables Rivet sets itself, such as RIVET_ENDPOINT, are
+	/// refused.
 	#[arg(long = "env")]
 	env_vars: Vec<String>,
-	/// A secret the actor nodes read as an environment variable, repeatable as KEY (the secret of
+	/// A secret the Actor nodes read as an environment variable, repeatable as KEY (the secret of
 	/// that name) or KEY=SECRET_NAME. Set it first with `rivet byoc secret set`. Giving any
-	/// replaces the secrets the last deploy set; `--env` never removes them. To drop them all,
-	/// delete the pool's actor nodes with `rivet byoc nodes delete` and deploy it again.
+	/// replaces the secrets the last deploy set, after asking if that drops any; `--env` never
+	/// removes them. To drop them all,
+	/// delete the pool's Actor nodes with `rivet byoc nodes delete` and deploy it again. KEY can't
+	/// be a variable Rivet sets itself, such as RIVET_TOKEN.
 	#[arg(long = "secret", value_name = "KEY[=SECRET_NAME]")]
 	secrets: Vec<String>,
-	/// CPU each actor node reserves, such as `500m` (half a CPU) or `2`. Nodes may burst above it.
+	/// Let `--env` and `--secret` replace the variables Rivet sets itself: RIVET_ENDPOINT,
+	/// RIVET_NAMESPACE, RIVET_POOL, RIVET_TOKEN, RIVET_NODE_VERSION and RIVETKIT_METRICS_PORT. A
+	/// wrong value can cut the Actor nodes off from Rivet.
+	#[arg(long)]
+	dangerously_override_preset_env: bool,
+	/// Deploy without asking when `--env` or `--secret` drops variables or secrets the last deploy
+	/// set. Required then without a terminal.
+	#[arg(long)]
+	yes: bool,
+	/// CPU each Actor node reserves, such as `500m` (half a CPU) or `2`. Nodes may burst above it.
 	/// Defaults to 1 on the first deploy.
 	#[arg(long)]
 	cpu: Option<String>,
-	/// Memory of each actor node, such as `512Mi` or `4Gi`. A node never uses more. Defaults to
+	/// Memory of each Actor node, such as `512Mi` or `4Gi`. A node never uses more. Defaults to
 	/// 2Gi on the first deploy.
 	#[arg(long)]
 	memory: Option<String>,
-	/// Fewest actor nodes the autoscaler keeps. Defaults to 1 on the first deploy.
+	/// Fewest Actor nodes the autoscaler keeps. Defaults to 1 on the first deploy.
 	#[arg(long)]
 	min_scale: Option<u32>,
-	/// Most actor nodes the autoscaler adds. Defaults to 10 on the first deploy.
+	/// Most Actor nodes the autoscaler adds. Defaults to 10 on the first deploy.
 	#[arg(long)]
 	max_scale: Option<u32>,
 	/// Port your app serves `/health` on, returning `registry.routes.health()`. A node counts as
@@ -2083,13 +3657,37 @@ pub fn node_values(settings: &NodeSettings) -> Result<serde_json::Value> {
 			"pool": settings.pool,
 			"tokenSecret": { "name": NODE_TOKEN_SECRET, "key": "token" },
 		},
-		// The chart names the ServiceAccount after the release, and the default pool's release
-		// would collide with the namespace's own `default` ServiceAccount.
-		"serviceAccount": { "name": format!("{}-actor-node", settings.pool) },
+		// The ServiceAccount of the pool's release, named apart from the actor node namespace's
+		// own `default` ServiceAccount.
+		"serviceAccount": {
+			"name": format!(
+				"{}-actor-node",
+				nodes::release_name(&settings.namespace, &settings.pool)
+			)
+		},
 	});
 
 	if !settings.env.is_empty() || !settings.secrets.is_empty() {
-		values["env"] = Value::Array(combined_env(settings)?);
+		let env = combined_env(settings)?;
+		let names_preset = |env: &[Value]| {
+			env.iter().any(|entry| {
+				entry["name"]
+					.as_str()
+					.is_some_and(|name| PRESET_ENV.contains(&name))
+			})
+		};
+		// The chart refuses an `env` naming a variable it sets, unless told to skip its own entry.
+		// Set only when this or the last deploy overrode one, so a cluster's older chart without
+		// the value still takes a deploy.
+		let previous = settings
+			.previous_env
+			.as_array()
+			.map(Vec::as_slice)
+			.unwrap_or_default();
+		if names_preset(&env) || names_preset(previous) {
+			values[OVERRIDE_PRESET_ENV_VALUE] = json!(names_preset(&env));
+		}
+		values["env"] = Value::Array(env);
 	}
 
 	let mut resources = Map::new();
@@ -2134,15 +3732,51 @@ pub fn is_secret_entry(entry: &serde_json::Value) -> bool {
 		.is_some_and(|name| name.starts_with("rivet-secret-"))
 }
 
+/// The names of `settings`' last deploy entries a flag of this deploy moves to the other kind: a
+/// carried-over plain variable now given with `--secret`, or a carried-over secret now given with
+/// `--env`. Each as `(name, now a secret)`.
+pub fn moved_entries(settings: &NodeSettings) -> Vec<(String, bool)> {
+	let previous = settings
+		.previous_env
+		.as_array()
+		.map(Vec::as_slice)
+		.unwrap_or_default();
+	previous
+		.iter()
+		.filter_map(|entry| {
+			let name = entry["name"].as_str()?;
+			let secret = is_secret_entry(entry);
+			let to_secret = !secret
+				&& settings.env.is_empty()
+				&& settings.secrets.iter().any(|(given, _)| given == name);
+			let to_plain = secret
+				&& settings.secrets.is_empty()
+				&& settings.env.iter().any(|(given, _)| given == name);
+			(to_secret || to_plain).then(|| (name.to_owned(), to_secret))
+		})
+		.collect()
+}
+
 /// The `env` list of this deploy: its plain variables, or the last deploy's when it gives none,
 /// then its secrets, or the last deploy's when it gives none. So `--env` and `--secret` each
-/// replace only their own kind.
+/// replace only their own kind. A carried-over entry the other flag now names moves to that kind.
 pub fn combined_env(settings: &NodeSettings) -> Result<Vec<serde_json::Value>> {
+	let moved: Vec<String> = moved_entries(settings)
+		.into_iter()
+		.map(|(name, _)| name)
+		.collect();
 	let previous: Vec<serde_json::Value> = settings
 		.previous_env
 		.as_array()
 		.cloned()
-		.unwrap_or_default();
+		.unwrap_or_default()
+		.into_iter()
+		.filter(|entry| {
+			entry["name"]
+				.as_str()
+				.is_none_or(|name| !moved.iter().any(|moved| moved == name))
+		})
+		.collect();
 
 	let mut env: Vec<serde_json::Value> = if settings.env.is_empty() {
 		previous
@@ -2182,6 +3816,68 @@ pub fn combined_env(settings: &NodeSettings) -> Result<Vec<serde_json::Value>> {
 	}
 	Ok(env)
 }
+
+/// What a deploy says before it drops variables or secrets the last deploy set: a line per kind
+/// whose list `--env` or `--secret` replaces, naming the ones no longer set, then a line per
+/// variable moved between the two. Empty when nothing is dropped or moved, including when neither
+/// flag is given and both lists are kept.
+pub fn removal_notice(settings: &NodeSettings) -> Vec<String> {
+	let previous = settings
+		.previous_env
+		.as_array()
+		.map(Vec::as_slice)
+		.unwrap_or_default();
+	let kept = |name: &str| {
+		settings.env.iter().any(|(kept, _)| kept == name)
+			|| settings.secrets.iter().any(|(kept, _)| kept == name)
+	};
+	let mut notice = Vec::new();
+	for (replaced, secrets, one, many) in [
+		(
+			!settings.env.is_empty(),
+			false,
+			"environment variable",
+			"environment variables",
+		),
+		(!settings.secrets.is_empty(), true, "secret", "secrets"),
+	] {
+		if !replaced {
+			continue;
+		}
+		let dropped: Vec<&str> = previous
+			.iter()
+			.filter(|entry| is_secret_entry(entry) == secrets)
+			.filter_map(|entry| entry["name"].as_str())
+			.filter(|name| !kept(name))
+			.collect();
+		if !dropped.is_empty() {
+			let kind = if dropped.len() == 1 { one } else { many };
+			notice.push(format!(
+				"{REMOVING}{} ({kind} set by the last deploy).",
+				dropped.join(", ")
+			));
+		}
+	}
+	for (name, to_secret) in moved_entries(settings) {
+		notice.push(if to_secret {
+			format!("Moving {name} from --env to --secret.")
+		} else {
+			format!("Moving {name} from --secret to --env.")
+		});
+	}
+	notice
+}
+
+/// The question a deploy asks after its [`removal_notice`]; None when nothing is dropped or with
+/// `--yes`.
+pub fn removal_question(notice: &[String], yes: bool) -> Option<&'static str> {
+	// A variable moved between --env and --secret is still set, so only a removal asks.
+	let removes = notice.iter().any(|line| line.starts_with(REMOVING));
+	(removes && !yes).then_some("Deploy anyway?")
+}
+
+/// How a [`removal_notice`] line about dropped variables or secrets starts.
+const REMOVING: &str = "Removing ";
 
 /// The `--secret` flags as `(variable, secret name)`: `KEY` reads the secret `KEY`, and
 /// `KEY=SECRET_NAME` another one.
@@ -2274,10 +3970,10 @@ pub fn deploy_tag(commit: &str, at: chrono::DateTime<chrono::Utc>) -> String {
 	format!("{commit}-{}", at.format("%Y%m%d%H%M%S"))
 }
 
-/// The tag of an image in the cluster's app registry: the pool, then the deploy's tag, so the pools
-/// sharing the repository never overwrite each other's tags.
-pub fn app_image_tag(pool: &str, suffix: &str) -> String {
-	format!("{pool}-{suffix}")
+/// The tag of an image in the cluster's app registry: the pool's release (`<namespace>-<pool>`),
+/// then the deploy's tag, so the pools sharing the repository never overwrite each other's tags.
+pub fn app_image_tag(release: &str, suffix: &str) -> String {
+	format!("{release}-{suffix}")
 }
 
 /// The registry host of an image repository: everything before its first `/`.
@@ -2292,10 +3988,16 @@ pub fn ecr_region(host: &str) -> Option<&str> {
 		.filter(|region| !region.is_empty() && !region.contains('.'))
 }
 
-/// Signs Docker in to the cluster's app registry with a short-lived token from the cloud CLI. The
-/// token goes from the cloud CLI's stdout to docker's stdin and is never printed or put in argv.
-async fn registry_login(cluster: &cluster::Cluster, repository: &str) -> Result<()> {
+/// Signs Docker in to the cluster's app registry with a short-lived token from the cloud CLI, in a
+/// private Docker config that every docker run uses until the returned guard drops and deletes
+/// it, so the login never reaches the user's own config. The token goes from the cloud CLI's
+/// stdout to docker's stdin and is never printed or put in argv.
+async fn registry_login(
+	cluster: &cluster::Cluster,
+	repository: &str,
+) -> Result<docker::TempConfig> {
 	let host = registry_host(repository);
+	let config = docker::TempConfig::activate(host).context("create a private Docker config")?;
 	let (token, username, server) = match cluster.cloud {
 		Cloud::Gcp => (
 			tool_output("gcloud", &["auth", "print-access-token"], None)
@@ -2327,7 +4029,7 @@ async fn registry_login(cluster: &cluster::Cluster, repository: &str) -> Result<
 	)
 	.await
 	.with_context(|| format!("sign Docker in to {host}"))?;
-	Ok(())
+	Ok(config)
 }
 
 /// Splits `repository@sha256:<hex>` into its repository and digest.
@@ -2363,7 +4065,7 @@ pub fn forwarded_port(line: &str) -> Option<u16> {
 async fn tool_output(program: &str, args: &[&str], stdin: Option<&[u8]>) -> Result<String> {
 	use tokio::io::AsyncWriteExt;
 
-	let mut command = tokio::process::Command::new(program);
+	let mut command = tools::command(program).await?;
 	command
 		.args(args)
 		.env_remove(INSTALL_CODE)
@@ -2392,10 +4094,10 @@ async fn tool_output(program: &str, args: &[&str], stdin: Option<&[u8]>) -> Resu
 	let output = child.wait_with_output().await?;
 	if !output.status.success() {
 		bail!(
-			"{program} {} failed ({}): {}",
+			"{program} {} failed ({}){}",
 			args.first().unwrap_or(&""),
 			output.status,
-			String::from_utf8_lossy(&output.stderr).trim()
+			tool_said(program, String::from_utf8_lossy(&output.stderr).trim())
 		);
 	}
 	Ok(String::from_utf8_lossy(&output.stdout).into_owned())
@@ -2406,9 +4108,11 @@ async fn tool_output(program: &str, args: &[&str], stdin: Option<&[u8]>) -> Resu
 pub struct DeployInfo {
 	pub cluster: String,
 	pub engine_namespace: String,
+	/// Where the operator runs, and where deploy writes its build ConfigMaps.
+	pub operator_namespace: String,
 	/// The architecture of the cluster's machines, which the app image is built for.
 	pub architecture: String,
-	/// The kit's actor node chart, as `helm package` wrote it.
+	/// The kit's Actor node chart, as `helm package` wrote it.
 	pub chart: Vec<u8>,
 }
 
@@ -2418,9 +4122,14 @@ pub struct DeployInfo {
 pub struct ClusterInfo {
 	pub cluster: String,
 	pub engine_namespace: String,
+	/// Where the operator runs. A ConfigMap written by an older kit has none: the chart's default.
+	pub operator_namespace: String,
 	/// The architecture of the cluster's machines, which the app image is built for.
 	pub architecture: String,
 }
+
+/// The operator's namespace when the rivet-byoc ConfigMap does not name it.
+pub const DEFAULT_OPERATOR_NAMESPACE: &str = "rivet-operator";
 
 /// Parses the `cluster.json` of the `rivet-byoc` ConfigMap as `kubectl get -o json` prints it.
 pub fn parse_cluster_info(config_map: &str) -> Result<ClusterInfo> {
@@ -2442,8 +4151,147 @@ pub fn parse_cluster_info(config_map: &str) -> Result<ClusterInfo> {
 	Ok(ClusterInfo {
 		cluster: text("cluster")?,
 		engine_namespace: text("engine_namespace")?,
+		operator_namespace: match cluster.get("operator_namespace") {
+			None => DEFAULT_OPERATOR_NAMESPACE.to_owned(),
+			Some(_) => text("operator_namespace")?,
+		},
 		architecture: text("architecture")?,
 	})
+}
+
+/// The prefix of the ConfigMaps the operator reports to Rivet as builds, so the dashboard can deploy
+/// them again.
+pub const BUILD_CONFIG_MAP_PREFIX: &str = "rivet-build-";
+
+/// The build ConfigMap for the image `repository@digest`, pushed as `tag` by a deploy of the pool
+/// whose Deployment (and Helm release) is `pushed_for_pool`, `<namespace>-<pool>`: the name the
+/// operator reports the pool by and Rivet Cloud deploys builds to.
+/// `rivet-build-<first 12 hex of the digest>` in the operator's namespace. A cluster has one app
+/// registry, so the build is the cluster's: any pool can run it, and the same image pushed for
+/// another pool is the same build.
+pub fn build_config_map(
+	operator_namespace: &str,
+	pushed_for_pool: &str,
+	repository: &str,
+	digest: &str,
+	tag: &str,
+	commit: Option<&str>,
+	pushed_at: chrono::DateTime<chrono::Utc>,
+) -> Result<serde_json::Value> {
+	let hex = digest
+		.strip_prefix("sha256:")
+		.filter(|hex| hex.len() >= 12)
+		.with_context(|| format!("{digest} is not a sha256 digest"))?;
+	let mut data = serde_json::json!({
+		"image": format!("{repository}@{digest}"),
+		"tag": tag,
+		"pushed_at": pushed_at.to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+		"pushed_for_pool": pushed_for_pool,
+	});
+	if let Some(commit) = commit {
+		data["commit"] = commit.into();
+	}
+	Ok(serde_json::json!({
+		"apiVersion": "v1",
+		"kind": "ConfigMap",
+		"metadata": {
+			"name": format!("{BUILD_CONFIG_MAP_PREFIX}{}", &hex[..12]),
+			"namespace": operator_namespace,
+		},
+		"data": data,
+	}))
+}
+
+/// The tag a build ConfigMap records for an `--image` deploy: the reference's tag, or the first 12
+/// hex of the digest for a reference by digest.
+pub fn image_build_tag(image: &str, digest: &str) -> String {
+	if !image.contains('@') {
+		let repository = repository_of(image);
+		if let Some(tag) = image
+			.get(repository.len() + 1..)
+			.filter(|tag| !tag.is_empty())
+		{
+			return tag.to_owned();
+		}
+	}
+	let hex = digest.strip_prefix("sha256:").unwrap_or(digest);
+	hex.get(..12).unwrap_or(hex).to_owned()
+}
+
+/// Writes the build ConfigMap for an image in the cluster's app registry, so the operator reports
+/// it to Rivet. `commit` is the checkout's for an image deploy built, none for `--image`. The image
+/// is already pushed, so a failure only warns: the build is missing from the dashboard's list.
+async fn write_build_config_map(
+	kube: &Kube,
+	operator_namespace: &str,
+	pool: &str,
+	repository: &str,
+	digest: &str,
+	tag: &str,
+	commit: Option<String>,
+) {
+	let written = async {
+		let config_map = build_config_map(
+			operator_namespace,
+			pool,
+			repository,
+			digest,
+			tag,
+			commit.as_deref(),
+			chrono::Utc::now(),
+		)?;
+		tool_output(
+			"kubectl",
+			&kube.kubectl(&["apply", "-f", "-", "-o", "name"]),
+			Some(config_map.to_string().as_bytes()),
+		)
+		.await
+	}
+	.await;
+	if let Err(error) = written {
+		eprintln!(
+			"Warning: could not record this build for the dashboard ({error:#}); the deploy goes on."
+		);
+	}
+}
+
+/// The actor node container's RIVET_NODE_VERSION in a pool Deployment: `None` when it is not
+/// set, `Some(Err(value))` when it is set but not an integer.
+pub fn deployment_node_version(deployment: &serde_json::Value) -> Option<Result<u64, String>> {
+	let variable = deployment
+		.pointer("/spec/template/spec/containers")?
+		.as_array()?
+		.iter()
+		.find(|container| container["name"] == "actor-node")?["env"]
+		.as_array()?
+		.iter()
+		.find(|variable| variable["name"] == "RIVET_NODE_VERSION")?;
+	Some(match variable["value"].as_str() {
+		Some(value) => value.parse().map_err(|_| value.to_owned()),
+		None => Err(variable["value"].to_string()),
+	})
+}
+
+/// The node version a deploy sets: `now` (Unix seconds), or one past the running version
+/// (`current`) when that is higher, so the Engine always treats the new actor nodes as the newest.
+/// A missing or unreadable running version counts as 1.
+/// kubectl arguments reading a pool's running Deployment, which the chart names after the Helm
+/// release (`<namespace>-<pool>`), not the pool.
+pub fn running_deployment_args<'a>(release: &'a str, node_ns: &'a str) -> [&'a str; 8] {
+	[
+		"get",
+		"deployment",
+		release,
+		"--namespace",
+		node_ns,
+		"--ignore-not-found",
+		"-o",
+		"json",
+	]
+}
+
+pub fn next_node_version(current: u64, now: u64) -> u64 {
+	now.max(current.saturating_add(1))
 }
 
 /// Parses the `rivet-byoc` ConfigMap as `kubectl get -o json` prints it.
@@ -2453,6 +4301,7 @@ pub fn parse_deploy_info(config_map: &str) -> Result<DeployInfo> {
 	let ClusterInfo {
 		cluster,
 		engine_namespace,
+		operator_namespace,
 		architecture,
 	} = parse_cluster_info(config_map)?;
 	let config_map: serde_json::Value =
@@ -2460,24 +4309,23 @@ pub fn parse_deploy_info(config_map: &str) -> Result<DeployInfo> {
 	let chart = config_map
 		.pointer("/binaryData/rivet-actor-node.tgz")
 		.and_then(serde_json::Value::as_str)
-		.context("the rivet-byoc ConfigMap has no actor node chart")?;
+		.context("the rivet-byoc ConfigMap has no Actor node chart")?;
 	let chart = base64::engine::general_purpose::STANDARD
 		.decode(chart)
-		.context("the rivet-byoc ConfigMap's actor node chart is not base64")?;
+		.context("the rivet-byoc ConfigMap's Actor node chart is not base64")?;
 	Ok(DeployInfo {
 		cluster,
 		engine_namespace,
+		operator_namespace,
 		architecture,
 		chart,
 	})
 }
 
-/// Reaches the cluster `target` names: the one in its kit, through a private kubeconfig, or its
-/// context of the user's kubeconfig. Also returns the actor node namespace, which holds the
-/// `rivet-byoc` ConfigMap.
-async fn reach_cluster(
-	target: &kits::Resolved,
-) -> Result<(Kube, String, Option<cluster::Cluster>)> {
+/// Reaches the cluster `target` names: the one its Terraform root and state describe, through a
+/// private kubeconfig, or its context of the user's kubeconfig. Also returns the actor node
+/// namespace, which holds the `rivet-byoc` ConfigMap.
+async fn reach_cluster(target: &work::Target) -> Result<(Kube, String, Option<cluster::Cluster>)> {
 	if let Some(context) = &target.kube_context {
 		return Ok((
 			Kube::Context(context.clone()),
@@ -2485,14 +4333,42 @@ async fn reach_cluster(
 			None,
 		));
 	}
-	let kit = target
-		.kit
-		.as_deref()
-		.context("pass --kit <path to the kit folder>, or --kube-context")?;
-	let found = cluster::load(kit, target.cloud)?;
+	let work = target
+		.work
+		.as_ref()
+		.context("name the cluster with --cluster, or pass --kube-context")?;
+	let found = cluster::load(&work.record, &work.state().await?)?;
 	let kube = Kube::open(&found).await?;
 	let node_ns = found.actor_node_namespace.clone();
+	check_cluster_access(&kube, &found).await?;
 	Ok((kube, node_ns, Some(found)))
+}
+
+/// Fails with plain words, and on AWS the commands that grant access, when the cluster refuses the
+/// user's cloud login. Any other failure is left to the calls that follow.
+async fn check_cluster_access(kube: &Kube, found: &cluster::Cluster) -> Result<()> {
+	let probe = tool_output(
+		"kubectl",
+		&kube.kubectl(&[
+			"get",
+			"configmap",
+			DEPLOY_INFO,
+			"--namespace",
+			&found.actor_node_namespace,
+			"--ignore-not-found",
+			"--request-timeout=15s",
+			"-o",
+			"name",
+		]),
+		None,
+	)
+	.await;
+	match probe {
+		Err(error) if doctor::access_denied(&format!("{error:#}")) => {
+			bail!("{}", doctor::no_access_message(Some(found)))
+		}
+		_ => Ok(()),
+	}
 }
 
 /// Reads the `rivet-byoc` ConfigMap from the actor node namespace `namespace`.
@@ -2515,7 +4391,7 @@ async fn read_deploy_info_with(kube: &Kube, namespace: &str) -> Result<DeployInf
 	.context("reach the cluster's Kubernetes API")?;
 	if config_map.trim().is_empty() {
 		bail!(
-			"the cluster has no BYOC settings ({DEPLOY_INFO} in namespace {namespace}); is it a BYOC cluster? Set it up with rivet byoc apply"
+			"the cluster has no BYOC settings ({DEPLOY_INFO} in namespace {namespace}); is it a BYOC cluster? Set it up with rivet byoc setup"
 		);
 	}
 	parse_deploy_info(&config_map)
@@ -2533,7 +4409,7 @@ impl EngineForward {
 		use std::process::Stdio;
 		use tokio::io::{AsyncBufReadExt, BufReader};
 
-		let mut command = tokio::process::Command::new("kubectl");
+		let mut command = tools::command("kubectl").await?;
 		command
 			.args(kube.kubectl(&[
 				"port-forward",
@@ -2561,10 +4437,10 @@ impl EngineForward {
 					return Ok(port);
 				}
 			}
-			bail!("kubectl port-forward to the Engine exited")
+			bail!("kubectl port-forward to the control plane exited")
 		})
 		.await
-		.context("kubectl port-forward to the Engine did not start within 30 seconds")??;
+		.context("kubectl port-forward to the control plane did not start within 30 seconds")??;
 
 		// Keep reading so kubectl never blocks writing its per-connection lines.
 		tokio::spawn(async move { while let Ok(Some(_)) = lines.next_line().await {} });
@@ -2648,42 +4524,143 @@ async fn engine_request(
 	}
 }
 
+/// An answer the Engine refused a request with, as opposed to no answer at all, so deploy shows
+/// it as it is.
+#[derive(Debug)]
+struct EngineRefused(String);
+
+impl std::fmt::Display for EngineRefused {
+	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+		f.write_str(&self.0)
+	}
+}
+
+impl std::error::Error for EngineRefused {}
+
+/// Whether the Engine answered `status` and `body` because the Rivet namespace does not exist.
+pub fn namespace_missing(status: reqwest::StatusCode, body: &str) -> bool {
+	let Ok(body) = serde_json::from_str::<serde_json::Value>(body) else {
+		return false;
+	};
+	status == reqwest::StatusCode::NOT_FOUND
+		&& body["group"].as_str() == Some("namespace")
+		&& body["code"].as_str() == Some("not_found")
+}
+
+/// What to say when the Engine refuses `request`, such as `PUT /pools/default`, for `namespace`
+/// with `status` and `body`: plain words for a namespace that does not exist, otherwise the
+/// Engine's answer.
+pub fn engine_refusal(
+	request: &str,
+	namespace: &str,
+	status: reqwest::StatusCode,
+	body: &str,
+) -> String {
+	if namespace_missing(status, body) {
+		return format!("the namespace {namespace} does not exist in the cluster's control plane");
+	}
+	format!("{request}: HTTP {status} {}", truncate(body, 300))
+}
+
+/// How long a request to the control plane may take to connect, and in all.
+const ENGINE_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+const ENGINE_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// The HTTP client for the control plane's API, with time limits so a hung port-forward fails
+/// instead of waiting forever.
+fn engine_client() -> Result<reqwest::Client> {
+	reqwest::Client::builder()
+		.connect_timeout(ENGINE_CONNECT_TIMEOUT)
+		.timeout(ENGINE_REQUEST_TIMEOUT)
+		.build()
+		.context("set up the HTTP client")
+}
+
+/// Whether a node pool exists, which also shows the Engine answers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PoolState {
+	Exists,
+	Missing,
+	/// The Rivet namespace does not exist, so neither does the pool.
+	NoNamespace,
+}
+
 /// Whether the Engine has the node pool, which also shows the Engine answers.
 async fn pool_exists(
 	forward: &EngineForward,
 	token: &str,
 	namespace: &str,
 	pool: &str,
-) -> Result<bool> {
-	let client = reqwest::Client::new();
+) -> Result<PoolState> {
+	let client = engine_client()?;
 	let url = format!("http://127.0.0.1:{}/pools/{pool}", forward.port);
 	let query = [("namespace", namespace)];
 	let (status, body) = engine_request(
 		|| client.get(&url).query(&query).bearer_auth(token),
-		"ask the Engine for the node pool",
+		"ask the control plane for the node pool",
 	)
 	.await?;
 	if status.is_success() {
-		return Ok(true);
+		return Ok(PoolState::Exists);
+	}
+	if namespace_missing(status, &body) {
+		return Ok(PoolState::NoNamespace);
 	}
 	if status != reqwest::StatusCode::NOT_FOUND {
-		bail!("GET /pools/{pool}: HTTP {status} {}", truncate(&body, 300));
+		return Err(EngineRefused(engine_refusal(
+			&format!("GET /pools/{pool}"),
+			namespace,
+			status,
+			&body,
+		))
+		.into());
 	}
-	Ok(false)
+	Ok(PoolState::Missing)
 }
 
-/// Creates the node pool in the Engine when it has none of that name. An existing pool is never
-/// changed.
+/// Creates the Rivet namespace in the Engine. One created meanwhile by someone else is kept.
+async fn create_namespace(forward: &EngineForward, token: &str, namespace: &str) -> Result<()> {
+	let client = engine_client()?;
+	let url = format!("http://127.0.0.1:{}/namespaces", forward.port);
+	let (status, body) = engine_request(
+		|| {
+			client
+				.post(&url)
+				.bearer_auth(token)
+				.json(&serde_json::json!({ "name": namespace }))
+		},
+		"create the namespace in the control plane",
+	)
+	.await?;
+	let taken = serde_json::from_str::<serde_json::Value>(&body)
+		.is_ok_and(|body| body["code"].as_str() == Some("name_not_unique"));
+	if !status.is_success() && !taken {
+		return Err(EngineRefused(format!(
+			"could not create the namespace {namespace}: HTTP {status} {}",
+			truncate(&body, 300)
+		))
+		.into());
+	}
+	Ok(())
+}
+
+/// Creates the node pool in the Engine when it has none of that name, and its Rivet namespace
+/// first when that does not exist either. An existing pool is never changed.
 async fn ensure_pool(
 	forward: &EngineForward,
 	token: &str,
 	namespace: &str,
 	pool: &str,
 ) -> Result<bool> {
-	if pool_exists(forward, token, namespace, pool).await? {
-		return Ok(false);
+	match pool_exists(forward, token, namespace, pool).await? {
+		PoolState::Exists => return Ok(false),
+		PoolState::Missing => {}
+		PoolState::NoNamespace => {
+			create_namespace(forward, token, namespace).await?;
+			eprintln!("Created namespace {namespace}.");
+		}
 	}
-	let client = reqwest::Client::new();
+	let client = engine_client()?;
 	let url = format!("http://127.0.0.1:{}/pools/{pool}", forward.port);
 	let query = [("namespace", namespace)];
 	let (status, body) = engine_request(
@@ -2694,13 +4671,29 @@ async fn ensure_pool(
 				.bearer_auth(token)
 				.json(&serde_json::json!({}))
 		},
-		"create the node pool in the Engine",
+		"create the node pool in the control plane",
 	)
 	.await?;
 	if !status.is_success() {
-		bail!("PUT /pools/{pool}: HTTP {status} {}", truncate(&body, 300));
+		return Err(EngineRefused(engine_refusal(
+			&format!("PUT /pools/{pool}"),
+			namespace,
+			status,
+			&body,
+		))
+		.into());
 	}
 	Ok(true)
+}
+
+/// Adds `context` to an Engine call's error unless the Engine answered with a refusal, which is
+/// shown as it is.
+fn unless_refused(error: anyhow::Error, context: String) -> anyhow::Error {
+	if error.is::<EngineRefused>() {
+		error
+	} else {
+		error.context(context)
+	}
 }
 
 /// Removes a node pool from the Engine. The Engine refuses while nodes are connected.
@@ -2710,19 +4703,21 @@ async fn delete_pool(
 	namespace: &str,
 	pool: &str,
 ) -> Result<()> {
-	let client = reqwest::Client::new();
+	let client = engine_client()?;
 	let url = format!("http://127.0.0.1:{}/pools/{pool}", forward.port);
 	let query = [("namespace", namespace)];
 	let (status, body) = engine_request(
 		|| client.delete(&url).query(&query).bearer_auth(token),
-		"remove the node pool from the Engine",
+		"remove the node pool from the control plane",
 	)
 	.await?;
 	if !status.is_success() && status != reqwest::StatusCode::NOT_FOUND {
-		bail!(
-			"DELETE /pools/{pool}: HTTP {status} {}",
-			truncate(&body, 300)
-		);
+		bail!(engine_refusal(
+			&format!("DELETE /pools/{pool}"),
+			namespace,
+			status,
+			&body
+		));
 	}
 	Ok(())
 }
@@ -2771,12 +4766,12 @@ pub fn explain_chart_refusal(error: &str) -> String {
 		if let Some(maximum) = maximum {
 			if violation.contains("Total cpu requested") {
 				return format!(
-					"each actor node can use at most {maximum} CPU on this cluster; deploy again with a smaller --cpu"
+					"each Actor node can use at most {maximum} CPU on this cluster; deploy again with a smaller --cpu"
 				);
 			}
 			if violation.contains("Total memory requested") {
 				return format!(
-					"each actor node can use at most {maximum} of memory on this cluster; deploy again with a smaller --memory"
+					"each Actor node can use at most {maximum} of memory on this cluster; deploy again with a smaller --memory"
 				);
 			}
 		}
@@ -2835,15 +4830,16 @@ fn truncate(text: &str, max: usize) -> &str {
 }
 
 /// What deploy prints once the actor nodes are ready. `flag` names the cluster as
-/// [`kits::Resolved::flag`] does.
-pub fn deployed_line(pool: &str, digest: &str, ready: &str, flag: &str) -> String {
+/// [`work::Target::flag`] does.
+pub fn deployed_line(namespace: &str, pool: &str, digest: &str, ready: &str, flag: &str) -> String {
 	let nodes = if ready == "1" {
-		"actor node"
+		"Actor node"
 	} else {
-		"actor nodes"
+		"Actor nodes"
 	};
 	format!(
-		"Deployed {pool} ({digest}): {ready} {nodes} ready. See every pool with: rivet byoc nodes list{flag}"
+		"Deployed {} ({digest}): {ready} {nodes} ready. See every pool with: rivet byoc nodes list{flag}",
+		nodes::pool_named(namespace, pool)
 	)
 }
 
@@ -2889,10 +4885,282 @@ pub fn image_pull_problem(
 	None
 }
 
+/// The pods of `pods` (`kubectl get pods -o json`) that run the image `digest`, so a deploy only
+/// judges its own new Actor nodes, not the old ones it replaces.
+fn pods_with_digest<'a>(pods: &'a serde_json::Value, digest: &str) -> Vec<&'a serde_json::Value> {
+	pods["items"]
+		.as_array()
+		.into_iter()
+		.flatten()
+		.filter(|pod| {
+			pod.pointer("/spec/containers")
+				.and_then(serde_json::Value::as_array)
+				.into_iter()
+				.flatten()
+				.any(|container| {
+					container["image"]
+						.as_str()
+						.is_some_and(|image| image.contains(digest))
+				})
+		})
+		.collect()
+}
+
+/// The `pod-template-hash` of the Deployment's current ReplicaSet, the one with the highest
+/// `deployment.kubernetes.io/revision`, from `kubectl get replicasets -o json`. Only its pods are
+/// this deploy's: the image digest alone also matches old pods when it did not change.
+pub fn current_template_hash(replicasets: &str) -> Option<String> {
+	let replicasets: serde_json::Value = serde_json::from_str(replicasets).ok()?;
+	replicasets["items"]
+		.as_array()?
+		.iter()
+		.filter_map(|set| {
+			let revision = set
+				.pointer("/metadata/annotations/deployment.kubernetes.io~1revision")?
+				.as_str()?
+				.parse::<u64>()
+				.ok()?;
+			let hash = set
+				.pointer("/metadata/labels/pod-template-hash")?
+				.as_str()?;
+			Some((revision, hash))
+		})
+		.max_by_key(|(revision, _)| *revision)
+		.map(|(_, hash)| hash.to_owned())
+}
+
+/// The pods of `pods` (`kubectl get pods -o json`) of the ReplicaSet whose `pod-template-hash` is
+/// `hash`.
+fn pods_of_template<'a>(pods: &'a serde_json::Value, hash: &str) -> Vec<&'a serde_json::Value> {
+	pods["items"]
+		.as_array()
+		.into_iter()
+		.flatten()
+		.filter(|pod| pod["metadata"]["labels"]["pod-template-hash"].as_str() == Some(hash))
+		.collect()
+}
+
+/// How many restarts in a row make a crash final for a deploy's wait.
+const ROLLOUT_CRASH_RESTARTS: u64 = 3;
+
+/// Whether a container of `pod` is crash looping now: waiting in CrashLoopBackOff after at least
+/// [`ROLLOUT_CRASH_RESTARTS`] restarts. A pod running again, or on its first back-off, may still
+/// become ready.
+fn crash_looping(pod: &serde_json::Value) -> bool {
+	pod.pointer("/status/containerStatuses")
+		.and_then(serde_json::Value::as_array)
+		.into_iter()
+		.flatten()
+		.any(|status| {
+			status
+				.pointer("/state/waiting/reason")
+				.and_then(serde_json::Value::as_str)
+				== Some("CrashLoopBackOff")
+				&& status["restartCount"].as_u64().unwrap_or(0) >= ROLLOUT_CRASH_RESTARTS
+		})
+}
+
+/// Whether doctor's finding `kind` on `pod` stops a deploy's wait: the new Actor node will not
+/// become ready on its own.
+fn stops_rollout(kind: &str, pod: &serde_json::Value) -> bool {
+	match kind {
+		"crash" | "oom" => crash_looping(pod),
+		"token" | "setting" | "unscheduled" => true,
+		kind => kind.starts_with("secret-"),
+	}
+}
+
+/// The first problem doctor finds on this deploy's Actor nodes (the pods of the ReplicaSet whose
+/// `pod-template-hash` is `hash`; none when it is unknown) in `pods` (`kubectl get pods -o json`)
+/// that stops a deploy's wait: crash looping, running out of memory over and over, a missing
+/// secret or setting, or waiting for a machine past doctor's grace.
+pub fn rollout_problem(
+	pods: &str,
+	hash: Option<&str>,
+	now: chrono::DateTime<chrono::Utc>,
+	flag: &str,
+	app_repository: Option<&str>,
+) -> Option<doctor::Finding> {
+	let hash = hash?;
+	let pods: serde_json::Value = serde_json::from_str(pods).ok()?;
+	pods_of_template(&pods, hash).into_iter().find_map(|pod| {
+		doctor::pod_findings(
+			pod,
+			doctor::Component::ActorNodes,
+			now,
+			flag,
+			app_repository,
+		)
+		.into_iter()
+		.find(|finding| {
+			finding.severity == doctor::Severity::Problem && stops_rollout(&finding.kind, pod)
+		})
+	})
+}
+
+/// What deploy fails with for a [`rollout_problem`], with the container's last log lines when
+/// they could be read. `flag` names the cluster for the commands shown.
+pub fn rollout_problem_message(
+	finding: &doctor::Finding,
+	logs: Option<&str>,
+	flag: &str,
+) -> String {
+	// Doctor speaks of one instance; deploy of the pool's Actor nodes.
+	let summary = [
+		("it keeps ", "they keep "),
+		("it was ", "they were "),
+		("it ", "they "),
+	]
+	.iter()
+	.find_map(|(one, many)| {
+		finding
+			.summary
+			.strip_prefix(one)
+			.map(|rest| format!("{many}{rest}"))
+	})
+	.unwrap_or_else(|| finding.summary.clone());
+	let Some(logs) = logs else {
+		let advice = finding.advice.replace(" Its last log lines are below.", "");
+		let more = if finding.logs.is_some() {
+			format!(" See its last log lines with: rivet byoc doctor{flag}")
+		} else {
+			String::new()
+		};
+		return format!("the Actor nodes cannot start: {summary}. {advice}{more}");
+	};
+	let mut message = format!(
+		"the Actor nodes cannot start: {summary}. {}\nLast log lines (may include your app's data):",
+		finding.advice
+	);
+	for line in logs.lines() {
+		message.push_str("\n  ");
+		message.push_str(line);
+	}
+	message
+}
+
+/// The last log lines of `source`'s container in `namespace`: its last run, else its current
+/// one. `None` when there are none.
+async fn last_log_lines(
+	kube: &Kube,
+	namespace: &str,
+	source: &doctor::LogSource,
+) -> Option<String> {
+	for previous in [source.previous, false] {
+		let mut args = vec![
+			"logs",
+			source.pod.as_str(),
+			"--namespace",
+			namespace,
+			"--container",
+			source.container.as_str(),
+			"--tail",
+			"20",
+			"--request-timeout=20s",
+		];
+		if previous {
+			args.push("--previous");
+		}
+		if let Ok(output) = tool_output("kubectl", &kube.kubectl(&args), None).await
+			&& doctor::has_log_lines(&output)
+		{
+			return Some(output.trim_end().to_owned());
+		}
+	}
+	None
+}
+
+/// Whether one of the new Actor nodes in `pods` (`kubectl get pods -o json`) has its app running
+/// but not ready, which only the app's `/health` answer explains. The new ones are the current
+/// ReplicaSet's (`hash`), else those running `digest`.
+pub fn running_but_unready(pods: &str, hash: Option<&str>, digest: &str) -> bool {
+	let Ok(pods) = serde_json::from_str::<serde_json::Value>(pods) else {
+		return false;
+	};
+	let new = match hash {
+		Some(hash) => pods_of_template(&pods, hash),
+		None => pods_with_digest(&pods, digest),
+	};
+	new.into_iter().any(|pod| {
+		pod.pointer("/status/containerStatuses")
+			.and_then(serde_json::Value::as_array)
+			.into_iter()
+			.flatten()
+			.any(|status| {
+				status.pointer("/state/running").is_some()
+					&& status["ready"].as_bool() != Some(true)
+			})
+	})
+}
+
+/// How long a new Actor node's app runs with its port refusing the readiness probe before deploy
+/// stops waiting: an app opens its port within seconds of starting.
+const HEALTH_REFUSED_AFTER: chrono::Duration = chrono::Duration::seconds(30);
+/// How long a new Actor node's app may answer `/health` with an error before deploy stops
+/// waiting: it answers 503 until it connects to the control plane, which can take a moment.
+const HEALTH_STATUS_AFTER: chrono::Duration = chrono::Duration::minutes(2);
+
+/// A new Actor node in `pods` (`kubectl get pods -o json`, new as for [`running_but_unready`])
+/// whose app has run unready long enough, with its readiness probe failing as `events`
+/// (`kubectl get events -o json`) record, to stop waiting: the pod's name and why.
+pub fn failing_health(
+	pods: &str,
+	events: &str,
+	hash: Option<&str>,
+	digest: &str,
+	now: chrono::DateTime<chrono::Utc>,
+) -> Option<(String, doctor::HealthFailure)> {
+	let pods = serde_json::from_str::<serde_json::Value>(pods).ok()?;
+	let events = serde_json::from_str::<serde_json::Value>(events).ok()?;
+	let new = match hash {
+		Some(hash) => pods_of_template(&pods, hash),
+		None => pods_with_digest(&pods, digest),
+	};
+	new.into_iter().find_map(|pod| {
+		let name = pod.pointer("/metadata/name")?.as_str()?;
+		let started = pod
+			.pointer("/status/containerStatuses")?
+			.as_array()?
+			.iter()
+			.filter(|status| status["ready"].as_bool() != Some(true))
+			.filter_map(|status| status.pointer("/state/running/startedAt")?.as_str())
+			.filter_map(|time| chrono::DateTime::parse_from_rfc3339(time).ok())
+			.map(|time| time.with_timezone(&chrono::Utc))
+			.min()?;
+		let (failure, _) = doctor::pod_health_failure(&events, name)?;
+		let after = match failure {
+			doctor::HealthFailure::Refused { .. } => HEALTH_REFUSED_AFTER,
+			doctor::HealthFailure::Status { .. } => HEALTH_STATUS_AFTER,
+			doctor::HealthFailure::Other => return None,
+		};
+		(now - started >= after).then(|| (name.to_owned(), failure))
+	})
+}
+
+/// What deploy fails with for a [`failing_health`] pod, or `None` when the failure has no words.
+/// A refused probe names the deploy's `port`, which is what the probe checks.
+pub fn failing_health_message(
+	pod: &str,
+	failure: &doctor::HealthFailure,
+	port: u16,
+	namespace: &str,
+	links: bool,
+) -> Option<String> {
+	let failure = match failure {
+		doctor::HealthFailure::Refused { .. } => doctor::HealthFailure::Refused { port },
+		other => other.clone(),
+	};
+	let (summary, advice) = failure.explain(pod, namespace, links)?;
+	Some(format!(
+		"{summary}\n{}\nYour previous version is still serving.",
+		advice.join("\n")
+	))
+}
+
 /// What deploy says when the actor nodes do not become ready.
 pub fn not_ready_message(port: u16, flag: &str) -> String {
 	format!(
-		"the actor nodes did not become ready. A node is ready once your app answers {HEALTH_PATH} on port {port} with 200 (registry.routes.health()); if your app listens on another port, deploy again with --port <port>. See more with: rivet byoc doctor{flag}"
+		"the Actor nodes did not become ready. A node is ready once your app answers {HEALTH_PATH} on port {port} with 200 (registry.routes.health()); if your app listens on another port, deploy again with --port <port>. See more with: rivet byoc doctor{flag}"
 	)
 }
 
@@ -2919,7 +5187,7 @@ pub fn check_scale(min: Option<u32>, max: Option<u32>, previous: &serde_json::Va
 			let (max, source) = kept("maxReplicas", DEFAULT_MAX_SCALE);
 			if u64::from(min) > max {
 				bail!(
-					"--min-scale {min} is more than the pool's most actor nodes, {max} {source}; pass --max-scale too"
+					"--min-scale {min} is more than the pool's most Actor nodes, {max} {source}; pass --max-scale too"
 				);
 			}
 		}
@@ -2927,7 +5195,7 @@ pub fn check_scale(min: Option<u32>, max: Option<u32>, previous: &serde_json::Va
 			let (min, source) = kept("minReplicas", DEFAULT_MIN_SCALE);
 			if u64::from(max) < min {
 				bail!(
-					"--max-scale {max} is less than the pool's fewest actor nodes, {min} {source}; pass --min-scale too"
+					"--max-scale {max} is less than the pool's fewest Actor nodes, {min} {source}; pass --min-scale too"
 				);
 			}
 		}
@@ -2937,12 +5205,19 @@ pub fn check_scale(min: Option<u32>, max: Option<u32>, previous: &serde_json::Va
 }
 
 /// Fails when `--min-scale` or `--max-scale` is 0: a pool always runs at least one actor node.
-pub fn check_scale_floor(min: Option<u32>, max: Option<u32>, pool: &str, flag: &str) -> Result<()> {
+pub fn check_scale_floor(
+	min: Option<u32>,
+	max: Option<u32>,
+	namespace: &str,
+	pool: &str,
+	flag: &str,
+) -> Result<()> {
 	for (name, value) in [("--min-scale", min), ("--max-scale", max)] {
 		if value == Some(0) {
 			bail!(
-				"{name} must be 1 or more: a pool always runs at least one actor node. To stop pool {pool}, delete its actor nodes with: rivet byoc nodes delete{}{flag}",
-				nodes::pool_flag(pool)
+				"{name} must be 1 or more: a pool always runs at least one Actor node. To stop {}, delete its Actor nodes with: rivet byoc nodes delete{}{flag}",
+				nodes::pool_named(namespace, pool),
+				nodes::pool_flags(namespace, pool)
 			);
 		}
 	}
@@ -2995,36 +5270,94 @@ pub fn release_state(status: &str, now: chrono::DateTime<chrono::Utc>) -> Result
 }
 
 /// What to do about a pool whose earlier deploy was stopped part way and that rivet could not
-/// repair. `flag` names the cluster as [`kits::Resolved::flag`] does.
-pub fn stuck_pool_message(pool: &str, flag: &str) -> String {
+/// repair. `flag` names the cluster as [`work::Target::flag`] does.
+pub fn stuck_pool_message(namespace: &str, pool: &str, flag: &str) -> String {
 	format!(
-		"an earlier deploy of pool {pool} was stopped part way and could not be undone. Delete the pool's actor nodes with rivet byoc nodes delete{}{flag}, then deploy it again with all its settings",
-		nodes::pool_flag(pool)
+		"an earlier deploy of {} was stopped part way and could not be undone. Delete the pool's Actor nodes with rivet byoc nodes delete{}{flag}, then deploy it again with all its settings",
+		nodes::pool_named(namespace, pool),
+		nodes::pool_flags(namespace, pool)
+	)
+}
+
+/// The deploy guide's section on deploying, linked under every deploy error.
+pub const DEPLOY_DOCS_URL: &str = "https://rivet.dev/docs/deploy/byoc/guide/#deploy";
+
+/// `text` as an OSC 8 terminal hyperlink to `url` when `enabled`, else `text` as is.
+pub fn hyperlink(text: &str, url: &str, enabled: bool) -> String {
+	if enabled {
+		format!("\x1b]8;;{url}\x1b\\{text}\x1b]8;;\x1b\\")
+	} else {
+		text.to_owned()
+	}
+}
+
+/// The line printed under a deploy error, linking the deploy docs.
+pub fn deploy_docs_line(enabled: bool) -> String {
+	format!(
+		"Deploy docs: {}",
+		hyperlink(DEPLOY_DOCS_URL, DEPLOY_DOCS_URL, enabled)
 	)
 }
 
 impl DeployOpts {
-	async fn execute(self) -> Result<()> {
-		let env = crate::util::parse_env_vars(&self.env_vars)?;
+	/// Runs the deploy, adding a link to the deploy docs under any error.
+	pub(crate) async fn execute(self) -> Result<()> {
+		self.run().await.map_err(|err| {
+			let err = format!("{err:#}");
+			// An error with its own docs link needs no second one.
+			if err.contains("\nDocs: ") {
+				anyhow::anyhow!("{err}")
+			} else {
+				anyhow::anyhow!(
+					"{err}\n{}",
+					deploy_docs_line(crate::util::stderr_color_enabled())
+				)
+			}
+		})
+	}
+
+	async fn run(self) -> Result<()> {
+		let env: Vec<(String, String)> = crate::util::parse_env_vars(&self.env_vars)?
+			.into_iter()
+			.collect();
 		let secrets = parse_secret_args(&self.secrets)?;
-		if !valid_pool_name(&self.pool) {
-			bail!(
-				"--pool {} must be a DNS label: lowercase letters, digits and hyphens, at most 63 characters, starting with a letter",
-				self.pool
+		let overridden = check_env_args(&env, &secrets, self.dangerously_override_preset_env)?;
+		if !overridden.is_empty() {
+			eprintln!(
+				"Warning: overriding {}, which Rivet sets itself. A wrong value can cut the Actor nodes off from Rivet.",
+				overridden.join(", ")
 			);
 		}
+		let release = nodes::checked_release_name(&self.namespace, &self.pool)?;
+		let release = release.as_str();
+		let namespace = self.namespace.clone();
+		let pool_named = nodes::pool_named(&namespace, &self.pool);
 		if self.min_scale.is_some() && self.max_scale.is_some() {
 			check_scale(self.min_scale, self.max_scale, &serde_json::json!({}))?;
 		}
 
-		let target = self.target.resolve()?;
-		check_scale_floor(self.min_scale, self.max_scale, &self.pool, &target.flag)?;
+		let target = self.target.resolve(true).await?;
+		check_scale_floor(
+			self.min_scale,
+			self.max_scale,
+			&namespace,
+			&self.pool,
+			&target.flag,
+		)?;
 		watch_deploy_interrupts(&target.flag);
-		let (kube, node_ns, found) = reach_cluster(&target).await?;
-		let info = read_deploy_info_with(&kube, &node_ns).await?;
+		let (kube, node_ns, found, info) = progress::step(
+			"Connecting to your cluster",
+			"Connected to your cluster",
+			async {
+				let (kube, node_ns, found) = reach_cluster(&target).await?;
+				let info = read_deploy_info_with(&kube, &node_ns).await?;
+				Ok((kube, node_ns, found, info))
+			},
+		)
+		.await?;
 		match &found {
 			Some(found) if info.cluster != found.identity.cluster => bail!(
-				"the cluster {} belongs to Rivet cluster {}, not {}; check which kit you meant",
+				"the cluster {} belongs to Rivet cluster {}, not {}; check which cluster you meant",
 				found.kubernetes_cluster,
 				info.cluster,
 				found.display_name()
@@ -3054,80 +5387,92 @@ impl DeployOpts {
 				let app_repository = found.app_repository.clone().context(
 					"the cluster has no app registry: pass --registry <repository> to push elsewhere, or --image",
 				)?;
-				Some((app_repository, app_image_tag(&self.pool, &suffix), true))
+				Some((app_repository, app_image_tag(release, &suffix), true))
 			}
 		};
 		if let Some((repository, _, _)) = &push_to {
-			self.check_build(repository).await?;
+			progress::step(
+				"Checking your Dockerfile and Docker",
+				"Checked your Dockerfile and Docker",
+				self.check_build(repository),
+			)
+			.await?;
 		}
 
 		// The last deploy's values, which flags left out keep. Only a missing release is a first
 		// deploy; any other failure stops here rather than resetting the pool's settings.
-		let status = tool_output(
-			"helm",
-			&kube.helm(&["status", &self.pool, "--namespace", node_ns, "-o", "json"]),
-			None,
+		let status = progress::step(
+			&format!("Reading the current settings of {pool_named}"),
+			&format!("Read the current settings of {pool_named}"),
+			async {
+				Ok(tool_output(
+					"helm",
+					&kube.helm(&["status", release, "--namespace", node_ns, "-o", "json"]),
+					None,
+				)
+				.await)
+			},
 		)
-		.await;
+		.await?;
 		let first = match status {
 			Ok(status) => {
-				self.repair_stopped_deploy(&kube, node_ns, &status, &target.flag)
+				// The release's values (`config`) say whose it is, before anything changes it.
+				let parsed: serde_json::Value =
+					serde_json::from_str(&status).context("helm status printed no JSON")?;
+				nodes::check_release_owner(&parsed["config"], &namespace, &self.pool)?;
+				self.repair_stopped_deploy(&kube, node_ns, release, &status, &target.flag)
 					.await?
 			}
 			Err(error) if error.to_string().contains("release: not found") => true,
 			Err(error) => {
-				return Err(
-					error.context(format!("read the current settings of pool {}", self.pool))
-				);
+				return Err(error.context(format!("read the current settings of {pool_named}")));
 			}
 		};
 		let previous = if first {
 			serde_json::json!({})
 		} else {
-			// A deploy the cluster refused is still recorded as the release's latest revision, so
-			// read the settings of the newest revision that was actually deployed.
-			let history = tool_output(
-				"helm",
-				&kube.helm(&[
-					"history",
-					&self.pool,
-					"--namespace",
-					node_ns,
-					"--max",
-					"20",
-					"-o",
-					"json",
-				]),
-				None,
+			progress::step(
+				"Reading the last deploy's settings",
+				"Read the last deploy's settings",
+				async {
+					// A deploy the cluster refused is still recorded as the release's latest revision, so
+					// read the settings of the newest revision that was actually deployed.
+					let history = tool_output(
+						"helm",
+						&kube.helm(&[
+							"history",
+							release,
+							"--namespace",
+							node_ns,
+							"--max",
+							"20",
+							"-o",
+							"json",
+						]),
+						None,
+					)
+					.await?;
+					let revision =
+						last_deployed_revision(&history)?.map(|revision| revision.to_string());
+					let mut args = vec![
+						"get",
+						"values",
+						release,
+						"--namespace",
+						node_ns,
+						"-o",
+						"json",
+					];
+					if let Some(revision) = &revision {
+						args.extend(["--revision", revision.as_str()]);
+					}
+					let text = tool_output("helm", &kube.helm(&args), None).await?;
+					serde_json::from_str(&text).context("helm get values printed no JSON")
+				},
 			)
-			.await?;
-			let revision = last_deployed_revision(&history)?.map(|revision| revision.to_string());
-			let mut args = vec![
-				"get",
-				"values",
-				&self.pool,
-				"--namespace",
-				node_ns,
-				"-o",
-				"json",
-			];
-			if let Some(revision) = &revision {
-				args.extend(["--revision", revision.as_str()]);
-			}
-			let text = tool_output("helm", &kube.helm(&args), None).await?;
-			serde_json::from_str(&text).context("helm get values printed no JSON")?
+			.await?
 		};
 		check_scale(self.min_scale, self.max_scale, &previous)?;
-		let namespace = self
-			.namespace
-			.clone()
-			.or_else(|| {
-				previous
-					.pointer("/rivet/namespace")
-					.and_then(serde_json::Value::as_str)
-					.map(str::to_owned)
-			})
-			.unwrap_or_else(|| "default".to_owned());
 		let port = probe_port(self.port, &previous["readinessProbe"]);
 
 		// This deploy's settings; the image is filled in once built.
@@ -3141,7 +5486,7 @@ impl DeployOpts {
 			engine_namespace: engine_ns.to_owned(),
 			namespace: namespace.clone(),
 			pool: self.pool.clone(),
-			env: env.into_iter().collect(),
+			env,
 			secrets,
 			previous_env: previous["env"].clone(),
 			cpu: self.cpu.clone(),
@@ -3153,13 +5498,20 @@ impl DeployOpts {
 
 		// Every secret the nodes will read must exist, or their pods never start.
 		let env_list = serde_json::Value::Array(combined_env(&settings)?);
-		for object in secret_objects(&env_list) {
-			let exists = tool_output(
+		let token = progress::step(
+			"Checking the pool's secrets and node token",
+			"Checked the pool's secrets and node token",
+			async {
+		// Looked up side by side, as each kubectl call takes a second or so.
+		let objects = secret_objects(&env_list);
+		let kube = &kube;
+		let found = futures_util::future::try_join_all(objects.iter().map(|object| async move {
+			tool_output(
 				"kubectl",
 				&kube.kubectl(&[
 					"get",
 					"secret",
-					&object,
+					object,
 					"--namespace",
 					node_ns,
 					"--ignore-not-found",
@@ -3168,7 +5520,10 @@ impl DeployOpts {
 				]),
 				None,
 			)
-			.await?;
+			.await
+		}))
+		.await?;
+		for (object, exists) in objects.into_iter().zip(found) {
 			if exists.trim().is_empty() {
 				let name = secret_names
 					.iter()
@@ -3200,8 +5555,25 @@ impl DeployOpts {
 		let token = token.trim().to_owned();
 		if token.is_empty() {
 			bail!(
-				"the cluster has no actor node token yet ({NODE_TOKEN_SECRET} in {node_ns}); run rivet byoc apply with this cluster's kit, which creates it"
+				"the cluster has no Actor node token yet ({NODE_TOKEN_SECRET} in {node_ns}); run rivet byoc setup{}, which creates it",
+				doctor::setup_flag(&target.flag, Some(&info.cluster))
 			);
+		}
+		Ok(token)
+			},
+		)
+		.await?;
+
+		// Say what replacing the last deploy's lists drops, and ask before changing anything.
+		let notice = removal_notice(&settings);
+		for line in &notice {
+			eprintln!("{line}");
+		}
+		if let Some(question) = removal_question(&notice, self.yes)
+			&& !crate::terminal::confirm(question, "deploy")?
+		{
+			eprintln!("Not deployed.");
+			return Ok(());
 		}
 
 		// The control plane must answer before anything is built. The pool itself is created only
@@ -3218,36 +5590,85 @@ impl DeployOpts {
 				target.flag
 			)
 		};
-		let forward = EngineForward::open(&kube, engine_ns)
-			.await
-			.with_context(not_reachable)?;
-		pool_exists(&forward, &token, &namespace, &self.pool)
-			.await
-			.with_context(not_answering)?;
-		drop(forward);
+		progress::step(
+			"Reaching the control plane",
+			"Reached the control plane",
+			async {
+				let forward = EngineForward::open(&kube, engine_ns)
+					.await
+					.with_context(not_reachable)?;
+				pool_exists(&forward, &token, &namespace, &self.pool)
+					.await
+					.map_err(|error| unless_refused(error, not_answering()))
+			},
+		)
+		.await?;
 		if first {
 			eprintln!("{}", new_pool_line(&self.pool, &namespace));
 		}
 
-		// The image: build and push, or the one given, always by digest.
+		// The image: build and push, or the one given, always by digest. The cluster's registry
+		// login lives in a private Docker config, deleted once the image is pushed or looked up;
+		// the user's own registry uses their normal Docker config.
 		let (repository, digest) = match (&push_to, &self.image) {
 			(Some((repository, tag, signed_in)), _) => {
-				if *signed_in {
+				let _login = if *signed_in {
 					let cluster = found.as_ref().context("a kit's cluster")?;
-					registry_login(cluster, repository).await?;
+					Some(registry_login(cluster, repository).await?)
+				} else {
+					None
+				};
+				let pushed = self
+					.build_and_push(repository, tag, &info.architecture, !signed_in)
+					.await?;
+				// Only a build in the cluster's app registry: the operator can set it on a pool.
+				if *signed_in {
+					write_build_config_map(
+						&kube,
+						&info.operator_namespace,
+						release,
+						&pushed.0,
+						&pushed.1,
+						tag,
+						crate::util::git_short_sha(),
+					)
+					.await;
 				}
-				self.build_and_push(repository, tag, &info.architecture, !signed_in)
-					.await?
+				pushed
 			}
 			(None, Some(image)) => {
 				// An image in the cluster's own registry is looked up with the cluster's login.
-				if let Some(cluster) = &found
-					&& let Some(app_repository) = &cluster.app_repository
-					&& registry_host(app_repository) == registry_host(image)
-				{
-					registry_login(cluster, app_repository).await?;
+				let app_repository = found
+					.as_ref()
+					.and_then(|cluster| cluster.app_repository.as_deref());
+				let own = found.as_ref().and_then(|cluster| {
+					let app_repository = app_repository?;
+					(registry_host(app_repository) == registry_host(image))
+						.then_some((cluster, app_repository))
+				});
+				let _login = match own {
+					Some((cluster, app_repository)) => {
+						Some(registry_login(cluster, app_repository).await?)
+					}
+					None => None,
+				};
+				let resolved = resolve_image(image, &info.architecture).await?;
+				// An image in the app registry is a build the dashboard can deploy too. It was not
+				// built from this checkout, so it records no commit; a build Rivet already knows
+				// keeps what it first recorded.
+				if app_repository == Some(resolved.0.as_str()) {
+					write_build_config_map(
+						&kube,
+						&info.operator_namespace,
+						release,
+						&resolved.0,
+						&resolved.1,
+						&image_build_tag(image, &resolved.1),
+						None,
+					)
+					.await;
 				}
-				resolve_image(image, &info.architecture).await?
+				resolved
 			}
 			(None, None) => bail!("no image to deploy"),
 		};
@@ -3261,14 +5682,45 @@ impl DeployOpts {
 			.with_context(not_reachable)?;
 		let created_pool = ensure_pool(&forward, &token, &namespace, &self.pool)
 			.await
-			.with_context(not_answering)?;
+			.map_err(|error| unless_refused(error, not_answering()))?;
 		if created_pool && !first {
 			eprintln!("Created node pool {} in namespace {namespace}.", self.pool);
 		}
 		drop(forward);
 
+		// A node version above the running one, so the Engine moves new actors to the new actor
+		// nodes and drains the old ones. Only a missing Deployment is a first deploy.
+		let running = tool_output(
+			"kubectl",
+			&kube.kubectl(&running_deployment_args(release, node_ns)),
+			None,
+		)
+		.await
+		.with_context(|| format!("read the node version of pool {}", self.pool))?;
+		let current = if running.trim().is_empty() {
+			1
+		} else {
+			let deployment: serde_json::Value =
+				serde_json::from_str(&running).context("kubectl get deployment printed no JSON")?;
+			match deployment_node_version(&deployment) {
+				Some(Ok(current)) => current,
+				Some(Err(value)) => {
+					eprintln!(
+						"Warning: RIVET_NODE_VERSION of pool {} is {value}, not an integer; counting from 1.",
+						self.pool
+					);
+					1
+				}
+				None => 1,
+			}
+		};
+		let now = u64::try_from(chrono::Utc::now().timestamp()).unwrap_or_default();
+		let node_version = next_node_version(current, now);
+
 		// The release, keeping what earlier deploys set for flags left out.
-		let values = merge_values(previous, node_values(&settings)?);
+		let mut values = merge_values(previous, node_values(&settings)?);
+		// A string: Helm reads a JSON number as a float, which renders as 1.765012345e+09.
+		values["rivet"]["nodeVersion"] = node_version.to_string().into();
 		let mut file = tempfile::Builder::new().suffix(".json").tempfile()?;
 		std::io::Write::write_all(&mut file, values.to_string().as_bytes())?;
 		let values_path = file.path().display().to_string();
@@ -3276,14 +5728,14 @@ impl DeployOpts {
 		std::io::Write::write_all(&mut chart, &info.chart)?;
 		let chart_path = chart.path().display().to_string();
 		eprintln!(
-			"Installing the actor nodes. Leave this running until it finishes; stopping it part way can block later deploys of this pool."
+			"Installing the Actor nodes. Leave this running until it finishes; stopping it part way can block later deploys of this pool."
 		);
 		let installed = tool_output(
 			"helm",
 			&kube.helm(&[
 				"upgrade",
 				"--install",
-				&self.pool,
+				release,
 				&chart_path,
 				"--namespace",
 				node_ns,
@@ -3317,16 +5769,16 @@ impl DeployOpts {
 			if first {
 				let uninstalled = tool_output(
 					"helm",
-					&kube.helm(&["uninstall", &self.pool, "--namespace", node_ns]),
+					&kube.helm(&["uninstall", release, "--namespace", node_ns]),
 					None,
 				)
 				.await;
 				if uninstalled.is_err() {
-					eprintln!("The refused pool {} could not be cleaned up.", self.pool);
+					eprintln!("The refused {pool_named} could not be cleaned up.");
 				}
 			}
 			DEPLOY_CHANGING.store(false, Ordering::SeqCst);
-			bail!("the cluster did not accept the actor nodes: {reason}");
+			bail!("the cluster did not accept the Actor nodes: {reason}");
 		}
 		DEPLOY_INSTALLED.store(true, Ordering::SeqCst);
 		DEPLOY_CHANGING.store(false, Ordering::SeqCst);
@@ -3335,9 +5787,9 @@ impl DeployOpts {
 		}
 
 		// Ready pods have registered with the Engine.
-		let deployment = format!("deployment/{}", self.pool);
-		eprintln!("Waiting for actor nodes to be ready…");
-		let mut rollout = tokio::process::Command::new("kubectl");
+		let deployment = format!("deployment/{release}");
+		eprintln!("Waiting for Actor nodes to be ready…");
+		let mut rollout = tools::command("kubectl").await?;
 		rollout
 			.args(kube.kubectl(&[
 				"rollout",
@@ -3351,43 +5803,99 @@ impl DeployOpts {
 			.kill_on_drop(true);
 		let rolled_out = stream_tool("kubectl", &mut rollout, dim_tool_output());
 		tokio::pin!(rolled_out);
-		// The cluster says within a minute when it cannot download the image; stop then rather
-		// than wait out the rollout.
-		let mut check = tokio::time::interval(Duration::from_secs(15));
+		// The cluster says within a minute when it cannot download the image, and the new Actor
+		// nodes show a crash or a missing secret soon after they start; stop then, with doctor's
+		// reason, rather than wait out the rollout.
+		// The first check waits a full interval, so the new ReplicaSet exists before pods are judged.
+		let mut check = tokio::time::interval_at(
+			tokio::time::Instant::now() + Duration::from_secs(15),
+			Duration::from_secs(15),
+		);
 		check.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 		let app_repository = found
 			.as_ref()
 			.and_then(|found| found.app_repository.as_deref());
+		let selector = format!(
+			"rivet.dev/namespace={namespace},rivet.dev/pool={}",
+			self.pool
+		);
+		let pod_args = [
+			"get",
+			"pods",
+			"--namespace",
+			node_ns,
+			"--selector",
+			selector.as_str(),
+			"-o",
+			"json",
+		];
+		let mut replicaset_args = pod_args;
+		replicaset_args[1] = "replicasets";
+		let template_hash = || async {
+			tool_output("kubectl", &kube.kubectl(&replicaset_args), None)
+				.await
+				.ok()
+				.and_then(|sets| current_template_hash(&sets))
+		};
 		let rolled_out = loop {
 			tokio::select! {
 				result = &mut rolled_out => break result,
 				_ = check.tick() => {
-					let pods = tool_output(
+					let Ok(pods) = tool_output("kubectl", &kube.kubectl(&pod_args), None).await
+					else {
+						continue;
+					};
+					let hash = template_hash().await;
+					if let Some(problem) =
+						image_pull_problem(&pods, &digest, app_repository, &target.flag)
+					{
+						bail!("the Actor nodes cannot start: {problem}");
+					}
+					let now = chrono::Utc::now();
+					if let Some(finding) =
+						rollout_problem(&pods, hash.as_deref(), now, &target.flag, app_repository)
+					{
+						let logs = match &finding.logs {
+							Some(source) => last_log_lines(&kube, node_ns, source).await,
+							None => None,
+						};
+						bail!(
+							"{}",
+							rollout_problem_message(&finding, logs.as_deref(), &target.flag)
+						);
+					}
+					if let Ok(events) = tool_output(
 						"kubectl",
-						&kube.kubectl(&[
-							"get",
-							"pods",
-							"--namespace",
-							node_ns,
-							"--selector",
-							&format!("rivet.dev/pool={}", self.pool),
-							"-o",
-							"json",
-						]),
+						&kube.kubectl(&["get", "events", "--namespace", node_ns, "-o", "json"]),
 						None,
 					)
-					.await;
-					let problem = pods.ok().and_then(|pods| {
-						image_pull_problem(&pods, &digest, app_repository, &target.flag)
-					});
-					if let Some(problem) = problem {
-						bail!("the actor nodes cannot start: {problem}");
+					.await
+						&& let Some((pod, failure)) =
+							failing_health(&pods, &events, hash.as_deref(), &digest, now)
+						&& let Some(message) = failing_health_message(
+							&pod,
+							&failure,
+							port,
+							node_ns,
+							crate::util::stderr_color_enabled(),
+						) {
+						bail!("{message}");
 					}
 				}
 			}
 		};
 		if !rolled_out.is_ok_and(|streamed| streamed.status.success()) {
-			bail!("{}", not_ready_message(port, &target.flag));
+			let pods = tool_output("kubectl", &kube.kubectl(&pod_args), None)
+				.await
+				.unwrap_or_default();
+			let hash = template_hash().await;
+			if running_but_unready(&pods, hash.as_deref(), &digest) {
+				bail!("{}", not_ready_message(port, &target.flag));
+			}
+			bail!(
+				"the Actor nodes did not become ready; run rivet byoc doctor{} to see why",
+				target.flag
+			);
 		}
 		let ready = tool_output(
 			"kubectl",
@@ -3408,7 +5916,7 @@ impl DeployOpts {
 		};
 		eprintln!(
 			"{}",
-			deployed_line(&self.pool, &digest, ready, &target.flag)
+			deployed_line(&namespace, &self.pool, &digest, ready, &target.flag)
 		);
 		Ok(())
 	}
@@ -3447,27 +5955,29 @@ impl DeployOpts {
 		&self,
 		kube: &Kube,
 		node_ns: &str,
+		release: &str,
 		status: &str,
 		flag: &str,
 	) -> Result<bool> {
-		let pool = self.pool.as_str();
+		let (namespace, pool) = (self.namespace.as_str(), self.pool.as_str());
+		let named = nodes::pool_named(namespace, pool);
 		match release_state(status, chrono::Utc::now())? {
 			ReleaseState::Settled => Ok(false),
 			ReleaseState::Busy(minutes) => bail!(
-				"another deploy of pool {pool} started {minutes} min ago and has not finished. Wait for it and deploy again; if it was stopped part way, deploy again in a few minutes and rivet repairs the pool"
+				"another deploy of {named} started {minutes} min ago and has not finished. Wait for it and deploy again; if it was stopped part way, deploy again in a few minutes and rivet repairs the pool"
 			),
 			ReleaseState::StoppedInstall => {
 				// Nothing ever ran, so removing what the stopped deploy left loses nothing.
 				eprintln!(
-					"An earlier first deploy of pool {pool} was stopped part way; removing what it left."
+					"An earlier first deploy of {named} was stopped part way; removing what it left."
 				);
 				tool_output(
 					"helm",
-					&kube.helm(&["uninstall", pool, "--namespace", node_ns]),
+					&kube.helm(&["uninstall", release, "--namespace", node_ns]),
 					None,
 				)
 				.await
-				.with_context(|| stuck_pool_message(pool, flag))?;
+				.with_context(|| stuck_pool_message(namespace, pool, flag))?;
 				Ok(true)
 			}
 			ReleaseState::StoppedUpgrade => {
@@ -3475,7 +5985,7 @@ impl DeployOpts {
 					"helm",
 					&kube.helm(&[
 						"history",
-						pool,
+						release,
 						"--namespace",
 						node_ns,
 						"--max",
@@ -3487,19 +5997,19 @@ impl DeployOpts {
 				)
 				.await?;
 				let Some(revision) = last_deployed_revision(&history)? else {
-					bail!("{}", stuck_pool_message(pool, flag));
+					bail!("{}", stuck_pool_message(namespace, pool, flag));
 				};
 				eprintln!(
-					"An earlier deploy of pool {pool} was stopped part way; returning the pool to its last working deploy first."
+					"An earlier deploy of {named} was stopped part way; returning the pool to its last working deploy first."
 				);
 				let revision = revision.to_string();
 				tool_output(
 					"helm",
-					&kube.helm(&["rollback", pool, &revision, "--namespace", node_ns]),
+					&kube.helm(&["rollback", release, &revision, "--namespace", node_ns]),
 					None,
 				)
 				.await
-				.with_context(|| stuck_pool_message(pool, flag))?;
+				.with_context(|| stuck_pool_message(namespace, pool, flag))?;
 				Ok(false)
 			}
 		}

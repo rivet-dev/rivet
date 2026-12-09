@@ -42,6 +42,9 @@ enum SubCommand {
 	#[command(subcommand)]
 	#[command(name = "storage")]
 	Depot(depot_command::Command),
+	/// Collect read-only control plane diagnostics.
+	#[command(subcommand)]
+	Debug(depot_command::debug::Command),
 	#[command(subcommand)]
 	Auth(AuthCommand),
 	/// Probe the configured object storage with heartbeat-sized requests and export their
@@ -79,7 +82,17 @@ fn main() -> Result<()> {
 	// exited, so it is released only after the runtime has dropped every task, never while
 	// detached cleanup could still touch storage. See `StorageDirectory`.
 	let retained_directory = Arc::new(OnceLock::new());
-	let result = rivet_runtime::run(main_inner(cli, retained_directory.clone()));
+	let diagnostics = match &cli.command {
+		Some(SubCommand::Debug(_)) => true,
+		Some(SubCommand::Depot(command)) => command.is_diagnostic(),
+		_ => false,
+	};
+	let run = main_inner(cli, retained_directory.clone(), diagnostics);
+	let result = if diagnostics {
+		rivet_runtime::run_with_stderr_logs(run)
+	} else {
+		rivet_runtime::run(run)
+	};
 	drop(retained_directory);
 	result
 }
@@ -87,6 +100,7 @@ fn main() -> Result<()> {
 async fn main_inner(
 	cli: Cli,
 	retained_directory: Arc<OnceLock<Arc<depot_worker::bootstrap::StorageDirectory>>>,
+	diagnostics: bool,
 ) -> Result<()> {
 	// tracing::info!(
 	// 	version=%rivet_build_meta::VERSION,
@@ -103,7 +117,9 @@ async fn main_inner(
 		rivet_build_meta::compiled_runtime_protocols(),
 	)
 	.await?;
-	tracing::info!(config=?*config, "loaded config");
+	if !diagnostics {
+		tracing::info!(config=?*config, "loaded config");
+	}
 
 	let env = Arc::new(rivet_env::ProductionEnv::new()?);
 	#[cfg(target_os = "linux")]
@@ -115,13 +131,17 @@ async fn main_inner(
 		scope
 	};
 	let (shutdown_trigger, shutdown) = rivet_env::capabilities::shutdown::Shutdown::channel();
-	let signals =
-		rivet_env::backends::production::signals::listen(env.clone(), shutdown_trigger.clone())?;
-	let result = rivet_service_manager::with_shutdown(
+	let retire_on_sigterm = cli.command.is_none() && config.depot().retire_on_sigterm;
+	let (term_signal, mut term_request) = tokio::sync::watch::channel(false);
+	let signals = rivet_env::backends::production::signals::listen_with_sigterm(
 		env.clone(),
-		shutdown.clone(),
-		config.runtime.force_shutdown_duration(),
-		async {
+		shutdown_trigger.clone(),
+		retire_on_sigterm.then_some(term_signal),
+	)?;
+	let force_after = config.runtime.force_shutdown_duration();
+	let mut operator_cleanup = None;
+	let result =
+		rivet_service_manager::with_shutdown(env.clone(), shutdown.clone(), force_after, async {
 			if let Some(SubCommand::ObjectStoreCanary(args)) = &cli.command {
 				let _guard = rivet_telemetry::init(&config);
 				return services::object_store_canary::start(
@@ -133,16 +153,45 @@ async fn main_inner(
 				.await;
 			}
 
+			let command = match cli.command {
+				Some(SubCommand::Debug(command)) => {
+					let output =
+						depot_command::debug::bundle(env, config, shutdown, command).await?;
+					return print_command_output(&output);
+				}
+				Some(SubCommand::Depot(command)) if command.is_diagnostic() => {
+					let output =
+						depot_command::debug::storage(env, config, shutdown, command).await?;
+					return print_command_output(&output);
+				}
+				command => command,
+			};
+
+			// Choose identity from the selected role before constructing worker-addressed clients.
+			let mut services = run_config::config(config.clone())?.services;
+			let operator_command = select_command_services(command.as_ref(), &mut services);
+			let storage_role = run_config::depot_role(&services)?
+				== Some(rivet_topology::worker::WorkerRole::Storage);
+			let force_shutdown_seconds = config.runtime.force_shutdown_duration().as_secs();
+			if storage_role
+				&& let Ok(grace) = std::env::var("RIVET_PLATFORM_STOP_GRACE_SECONDS")
+				&& let Ok(platform_stop_grace_seconds) = grace.trim().parse::<u64>()
+				&& platform_stop_grace_seconds < force_shutdown_seconds
+			{
+				tracing::warn!(
+					platform_stop_grace_seconds,
+					force_shutdown_seconds,
+					storage_stop_timeout_ms = config.depot().stop_timeout_ms(),
+					storage_stop_teardown_ms = config.depot().stop_teardown_ms(),
+					"platform can kill Engine before storage shuts down. Increase the platform's effective stop grace to cover runtime.force_shutdown_duration"
+				);
+			}
+
 			let object_stores = rivet_engine_context::create_object_stores(&config)?;
 			rivet_cluster_config::load(env.clone(), object_stores.primary.clone(), &config).await?;
 
 			// Initialize telemetry (does nothing if telemetry is disabled)
 			let _guard = rivet_telemetry::init(&config);
-			// Choose identity from the selected role before constructing worker-addressed clients.
-			let mut services = run_config::config(config.clone())?.services;
-			let operator_command = select_command_services(cli.command.as_ref(), &mut services);
-			let storage_role = run_config::depot_role(&services)?
-				== Some(rivet_topology::worker::WorkerRole::Storage);
 
 			// A storage worker sizes its log and disk cache from free disk before opening either.
 			let disk_budget = if storage_role {
@@ -161,7 +210,7 @@ async fn main_inner(
 					.and_then(|budget| budget.cache.as_ref()),
 			)
 			.await?;
-			let command = match cli.command {
+			let command = match command {
 				Some(SubCommand::Depot(command)) => {
 					Some(depot_command::OperatorCommand::Storage(command))
 				}
@@ -175,10 +224,11 @@ async fn main_inner(
 					Some(depot_command::OperatorCommand::LogFilter(command))
 				}
 				Some(SubCommand::ObjectStoreCanary(_)) | None => None,
+				Some(SubCommand::Debug(_)) => unreachable!("handled before cluster bootstrap"),
 			};
 			let command_result = if let Some(command) = command {
 				// Operator processes are stateless; they never open a storage directory.
-				let (service, result) = depot_command::service(command, shutdown_trigger);
+				let (service, result) = depot_command::service(command, shutdown_trigger.clone());
 				services.push(service);
 				Some(result)
 			} else {
@@ -218,6 +268,9 @@ async fn main_inner(
 				identity,
 			)
 			.await?;
+			if operator_command {
+				operator_cleanup = Some((ctx.topology(), ctx.env().clock(), ctx.shutdown()));
+			}
 
 			// Peer requests and membership reconciliation share the elected regional owner, and
 			// the migrator from V2 runs under the same election.
@@ -247,15 +300,32 @@ async fn main_inner(
 			// 	.inspect_err(|err| {
 			// 		rivet_telemetry::capture_error(err);
 			// 	})
-			let result = run_config::start(
-				config,
-				ctx,
+			let mut work = std::pin::pin!(run_config::start(
+				config.clone(),
+				ctx.clone(),
 				services,
 				storage.clone(),
 				Some(singletons),
 				!operator_command,
-			)
-			.await
+				operator_command,
+			));
+			let result = if retire_on_sigterm {
+				let directory = storage
+					.as_ref()
+					.context("storage.retire_on_sigterm requires a storage worker")?;
+				let retire = async {
+					if !directory.retirement_pending {
+						term_request.wait_for(|requested| *requested).await?;
+					}
+					retire_storage_worker(&ctx, directory, shutdown_trigger).await
+				};
+				rivet_env::select_biased!("retire before starting process shutdown",
+					result = &mut work => result,
+					result = retire => { result?; work.await },
+				)
+			} else {
+				work.await
+			}
 			.inspect_err(|err| {
 				rivet_telemetry::capture_error(err);
 			});
@@ -267,13 +337,55 @@ async fn main_inner(
 				print_command_output(&output)?;
 			}
 			Ok(())
-		},
-	)
-	.await;
+		})
+		.await;
+	if let Some((topology, clock, shutdown)) = operator_cleanup {
+		// Retirement is best effort once the command result has been printed.
+		rivet_env::select_biased!("heartbeat cleanup cannot hold open a shutting-down operator",
+			_ = rivet_service_manager::wait_for_force_shutdown(shutdown, clock.as_ref(), force_after) => {},
+			result = topology.remove_released_stateless_heartbeat() => {
+				if let Err(error) = result {
+					tracing::warn!(%error, "could not remove the released operator heartbeat");
+				}
+			},
+		);
+	}
 	signals.shutdown().await?;
 	#[cfg(all(target_os = "linux", feature = "heap-profile"))]
 	heap_dumps.shutdown().await;
 	result
+}
+
+async fn retire_storage_worker(
+	ctx: &rivet_engine_context::EngineContext,
+	directory: &depot_worker::bootstrap::StorageDirectory,
+	shutdown: rivet_env::capabilities::shutdown::ShutdownTrigger,
+) -> Result<()> {
+	let fs = ctx.env().fs();
+	let clock = ctx.env().clock();
+	let retry = std::time::Duration::from_millis(ctx.config().depot().stop_poll_ms());
+	while let Err(error) = directory.begin_retirement(&fs).await {
+		tracing::warn!(?error, "could not record storage retirement");
+		rivet_env::sleep(clock.as_ref(), retry).await?;
+	}
+	// A persisted stop intent blocks renewal of spent grants. After a restart, recover
+	// those grants before requesting the stop, so their maintainers can hand them off.
+	while !ctx.storage_readiness().is_ready() {
+		rivet_env::sleep(clock.as_ref(), retry).await?;
+	}
+	depot_worker::services::stopping::wait_for_retirement(
+		ctx.config(),
+		ctx.ups()?,
+		ctx.topology(),
+		ctx.object_stores().lease.clone(),
+	)
+	.await?;
+	while let Err(error) = directory.finish_retirement(&fs).await {
+		tracing::warn!(?error, "could not record storage retirement completion");
+		rivet_env::sleep(clock.as_ref(), retry).await?;
+	}
+	shutdown.request(clock.as_ref());
+	Ok(())
 }
 
 /// Operator output is a machine-readable result on stdout, separate from diagnostic tracing.

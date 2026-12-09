@@ -1,16 +1,17 @@
 ---
 title: "CLI"
 seoTitle: "Rivet CLI Documentation"
-description: "Use the optional Rivet CLI to deploy Rivet Actors to Rivet Cloud and manage Rivet Cloud projects and clusters."
+description: "Use the Rivet CLI to deploy Rivet Actors to Rivet Cloud, run Rivet in your own cloud with BYOC, and manage Rivet Cloud projects and clusters."
 skill: true
 ---
 
-The `rivet` CLI (`@rivetkit/cli`) is optional. You only need it to deploy to Rivet Cloud with `rivet deploy` and to manage Rivet Cloud projects and clusters.
+The `rivet` CLI deploys to Rivet Cloud with `rivet deploy`, runs Rivet in your own Google Cloud or AWS account with [`rivet byoc`](/docs/deploy/byoc), and manages Rivet Cloud projects and clusters.
 
-Run it with your package runner:
+Install it with npm (Node.js 20 or newer, on macOS or Linux):
 
 ```bash
-npx @rivetkit/cli <command>
+npm install -g @rivetkit/cli
+rivet --help
 ```
 
 | Command | Description |
@@ -28,6 +29,7 @@ npx @rivetkit/cli <command>
 | `rivet engine` | Run the bundled `rivet-engine` binary directly. |
 | `rivet setup-ci` | Install the GitHub Actions deploy workflow. |
 | `rivet token` | Mint a namespace-scoped token. |
+| `rivet byoc` | Set up and manage a [BYOC](/docs/deploy/byoc) cluster in your own cloud. |
 
 ## Signing in and linking
 
@@ -351,6 +353,10 @@ By default the namespace must already exist. Pass `--create-namespace` to create
 | `--create-namespace` | — | Create the namespace if it does not exist. |
 | `--token` | env / credentials | Rivet Cloud API token. |
 | `--project` / `--org` | from token | Override project/org. |
+
+## `rivet byoc`
+
+Sets up a Rivet cluster in your own Google Cloud or AWS account, deploys your app to it, and manages it: `setup`, `deploy`, `nodes`, `secret`, `tunnel`, `doctor`, `upgrade` and more. See the [BYOC deploy guide](/docs/deploy/byoc/guide) for how to use it.
 
 ## Engine binary resolution
 

@@ -3528,6 +3528,11 @@
           "format": "uint64",
           "minimum": 0.0
         },
+        "retire_on_sigterm": {
+          "description": "Permanently retire this worker on SIGTERM once a live successor can serve alone.",
+          "default": false,
+          "type": "boolean"
+        },
         "simulated_fs_read_cost_us": {
           "description": "Simulation only: processing time each filesystem read request costs a partition maintainer, in microseconds, spent on the simulated clock so a maintainer busy with reads queues them as a loaded one does. Unset in deployments, where real processing time passes on its own.",
           "type": [

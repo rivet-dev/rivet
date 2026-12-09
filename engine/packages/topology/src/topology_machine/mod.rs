@@ -375,6 +375,7 @@ impl EphemeralStateMachine for TopologyStateMachine {
 				})
 				.collect(),
 			valid_until_boot_ms: state.discovery.valid_until_boot_ms,
+			awaiting_expiry_evidence: state.discovery.awaiting_expiry_evidence,
 			store_clock: state.discovery.store_clock.clone(),
 			read_floor: state.discovery.read_floor.clone(),
 			discovery_round: state.discovery.round,

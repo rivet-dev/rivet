@@ -2,6 +2,8 @@
 
 pub mod effect;
 pub mod event;
+#[cfg(not(target_arch = "wasm32"))]
+mod health_metrics;
 pub mod placement;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod runner;
@@ -31,6 +33,15 @@ pub struct Snapshot {
 	pub ready: bool,
 	pub stopped: bool,
 	pub manifest: Option<rivet_data::generated::depot_tablet_manifest_v1::TabletManifest>,
+	confirmed_manifest:
+		Option<std::sync::Arc<rivet_data::generated::depot_tablet_manifest_v1::TabletManifest>>,
+	discovery: Option<StorageDiscoverySnapshot>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+struct StorageDiscoverySnapshot {
+	workers: std::collections::BTreeSet<[u8; 16]>,
+	valid_until_boot_ms: u64,
 }
 
 impl rivet_state_machine::Snapshot for Snapshot {}
@@ -110,6 +121,7 @@ impl EphemeralStateMachine for TabletCoordinatorMachine {
 				request_id,
 				request,
 				topology,
+				retire,
 			}) => {
 				if matches!(state.phase, Phase::Stopped) {
 					state::reject(
@@ -127,7 +139,7 @@ impl EphemeralStateMachine for TabletCoordinatorMachine {
 					state.queued.push_back(Command {
 						request_id,
 						request: TabletCoordinatorRequest::RequestStop(request),
-						topology: Some(topology),
+						topology: Some((topology, retire)),
 						tablet_id: [0; 16],
 						split: None,
 						requested_at: event.now.unix_ms,
@@ -266,6 +278,14 @@ impl EphemeralStateMachine for TabletCoordinatorMachine {
 
 	fn snapshot(state: &State) -> Snapshot {
 		Snapshot {
+			confirmed_manifest: state.confirmed_manifest.clone(),
+			discovery: state
+				.discovery
+				.as_ref()
+				.map(|topology| StorageDiscoverySnapshot {
+					workers: topology.workers.keys().copied().collect(),
+					valid_until_boot_ms: topology.valid_until_boot_ms,
+				}),
 			placement: match &state.phase {
 				Phase::Ready(stored) => state
 					.balancing

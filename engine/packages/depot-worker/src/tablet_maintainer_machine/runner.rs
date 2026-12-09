@@ -384,6 +384,7 @@ impl Maintainer {
 		));
 		let upload_env = deps.env.clone();
 		let load = crate::metrics::TabletLoadHandle::register(tablet.id);
+		let deletion_observation_guard = mutation_guard.clone();
 		let apply_signals = crate::signals::ApplySignals::new(tablet.id);
 		let io_apply_signals = apply_signals.clone();
 		let runner_load = load.load.clone();
@@ -808,7 +809,7 @@ impl Maintainer {
 		crate::metrics::TABLET_VOLUME_OPEN_QUEUE_CAPACITY.set(i64::from(config.max_queued_opens));
 		crate::metrics::TABLET_LAZY_FORK_WAITERS_CAPACITY
 			.set(i64::from(config.max_lazy_fork_waiters_per_volume));
-		let busy: Arc<dyn rivet_state_machine_ephemeral::BusyObserver> = runner_load;
+		let busy: Arc<dyn rivet_state_machine_ephemeral::BusyObserver> = runner_load.clone();
 		let handle = Runner::<TabletMaintainerMachine>::spawn_with_observers(
 			deps.env.clone(),
 			state,
@@ -817,26 +818,49 @@ impl Maintainer {
 			|_| executor,
 		);
 		let mut store_pressure = handle.snapshot.clone();
+		let sample_inbox = handle.inbox.downgrade();
 		let signal_clock = deps.env.clock();
 		let mut signals =
 			crate::signals::SignalObserver::new(tablet.tablet_grant_epoch, apply_signals);
 		tasks.spawn(async move {
 			let mut gauges = crate::metrics::StoreGauges::default();
 			let mut alarm_gauges = crate::metrics::AlarmGauges::default();
+			let mut sample_timer = signal_clock.sleep_until(0);
 			loop {
 				let snapshot = store_pressure.borrow_and_update().clone();
+				alarm_gauges.observe(snapshot.alarms);
+				let serving = matches!(
+					snapshot.phase,
+					super::state::MaintainerPhase::Serving | super::state::MaintainerPhase::Frozen
+				);
 				if let Ok(now_boot_ms) = signal_clock.boot_ms() {
 					signals.observe(&snapshot, now_boot_ms);
+					runner_load.observe_deletions(
+					snapshot.signals.deletions.filter(|_| serving),
+						now_boot_ms,
+						&deletion_observation_guard,
+					);
 				}
-				alarm_gauges.observe(snapshot.alarms);
 				let store = snapshot.store;
 				// Telemetry-only clock read for the admission stall integral.
 				#[allow(clippy::disallowed_methods, reason = "metrics use real time")]
 				let now = std::time::Instant::now();
 				gauges.observe(store, now);
-				if store_pressure.changed().await.is_err() {
-					break;
-				}
+				let sample_due = rivet_env::tokio::when(serving, sample_timer.as_mut());
+				rivet_env::select_biased!("a due telemetry sample cannot be starved by snapshot changes",
+					due = sample_due => {
+						let (Ok(()), Ok(now), Some(inbox)) = (due, signal_clock.boot_ms(), sample_inbox.upgrade()) else {
+							break;
+						};
+						let _ = inbox.try_send(MaintainerEvent::SampleDeletions);
+						sample_timer = signal_clock.sleep_until(now.saturating_add(super::state::deletion::SAMPLE_INTERVAL_MS));
+					},
+					changed = store_pressure.changed() => {
+						if changed.is_err() {
+							break;
+						}
+					},
+				);
 			}
 			signals.close(signal_clock.boot_ms().unwrap_or(0));
 		});

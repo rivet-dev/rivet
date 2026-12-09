@@ -1,22 +1,19 @@
-//! Where a BYOC cluster runs, read from its kit. The kit is a folder the customer keeps in Git:
-//! the Terraform root that `rivet byoc apply` applied holds `rivet-cluster.json` (the cluster's
-//! name, id and organization in Rivet) and the state file, whose `deployment` output names the
-//! cloud, account, region and Kubernetes cluster. Commands find the kit with `--kit`, the kit they
-//! run in, or `.rivet/project.json`'s record (see `kits`), then build their own kubeconfig from
-//! the user's cloud login, so they never read or change kubectl's contexts.
+//! Where a BYOC cluster runs. The cluster's Terraform root holds `.rivet-cluster.json` (the
+//! cluster's name, id and organization in Rivet, its cloud and region, the release it runs and the
+//! revision last applied), and the cluster's state holds the `deployment` output naming the cloud
+//! account and the Kubernetes cluster. Commands build their own kubeconfig from the user's cloud
+//! login, so they never read or change kubectl's contexts.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 
 use super::{Cloud, tool_output};
 
-/// The state file of an applied Terraform root, committed with the kit.
-pub const STATE_FILE: &str = "terraform.tfstate";
-
-/// The file in a Terraform root naming its cluster in Rivet, written by the first `apply`.
-pub const IDENTITY_FILE: &str = "rivet-cluster.json";
+/// The file in a Terraform root naming its cluster in Rivet, written by `apply`. A folder holding
+/// it is a Rivet root.
+pub const RECORD_FILE: &str = ".rivet-cluster.json";
 
 /// The Cloud API path that names an install code's cluster without using the code up.
 const DESCRIBE_PATH: &str = "/v2/byoc/install-code/describe";
@@ -58,6 +55,17 @@ impl Identity {
 	}
 }
 
+/// What Rivet says about an install code: its cluster, and the cluster's state bucket, so a run
+/// holding only the code finds the cluster's state without a Rivet login.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+pub struct Described {
+	#[serde(flatten)]
+	pub identity: Identity,
+	/// `gs://<name>` or `s3://<name>`; `None` until the creation flow saved one.
+	#[serde(default)]
+	pub state_bucket: Option<String>,
+}
+
 /// A cluster and where it runs.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Cluster {
@@ -73,6 +81,8 @@ pub struct Cluster {
 	/// Where `deploy` pushes app images by default: the repository apply created, or `None` for
 	/// a kit applied before it existed or one using an existing AWS registry.
 	pub app_repository: Option<String>,
+	/// The records that point the cluster's public hostnames at it; empty for a private cluster.
+	pub public_dns: Vec<super::endpoints::PublicRecord>,
 }
 
 impl Cluster {
@@ -124,11 +134,11 @@ pub fn describe_url(cloud_api_url: &str) -> Result<String> {
 }
 
 /// What the install code check fails with when Rivet Cloud rejects the code.
-pub const INVALID_CODE: &str = "the install code is invalid or expired; create a new one with Create install code on your cluster's page in the Rivet dashboard";
+pub const INVALID_CODE: &str = "the install code is invalid or expired; create a new one with rivet byoc install-code --cluster <name>, or unset RIVET_BYOC_INSTALL_CODE and run rivet login, then rivet byoc setup without one";
 
-/// Asks Rivet which cluster `code` is for, without using the code up. The code is sent only in
-/// the request body and never printed.
-pub async fn describe_install_code(cloud_api_url: &str, code: &str) -> Result<Identity> {
+/// Asks Rivet which cluster `code` is for, and its state bucket, without using the code up. The
+/// code is sent only in the request body and never printed.
+pub async fn describe_install_code(cloud_api_url: &str, code: &str) -> Result<Described> {
 	let url = describe_url(cloud_api_url)?;
 	let client = reqwest::Client::builder()
 		.redirect(reqwest::redirect::Policy::none())
@@ -156,31 +166,65 @@ pub async fn describe_install_code(cloud_api_url: &str, code: &str) -> Result<Id
 	if !status.is_success() {
 		bail!("Rivet Cloud answered HTTP {status} to the install code check at {url}; try again");
 	}
-	let identity: Identity = response
+	let described: Described = response
 		.json()
 		.await
 		.context("Rivet Cloud's install code check answer is not the expected JSON")?;
-	identity.validate()
+	Ok(Described {
+		identity: described.identity.validate()?,
+		..described
+	})
 }
 
-/// Reads the `rivet-cluster.json` of the Terraform root `root`.
-pub fn read_identity(root: &Path) -> Result<Option<Identity>> {
-	let path = root.join(IDENTITY_FILE);
+/// The cluster record of a Terraform root (`.rivet-cluster.json`) and of its bucket
+/// (`cluster.json`): who the cluster is, where it runs, the release it runs and the revision of
+/// the root last applied. The revision goes up by one with every upload to the bucket.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Record {
+	#[serde(flatten)]
+	pub identity: Identity,
+	pub cloud: Cloud,
+	pub region: String,
+	pub release_version: String,
+	pub applied_revision: u64,
+	/// When the revision was applied, as RFC 3339. `None` before the first setup finished.
+	#[serde(default)]
+	pub applied_at: Option<String>,
+}
+
+impl Record {
+	/// Parses a record, refusing an identity that did not come from Rivet.
+	pub fn parse(text: &str) -> Result<Self> {
+		let record: Record =
+			serde_json::from_str(text).context("the cluster record is not the expected JSON")?;
+		Ok(Self {
+			identity: record.identity.clone().validate()?,
+			..record
+		})
+	}
+
+	pub fn to_json(&self) -> Result<String> {
+		Ok(serde_json::to_string_pretty(self)? + "\n")
+	}
+}
+
+/// Reads the `.rivet-cluster.json` of the Terraform root `root`.
+pub fn read_record(root: &Path) -> Result<Option<Record>> {
+	let path = root.join(RECORD_FILE);
 	let text = match std::fs::read_to_string(&path) {
 		Ok(text) => text,
 		Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
 		Err(error) => return Err(error).with_context(|| format!("read {}", path.display())),
 	};
-	let identity: Identity = serde_json::from_str(&text)
-		.with_context(|| format!("{} is not a cluster identity", path.display()))?;
-	Ok(Some(identity.validate()?))
+	Record::parse(&text)
+		.with_context(|| format!("read {}", path.display()))
+		.map(Some)
 }
 
-/// Writes `identity` as the `rivet-cluster.json` of the Terraform root `root`.
-pub fn write_identity(root: &Path, identity: &Identity) -> Result<()> {
-	let path = root.join(IDENTITY_FILE);
-	let text = serde_json::to_string_pretty(identity)? + "\n";
-	std::fs::write(&path, text).with_context(|| format!("write {}", path.display()))
+/// Writes `record` as the `.rivet-cluster.json` of the Terraform root `root`.
+pub fn write_record(root: &Path, record: &Record) -> Result<()> {
+	let path = root.join(RECORD_FILE);
+	std::fs::write(&path, record.to_json()?).with_context(|| format!("write {}", path.display()))
 }
 
 /// The cluster of a Terraform root of `cloud`, from its identity and its state's `deployment`
@@ -228,68 +272,28 @@ pub fn cluster_from_deployment(
 			.and_then(serde_json::Value::as_str)
 			.filter(|repository| !repository.is_empty())
 			.map(str::to_owned),
+		public_dns: super::endpoints::public_records(deployment),
 	})
 }
 
 /// The `deployment` output of a state file's text.
 pub fn deployment_from_state(state: &str) -> Result<serde_json::Value> {
 	let state: serde_json::Value =
-		serde_json::from_str(state).context("the kit's terraform.tfstate is not JSON")?;
-	state.pointer("/outputs/deployment/value").cloned().context(
-		"the kit's state has no deployment yet; finish rivet byoc apply, then commit the kit folder",
+		serde_json::from_str(state).context("the cluster's Terraform state is not JSON")?;
+	state
+		.pointer("/outputs/deployment/value")
+		.cloned()
+		.context("the cluster's state has no deployment yet; finish rivet byoc setup first")
+}
+
+/// The cluster `record` names, from the `deployment` output of its Terraform state's text.
+pub fn load(record: &Record, state: &str) -> Result<Cluster> {
+	super::check_state_cluster(state, record)?;
+	cluster_from_deployment(
+		record.cloud,
+		record.identity.clone(),
+		&deployment_from_state(state)?,
 	)
-}
-
-/// Whether `dir` is an extracted BYOC kit.
-pub fn is_kit(dir: &Path) -> bool {
-	dir.join("release.json").is_file() && dir.join("charts/rivet-operator").is_dir()
-}
-
-/// The Terraform roots of `kit` that `rivet byoc apply` applied: those holding `rivet-cluster.json`.
-pub fn applied_roots(kit: &Path) -> Vec<(PathBuf, Cloud)> {
-	[Cloud::Aws, Cloud::Gcp]
-		.into_iter()
-		.map(|cloud| (kit.join(cloud.root()), cloud))
-		.filter(|(root, _)| root.join(IDENTITY_FILE).is_file())
-		.collect()
-}
-
-/// The cluster of `kit`: its applied root for `cloud` (or its only applied root), the root's
-/// identity and its state.
-pub fn load(kit: &Path, cloud: Option<Cloud>) -> Result<Cluster> {
-	if !is_kit(kit) {
-		bail!(
-			"{} is not a BYOC kit (no release.json and charts/rivet-operator)",
-			kit.display()
-		);
-	}
-	let roots: Vec<(PathBuf, Cloud)> = applied_roots(kit)
-		.into_iter()
-		.filter(|(_, candidate)| cloud.is_none_or(|cloud| cloud == *candidate))
-		.collect();
-	let (root, cloud) = match roots.as_slice() {
-		[only] => only.clone(),
-		[] => bail!(
-			"the kit at {} has no applied cluster{}; run rivet byoc apply there first",
-			kit.display(),
-			cloud
-				.map(|cloud| format!(" on {}", cloud.name()))
-				.unwrap_or_default()
-		),
-		_ => bail!(
-			"the kit at {} has clusters on both clouds; pass --cloud",
-			kit.display()
-		),
-	};
-	let identity = read_identity(&root)?.context("the kit's cluster has no identity")?;
-	let state_path = root.join(STATE_FILE);
-	let state = std::fs::read_to_string(&state_path).with_context(|| {
-		format!(
-			"read {}; it is written by rivet byoc apply and committed with the kit",
-			state_path.display()
-		)
-	})?;
-	cluster_from_deployment(cloud, identity, &deployment_from_state(&state)?)
 }
 
 /// The private kubeconfig for `cluster`: the cluster's endpoint and CA as the cloud reports them, and
@@ -331,7 +335,7 @@ pub fn kubeconfig(cluster: &Cluster, host: &str, ca: &str) -> serde_json::Value 
 
 /// Whether `program` can be started at all, so a missing tool gets an install hint instead of a
 /// failure further down.
-async fn installed(program: &str) -> bool {
+pub async fn installed(program: &str) -> bool {
 	match tokio::process::Command::new(program)
 		.arg("--version")
 		.stdin(std::process::Stdio::null())
@@ -345,6 +349,41 @@ async fn installed(program: &str) -> bool {
 	}
 }
 
+/// Whether `python3` is Python 3.11 or later, the oldest the kit's helpers run on.
+async fn python_is_recent() -> bool {
+	tokio::process::Command::new("python3")
+		.args([
+			"-c",
+			"import sys; sys.exit(0 if sys.version_info >= (3, 11) else 1)",
+		])
+		.stdin(std::process::Stdio::null())
+		.stdout(std::process::Stdio::null())
+		.stderr(std::process::Stdio::null())
+		.status()
+		.await
+		.is_ok_and(|status| status.success())
+}
+
+/// Whether `aws --version` reports version 2. Version 1 prints its version to stderr, so both
+/// streams are read.
+async fn aws_is_v2() -> bool {
+	match tokio::process::Command::new("aws")
+		.arg("--version")
+		.stdin(std::process::Stdio::null())
+		.output()
+		.await
+	{
+		Ok(output) => {
+			let text = [output.stdout, output.stderr].concat();
+			String::from_utf8_lossy(&text)
+				.trim_start()
+				.starts_with("aws-cli/2.")
+		}
+		// Can't tell; later commands report their own errors.
+		Err(_) => true,
+	}
+}
+
 /// Fails with how to install the cloud CLI `cloud` needs, and on Google Cloud the plugin kubectl
 /// signs in with, when they are missing.
 pub async fn check_cloud_cli(cloud: Cloud) -> Result<()> {
@@ -353,6 +392,11 @@ pub async fn check_cloud_cli(cloud: Cloud) -> Result<()> {
 			if !installed("aws").await {
 				bail!(
 					"the AWS CLI is not installed; install version 2 from https://docs.aws.amazon.com/cli/latest/userguide/getting-started-install.html and sign in with aws sso login (or aws configure)"
+				);
+			}
+			if !aws_is_v2().await {
+				bail!(
+					"the AWS CLI is version 1; install version 2 from https://docs.aws.amazon.com/cli/latest/userguide/getting-started-install.html"
 				);
 			}
 		}
@@ -372,20 +416,15 @@ pub async fn check_cloud_cli(cloud: Cloud) -> Result<()> {
 	Ok(())
 }
 
-/// The tools `rivet byoc apply` runs, each with how to install it: Terraform, the helpers its kit
-/// runs (Python, Helm, kubectl, and Docker for importing the operator image) and, once `cloud` is
-/// known, that cloud's CLI.
+/// The tools `rivet byoc setup` needs installed, each with how to install it: Python and Docker,
+/// which the kit's helpers run (Docker imports the operator image), and, once `cloud` is known,
+/// that cloud's CLI. Terraform, Helm and kubectl are not here: rivet byoc downloads its own (see
+/// [`super::tools`]).
 pub fn apply_tools(cloud: Option<Cloud>) -> Vec<(&'static str, &'static str)> {
 	let mut tools = vec![
 		(
-			"terraform",
-			"Terraform 1.9 or later, below 2.0: https://developer.hashicorp.com/terraform/install",
-		),
-		("python3", "Python 3: https://www.python.org/downloads/"),
-		("helm", "Helm: https://helm.sh/docs/intro/install/"),
-		(
-			"kubectl",
-			"kubectl: https://kubernetes.io/docs/tasks/tools/",
+			"python3",
+			"Python 3.11 or later: https://www.python.org/downloads/",
 		),
 		("docker", DOCKER_INSTALL),
 	];
@@ -416,7 +455,7 @@ const DOCKER_INSTALL: &str =
 /// The message for the tools in `missing`, each with how to install it.
 pub fn missing_tools_message(missing: &[&str]) -> String {
 	let mut message = String::from(
-		"some tools rivet byoc apply needs are not installed. Install them, then run it again:",
+		"some tools rivet byoc setup needs are not installed. Install them, then run it again:",
 	);
 	for install in missing {
 		message.push_str("\n  ");
@@ -428,14 +467,35 @@ pub fn missing_tools_message(missing: &[&str]) -> String {
 /// Fails, listing every missing tool at once, unless all the tools apply runs are installed. Before
 /// the cloud is known (`None`), only the tools both clouds need are checked.
 pub async fn check_apply_tools(cloud: Option<Cloud>) -> Result<()> {
+	check_tools(cloud, true).await
+}
+
+/// Like [`check_apply_tools`], without Docker: destroy imports no image, so a cluster whose setup
+/// stopped at an unusable Docker can still be destroyed.
+pub async fn check_destroy_tools(cloud: Cloud) -> Result<()> {
+	check_tools(Some(cloud), false).await
+}
+
+async fn check_tools(cloud: Option<Cloud>, docker: bool) -> Result<()> {
 	let mut missing = Vec::new();
 	for (program, install) in apply_tools(cloud) {
-		if !installed(program).await {
+		if program == "docker" && !docker {
+			continue;
+		}
+		let usable = if program == "python3" {
+			python_is_recent().await
+		} else {
+			installed(program).await
+		};
+		if !usable {
 			missing.push(install);
 		}
 	}
 	if !missing.is_empty() {
 		bail!("{}", missing_tools_message(&missing));
+	}
+	if !docker {
+		return Ok(());
 	}
 
 	// Installed is not enough: the operator image import needs a running daemon.
@@ -453,14 +513,49 @@ pub async fn check_apply_tools(cloud: Option<Cloud>) -> Result<()> {
 		}
 		_ => bail!("{DOCKER_NOT_RUNNING}"),
 	}
+
+	// The operator image import runs docker image push --platform, which older Docker lacks.
+	let version = tokio::process::Command::new("docker")
+		.args(["version", "--format", "{{.Client.Version}}"])
+		.stdin(std::process::Stdio::null())
+		.stderr(std::process::Stdio::null())
+		.output()
+		.await;
+	if let Ok(output) = version
+		&& let Some(message) = docker_too_old(String::from_utf8_lossy(&output.stdout).trim())
+	{
+		bail!("{message}");
+	}
 	Ok(())
 }
 
+/// The oldest Docker major version apply works with, as the docs say.
+pub const DOCKER_MIN_MAJOR: u32 = 27;
+
+/// What apply fails with when the Docker client's version `version` (from
+/// `docker version --format {{.Client.Version}}`, such as `27.3.1` or `20.10.24+dfsg1`) is older
+/// than [`DOCKER_MIN_MAJOR`]. A version that cannot be read is let through.
+pub fn docker_too_old(version: &str) -> Option<String> {
+	let major: u32 = version
+		.trim()
+		.trim_start_matches('v')
+		.split(|c: char| !c.is_ascii_digit())
+		.next()?
+		.parse()
+		.ok()?;
+	(major < DOCKER_MIN_MAJOR).then(|| {
+		format!(
+			"Docker {} is too old; rivet byoc needs Docker {DOCKER_MIN_MAJOR} or newer. Update Docker (https://docs.docker.com/engine/install/), then run it again",
+			version.trim()
+		)
+	})
+}
+
 /// What apply fails with when Docker is installed but its daemon does not answer.
-pub const DOCKER_NOT_RUNNING: &str = "Docker is installed but not running. Start Docker (Docker Desktop, or the docker service), then run rivet byoc apply again";
+pub const DOCKER_NOT_RUNNING: &str = "Docker is installed but not running. Start Docker (Docker Desktop, or the docker service), then run rivet byoc setup again";
 
 /// What apply fails with when Docker runs Windows containers.
-pub const DOCKER_NOT_LINUX: &str = "Docker is running Windows containers; switch it to Linux containers, then run rivet byoc apply again";
+pub const DOCKER_NOT_LINUX: &str = "Docker is running Windows containers; switch it to Linux containers, then run rivet byoc setup again";
 
 /// Fails with what to do unless the cloud login can use `account`, the AWS account or Google Cloud
 /// project the kit's settings create the cluster in: an expired login, another AWS account, or a
@@ -518,9 +613,20 @@ pub fn account_error(cloud: Cloud, account: &str, error: &str) -> String {
 			"your cloud login cannot use {place}, where this cluster is created; sign in with an account that has access, or ask for access"
 		),
 		Failure::Other => format!(
-			"could not check your cloud login for {place}; check your network and run {sign_in}. The cloud CLI said: {}",
-			without_accounts(error)
+			"could not check your cloud login for {place}; check your network and run {sign_in}{}",
+			cloud_said(&without_accounts(error))
 		),
+	}
+}
+
+/// A cloud CLI's error `error`, on its own dimmed line after ours. When it already ends with a
+/// tool's text (from the tool runner's error), that is shown as is; otherwise it gets a `cloud CLI`
+/// prefix.
+fn cloud_said(error: &str) -> String {
+	if error.contains('\n') {
+		format!(": {error}")
+	} else {
+		format!(".{}", super::tool_said("cloud CLI", error))
 	}
 }
 
@@ -633,13 +739,13 @@ pub fn lookup_error(cluster: &Cluster, error: &str) -> String {
 			cluster.display_name()
 		),
 		Failure::Missing => format!(
-			"{} is not in {place}; it may have been deleted, or this kit is for another cluster",
+			"{} is not in {place}; it may have been deleted, or this folder is for another cluster",
 			cluster.display_name()
 		),
 		Failure::Other => format!(
-			"could not look up {} in {place}; check your network and run {sign_in}. The cloud CLI said: {}",
+			"could not look up {} in {place}; check your network and run {sign_in}{}",
 			cluster.display_name(),
-			without_accounts(error)
+			cloud_said(&without_accounts(error))
 		),
 	}
 }

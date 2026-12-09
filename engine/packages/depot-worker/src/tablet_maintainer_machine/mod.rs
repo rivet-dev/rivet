@@ -58,6 +58,8 @@ pub struct MaintainerSnapshot {
 /// Values the runner reports as signal events and gauges, read from state in constant time.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct SignalSnapshot {
+	/// Deletion progress from the last periodic telemetry sample.
+	pub(crate) deletions: Option<state::deletion::DeletionSnapshot>,
 	/// Log bytes this maintainer holds above cold: applied bytes no pass has written to cold
 	/// yet, plus entries read for apply and not yet applied. Log entries no read has reached
 	/// are not counted, so after a move this starts low and rises while replay reads them.
@@ -88,6 +90,8 @@ pub struct AlarmSnapshot {
 }
 
 impl rivet_state_machine::Snapshot for MaintainerSnapshot {}
+
+pub(crate) use state::deletion::DeletePhase;
 
 /// Store admission pressure, published for process-wide gauges only.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -295,6 +299,11 @@ impl EphemeralStateMachine for TabletMaintainerMachine {
 		let unload_scope = state::unload::event_scope(&event.body);
 		state::unload::mark_scope(state, unload_scope);
 		match event.body {
+			RuntimeEvent::Input(MaintainerEvent::SampleDeletions) => {
+				state.deletion_drive.sample =
+					Some(state::deletion::sample(state, event.now.boot_ms));
+				return;
+			}
 			RuntimeEvent::Input(MaintainerEvent::FilesystemAlarmApplyResponse {
 				op_id,
 				summary,
@@ -1276,8 +1285,10 @@ fn replica_response(
 		Operation::Load {
 			worker,
 			key,
-			step: state::lifecycle::ReplicaOpenStep::MissingMember,
-		} => state::member_repair::loaded(state, id, key, worker, result, effects),
+			step:
+				step @ (state::lifecycle::ReplicaOpenStep::MissingMember
+				| state::lifecycle::ReplicaOpenStep::ColdMatch),
+		} => state::member_repair::loaded(state, id, key, worker, step, result, effects),
 		Operation::Load { worker, key, step } => {
 			state::lifecycle::loaded(
 				state,

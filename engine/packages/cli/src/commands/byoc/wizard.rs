@@ -1,10 +1,10 @@
-//! The questions `rivet byoc apply` asks on a kit's first apply, while its `terraform.tfvars.json`
+//! The questions `rivet byoc setup` asks on a kit's first setup, while its `terraform.tfvars.json`
 //! still holds the kit's placeholders: the cloud, the account or project, the region and how the
 //! Engine is reached. The cluster's name comes from the install code. Flags answer the questions
 //! for scripts and agents; without a terminal, a missing answer fails naming its flag.
 
 use anyhow::{Context, Result, bail};
-use inquire::{Confirm, Select, Text};
+use inquire::{Confirm, Select};
 
 use super::{Cloud, tool_output};
 
@@ -133,7 +133,7 @@ pub fn regions(cloud: Cloud) -> &'static [&'static str] {
 	}
 }
 
-/// Whether `tfvars` still holds one of the kit's `<PLACEHOLDER>` values, so the first apply must
+/// Whether `tfvars` still holds one of the kit's `<PLACEHOLDER>` values, so the first setup must
 /// ask for the settings.
 pub fn needs_setup(tfvars: &serde_json::Value) -> bool {
 	tfvars.as_object().is_some_and(|inputs| {
@@ -230,6 +230,22 @@ pub fn default_name(cloud: Cloud, cluster: &str) -> String {
 	}
 }
 
+/// The help line under the public hostname prompt.
+pub const HOSTNAME_HELP: &str = "A subdomain you own. Example: rivet.example.com";
+
+/// The hint under the public hostname prompt for a value that is not a valid hostname.
+pub const HOSTNAME_HINT: &str =
+	"a lowercase subdomain such as rivet.mycompany.com, not a bare domain";
+
+/// The public hostname prompt's hint for the trimmed `value`, or `None` when it is valid.
+pub fn hostname_hint(value: &str) -> Option<&'static str> {
+	if valid_hostname(value) {
+		None
+	} else {
+		Some(HOSTNAME_HINT)
+	}
+}
+
 /// Whether `hostname` is a lowercase subdomain such as `rivet.mycompany.com`. A bare domain is
 /// refused: the regional name is the first label plus `-<region>` under the same domain, so
 /// `mycompany.com` would need `mycompany-us-east1.com`, a domain the customer does not own.
@@ -246,6 +262,14 @@ pub fn valid_hostname(hostname: &str) -> bool {
 					.bytes()
 					.all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
 		})
+}
+
+/// The regional hostname setup creates next to the public `hostname` for `region`, as the kit's
+/// Terraform builds it: the first label plus `-<regions key>` under the same domain, such as
+/// `rivet-us-east1.mycompany.com` for `rivet.mycompany.com` (see [`region_key`]).
+pub fn regional_hostname(hostname: &str, region: &str) -> String {
+	let (first, rest) = hostname.split_once('.').unwrap_or((hostname, ""));
+	format!("{first}-{}.{rest}", region_key(region))
 }
 
 /// The deployment `name` the kit ships with; a different value is the customer's own choice.
@@ -361,8 +385,12 @@ pub fn ask_cloud() -> Result<Cloud> {
 	})
 }
 
+/// What setup fails with on AWS without a terminal and without --account.
+pub const AWS_ACCOUNT_NEEDED: &str = "pass --account with the AWS account id; without a terminal to confirm on, setup does not pick your current AWS login's account";
+
 /// The account or project: the flag's, else on AWS the signed-in account confirmed, and on Google
-/// Cloud a project picked from those the login can see. Without a terminal, the saved one.
+/// Cloud a project picked from those the login can see. Without a terminal, the saved one, else
+/// an error asking for --account.
 async fn account(
 	cloud: Cloud,
 	given: Option<String>,
@@ -376,6 +404,9 @@ async fn account(
 		return Ok(account);
 	}
 	match cloud {
+		// Without a terminal to confirm on, the current login's account is never taken silently:
+		// it may not be the account the cluster is meant for.
+		Cloud::Aws if !interactive => bail!("{AWS_ACCOUNT_NEEDED}"),
 		Cloud::Aws => {
 			let account = first_line(
 				"aws",
@@ -442,7 +473,7 @@ async fn account(
 	}
 }
 
-/// Asks for, or takes from flags, everything the first apply needs besides the install code.
+/// Asks for, or takes from flags, everything the first setup needs besides the install code.
 /// `saved` holds an earlier run's answers: the defaults on a terminal, the answers without one.
 pub async fn settings(
 	cloud: Cloud,
@@ -501,35 +532,24 @@ pub async fn settings(
 			let public = Select::new(
 				"How do your apps reach Rivet?",
 				vec![
-					"Private: only from inside your cloud network",
 					"Public: over HTTPS at a hostname you own",
+					"Private: only from inside your cloud network",
 				],
 			)
-			.with_starting_cursor(usize::from(saved.public_hostname.is_some()))
+			.with_starting_cursor(usize::from(saved.private))
 			.prompt()
 			.context("choose the access")?
 			.starts_with("Public");
 			if public {
-				Some(
-					Text::new("Public hostname:")
-						.with_initial_value(saved.public_hostname.as_deref().unwrap_or_default())
-						.with_help_message(
-							"A subdomain you can add DNS records for, such as rivet.mycompany.com. Rivet also creates rivet-<region>.mycompany.com.",
-						)
-						.with_validator(|value: &str| {
-							Ok(if valid_hostname(value.trim()) {
-								inquire::validator::Validation::Valid
-							} else {
-								inquire::validator::Validation::Invalid(
-									"a lowercase subdomain such as rivet.mycompany.com, not a bare domain".into(),
-								)
-							})
-						})
-						.prompt()
-						.context("enter the hostname")?
-						.trim()
-						.to_owned(),
-				)
+				let hostname = crate::text_prompt::run(
+					"Public hostname",
+					HOSTNAME_HELP,
+					saved.public_hostname.as_deref().unwrap_or_default(),
+					hostname_hint,
+				)?
+				.unwrap_or_else(|| crate::target::cancelled());
+				eprintln!("\x1b[32m✔\x1b[0m Public hostname: {hostname}");
+				Some(hostname)
 			} else {
 				None
 			}
@@ -542,6 +562,14 @@ pub async fn settings(
 		bail!(
 			"--public {hostname} is not a lowercase subdomain such as rivet.mycompany.com (a bare domain cannot get its regional name)"
 		);
+	}
+	if let Some(hostname) = &public_hostname {
+		let regional = regional_hostname(hostname, &region);
+		if regional.split('.').next().unwrap_or_default().len() > 63 || regional.len() > 253 {
+			bail!(
+				"--public {hostname} is too long for its regional hostname {regional}: a DNS label is at most 63 characters; use a shorter first label"
+			);
+		}
 	}
 
 	Ok(Settings {
@@ -572,7 +600,12 @@ pub fn confirm(cloud: Cloud, settings: &Settings, template: &serde_json::Value) 
 		eprintln!("  Uses existing:  {}", existing.join(", "));
 	}
 	eprintln!();
-	Ok(Confirm::new("Save these settings and create the cluster?")
+	match Confirm::new("Save these settings and create the cluster?")
 		.with_default(true)
-		.prompt()?)
+		.prompt()
+	{
+		// Esc or Ctrl+C answers no.
+		Err(error) if super::prompt_cancelled(&error) => Ok(false),
+		answer => Ok(answer?),
+	}
 }

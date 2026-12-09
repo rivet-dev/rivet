@@ -74,7 +74,8 @@ pub enum WriteOrigin {
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct Command {
-	pub topology: Option<StopTopology>,
+	/// Observed topology and permanent-retirement intent, supplied only for stop requests.
+	pub topology: Option<(StopTopology, bool)>,
 	pub request_id: u64,
 	pub request: TabletCoordinatorRequest,
 	/// Drawn at admission, so queueing and I/O retries never redraw a tablet identity.

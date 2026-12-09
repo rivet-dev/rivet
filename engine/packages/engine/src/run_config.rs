@@ -175,8 +175,7 @@ pub(crate) fn depot_role(services: &[Service]) -> Result<Option<WorkerRole>> {
 
 /// Start process services, registering this worker in topology when it participates in Depot.
 ///
-/// `host_metrics` is false for one-shot operator commands, which must not run the hardware
-/// reporter or its disk probe.
+/// Operator commands use a private, ephemeral peer listener and skip metrics listeners.
 pub async fn start(
 	config: rivet_config::Config,
 	context: rivet_engine_context::EngineContext,
@@ -184,6 +183,7 @@ pub async fn start(
 	storage: Option<Arc<depot_worker::bootstrap::StorageDirectory>>,
 	singletons: Option<Arc<dyn rivet_singleton_coordinator::runtime::SingletonServices>>,
 	host_metrics: bool,
+	operator: bool,
 ) -> Result<()> {
 	let role = depot_role(&services)?;
 	if role == Some(WorkerRole::Storage) {
@@ -191,9 +191,23 @@ pub async fn start(
 			.depot()
 			.validate_storage_shutdown(config.runtime.force_shutdown_duration())?;
 	}
-	if role.is_some() {
+	if role.is_some() && !operator {
 		config.api_peer().validate()?;
 	}
+	let operator_listener = if operator {
+		Some(
+			context
+				.http_server()
+				.bind(([127, 0, 0, 1], 0).into())
+				.await?,
+		)
+	} else {
+		None
+	};
+	let api_peer_address = match &operator_listener {
+		Some(listener) => format!("http://{}", listener.local_addr()?),
+		None => config.api_peer().advertised_url(),
+	};
 
 	let directory_lock = storage
 		.as_ref()
@@ -217,6 +231,9 @@ pub async fn start(
 	if role == Some(WorkerRole::Storage)
 		&& let Some(tablets) = config.depot().auto_provision_tablets
 	{
+		services.push(crate::services::depot_auto_provision::warning_service(
+			tablets,
+		));
 		services.push(crate::services::depot_auto_provision::service(
 			tablets,
 			coordinators,
@@ -252,7 +269,7 @@ pub async fn start(
 		storage_capacity_millicores,
 		identity: context.worker_identity().clone(),
 		role,
-		api_peer_address: config.api_peer().advertised_url(),
+		api_peer_address,
 		build_version: config.build_meta().version.clone(),
 		versions: rivet_topology::versions::compiled_versions().into(),
 		build_git_sha: config.build_meta().git_sha.clone(),
@@ -271,7 +288,11 @@ pub async fn start(
 	let work = async {
 		if let Some(peer) = peer {
 			let listener = async {
-				(peer.run)(config.clone(), context.clone()).await?;
+				if let Some(listener) = operator_listener {
+					crate::peer::serve_bound(&ups, listener, ups.router()).await?;
+				} else {
+					(peer.run)(config.clone(), context.clone()).await?;
+				}
 				ensure!(ups.is_draining(), "peer listener stopped before shutdown");
 				Ok(())
 			};
@@ -286,14 +307,21 @@ pub async fn start(
 					context.clone(),
 					services,
 					registration,
+					!operator,
 				)
 				.await
 			};
 			futures_util::try_join!(listener, services)?;
 			Ok(())
 		} else {
-			rivet_service_manager::start(config.clone(), context.clone(), services, registration)
-				.await
+			rivet_service_manager::start(
+				config.clone(),
+				context.clone(),
+				services,
+				registration,
+				!operator,
+			)
+			.await
 		}
 	};
 

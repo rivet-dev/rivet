@@ -97,8 +97,10 @@ members = [
   tikv-jemalloc-sys = { version = "0.6.1", default-features = false }
   bytes = "1.6.0"
   crc32c = "0.6"
+  crossterm = "0.29"
   console-subscriber = "0.4"
   dirs = "5.0.1"
+  flate2 = "1.1"
   ed25519-dalek = { version = "2.2", features = [ "pkcs8", "rand_core", "zeroize" ] }
   foundationdb-tuple = "0.9.1"
   fs_extra = "1.3.0"
@@ -147,6 +149,7 @@ members = [
   tracing-opentelemetry = "0.29"
   vergen-gitcl = "1.0.0"
   zeroize = { version = "1.8", features = [ "derive" ] }
+  zip = { version = "9", default-features = false, features = [ "deflate-flate2" ] }
   zstd = "0.13.3"
   reqwest-eventsource = "0.6.0"
 

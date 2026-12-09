@@ -2,6 +2,8 @@
 
 #[path = "depot_command/balancing.rs"]
 pub(crate) mod balancing;
+#[path = "depot_command/debug.rs"]
+pub(crate) mod debug;
 #[path = "depot_command/health.rs"]
 pub(crate) mod health;
 #[path = "depot_command/jwt.rs"]
@@ -32,6 +34,7 @@ use rivet_data::generated::{
 		AbortReconfiguration, CreateTablet, GrantTablet, MoveTablet, PauseTablet, ReplaceReplica,
 		ResumeTablet, SplitTablet, TabletCoordinatorRequest, TabletCoordinatorResponse,
 	},
+	depot_tablet_manifest_v1::TabletManifest,
 	shared_depot_types_v1::VolumeLogKey,
 };
 use rivet_engine_context::EngineContext;
@@ -77,6 +80,17 @@ pub enum Command {
 	/// Inspect or change the cluster's dynamic automatic balancing switch.
 	#[command(subcommand)]
 	Balancing(balancing::Command),
+}
+
+impl Command {
+	pub(crate) fn is_diagnostic(&self) -> bool {
+		matches!(
+			self,
+			Self::Tablet(TabletCommand::Health { .. } | TabletCommand::Show { .. })
+				| Self::Coordinator(CoordinatorCommand::Show)
+				| Self::Volume(VolumeCommand::Inspect { .. })
+		)
+	}
 }
 
 pub enum OperatorCommand {
@@ -184,6 +198,10 @@ pub enum TabletCommand {
 
 #[derive(Debug, Subcommand)]
 pub enum VolumeCommand {
+	/// Inspect the stored pointer and loaded incarnations without opening the volume.
+	Inspect {
+		key: VolumeAddress,
+	},
 	Create {
 		key: VolumeAddress,
 	},
@@ -311,6 +329,7 @@ pub(crate) async fn execute(ctx: &EngineContext, command: Command) -> Result<Val
 		Command::Volume(command) => {
 			let client = ctx.depot();
 			match command {
+				VolumeCommand::Inspect { key } => debug::volume_inspect(ctx, key).await,
 				VolumeCommand::Create { key } => {
 					let row = routed(ctx, || client.create(key.0.clone())).await?;
 					Ok(
@@ -617,36 +636,49 @@ async fn tablet(ctx: &EngineContext, command: TabletCommand) -> Result<Value> {
 	} else {
 		None
 	};
+	partition_manifest_view(ctx, selected, accepted, timeout).await
+}
+
+async fn partition_manifest_view(
+	ctx: &EngineContext,
+	selected: Option<Uuid>,
+	accepted: Option<u64>,
+	timeout: Duration,
+) -> Result<Value> {
 	let view = rivet_env::timeout(
 		ctx.env().clock().as_ref(),
 		timeout,
-		store::read(ctx.object_stores().primary.as_ref()),
+		store::read_alarm(ctx.object_stores().primary.as_ref()),
 	)
 	.await?;
-	let manifest = match view {
-		ReadResult::Found(stored) => stored.manifest,
+	let envelope = match view {
+		ReadResult::FoundAlarm { envelope, .. } => envelope,
 		other => {
 			bail!("manifest unavailable after command (accepted version {accepted:?}): {other:?}")
 		}
 	};
-	let paused = manifest.paused;
+	let manifest = &envelope.manifest;
 	let tablets = manifest
 		.tablets
-		.into_iter()
+		.iter()
 		.filter(|tablet| selected.is_none_or(|id| id.as_bytes() == &tablet.id))
 		.map(|tablet| {
-			let paused_at = paused
+			let id = Uuid::from_bytes(tablet.id);
+			let initialization_key: vbare::Str = id.to_string().into();
+			let initialization = envelope.initialization.get(&initialization_key);
+			let paused_at = manifest.paused
 				.iter()
 				.find(|pause| pause.tablet_id == tablet.id)
 				.map(|pause| pause.paused_at);
 			json!({
-				"partitionId": Uuid::from_bytes(tablet.id),
+				"partitionId": id,
 				"maintainer": tablet.maintainer.map(Uuid::from_bytes),
 				"partitionGrantEpoch": tablet.tablet_grant_epoch,
 				"grantedAt": tablet.granted_at,
 				"pausedAt": paused_at,
 				"replicaSet": tablet.replica_set,
 				"phaseStartedAt": tablet.phase_started_at,
+				"alarmIndexInitializationPhase": initialization.map(|init| &init.phase),
 				"hashRange": { "start": hex::encode(tablet.hash_range.start), "end": tablet.hash_range.end.map(hex::encode) },
 				"split": tablet.split,
 			})
@@ -655,14 +687,31 @@ async fn tablet(ctx: &EngineContext, command: TabletCommand) -> Result<Value> {
 	if selected.is_some() && tablets.is_empty() {
 		bail!("partition not found (accepted version {accepted:?})");
 	}
-	Ok(
-		json!({ "acceptedPartitionManifestVersion": accepted, "partitionManifestVersion": manifest.tablet_manifest_version, "partitions": tablets }),
-	)
+	Ok(json!({
+		"sampledAtUnixMs": ctx.env().clock().observe()?.unix_ms,
+		"acceptedPartitionManifestVersion": accepted,
+		"partitionManifestVersion": manifest.tablet_manifest_version,
+		"stoppingWorkers": stop_intents_view(manifest),
+		"partitions": tablets,
+	}))
+}
+
+fn stop_intents_view(manifest: &TabletManifest) -> Vec<Value> {
+	manifest
+		.stopping
+		.iter()
+		.map(|stop| {
+			json!({
+				"workerId": Uuid::from_bytes(stop.worker_id), "instanceId": Uuid::from_bytes(stop.instance_id),
+				"requestedAtUnixMs": stop.requested_at, "permittedAtUnixMs": stop.permitted_at,
+			})
+		})
+		.collect()
 }
 
 /// The operator reads the lease and conditions its request on that exact version, so a
 /// holder that changed in between is reported instead of asked to step down.
-async fn coordinator(ctx: &EngineContext, command: CoordinatorCommand) -> Result<Value> {
+pub(crate) async fn coordinator(ctx: &EngineContext, command: CoordinatorCommand) -> Result<Value> {
 	let store = ObjectLeaseStore::new(ctx.object_stores().lease.clone());
 	let timeout = Duration::from_millis(ctx.config().depot().volume_request_timeout_ms());
 	let clock = ctx.env().clock();
@@ -674,7 +723,11 @@ async fn coordinator(ctx: &EngineContext, command: CoordinatorCommand) -> Result
 		LeaseRead::Unknown => bail!("the coordinator lease could not be read"),
 	};
 	match command {
-		CoordinatorCommand::Show => Ok(lease_view(&lease)),
+		CoordinatorCommand::Show => {
+			let mut view = lease_view(&lease);
+			view["sampledAtUnixMs"] = json!(clock.observe()?.unix_ms);
+			Ok(view)
+		}
 		CoordinatorCommand::StepDown {
 			holder,
 			expected_generation,

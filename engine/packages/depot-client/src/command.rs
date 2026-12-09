@@ -19,6 +19,7 @@ use rivet_data::{
 		KvCommandRequest, KvCommandResponse, OverloadReason, UnavailableReason,
 	},
 };
+use rivet_keys::keys::tags::depot_command;
 use std::time::Duration;
 use vbare::Versioned;
 
@@ -200,8 +201,7 @@ impl Client {
 		if self.command_deadline_boot_ms.is_some() && clock.observe()?.boot_ms >= deadline {
 			return Err(RequestDeadlineExceeded.build());
 		}
-		let command =
-			rivet_keys::keys::tags::depot_command::str_from_key(C::TAG.0).unwrap_or("unknown");
+		let command = depot_command::str_from_key(C::TAG.0).unwrap_or("unknown");
 
 		// A command body carries its own type's version, not the command envelope's. Any live
 		// storage worker may host the volume, and a retry may reach another one, so the body is
@@ -485,9 +485,26 @@ impl Client {
 			Err(error) if retry_after_ms(error).is_some() => "overloaded",
 			Err(_) => "error",
 		};
+		let duration_secs = started.elapsed().as_secs_f64();
 		metrics::COMMAND_DURATION
 			.with_label_values(&[command, outcome])
-			.observe(started.elapsed().as_secs_f64());
+			.observe(duration_secs);
+		if matches!(
+			C::TAG.0,
+			depot_command::PEGBOARD_POOL
+				| depot_command::PEGBOARD_POOL_LIST
+				| depot_command::PEGBOARD_POOL_HEARTBEATS
+				| depot_command::PEGBOARD_POOL_PICK_ENVOY
+				| depot_command::PEGBOARD_POOL_ADMIN
+				| depot_command::PEGBOARD_INDEX_UPSERT_ACTIVE_ENVOY
+				| depot_command::PEGBOARD_INDEX_DELETE_ACTIVE_ENVOY
+				| depot_command::PEGBOARD_INDEX_LIST_ACTIVE_ENVOYS
+				| depot_command::PEGBOARD_INDEX_LIST_ACTIVE_ENVOY_STATES
+		) {
+			metrics::POOL_COMMAND_DURATION
+				.with_label_values(&[command, outcome])
+				.observe(duration_secs);
+		}
 		result
 	}
 }

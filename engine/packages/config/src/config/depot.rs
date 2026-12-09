@@ -9,6 +9,9 @@ const MAX_ZONE_BYTES: usize = 128;
 #[serde(deny_unknown_fields)]
 #[schemars(rename = "StorageConfig")]
 pub struct DepotConfig {
+	/// Permanently retire this worker on SIGTERM once a live successor can serve alone.
+	#[serde(default)]
+	pub retire_on_sigterm: bool,
 	#[serde(default)]
 	pub balancing: TabletBalancingConfig,
 	/// Bounded, deadline-driven volume alarm delivery.

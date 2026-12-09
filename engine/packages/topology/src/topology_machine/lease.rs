@@ -1160,9 +1160,10 @@ pub(super) fn handle_initial_heartbeat_read(
 /// It advertises the lock's scope, one kernel boot and one inode, in each heartbeat. This
 /// process holds that lock now. If the heartbeat names another process under the same scope,
 /// that process took the same lock under the same kernel and has since released it, so it
-/// serves nothing. A different or absent scope proves nothing: a disk attached to another
-/// machine, a reboot, or a copied directory all report another scope, and their predecessors
-/// still wait out the lease.
+/// serves nothing. This relies on each worker ID using its original log directory. Starting
+/// from a copy is unsupported, and OverlayFS can report equal scopes for distinct directories.
+/// A different or absent scope leaves lease expiry as the takeover proof for an active or
+/// draining heartbeat.
 ///
 /// The claim stays a CAS on the observed ETag, so it replaces exactly the heartbeat this
 /// judged. A late renewal of the exited process that lands after the read changes the ETag,

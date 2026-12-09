@@ -1,15 +1,17 @@
 use crate::config::TopologyConfig;
-use crate::heartbeat::HeartbeatState;
+use crate::heartbeat::{HeartbeatState, Read, read_heartbeat};
+use crate::keys::s3::WorkerHeartbeatKey;
 use crate::topology_machine::TopologyStateMachine;
 use crate::topology_machine::event::Event;
 use crate::topology_machine::executor::{ResponseSender, Responses, TopologyExecutor};
 use crate::topology_machine::snapshot::TopologySnapshot;
 use crate::topology_machine::state::State;
 use crate::topology_machine::types::{FenceReason, LeaseStatus, RequestError, WorkerRegistration};
-use crate::worker::{Worker, WorkerId};
+use crate::worker::{Worker, WorkerId, WorkerRole};
 use anyhow::{Context, Result, ensure};
 use object_store::ObjectStore;
 use rivet_env::{Env, TaskScope};
+use rivet_keys::keys::KeyAddress;
 use rivet_metrics::GaugeGuardExt;
 use rivet_state_machine_ephemeral::{Runner, RunnerHandle};
 use std::{
@@ -714,6 +716,49 @@ impl Topology {
 		drop(runner.inbox);
 		runner.stopped.await.context("topology runner failed")?;
 		result
+	}
+
+	/// Removes this one-shot worker's heartbeat after the normal shutdown releases its lease.
+	pub async fn remove_released_stateless_heartbeat(&self) -> Result<()> {
+		let role = WorkerRole::Stateless;
+		let identity = {
+			// The last snapshot is still available after joining the topology runner.
+			let Some(snapshot) = self.snapshot.get() else {
+				return Ok(());
+			};
+			let snapshot = snapshot.borrow();
+			let Some(worker) = &snapshot.worker_registration else {
+				return Ok(());
+			};
+			if worker.role != role || snapshot.status != LeaseStatus::Stopped {
+				return Ok(());
+			}
+			worker.identity.clone()
+		};
+		let clock = self.env.clock();
+		let timeout = Duration::from_millis(self.config.lease.io_timeout_ms);
+		rivet_env::timeout(clock.as_ref(), timeout, async {
+			let record = match read_heartbeat(self.store.as_ref(), role, &identity.worker_id).await
+			{
+				Read::Found(record) => record,
+				Read::Missing => return Ok(()),
+				Read::Unknown => anyhow::bail!("could not read the operator heartbeat"),
+			};
+			if record.heartbeat.instance_id != *identity.instance_id.as_bytes()
+				|| record.heartbeat.state != HeartbeatState::Released
+			{
+				return Ok(());
+			}
+			let key = WorkerHeartbeatKey::new(role, identity.worker_id);
+			// A replacement may have claimed this key since the read.
+			match self.store.delete_if_match(&key.pack(), &record.etag).await {
+				Err(
+					object_store::Error::NotFound { .. } | object_store::Error::Precondition { .. },
+				) => Ok(()),
+				result => Ok(result?),
+			}
+		})
+		.await?
 	}
 }
 

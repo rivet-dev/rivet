@@ -18,8 +18,10 @@ use rivet_data::generated::{
 	depot_tablet_manifest_v1::TabletManifest, shared_depot_types_v1::StorageWorkerDisk,
 };
 use rivet_engine_context::EngineContext;
+use rivet_env::Clock;
 use rivet_keys::keys::codec::KeyAddress;
 use rivet_service_manager::{Service, ServiceClass};
+use rivet_topology::{Topology, worker::WorkerId};
 use tokio::sync::watch;
 use uuid::Uuid;
 
@@ -35,6 +37,57 @@ const PROVISION_CONCURRENCY: usize = 32;
 const COORDINATOR_DEADLINE: Duration = Duration::from_secs(60);
 
 type Coordinators = watch::Receiver<Option<CoordinatorActive>>;
+
+/// Observe membership independently of provisioning. A configured worker might never host
+/// the coordinator, and another worker might join after provisioning has finished.
+pub fn warning_service(tablets: usize) -> Service {
+	Service::new(
+		"depot_auto_provision_warning",
+		ServiceClass::Once,
+		move |_config, ctx| async move {
+			let worker = &ctx.worker_identity().worker_id;
+			let peer =
+				wait_for_other_storage_worker(&ctx.topology(), ctx.env().clock().as_ref(), worker)
+					.await?;
+			tracing::warn!(
+				%worker,
+				%peer,
+				auto_provision_partitions = tablets,
+				"storage.auto_provision_partitions is set on a multi-worker cluster. Remove it after any in-progress auto provisioning completes. Use `rivet-engine storage partition provision` for new multi-worker clusters"
+			);
+			Ok(())
+		},
+		false,
+	)
+}
+
+async fn wait_for_other_storage_worker(
+	topology: &Topology,
+	clock: &dyn Clock,
+	worker: &WorkerId,
+) -> Result<WorkerId> {
+	let mut snapshots = topology.subscribe()?;
+	loop {
+		{
+			let snapshot = snapshots.borrow_and_update();
+			let now = clock.boot_ms()?;
+			if snapshot.permits(worker, now)
+				&& snapshot.storage_workers_are_unexpired(now)
+				&& let Some(peer) = snapshot
+					.storage_workers
+					.iter()
+					.find(|peer| &peer.id != worker)
+			{
+				return Ok(peer.id.clone());
+			}
+		}
+		// A listing with only this worker provides no evidence about later arrivals.
+		snapshots
+			.changed()
+			.await
+			.context("storage discovery stopped")?;
+	}
+}
 
 /// Creates and grants `tablets` tablets over this storage worker once its own tablet
 /// coordinator admits commands, unless the cluster already has tablets this service did not

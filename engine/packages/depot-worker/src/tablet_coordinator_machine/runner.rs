@@ -119,6 +119,14 @@ impl Client {
 		&self,
 		request: rivet_data::generated::depot_tablet_coordinator_protocol_v1::AlarmCoordinatorRequest,
 	) -> TabletCoordinatorResponse {
+		self.request_envelope_with_stop_mode(request, false).await
+	}
+
+	pub(crate) async fn request_envelope_with_stop_mode(
+		&self,
+		request: rivet_data::generated::depot_tablet_coordinator_protocol_v1::AlarmCoordinatorRequest,
+		retire: bool,
+	) -> TabletCoordinatorResponse {
 		if !self.alive.load(Ordering::Acquire) || !self.authority.permits() {
 			return not_coordinator();
 		}
@@ -159,6 +167,7 @@ impl Client {
 				request_id: id,
 				request,
 				topology,
+				retire,
 			}
 		} else {
 			Event::AlarmCommand {
@@ -311,6 +320,13 @@ impl Coordinator {
 			replies: executor.replies.clone(),
 			next_request: Arc::new(AtomicU64::new(1)),
 		};
+		if client.stop_transport.is_some() {
+			executor.tasks.spawn(super::health_metrics::observe(
+				env.clock(),
+				client.clone(),
+				runner.snapshot.clone(),
+			));
+		}
 		Self {
 			client,
 			snapshot: runner.snapshot.clone(),

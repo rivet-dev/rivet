@@ -347,27 +347,112 @@ async fn list_projects(cloud: &CloudClient, org: &str) -> Result<Vec<Project>> {
 	}
 }
 
+/// Asks the user to pick one of `options` with the arrow keys and returns its index. A single
+/// option is picked without asking.
 pub fn choose(prompt: &str, options: &[String]) -> Result<usize> {
 	if options.len() == 1 {
 		eprintln!("{prompt}: {}", options[0]);
 		return Ok(0);
 	}
-	eprintln!("{prompt}:");
-	for (index, option) in options.iter().enumerate() {
-		eprintln!("  {}) {option}", index + 1);
+	let picked = inquire::Select::new(&format!("{prompt}:"), options.to_vec())
+		.with_page_size(10)
+		.raw_prompt();
+	match picked {
+		Ok(picked) => Ok(picked.index),
+		Err(
+			inquire::InquireError::OperationCanceled | inquire::InquireError::OperationInterrupted,
+		) => cancelled(),
+		Err(error) => Err(error).context("no selection made"),
 	}
-	loop {
-		eprint!("> ");
-		std::io::stderr().flush()?;
-		let mut input = String::new();
-		if std::io::stdin().read_line(&mut input)? == 0 {
-			bail!("no selection made");
-		}
-		match input.trim().parse::<usize>() {
-			Ok(choice) if (1..=options.len()).contains(&choice) => return Ok(choice - 1),
-			_ => eprintln!("enter a number between 1 and {}", options.len()),
-		}
+}
+
+/// What a picker's text names when it is not one of the options.
+#[derive(Debug, PartialEq, Eq)]
+pub enum LinkText {
+	/// Not a URL: filter text for the list.
+	NotUrl,
+	/// A URL without an `/orgs/<org>` path.
+	Invalid,
+	Link(DashboardLink),
+}
+
+/// The organization and cluster a Rivet dashboard URL points at.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DashboardLink {
+	pub org: String,
+	pub cluster: Option<String>,
+}
+
+/// Reads the `/orgs/<org>/clusters/<cluster>` path of a Rivet dashboard URL on any host. Deeper
+/// paths are ignored, and the cluster is optional.
+pub fn parse_dashboard_link(text: &str) -> LinkText {
+	let text = text.trim();
+	if !text.contains("://") {
+		return LinkText::NotUrl;
 	}
+	let Ok(url) = url::Url::parse(text) else {
+		return LinkText::Invalid;
+	};
+	let segments: Vec<&str> = match url.path_segments() {
+		Some(segments) => segments.filter(|segment| !segment.is_empty()).collect(),
+		None => return LinkText::Invalid,
+	};
+	let Some(at) = segments.iter().position(|segment| *segment == "orgs") else {
+		return LinkText::Invalid;
+	};
+	let Some(org) = segments.get(at + 1) else {
+		return LinkText::Invalid;
+	};
+	let cluster = match (segments.get(at + 2), segments.get(at + 3)) {
+		(Some(&"clusters"), Some(cluster)) => Some((*cluster).to_owned()),
+		_ => None,
+	};
+	LinkText::Link(DashboardLink {
+		org: (*org).to_owned(),
+		cluster,
+	})
+}
+
+/// What [`choose_or_link`] returns: a picked option or a pasted dashboard link.
+pub enum Picked {
+	Index(usize),
+	Link(DashboardLink),
+}
+
+/// The error a picker shows for a URL that names no organization of the user's.
+pub const INVALID_URL: &str = "Invalid URL";
+
+/// The error a picker shows for a URL whose cluster the Cloud API does not have.
+pub const CLUSTER_NOT_FOUND: &str = "Cluster not found";
+
+/// [`choose`] that also takes a pasted Rivet dashboard URL, on the picker in [`crate::picker`].
+/// `check` answers a pasted link with the summary to print or the error to show. Prints one
+/// `✔ <summary_label>: <choice>` line once something is picked. `start` is the row highlighted
+/// first.
+pub fn choose_or_link<F>(
+	prompt: &str,
+	summary_label: &str,
+	options: &[String],
+	start: usize,
+	check: F,
+) -> Result<Picked>
+where
+	F: Fn(&DashboardLink) -> Result<String, String>,
+{
+	let (picked, summary) = match crate::picker::run(prompt, options, start, check)? {
+		crate::picker::Outcome::Pick(index) => (Picked::Index(index), options[index].clone()),
+		crate::picker::Outcome::Link(link, summary) => (Picked::Link(link), summary),
+		crate::picker::Outcome::Cancel => cancelled(),
+	};
+	eprintln!("\x1b[32m✔\x1b[0m {summary_label}: {summary}");
+	Ok(picked)
+}
+
+/// Esc or Ctrl+C in a picker before anything ran: stop quietly, as a Ctrl+C anywhere else does.
+pub(crate) fn cancelled() -> ! {
+	// The picker leaves the cursor on its help line; clear that line first.
+	eprintln!("\r\x1b[2KNothing was changed.");
+	std::process::exit(crate::terminal::INTERRUPTED_EXIT_CODE)
 }
 
 fn confirm(prompt: &str) -> Result<bool> {
@@ -384,7 +469,7 @@ fn confirm(prompt: &str) -> Result<bool> {
 const LINK_KEYS: [&str; 3] = ["cluster", "org", "project"];
 
 /// Finds the nearest `.rivet/project.json` with a link target, walking up from the current
-/// directory. A file holding only other keys, such as `rivet byoc`'s kit record, is skipped.
+/// directory. A file holding only other keys is skipped.
 pub fn find_link() -> Result<Option<(Link, PathBuf)>> {
 	find_link_in(&std::env::current_dir()?)
 }
@@ -461,7 +546,7 @@ fn remove_link_in(dir: &Path) -> Result<Option<PathBuf>> {
 }
 
 /// Reads a `.rivet/project.json` as a JSON object.
-pub fn read_project_file(path: &Path) -> Result<serde_json::Map<String, serde_json::Value>> {
+fn read_project_file(path: &Path) -> Result<serde_json::Map<String, serde_json::Value>> {
 	let text = fs::read_to_string(path).with_context(|| format!("read {}", path.display()))?;
 	match serde_json::from_str(&text).with_context(|| format!("parse {}", path.display()))? {
 		serde_json::Value::Object(object) => Ok(object),
@@ -470,7 +555,7 @@ pub fn read_project_file(path: &Path) -> Result<serde_json::Map<String, serde_js
 }
 
 /// Writes a `.rivet/project.json`, creating its `.rivet` directory.
-pub fn write_project_file(
+fn write_project_file(
 	path: &Path,
 	object: &serde_json::Map<String, serde_json::Value>,
 ) -> Result<()> {

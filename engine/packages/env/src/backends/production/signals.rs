@@ -5,6 +5,17 @@ use std::sync::Arc;
 
 /// The bootstrap owner retains this scope until every service has drained.
 pub fn listen(env: Arc<dyn Env>, trigger: ShutdownTrigger) -> std::io::Result<Signals> {
+	listen_with_sigterm(env, trigger, None)
+}
+
+/// A caller can defer SIGTERM shutdown until it finishes a coordinated stop.
+pub fn listen_with_sigterm(
+	env: Arc<dyn Env>,
+	trigger: ShutdownTrigger,
+	#[cfg_attr(not(unix), allow(unused_variables))] sigterm: Option<
+		::tokio::sync::watch::Sender<bool>,
+	>,
+) -> std::io::Result<Signals> {
 	let scope = env.task_scope();
 	#[cfg(unix)]
 	let task = {
@@ -14,14 +25,18 @@ pub fn listen(env: Arc<dyn Env>, trigger: ShutdownTrigger) -> std::io::Result<Si
 		let task_env = env.clone();
 		scope.spawn(async move {
 			loop {
-				let signal = crate::select!(task_env.rng("production.signals");
-					signal = term.recv() => signal,
-					signal = interrupt.recv() => signal,
+				let (signal, terminate) = crate::select!(task_env.rng("production.signals");
+					signal = term.recv() => (signal, true),
+					signal = interrupt.recv() => (signal, false),
 				);
 				if signal.is_none() {
 					task_env.exit(1).await;
 				}
-				trigger.request(task_env.clock().as_ref());
+				if terminate && let Some(sigterm) = &sigterm {
+					sigterm.send_replace(true);
+				} else {
+					trigger.request(task_env.clock().as_ref());
+				}
 			}
 		})
 	};

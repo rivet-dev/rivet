@@ -26,6 +26,8 @@ use std::collections::{BTreeMap, BTreeSet};
 pub(crate) struct Deletion {
 	pub caller: Option<RequestId>,
 	pub step: DeleteStep,
+	/// When this maintainer admitted the delete or first resumed its tombstone.
+	pub observed_at_boot_ms: u64,
 	/// The store shows a newer incarnation of the name: a restore published over this one,
 	/// or the name's pointer names a newer incarnation. This delete then reserves only its
 	/// own incarnation, even when the newer one is not loaded.
@@ -109,6 +111,96 @@ pub(crate) enum ColdProgress {
 	},
 	/// Cold metadata is gone; only unconditional replica forgets remain.
 	Gone,
+}
+
+/// Operator-facing deletion phases. Inspection and metrics use the same labels.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DeletePhase {
+	ReadingRow,
+	WaitingForReplay,
+	WaitingForCover,
+	Pinning,
+	WaitingForReplica,
+	WaitingForRow,
+	Staged,
+	Ready,
+	Held,
+	Sweeping,
+	Removed,
+	ForgettingReplicas,
+}
+
+impl DeletePhase {
+	/// Labels in phase order for both operator inspection and the metric buckets.
+	pub(crate) const LABELS: [&'static str; Self::ForgettingReplicas as usize + 1] = [
+		"READING_ROW",
+		"WAITING_REPLAY",
+		"WAITING_COVER",
+		"PINNING",
+		"WAITING_REPLICA",
+		"WAITING_ROW",
+		"STAGED",
+		"READY",
+		"HELD",
+		"SWEEPING",
+		"REMOVED",
+		"GONE",
+	];
+
+	pub(crate) fn as_str(self) -> &'static str {
+		Self::LABELS[self as usize]
+	}
+}
+
+impl DeleteStep {
+	pub(crate) fn phase(&self) -> DeletePhase {
+		match self {
+			Self::ReadingRow { .. } => DeletePhase::ReadingRow,
+			Self::WaitingForReplay { .. } => DeletePhase::WaitingForReplay,
+			Self::WaitingForCover { .. } => DeletePhase::WaitingForCover,
+			Self::Pinning { .. } => DeletePhase::Pinning,
+			Self::Active(progress) => match progress.cold {
+				ColdProgress::WaitingForReplica => DeletePhase::WaitingForReplica,
+				ColdProgress::WaitingForRow => DeletePhase::WaitingForRow,
+				ColdProgress::Staged { .. } => DeletePhase::Staged,
+				ColdProgress::Ready => DeletePhase::Ready,
+				ColdProgress::Held => DeletePhase::Held,
+				ColdProgress::Sweeping => DeletePhase::Sweeping,
+				ColdProgress::Removed { .. } => DeletePhase::Removed,
+				ColdProgress::Gone => DeletePhase::ForgettingReplicas,
+			},
+		}
+	}
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub(crate) struct DeletePhaseObservation {
+	pub(crate) count: u32,
+	pub(crate) oldest_boot_ms: Option<u64>,
+}
+
+pub(crate) const SAMPLE_INTERVAL_MS: u64 = 10_000;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub(crate) struct DeletionSnapshot {
+	pub(crate) sampled_at_boot_ms: u64,
+	pub(crate) phases: [DeletePhaseObservation; DeletePhase::LABELS.len()],
+}
+
+pub(crate) fn sample(state: &MaintainerState, sampled_at_boot_ms: u64) -> DeletionSnapshot {
+	let mut phases = [DeletePhaseObservation::default(); DeletePhase::LABELS.len()];
+	for delete in state.deleting.values() {
+		let observation = &mut phases[delete.step.phase() as usize];
+		observation.count += 1;
+		let oldest = observation
+			.oldest_boot_ms
+			.get_or_insert(delete.observed_at_boot_ms);
+		*oldest = (*oldest).min(delete.observed_at_boot_ms);
+	}
+	DeletionSnapshot {
+		sampled_at_boot_ms,
+		phases,
+	}
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -226,6 +318,7 @@ pub(crate) fn retire(state: &mut MaintainerState, key: VolumeLogKey, fx: &mut Ef
 		Deletion {
 			caller: None,
 			step,
+			observed_at_boot_ms: fx.now_boot_ms(),
 			superseded: true,
 		},
 	);
@@ -349,6 +442,7 @@ pub(crate) fn admit(
 		Deletion {
 			caller: Some(id),
 			step: DeleteStep::ReadingRow { observed: None },
+			observed_at_boot_ms: fx.now_boot_ms(),
 			superseded: false,
 		},
 	);
@@ -1258,6 +1352,7 @@ pub(crate) fn observe_loaded(state: &mut MaintainerState, key: &VolumeLogKey) {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub(crate) struct DeletionDrive {
 	pub dirty: BTreeSet<VolumeLogKey>,
+	pub(crate) sample: Option<DeletionSnapshot>,
 	/// Deletions that stopped at the full replica-delete window; a finished delete marks them.
 	pub window_waiting: BTreeSet<VolumeLogKey>,
 }
@@ -1336,6 +1431,7 @@ pub(crate) fn drive(state: &mut MaintainerState, entropy: Entropy, fx: &mut Effe
 				step: DeleteStep::ReadingRow {
 					observed: Some(row.clone()),
 				},
+				observed_at_boot_ms: fx.now_boot_ms(),
 				superseded: false,
 			},
 		);

@@ -1,13 +1,13 @@
 //! `rivet byoc secret`: secrets for actor nodes, kept as Kubernetes Secrets in the actor node
 //! namespace and given to an app with `rivet byoc deploy --secret`. A value is read from a hidden
 //! prompt or an environment variable and reaches kubectl only on its stdin, so it never appears in
-//! a command line, the output or the kit.
+//! a command line, the output or the Terraform folder.
 
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
 use serde_json::{Value, json};
 
-use super::{Kube, kits, reach_cluster, tool, tool_output};
+use super::{ClusterArgs, Kube, reach_cluster, tool, tool_output};
 use crate::terminal::prompt_hidden;
 
 /// The prefix of every Secret this command manages, so a secret never collides with the chart's
@@ -24,6 +24,7 @@ pub const NAME_ANNOTATION: &str = "rivet.dev/secret-name";
 pub const VALUE_KEY: &str = "value";
 
 #[derive(Parser)]
+#[command(arg_required_else_help = true)]
 pub struct SecretOpts {
 	#[command(subcommand)]
 	command: SecretCommand,
@@ -31,8 +32,7 @@ pub struct SecretOpts {
 
 #[derive(Subcommand)]
 enum SecretCommand {
-	/// Set a secret's value, creating the secret when it does not exist. Node pools whose deploy
-	/// uses it restart onto the new value.
+	/// Set a secret's value, at most 32 KiB. Pools using it restart, after you confirm.
 	Set(SetOpts),
 	/// List the secrets and the node pools using each. Values are never shown.
 	List(ListOpts),
@@ -47,22 +47,29 @@ struct SetOpts {
 	/// Read the value from this environment variable, such as a CI secret, instead of asking.
 	#[arg(long, value_name = "VAR")]
 	from_env: Option<String>,
+	/// Restart the node pools that use the secret without asking to confirm. Required without a
+	/// terminal when any pool uses it.
+	#[arg(long)]
+	yes: bool,
 	#[command(flatten)]
-	target: kits::ClusterArgs,
+	target: ClusterArgs,
 }
 
 #[derive(Parser)]
 struct ListOpts {
 	#[command(flatten)]
-	target: kits::ClusterArgs,
+	target: ClusterArgs,
 }
 
 #[derive(Parser)]
 struct DeleteOpts {
 	/// The secret's name.
 	name: String,
+	/// Delete without asking to confirm. Required without a terminal.
+	#[arg(long)]
+	yes: bool,
 	#[command(flatten)]
-	target: kits::ClusterArgs,
+	target: ClusterArgs,
 }
 
 impl SecretOpts {
@@ -111,6 +118,19 @@ pub fn name_of_object(object: &str) -> String {
 		.replace('-', "_")
 }
 
+/// Refuses a value of the secret `name` over [`super::MAX_ENV_VALUE_BYTES`], the most an `--env`
+/// value may be.
+pub fn check_value_size(name: &str, value: &str) -> Result<()> {
+	if value.len() > super::MAX_ENV_VALUE_BYTES {
+		bail!(
+			"{name} is {} KiB; secret values can be at most {} KiB.",
+			super::kib(value.len()),
+			super::MAX_ENV_VALUE_BYTES / 1024
+		);
+	}
+	Ok(())
+}
+
 /// The Secret manifest for `name` holding `value`, which only ever goes to kubectl's stdin.
 pub fn manifest(name: &str, namespace: &str, value: &str) -> Result<Value> {
 	use base64::Engine;
@@ -129,10 +149,19 @@ pub fn manifest(name: &str, namespace: &str, value: &str) -> Result<Value> {
 	}))
 }
 
-/// The names of the Deployments in `deployments` (`kubectl get deployments -o json`) whose pods
-/// read the Secret `object`, through an env `secretKeyRef` or an `envFrom` `secretRef`.
-pub fn deployments_using(deployments: &Value, object: &str) -> Vec<String> {
-	let mut names: Vec<String> = deployments["items"]
+/// A Deployment whose pods read a secret, and the node pool it runs.
+#[derive(Debug, PartialEq, Eq)]
+pub struct SecretUser {
+	pub deployment: String,
+	/// The pool as messages name it in a list, such as `default (namespace staging)`, from the
+	/// chart's labels; the Deployment's name for one the chart did not make.
+	pub label: String,
+}
+
+/// The Deployments in `deployments` (`kubectl get deployments -o json`) whose pods read the Secret
+/// `object`, through an env `secretKeyRef` or an `envFrom` `secretRef`.
+pub fn deployments_using(deployments: &Value, object: &str) -> Vec<SecretUser> {
+	let mut users: Vec<SecretUser> = deployments["items"]
 		.as_array()
 		.into_iter()
 		.flatten()
@@ -166,11 +195,33 @@ pub fn deployments_using(deployments: &Value, object: &str) -> Vec<String> {
 					})
 			})
 		})
-		.filter_map(|deployment| deployment.pointer("/metadata/name").and_then(Value::as_str))
-		.map(str::to_owned)
+		.filter_map(|deployment| {
+			let name = deployment
+				.pointer("/metadata/name")
+				.and_then(Value::as_str)?;
+			let labels = deployment.pointer("/spec/template/metadata/labels");
+			let label = |key: &str| {
+				labels
+					.and_then(|labels| labels.get(key))
+					.and_then(Value::as_str)
+			};
+			let label = match (label("rivet.dev/namespace"), label("rivet.dev/pool")) {
+				(Some(namespace), Some(pool)) => super::nodes::pool_label(namespace, pool),
+				_ => name.to_owned(),
+			};
+			Some(SecretUser {
+				deployment: name.to_owned(),
+				label,
+			})
+		})
 		.collect();
-	names.sort();
-	names
+	users.sort_by(|a, b| a.label.cmp(&b.label));
+	users
+}
+
+/// The pools of `users` as messages name them.
+fn labels(users: &[SecretUser]) -> Vec<String> {
+	users.iter().map(|user| user.label.clone()).collect()
 }
 
 /// Why `secret set name` is refused when the secret `owner` already holds its place: names that
@@ -182,15 +233,30 @@ pub fn collision_message(owner: &str, name: &str) -> String {
 }
 
 /// Why `secret delete name` is refused while the node pools `using` read it. `flag` names the
-/// cluster as [`kits::Resolved::flag`] does.
+/// cluster as [`super::work::Target::flag`] does.
 pub fn in_use_message(name: &str, using: &[String], flag: &str) -> String {
 	let (pools, them) = match using {
 		[pool] => (format!("node pool {pool} reads"), "it"),
 		_ => (format!("node pools {} read", using.join(", ")), "each"),
 	};
 	format!(
-		"{pools} secret {name}. Deploy {them} again with --secret for only the secrets to keep; a pool that reads no other secret must be deleted with rivet byoc nodes delete --pool <pool>{flag} and deployed again without it"
+		"{pools} secret {name}. Deploy {them} again with --secret for only the secrets to keep; a pool that reads no other secret must be deleted with rivet byoc nodes delete --namespace <namespace> --pool <pool>{flag} and deployed again without it"
 	)
+}
+
+/// The question `secret set` asks before changing an existing secret that the node pools `using`
+/// read, as they restart onto the new value; None when it does not ask: a new secret (`existing`
+/// false), no pool using it, or `--yes`.
+pub fn restart_question(existing: bool, using: &[String], yes: bool) -> Option<String> {
+	if !existing || yes {
+		return None;
+	}
+	let pools = match using {
+		[] => return None,
+		[pool] => format!("pool {pool}"),
+		_ => format!("pools {}", using.join(", ")),
+	};
+	Some(format!("This will restart {pools}. Continue?"))
 }
 
 /// The name an existing Secret was set under, from its annotation.
@@ -244,13 +310,25 @@ impl SetOpts {
 	async fn execute(self) -> Result<()> {
 		let object = object_name(&self.name)?;
 		// Reach the cluster before asking for the value, so a wrong cluster fails first.
-		let resolved = self.target.resolve()?;
+		let resolved = self.target.resolve(true).await?;
 		let (kube, namespace, _) = reach_cluster(&resolved).await?;
 		let previous = existing(&kube, &namespace, &object).await?;
 		if let Some(owner) = previous.as_ref().and_then(annotated_name)
 			&& owner != self.name
 		{
 			bail!("{}", collision_message(owner, &self.name));
+		}
+		// Changing a secret restarts the pools that read it, so that is confirmed first, before
+		// the value is asked for or anything is written.
+		let using = match &previous {
+			Some(_) => deployments_using(&deployments(&kube, &namespace).await?, &object),
+			None => Vec::new(),
+		};
+		if let Some(question) = restart_question(previous.is_some(), &labels(&using), self.yes)
+			&& !crate::terminal::confirm(&question, "restart the node pools")?
+		{
+			eprintln!("Not changed.");
+			return Ok(());
 		}
 
 		let value = match &self.from_env {
@@ -270,6 +348,7 @@ impl SetOpts {
 		if value.is_empty() {
 			bail!("the value of {} is empty", self.name);
 		}
+		check_value_size(&self.name, &value)?;
 
 		let manifest = manifest(&self.name, &namespace, &value)?;
 		tool_output(
@@ -295,24 +374,28 @@ impl SetOpts {
 			);
 			return Ok(());
 		}
-		let using = deployments_using(&deployments(&kube, &namespace).await?, &object);
-		for deployment in &using {
-			let target = format!("deployment/{deployment}");
+		for user in &using {
+			let target = format!("deployment/{}", user.deployment);
 			tool_output(
 				"kubectl",
 				&kube.kubectl(&["rollout", "restart", &target, "--namespace", &namespace]),
 				None,
 			)
 			.await
-			.with_context(|| format!("restart node pool {deployment}"))?;
+			.with_context(|| format!("restart node pool {}", user.label))?;
 		}
 		if using.is_empty() {
 			eprintln!("Updated secret {}. No node pool uses it yet.", self.name);
 		} else {
+			let pools = if using.len() == 1 {
+				"node pool"
+			} else {
+				"node pools"
+			};
 			eprintln!(
-				"Updated secret {}. Restarting node pools {} onto the new value.",
+				"Updated secret {}. Restarting {pools} {} onto the new value.",
 				self.name,
-				using.join(", ")
+				labels(&using).join(", ")
 			);
 		}
 		Ok(())
@@ -321,7 +404,7 @@ impl SetOpts {
 
 impl ListOpts {
 	async fn execute(self) -> Result<()> {
-		let resolved = self.target.resolve()?;
+		let resolved = self.target.resolve(true).await?;
 		let (kube, namespace, _) = reach_cluster(&resolved).await?;
 		let selector = format!("app.kubernetes.io/managed-by={MANAGED_BY}");
 		let output = tool_output(
@@ -357,24 +440,40 @@ impl ListOpts {
 			if using.is_empty() {
 				println!("{name}");
 			} else {
-				println!("{name}  (used by {})", using.join(", "));
+				println!("{name}  (used by {})", labels(&using).join(", "));
 			}
 		}
 		Ok(())
 	}
 }
 
+/// What `secret delete` asks before deleting the secret `name`.
+pub fn delete_question(name: &str) -> String {
+	format!("Delete secret {name}? Its value cannot be recovered.")
+}
+
 impl DeleteOpts {
 	async fn execute(self) -> Result<()> {
 		let object = object_name(&self.name)?;
-		let resolved = self.target.resolve()?;
+		let resolved = self.target.resolve(true).await?;
 		let (kube, namespace, _) = reach_cluster(&resolved).await?;
 		if existing(&kube, &namespace, &object).await?.is_none() {
 			bail!("there is no secret {}", self.name);
 		}
 		let using = deployments_using(&deployments(&kube, &namespace).await?, &object);
 		if !using.is_empty() {
-			bail!("{}", in_use_message(&self.name, &using, &resolved.flag));
+			bail!(
+				"{}",
+				in_use_message(&self.name, &labels(&using), &resolved.flag)
+			);
+		}
+		if !self.yes {
+			let confirmed =
+				crate::terminal::confirm(&delete_question(&self.name), "delete the secret")?;
+			if !confirmed {
+				eprintln!("Not deleted.");
+				return Ok(());
+			}
 		}
 		tool(
 			"kubectl",

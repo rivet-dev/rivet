@@ -10,34 +10,41 @@ use std::{
 
 use anyhow::{Result, ensure};
 use futures_util::{StreamExt, stream::FuturesUnordered};
-use rivet_env::TaskHandle;
+use rivet_env::{
+	Clock, ClockError, TaskHandle,
+	capabilities::shutdown::{Shutdown, ShutdownEvent},
+};
+
+/// Waits for a force request or for the original graceful shutdown budget to expire.
+pub async fn wait_for_force_shutdown(
+	mut shutdown: Shutdown,
+	clock: &dyn Clock,
+	force_after: Duration,
+) -> Result<(), ClockError> {
+	if shutdown.recv().await? == ShutdownEvent::Force {
+		return Ok(());
+	}
+	let deadline = shutdown.deadline(force_after)?;
+	loop {
+		rivet_env::select_biased!("force requests and the original deadline bound shutdown",
+			event = shutdown.recv() => {
+				if event? == ShutdownEvent::Force { return Ok(()); }
+			},
+			result = clock.sleep_until(deadline) => return result,
+		);
+	}
+}
 
 /// Keep force-shutdown policy active across startup, service execution, and cleanup.
 pub async fn with_shutdown<F: Future>(
 	env: Arc<dyn rivet_env::Env>,
-	mut shutdown: rivet_env::capabilities::shutdown::Shutdown,
+	shutdown: Shutdown,
 	force_after: Duration,
 	work: F,
 ) -> F::Output {
 	let watchdog = async {
-		use rivet_env::capabilities::shutdown::ShutdownEvent;
-		let result = async {
-			if shutdown.recv().await? == ShutdownEvent::Force {
-				return Ok::<(), rivet_env::ClockError>(());
-			}
-			let deadline = shutdown.deadline(force_after)?;
-			let clock = env.clock();
-			loop {
-				rivet_env::select_biased!("force requests and the original deadline bound shutdown",
-					event = shutdown.recv() => {
-						if event? == ShutdownEvent::Force { return Ok(()); }
-					},
-					result = clock.sleep_until(deadline) => return result,
-				);
-			}
-		}
-		.await;
-		if let Err(error) = result {
+		let clock = env.clock();
+		if let Err(error) = wait_for_force_shutdown(shutdown, clock.as_ref(), force_after).await {
 			tracing::error!(%error, "shutdown clock failed");
 		}
 		tracing::warn!("forcing process shutdown");
@@ -229,6 +236,7 @@ pub async fn start(
 	context: rivet_engine_context::EngineContext,
 	mut services: Vec<Service>,
 	registration: Option<rivet_topology::WorkerRegistration>,
+	metrics: bool,
 ) -> Result<()> {
 	ensure!(
 		services
@@ -236,12 +244,14 @@ pub async fn start(
 			.all(|s| s.class != ServiceClass::ClusterSingleton),
 		"singleton services must be scheduled through a singleton host"
 	);
-	services.push(Service::new(
-		"metrics",
-		ServiceClass::Always,
-		|config, _context| rivet_metrics_server::run_standalone(config),
-		false,
-	));
+	if metrics {
+		services.push(Service::new(
+			"metrics",
+			ServiceClass::Always,
+			|config, _context| rivet_metrics_server::run_standalone(config),
+			false,
+		));
+	}
 
 	let mut startup_shutdown = context.shutdown();
 	let background = rivet_env::select_biased!("termination cancels registration before any service starts",

@@ -62,15 +62,25 @@ impl FileSystem for ProductionFs {
 	fn open<'a>(&'a self, path: &'a Path, options: &'a OpenOptions) -> FsFuture<'a, File> {
 		Box::pin(
 			async move {
-				let file = fs::OpenOptions::new()
-					.read(options.read)
+				let mut open = fs::OpenOptions::new();
+				open.read(options.read)
 					.write(options.write)
 					.append(options.append)
 					.truncate(options.truncate)
 					.create(options.create)
-					.create_new(options.create_new)
-					.open(path)
-					.await?;
+					.create_new(options.create_new);
+				if options.regular_file {
+					if !fs::metadata(path).await?.is_file() {
+						return Err(std::io::ErrorKind::InvalidInput.into());
+					}
+					// A path can become a pipe between the metadata check and the open.
+					#[cfg(unix)]
+					open.custom_flags(libc::O_NONBLOCK);
+				}
+				let file = open.open(path).await?;
+				if options.regular_file && !file.metadata().await?.is_file() {
+					return Err(std::io::ErrorKind::InvalidInput.into());
+				}
 				Ok(Box::new(file) as File)
 			}
 			.instrument(tracing::debug_span!("fs.open")),
@@ -117,9 +127,8 @@ impl FileSystem for ProductionFs {
 	}
 }
 
-/// Local filesystems whose `flock` is kernel state on one inode, held until the descriptor
-/// closes. Network filesystems such as NFS, FUSE and anything else report no scope, because
-/// their locks may be emulated, recovered after a lease, or local to one client.
+/// Local filesystems that provide kernel-local `flock` scope for both files and directories.
+/// Filesystems such as NFS and FUSE can use emulated or client-local locks.
 #[cfg(target_os = "linux")]
 const LOCAL_LOCK_FILESYSTEMS: [i64; 4] = [
 	0xEF53,      // ext2, ext3 and ext4
@@ -142,7 +151,10 @@ async fn lock_scope(file: &fs::File, metadata: &std::fs::Metadata) -> std::io::R
 	// SAFETY: fstatfs returned success, so it initialized `stats`.
 	let stats = unsafe { stats.assume_init() };
 	let filesystem = stats.f_type as i64;
-	if !LOCAL_LOCK_FILESYSTEMS.contains(&filesystem) {
+	// OverlayFS directories use the overlay superblock's device number. Distinct directories
+	// on that overlay can share an inode number. Depot requires the original log directory.
+	let overlay_directory = filesystem == libc::OVERLAYFS_SUPER_MAGIC as i64 && metadata.is_dir();
+	if !LOCAL_LOCK_FILESYSTEMS.contains(&filesystem) && !overlay_directory {
 		return Err(std::io::Error::new(
 			std::io::ErrorKind::Unsupported,
 			format!("filesystem type {filesystem:#x} has no kernel-local lock scope"),

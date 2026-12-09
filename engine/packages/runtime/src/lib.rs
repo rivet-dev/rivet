@@ -26,12 +26,21 @@ pub use traces::{reload_log_filter, reset_log_filter, sentry_layer, validate_log
 
 /// Builds the process runtime, installs tracing and runtime metrics, and runs `f` to completion.
 pub fn run<F: Future>(f: F) -> F::Output {
+	run_inner(f, false)
+}
+
+/// Runs a command that reserves stdout for its result.
+pub fn run_with_stderr_logs<F: Future>(f: F) -> F::Output {
+	run_inner(f, true)
+}
+
+fn run_inner<F: Future>(f: F, logs_to_stderr: bool) -> F::Output {
 	let mut rt_builder = build_tokio_runtime_builder();
 	let rt = rt_builder.build().expect("failed to build tokio runtime");
 	rt.block_on(async move {
 		// Must be called from within a tokio context
 		let providers = init_otel_providers();
-		traces::init_tracing_subscriber(&providers);
+		traces::init_tracing_subscriber(&providers, logs_to_stderr);
 
 		tokio::spawn(sample_runtime_metrics(tokio::runtime::Handle::current()));
 		#[cfg(all(target_os = "linux", target_env = "gnu"))]

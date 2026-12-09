@@ -5,7 +5,10 @@ use opentelemetry::trace::{TraceContextExt, TracerProvider};
 use rivet_metrics_server::OtelProviderGuard;
 use std::sync::OnceLock;
 use tracing_opentelemetry::OpenTelemetryLayer;
-use tracing_subscriber::{EnvFilter, Layer, layer::SubscriberExt, reload, util::SubscriberInitExt};
+use tracing_subscriber::{
+	EnvFilter, Layer, fmt::writer::EitherWriter, layer::SubscriberExt, reload,
+	util::SubscriberInitExt,
+};
 
 type ReloadHandle = reload::Handle<EnvFilter, tracing_subscriber::Registry>;
 
@@ -34,7 +37,7 @@ impl LogFormat {
 }
 
 /// Initialize tracing-subscriber
-pub fn init_tracing_subscriber(otel_providers: &Option<OtelProviderGuard>) {
+pub fn init_tracing_subscriber(otel_providers: &Option<OtelProviderGuard>, logs_to_stderr: bool) {
 	// Create reloadable env filter for RUST_LOG
 	let (reload_layer, reload_handle) = reload::Layer::new(build_filter_from_env_var("RUST_LOG"));
 
@@ -66,6 +69,13 @@ pub fn init_tracing_subscriber(otel_providers: &Option<OtelProviderGuard>) {
 	let enable_tokio_console = std::env::var("TOKIO_CONSOLE_ENABLE").map_or(false, |x| x == "1");
 
 	let log_format = LogFormat::from_env();
+	let writer = move || {
+		if logs_to_stderr {
+			EitherWriter::A(std::io::stderr())
+		} else {
+			EitherWriter::B(std::io::stdout())
+		}
+	};
 
 	registry
 		.with(
@@ -96,15 +106,20 @@ pub fn init_tracing_subscriber(otel_providers: &Option<OtelProviderGuard>) {
 					.with_ansi_color(
 						std::env::var("RUST_LOG_ANSI_COLOR").map_or(false, |x| x == "1"),
 					)
-					.layer(),
+					.layer()
+					.with_writer(writer),
 			),
 			LogFormat::Gcp => None,
 		})
 		.with(match log_format {
 			LogFormat::Logfmt => None,
-			LogFormat::Gcp => Some(tracing_stackdriver::layer().with_source_location(
-				std::env::var("RUST_LOG_LOCATION").map_or(false, |x| x == "1"),
-			)),
+			LogFormat::Gcp => Some(
+				tracing_stackdriver::layer()
+					.with_source_location(
+						std::env::var("RUST_LOG_LOCATION").map_or(false, |x| x == "1"),
+					)
+					.with_writer(writer),
+			),
 		})
 		.init()
 }

@@ -2,13 +2,16 @@
 //! node pools deployed in the actor node namespace from their Helm releases and Deployments, and
 //! deleting a pool's actor nodes by uninstalling its release. The Engine keeps the pool, and
 //! secrets and the control plane are left alone.
+//!
+//! A node pool belongs to one Rivet namespace: its Helm release is `<namespace>-<pool>`, so the
+//! `default` pool of namespace `staging` and that of `production` are two releases.
 
 use anyhow::{Context, Result, bail};
 use chrono::{DateTime, Utc};
 use clap::{Parser, Subcommand};
 use serde_json::Value;
 
-use super::{Kube, kits, reach_cluster, tool_output, valid_pool_name};
+use super::{ClusterArgs, Kube, reach_cluster, tool_output, valid_pool_name};
 
 /// How the actor node chart's releases are told apart in `helm list`, whose `chart` field is the
 /// chart name and version.
@@ -22,13 +25,13 @@ pub struct NodesOpts {
 
 #[derive(Subcommand)]
 enum NodesCommand {
-	/// Build and roll out your RivetKit app as a pool of actor nodes. `rivet byoc deploy` is the
+	/// Build and roll out your RivetKit app as a pool of Actor nodes. `rivet byoc deploy` is the
 	/// same command.
 	Deploy(super::DeployOpts),
-	/// List the node pools deployed in the cluster: ready and total actor nodes, image, CPU,
+	/// List the node pools deployed in the cluster: ready and total Actor nodes, image, CPU,
 	/// memory, scale and when each was last deployed.
 	List(ListOpts),
-	/// Delete a node pool's actor nodes, stopping its Actors until you deploy it again. The pool's
+	/// Delete a node pool's Actor nodes, stopping its Actors until you deploy it again. The pool's
 	/// settings are forgotten; your secrets and the control plane are unchanged.
 	Delete(DeleteOpts),
 }
@@ -36,19 +39,22 @@ enum NodesCommand {
 #[derive(Parser)]
 struct ListOpts {
 	#[command(flatten)]
-	target: kits::ClusterArgs,
+	target: ClusterArgs,
 }
 
 #[derive(Parser)]
 struct DeleteOpts {
-	/// Node pool whose actor nodes to delete.
+	/// Node pool whose Actor nodes to delete.
 	#[arg(long, default_value = crate::POOL_NAME)]
 	pool: String,
+	/// Rivet namespace the pool belongs to.
+	#[arg(long, default_value = DEFAULT_NAMESPACE)]
+	namespace: String,
 	/// Delete without asking to confirm. Required without a terminal.
 	#[arg(long)]
 	yes: bool,
 	#[command(flatten)]
-	target: kits::ClusterArgs,
+	target: ClusterArgs,
 }
 
 impl NodesOpts {
@@ -61,9 +67,86 @@ impl NodesOpts {
 	}
 }
 
+/// The Rivet namespace `deploy` and `nodes delete` use when `--namespace` is left out.
+pub const DEFAULT_NAMESPACE: &str = "default";
+
+/// The longest release name Helm accepts.
+pub const MAX_RELEASE_NAME: usize = 53;
+
+/// The Helm release of `pool` in the Rivet namespace `namespace`, `<namespace>-<pool>`. The chart
+/// names the pool's Deployment, Service, autoscaler and disruption budget after it.
+pub fn release_name(namespace: &str, pool: &str) -> String {
+	format!("{namespace}-{pool}")
+}
+
+/// Checks `--namespace` and `--pool` and returns the pool's release name: both must be DNS labels
+/// starting with a letter, and the release name at most [`MAX_RELEASE_NAME`] characters.
+pub fn checked_release_name(namespace: &str, pool: &str) -> Result<String> {
+	if !valid_pool_name(pool) {
+		bail!(
+			"--pool {pool} must be a DNS label: lowercase letters, digits and hyphens, at most 63 characters, starting with a letter"
+		);
+	}
+	if !valid_pool_name(namespace) {
+		bail!(
+			"--namespace {namespace} must be lowercase letters, digits and hyphens, starting with a letter and not ending with a hyphen, to name the pool's Kubernetes objects"
+		);
+	}
+	let release = release_name(namespace, pool);
+	if release.len() > MAX_RELEASE_NAME {
+		bail!(
+			"--namespace {namespace} and --pool {pool} together are too long: the pool's Helm release {release} has {} characters, and Helm allows at most {MAX_RELEASE_NAME}. Pick a shorter --pool",
+			release.len()
+		);
+	}
+	Ok(release)
+}
+
+/// The Rivet namespace and pool a release was deployed for, from its values (`helm get values`),
+/// or `None` when they do not say.
+pub fn release_owner(values: &Value) -> Option<(&str, &str)> {
+	let namespace = values.pointer("/rivet/namespace").and_then(Value::as_str)?;
+	let pool = values.pointer("/rivet/pool").and_then(Value::as_str)?;
+	(!namespace.is_empty() && !pool.is_empty()).then_some((namespace, pool))
+}
+
+/// Fails when the release `release`, whose values are `values`, belongs to another namespace's
+/// pool: `<namespace>-<pool>` names the same release for, say, namespace `a-b` and pool `c` as for
+/// namespace `a` and pool `b-c`.
+pub fn check_release_owner(values: &Value, namespace: &str, pool: &str) -> Result<()> {
+	match release_owner(values) {
+		Some(owner) if owner != (namespace, pool) => bail!(
+			"the Helm release {} belongs to {}, not {}; pick another --pool",
+			release_name(namespace, pool),
+			pool_named(owner.0, owner.1),
+			pool_named(namespace, pool)
+		),
+		_ => Ok(()),
+	}
+}
+
+/// A pool in a sentence: `pool <pool>`, naming its Rivet namespace unless it is the default one.
+pub fn pool_named(namespace: &str, pool: &str) -> String {
+	if namespace == DEFAULT_NAMESPACE {
+		format!("pool {pool}")
+	} else {
+		format!("pool {pool} in namespace {namespace}")
+	}
+}
+
+/// A pool in a list: `<pool>`, then its Rivet namespace unless it is the default one.
+pub fn pool_label(namespace: &str, pool: &str) -> String {
+	if namespace == DEFAULT_NAMESPACE {
+		pool.to_owned()
+	} else {
+		format!("{pool} (namespace {namespace})")
+	}
+}
+
 /// One deployed node pool, as `nodes list` shows it.
 #[derive(Debug, PartialEq, Eq)]
 pub struct PoolRow {
+	pub namespace: String,
 	pub pool: String,
 	pub ready: u64,
 	pub total: u64,
@@ -74,39 +157,45 @@ pub struct PoolRow {
 	pub deployed: String,
 }
 
-/// ` --pool <pool>` for a hint, or nothing for the default pool.
-pub fn pool_flag(pool: &str) -> String {
-	if pool == crate::POOL_NAME {
-		String::new()
-	} else {
-		format!(" --pool {pool}")
+/// ` --namespace <namespace> --pool <pool>` for a hint, leaving out each that is the default.
+pub fn pool_flags(namespace: &str, pool: &str) -> String {
+	let mut flags = String::new();
+	if namespace != DEFAULT_NAMESPACE {
+		flags.push_str(&format!(" --namespace {namespace}"));
 	}
+	if pool != crate::POOL_NAME {
+		flags.push_str(&format!(" --pool {pool}"));
+	}
+	flags
 }
 
 /// What `nodes delete` forgets: the settings a deploy keeps for flags left out.
 const FORGOTTEN_SETTINGS: &str =
-	"its settings (namespace, env vars, which secrets it reads, CPU, memory, scale and port)";
+	"its settings (env vars, which secrets it reads, CPU, memory, scale and port)";
 
-/// The question `nodes delete` asks before deleting the `nodes` actor nodes of `pool`.
-pub fn delete_question(pool: &str, nodes: u64) -> String {
+/// The question `nodes delete` asks before deleting the `nodes` actor nodes of `pool` in the Rivet
+/// namespace `namespace`.
+pub fn delete_question(namespace: &str, pool: &str, nodes: u64) -> String {
+	let pool = pool_named(namespace, pool);
 	let what = match nodes {
-		0 => format!("the actor nodes of pool {pool}? None are running now, and"),
+		0 => format!("the Actor nodes of {pool}? None are running now, and"),
 		1 => {
-			format!("the actor node of pool {pool}? Its Actors stop until you deploy it again, and")
+			format!("the Actor node of {pool}? Its Actors stop until you deploy it again, and")
 		}
 		nodes => format!(
-			"the {nodes} actor nodes of pool {pool}? Its Actors stop until you deploy it again, and"
+			"the {nodes} Actor nodes of {pool}? Its Actors stop until you deploy it again, and"
 		),
 	};
 	format!("Delete {what} {FORGOTTEN_SETTINGS} are forgotten: pass them again on the next deploy.")
 }
 
 /// What `nodes delete` prints once the pool's actor nodes are deleted. `flag` names the cluster as
-/// [`kits::Resolved::flag`] does.
-pub fn deleted_line(pool: &str, flag: &str) -> String {
+/// [`super::work::Target::flag`] does.
+pub fn deleted_line(namespace: &str, pool: &str, flag: &str) -> String {
 	format!(
-		"Deleted the actor nodes of pool {pool}. Your secrets are kept, but {FORGOTTEN_SETTINGS} are forgotten: pass them again when you deploy with rivet byoc deploy{}{flag}",
-		pool_flag(pool)
+		"Deleted the Actor nodes of {}. Your secrets are kept, but {FORGOTTEN_SETTINGS} are forgotten: pass them again when you deploy with rivet byoc deploy{}{flag}",
+		pool_named(namespace, pool),
+		pool_flags(namespace, pool)
 	)
 }
 
@@ -154,6 +243,25 @@ pub fn parse_helm_time(updated: &str) -> Option<DateTime<Utc>> {
 		.map(|time| time.with_timezone(&Utc))
 }
 
+/// When a pool was last deployed: the later of Helm's last release and the Deployment's last
+/// rollout (its `Progressing` condition's `lastUpdateTime`). A deploy from the dashboard or the
+/// operator changes the Deployment without a new Helm release, so Helm's time alone goes stale.
+pub fn deployed_at(release: &Value, deployment: Option<&Value>) -> Option<DateTime<Utc>> {
+	let helm = release["updated"].as_str().and_then(parse_helm_time);
+	let rollout = deployment
+		.and_then(|deployment| deployment.pointer("/status/conditions"))
+		.and_then(Value::as_array)
+		.and_then(|conditions| {
+			conditions
+				.iter()
+				.find(|condition| condition["type"] == "Progressing")
+		})
+		.and_then(|condition| condition["lastUpdateTime"].as_str())
+		.and_then(|time| DateTime::parse_from_rfc3339(time).ok())
+		.map(|time| time.with_timezone(&Utc));
+	helm.max(rollout)
+}
+
 /// How long before `now` something happened, such as `5m ago` or `3d ago`.
 pub fn time_ago(then: DateTime<Utc>, now: DateTime<Utc>) -> String {
 	let minutes = (now - then).num_minutes();
@@ -177,15 +285,33 @@ fn quantity(values: &Value, pointer: &str) -> Option<String> {
 	}
 }
 
-/// The image a release runs: its digest, shortened to 12 hex digits, since deploy always deploys
-/// by digest.
-pub fn short_image(values: &Value) -> String {
+/// A digest such as `sha256:<hex>`, shortened to 12 hex digits.
+fn short_digest(digest: &str) -> String {
+	let (algorithm, hex) = digest.split_once(':').unwrap_or(("sha256", digest));
+	let short: String = hex.chars().take(12).collect();
+	format!("{algorithm}:{short}")
+}
+
+/// The image a pool runs. The Deployment's `actor-node` container comes first: a deploy from the
+/// dashboard changes the Deployment, not the release's values. Without a Deployment, the
+/// release's digest, since deploy always deploys by digest.
+pub fn short_image(values: &Value, deployment: Option<&Value>) -> String {
+	let running = deployment
+		.and_then(|deployment| deployment.pointer("/spec/template/spec/containers"))
+		.and_then(Value::as_array)
+		.and_then(|containers| {
+			containers
+				.iter()
+				.find(|container| container["name"] == "actor-node")
+		})
+		.and_then(|container| container["image"].as_str())
+		.and_then(|image| image.split_once('@'))
+		.map(|(_, digest)| digest);
+	if let Some(digest) = running {
+		return short_digest(digest);
+	}
 	match values.pointer("/image/digest").and_then(Value::as_str) {
-		Some(digest) if !digest.is_empty() => {
-			let (algorithm, hex) = digest.split_once(':').unwrap_or(("sha256", digest));
-			let short: String = hex.chars().take(12).collect();
-			format!("{algorithm}:{short}")
-		}
+		Some(digest) if !digest.is_empty() => short_digest(digest),
 		_ => quantity(values, "/image/tag").unwrap_or_else(|| "-".to_owned()),
 	}
 }
@@ -213,17 +339,19 @@ pub fn pool_row(
 	now: DateTime<Utc>,
 ) -> PoolRow {
 	let (ready, total) = node_counts(deployment);
-	let deployed = release["updated"]
-		.as_str()
-		.and_then(parse_helm_time)
+	let deployed = deployed_at(release, deployment)
 		.map_or_else(|| "-".to_owned(), |updated| time_ago(updated, now));
 	let memory = quantity(values, "/resources/limits/memory")
 		.or_else(|| quantity(values, "/resources/requests/memory"));
+	// The values name the namespace and pool; the release name alone cannot tell where one ends.
+	let (namespace, pool) =
+		release_owner(values).unwrap_or(("-", release["name"].as_str().unwrap_or("?")));
 	PoolRow {
-		pool: release["name"].as_str().unwrap_or("?").to_owned(),
+		namespace: namespace.to_owned(),
+		pool: pool.to_owned(),
 		ready,
 		total,
-		image: short_image(values),
+		image: short_image(values, deployment),
 		cpu: quantity(values, "/resources/requests/cpu").unwrap_or_else(|| "-".to_owned()),
 		memory: memory.unwrap_or_else(|| "-".to_owned()),
 		scale: scale(values),
@@ -234,12 +362,20 @@ pub fn pool_row(
 /// The `nodes list` output: a header and one aligned line per pool.
 pub fn listing(rows: &[PoolRow]) -> Vec<String> {
 	let header = [
-		"POOL", "READY", "IMAGE", "CPU", "MEMORY", "SCALE", "DEPLOYED",
+		"NAMESPACE",
+		"POOL",
+		"READY",
+		"IMAGE",
+		"CPU",
+		"MEMORY",
+		"SCALE",
+		"DEPLOYED",
 	]
 	.map(str::to_owned);
 	let mut table = vec![header.to_vec()];
 	for row in rows {
 		table.push(vec![
+			row.namespace.clone(),
 			row.pool.clone(),
 			format!("{}/{}", row.ready, row.total),
 			row.image.clone(),
@@ -303,13 +439,13 @@ async fn deployments(kube: &Kube, namespace: &str) -> Result<Value> {
 
 impl ListOpts {
 	async fn execute(self) -> Result<()> {
-		let resolved = self.target.resolve()?;
+		let resolved = self.target.resolve(true).await?;
 		let (kube, namespace, _) = reach_cluster(&resolved).await?;
 		let list = releases(&kube, &namespace).await?;
 		let pools = pool_releases(&list);
 		if pools.is_empty() {
 			println!(
-				"No actor nodes deployed; run rivet byoc deploy{}",
+				"No Actor nodes deployed; run rivet byoc deploy{}",
 				resolved.flag
 			);
 			return Ok(());
@@ -343,7 +479,7 @@ impl ListOpts {
 				now,
 			));
 		}
-		rows.sort_by(|a, b| a.pool.cmp(&b.pool));
+		rows.sort_by(|a, b| (&a.namespace, &a.pool).cmp(&(&b.namespace, &b.pool)));
 		for line in listing(&rows) {
 			println!("{line}");
 		}
@@ -353,32 +489,44 @@ impl ListOpts {
 
 impl DeleteOpts {
 	async fn execute(self) -> Result<()> {
-		if !valid_pool_name(&self.pool) {
-			bail!(
-				"--pool {} must be a DNS label: lowercase letters, digits and hyphens, at most 63 characters, starting with a letter",
-				self.pool
-			);
-		}
-		let resolved = self.target.resolve()?;
+		let release = checked_release_name(&self.namespace, &self.pool)?;
+		let pool = pool_named(&self.namespace, &self.pool);
+		let resolved = self.target.resolve(true).await?;
 		let (kube, namespace, _) = reach_cluster(&resolved).await?;
 		let list = releases(&kube, &namespace).await?;
 		let deployed = pool_releases(&list)
 			.into_iter()
-			.any(|release| release["name"].as_str() == Some(self.pool.as_str()));
+			.any(|found| found["name"].as_str() == Some(release.as_str()));
 		if !deployed {
 			bail!(
-				"no actor nodes deployed in pool {}; rivet byoc nodes list{} shows what is deployed",
-				self.pool,
+				"no Actor nodes deployed in {pool}; rivet byoc nodes list{} shows what is deployed",
 				resolved.flag
 			);
 		}
+		let values = tool_output(
+			"helm",
+			&kube.helm(&[
+				"get",
+				"values",
+				&release,
+				"--namespace",
+				&namespace,
+				"-o",
+				"json",
+			]),
+			None,
+		)
+		.await?;
+		let values: Value =
+			serde_json::from_str(&values).context("helm get values printed no JSON")?;
+		check_release_owner(&values, &self.namespace, &self.pool)?;
 
 		if !self.yes {
 			let deployments = deployments(&kube, &namespace).await?;
-			let (_, nodes) = node_counts(deployment_named(&deployments, &self.pool));
+			let (_, nodes) = node_counts(deployment_named(&deployments, &release));
 			let confirmed = crate::terminal::confirm(
-				&delete_question(&self.pool, nodes),
-				"delete the actor nodes",
+				&delete_question(&self.namespace, &self.pool, nodes),
+				"delete the Actor nodes",
 			)?;
 			if !confirmed {
 				eprintln!("Not deleted.");
@@ -388,12 +536,15 @@ impl DeleteOpts {
 
 		tool_output(
 			"helm",
-			&kube.helm(&["uninstall", &self.pool, "--namespace", &namespace]),
+			&kube.helm(&["uninstall", &release, "--namespace", &namespace]),
 			None,
 		)
 		.await
-		.with_context(|| format!("delete the actor nodes of pool {}", self.pool))?;
-		eprintln!("{}", deleted_line(&self.pool, &resolved.flag));
+		.with_context(|| format!("delete the Actor nodes of {pool}"))?;
+		eprintln!(
+			"{}",
+			deleted_line(&self.namespace, &self.pool, &resolved.flag)
+		);
 		Ok(())
 	}
 }

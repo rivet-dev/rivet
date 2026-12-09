@@ -30,6 +30,14 @@ pub async fn serve(
 
 	let listener = ctx.http_server().bind(addr).await?;
 	tracing::info!(%addr, "peer listener bound");
+	serve_bound(&ups, listener, router).await
+}
+
+pub(crate) async fn serve_bound(
+	ups: &universalpubsub::PubSub,
+	listener: Box<dyn rivet_env::capabilities::http::HttpListener>,
+	router: axum::Router,
+) -> Result<()> {
 	ups.mark_listening();
 
 	let drained = ups.clone();

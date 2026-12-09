@@ -24,10 +24,10 @@ pub(crate) enum ReplicaOpenStep {
 	Load,
 	Trim,
 	Forget,
-	/// Not an open step: the maintainer's reload of a member missing from a loaded
-	/// volume, owned by `member_repair`. It shares the load operation so every check of
-	/// in-flight loads covers it.
+	/// A background reload owned by `member_repair`.
 	MissingMember,
+	/// An exact-cold match owned by `member_repair`. It holds the same barriers as a load.
+	ColdMatch,
 }
 
 pub(crate) fn reject(request_id: RequestId, reason: VolumeRejectResponse, effects: &mut Effects) {
@@ -1659,8 +1659,8 @@ pub(crate) fn loaded(
 					StorageWorkerRequest::LoadVolumeRequest(load)
 				}
 				// `next` above is only ever an open's own step.
-				ReplicaOpenStep::MissingMember => {
-					unreachable!("an open never advances to a member repair load")
+				ReplicaOpenStep::MissingMember | ReplicaOpenStep::ColdMatch => {
+					unreachable!("an open never advances to a member repair")
 				}
 			};
 			let next_id = state.begin(

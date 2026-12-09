@@ -340,6 +340,9 @@ impl ColdStore {
 			config.l0_max_ssts,
 			factory.shared_cache(),
 		);
+		if !frozen {
+			observer.track_compaction(&db, config.min_compaction_sources);
+		}
 		observer.observe(&db);
 		let observer = std::sync::Arc::new(parking_lot::Mutex::new(observer));
 		if probe_enabled {

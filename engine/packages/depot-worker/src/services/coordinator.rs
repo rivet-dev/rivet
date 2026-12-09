@@ -2,7 +2,7 @@
 
 use crate::tablet_coordinator_machine::runner::Client;
 use anyhow::{Result, ensure};
-use depot_types::keys::pubsub::TabletCoordinatorSubject;
+use depot_types::keys::pubsub::{RetireWorkerSubject, TabletCoordinatorSubject};
 use futures_util::{FutureExt, StreamExt, future::BoxFuture, stream::FuturesUnordered};
 use rivet_data::{
 	generated::depot_tablet_coordinator_protocol_v1::{
@@ -48,14 +48,29 @@ pub async fn start(
 		capacities,
 	)?;
 	let mut requests = pubsub.subscribe_request(&subject)?;
+	let retire_subject = RetireWorkerSubject::new(pubsub.worker_id().clone());
+	let _retire_reservation = pubsub.reserve_request_subject(
+		&retire_subject,
+		universalpubsub::RequestClass::DepotCoordinator,
+		capacities,
+	)?;
+	let mut retirements = pubsub.subscribe_request(&retire_subject)?;
 	let mut replies: FuturesUnordered<BoxFuture<'static, Reply>> = FuturesUnordered::new();
 	let mut accepting = true;
+	let mut accepting_retirements = true;
+	let mut ingress_rng = pubsub.env().rng("depot.coordinator.ingress");
 	tracing::info!("tablet coordinator request service started");
 
 	loop {
-		if *stop.borrow() || (!accepting && replies.is_empty()) {
+		if *stop.borrow() || (!accepting && !accepting_retirements && replies.is_empty()) {
 			break;
 		}
+		let incoming = async {
+			rivet_env::select!(ingress_rng;
+				message = rivet_env::tokio::when(accepting, requests.next()) => (message, false),
+				message = rivet_env::tokio::when(accepting_retirements, retirements.next()) => (message, true),
+			)
+		};
 		rivet_env::select_biased!("shutdown and completed coordinator commands precede admission",
 			changed = stop.changed() => { if changed.is_err() { break; } },
 			reply = rivet_env::tokio::when(!replies.is_empty(), replies.next()) => {
@@ -70,8 +85,12 @@ pub async fn start(
 					}
 				}
 			},
-			message = rivet_env::tokio::when(accepting, requests.next()) => {
-				let Some(message) = message? else { accepting = false; continue; };
+			incoming = rivet_env::tokio::when(accepting || accepting_retirements, incoming) => {
+				let (message, retire) = incoming;
+				let Some(message) = message? else {
+					if retire { accepting_retirements = false; } else { accepting = false; }
+					continue;
+				};
 				if !topology.may_admit()? || message.is_request_expired()? { continue; }
 				let request = match rivet_data::versioned::DepotAlarmCoordinatorRequestData::deserialize_with_embedded_version(&message.payload) {
 					Ok(request) => request,
@@ -115,7 +134,10 @@ pub async fn start(
 						| TabletCoordinatorRequest::ResumeTablet(_) => false,
 					}
 				};
-				if reporter_mismatch {
+				let invalid_retirement = retire && !matches!(&request,
+					AlarmCoordinatorRequest::TabletCoordinatorRequest(TabletCoordinatorRequest::RequestStop(request))
+					if request.worker_id == *message.source_worker_id.as_bytes());
+				if reporter_mismatch || invalid_retirement {
 					let response = TabletCoordinatorResponse::TabletCoordinatorRejectResponse(
 						TabletCoordinatorRejectResponse::InvalidCommand);
 					replies.push(async move { (message, None, response) }.boxed());
@@ -124,7 +146,7 @@ pub async fn start(
 				let client = active.borrow().clone();
 				replies.push(async move {
 					let response = match &client {
-						Some(client) => client.request_envelope(request).await,
+						Some(client) => client.request_envelope_with_stop_mode(request, retire).await,
 						None => TabletCoordinatorResponse::TabletCoordinatorRejectResponse(TabletCoordinatorRejectResponse::NotCoordinator),
 					};
 					(message, client, response)

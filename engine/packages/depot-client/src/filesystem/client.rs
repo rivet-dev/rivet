@@ -1077,13 +1077,6 @@ impl Filesystem {
 		self.clock.clone()
 	}
 
-	/// The normal read budget of a newly opened snapshot.
-	pub fn snapshot_read_timeout_ms(&self) -> u64 {
-		self.config
-			.request_timeout_ms
-			.min(self.config.max_snapshot_age_ms)
-	}
-
 	pub fn memory_bytes(&self) -> usize {
 		self.budget.used()
 	}
