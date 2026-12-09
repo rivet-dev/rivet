@@ -792,6 +792,21 @@ impl Prefetcher {
 		builder.add(pgno, bytes, self.map.geometry());
 	}
 
+	/// Marks the start of [`driver::plan_commit`]'s lookup rounds on the overflow map.
+	pub fn begin_commit_lookups(&mut self) {
+		self.map.begin_commit_lookups();
+	}
+
+	/// Whether an LRU eviction happened during the active commit lookup rounds.
+	pub fn row_cache_evicted_during_commit_lookups(&self) -> bool {
+		self.map.row_cache_evicted_during_commit_lookups()
+	}
+
+	/// Clears the commit lookup state on the overflow map.
+	pub fn finish_commit_lookups(&mut self) {
+		self.map.finish_commit_lookups();
+	}
+
 	/// Plans a commit's KV ops within `budget` bytes of entry, or returns the lookups it needs
 	/// first. The overflow deletes always fit, by purging when nothing else does; the recent
 	/// rows ride only when room is left.
