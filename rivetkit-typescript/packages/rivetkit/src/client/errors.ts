@@ -54,6 +54,10 @@ export function isActorDestroyed(group: string, code: string): boolean {
 	return group === "actor" && code === "destroyed";
 }
 
+export function isAuthForbidden(group: string, code: string): boolean {
+	return group === "auth" && code === "forbidden";
+}
+
 export function isActorNotFound(group: string, code: string): boolean {
 	return group === "actor" && code === "not_found";
 }

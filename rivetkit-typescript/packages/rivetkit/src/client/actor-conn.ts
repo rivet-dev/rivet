@@ -1143,6 +1143,18 @@ export class ActorConnRaw {
 				return;
 			}
 
+			// A refused subscription (`canSubscribe` returned false) closes the socket with
+			// `auth.forbidden`. Reconnecting re-sends the same subscription and is refused
+			// again at once, so the client would loop hundreds of times a second.
+			if (
+				error instanceof errors.ActorError &&
+				errors.isAuthForbidden(error.group, error.code)
+			) {
+				this.#connectionOpenError = error;
+				this.#setConnStatus("idle");
+				return;
+			}
+
 			// Automatically reconnect if we were connected
 			if (wasConnected && this.#authRetryAvailable) {
 				logger().debug({
