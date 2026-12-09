@@ -1158,8 +1158,7 @@ pub(crate) fn drive(state: &mut MaintainerState, fx: &mut Effects) {
 	let keys = std::mem::take(&mut state.unload_drive.dirty)
 		.into_iter()
 		.collect::<Vec<_>>();
-	let mut window_full_at = None;
-	'keys: for (position, key) in keys.iter().cloned().enumerate() {
+	for key in keys.iter().cloned() {
 		// A mark can outlive its unload.
 		if !state.unloading.contains_key(&key) {
 			continue;
@@ -1336,9 +1335,10 @@ pub(crate) fn drive(state: &mut MaintainerState, fx: &mut Effects) {
 			{
 				// Other members' open batches may still fill; without any, nothing can.
 				state.unload_drive.window_waiting.insert(key.clone());
+				// Stop enqueueing forgets for this volume. Do not break the outer key
+				// loop: later volumes may still need recovery or other unload steps.
 				if batches.is_empty() {
-					window_full_at = Some(position);
-					break 'keys;
+					break;
 				}
 				continue;
 			}
@@ -1404,13 +1404,6 @@ pub(crate) fn drive(state: &mut MaintainerState, fx: &mut Effects) {
 				send_forgets(state, worker, volumes, fx);
 			}
 		}
-	}
-	// Volumes after a full forget window were not evaluated; a finished forget marks them.
-	if let Some(position) = window_full_at {
-		state
-			.unload_drive
-			.window_waiting
-			.extend(keys[position + 1..].iter().cloned());
 	}
 	for (worker, volumes) in batches {
 		send_forgets(state, worker, volumes, fx);
