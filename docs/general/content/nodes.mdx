@@ -82,6 +82,12 @@ When a node shuts down, for example during a rolling deploy, it stops accepting 
 
 A node therefore needs the eviction delay plus the period plus the actor stop threshold to shut down. RivetKit waits that long by default, and whatever supervises the node must allow it too, for example with Kubernetes `terminationGracePeriodSeconds`.
 
+### Node crash
+
+If a node crashes, for example on `kill -9` or an out-of-memory kill, its actors stop answering. Rivet waits `pegboard.node_lost_threshold` (40 seconds by default) plus 5 seconds before it moves them to another node, so they are down for about 45 seconds. If no other node has room, they stay down.
+
+You can lower the wait with `RIVET__PEGBOARD__NODE_LOST_THRESHOLD` (milliseconds). The risk: nodes use the same wait. A node that cannot reach the control plane for that long, for example while the control plane restarts or the network drops, stops all of its actors, even though it is healthy. The actors come back on their next request with their stored data, but anything kept only in memory is lost. Set the wait longer than your longest control plane restart or network outage.
+
 ## Read pools and nodes
 
 ```bash
