@@ -39,3 +39,6 @@ tokio.workspace = true
 tower-http.workspace = true
 tracing.workspace = true
 
+[dev-dependencies]
+depot-types.workspace = true
+
