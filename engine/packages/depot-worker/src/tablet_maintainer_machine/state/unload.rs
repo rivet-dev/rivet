@@ -1159,8 +1159,7 @@ pub(crate) fn drive(state: &mut MaintainerState, fx: &mut Effects) {
 	let keys = std::mem::take(&mut state.unload_drive.dirty)
 		.into_iter()
 		.collect::<Vec<_>>();
-	let mut window_full_at = None;
-	'keys: for (position, key) in keys.iter().cloned().enumerate() {
+	for key in keys.iter().cloned() {
 		// A mark can outlive its unload.
 		if !state.unloading.contains_key(&key) {
 			continue;
@@ -1337,9 +1336,10 @@ pub(crate) fn drive(state: &mut MaintainerState, fx: &mut Effects) {
 			{
 				// Other members' open batches may still fill; without any, nothing can.
 				state.unload_drive.window_waiting.insert(key.clone());
+				// Stop enqueueing forgets for this volume. Do not break the outer key
+				// loop: later volumes may still need recovery or other unload steps.
 				if batches.is_empty() {
-					window_full_at = Some(position);
-					break 'keys;
+					break;
 				}
 				continue;
 			}
@@ -1405,13 +1405,6 @@ pub(crate) fn drive(state: &mut MaintainerState, fx: &mut Effects) {
 				send_forgets(state, worker, volumes, fx);
 			}
 		}
-	}
-	// Volumes after a full forget window were not evaluated; a finished forget marks them.
-	if let Some(position) = window_full_at {
-		state
-			.unload_drive
-			.window_waiting
-			.extend(keys[position + 1..].iter().cloned());
 	}
 	for (worker, volumes) in batches {
 		send_forgets(state, worker, volumes, fx);
@@ -1774,4 +1767,301 @@ fn finish(state: &mut MaintainerState, key: VolumeLogKey, fx: &mut Effects) {
 	state.pending_trims.remove(&key);
 	fx.cancel_timer(MaintainerTimer::UnloadRetry(key.clone()));
 	fx.cancel_timer(MaintainerTimer::UnloadRecoveryRetry(key));
+}
+
+/// Regression for rivet #6038: a saturated forget window must not stop `drive` from
+/// running recovery and other non-forget steps on later unloading volumes.
+#[cfg(all(test, debug_assertions))]
+mod issue_6038_forget_window {
+	use super::*;
+	use crate::tablet_maintainer_machine::{
+		Effects, check_incremental_drives,
+		state::{
+			LoadedVolume, MaintainerPhase, MaintainerState, Operation, claims, filesystem,
+			members::Members, record::SharedRecord,
+		},
+		types::{MaintainerConfig, OpId},
+	};
+	use bytes::Bytes;
+	use depot_types::VolumeLogKey;
+	use rivet_data::generated::{
+		depot_log_shard_v1::VolumeLogReplicaState,
+		depot_tablet_manifest_v1::Tablet,
+		shared_depot_types_v1::{
+			PartitionKeyHashRange, StorageWorkerDisk, TabletPhase, TabletReplicaSet, VolumeKey,
+			VolumeLogKey as WireVolumeLogKey, VolumeLogPosition, VolumeLogReplicaStatus,
+		},
+	};
+	use rivet_env::Clocks;
+	use rivet_state_machine::Entropy;
+	use rivet_topology::worker::WorkerId;
+	use std::collections::BTreeSet;
+
+	fn worker(byte: u8) -> WorkerId {
+		let mut id = [0u8; 16];
+		id[0] = byte;
+		WorkerId::from_bytes(id)
+	}
+
+	fn volume_log_key(name: u8) -> VolumeLogKey {
+		VolumeLogKey(WireVolumeLogKey {
+			volume_key: VolumeKey {
+				partition_key: Bytes::from_static(b"pk"),
+				name: Some(Bytes::from(vec![name])),
+			},
+			volume_incarnation: {
+				let mut incarnation = [0u8; 16];
+				incarnation[0] = 1;
+				incarnation
+			},
+		})
+	}
+
+	fn replica_at(cold_seq: u64, appended_seq: u64) -> VolumeLogReplicaState {
+		let cold = VolumeLogPosition {
+			volume_seq: cold_seq,
+			client_epoch: 0,
+		};
+		VolumeLogReplicaState {
+			creation: None,
+			learner_replica_set_version: 0,
+			status: VolumeLogReplicaStatus::InSync,
+			replica_incarnation: [1; 16],
+			claimed_client: None,
+			claimed_holder: None,
+			cold: cold.clone(),
+			appended: VolumeLogPosition {
+				volume_seq: appended_seq,
+				client_epoch: 0,
+			},
+			known_committed_volume_seq: cold_seq,
+			lost_entries: false,
+		}
+	}
+
+	fn volume_row(key: &VolumeLogKey, cold_seq: u64) -> FsVolumeRecord {
+		FsVolumeRecord {
+			partition_key: key.0.volume_key.partition_key.clone(),
+			name: key.0.volume_key.name.clone(),
+			volume_incarnation: key.0.volume_incarnation,
+			status: FsVolumeStatus::Live,
+			cold: VolumeLogPosition {
+				volume_seq: cold_seq,
+				client_epoch: 0,
+			},
+			recent_writes: Vec::new(),
+			base_chain: Vec::new(),
+			retention: None,
+			incarnation_epoch: 0,
+			fork_pinned_through: None,
+			created_at_fork: None,
+			deleted_at_fork: None,
+			lazy_fork: None,
+			metadata_local: false,
+		}
+	}
+
+	fn loaded_volume(workers: &[WorkerId], cold_seq: u64, appended_seq: u64) -> LoadedVolume {
+		let mut members = Members::new();
+		for worker in workers {
+			members.insert(worker.clone(), replica_at(cold_seq, appended_seq));
+		}
+		LoadedVolume {
+			members,
+			last_activity: 0,
+			creation: None,
+			unacknowledged_cold_open: None,
+			stored_row: None,
+			status: Default::default(),
+		}
+	}
+
+	fn unloading_at_row(workers: &[WorkerId]) -> Unloading {
+		Unloading {
+			row_check: RowCheck::Checked,
+			reason: UnloadReason::Requested,
+			requested_client: None,
+			abandoned_create: false,
+			remaining: workers.iter().cloned().collect(),
+			confirmed: BTreeSet::new(),
+			closed: None,
+			waiting: BTreeSet::new(),
+			recovery_backoff: false,
+			began_boot_ms: 0,
+			notices: CloseNotices::None,
+		}
+	}
+
+	fn tablet(workers: &[WorkerId]) -> Tablet {
+		let disks = workers
+			.iter()
+			.map(|worker| {
+				let bytes = *worker.as_bytes();
+				StorageWorkerDisk {
+					worker_id: bytes,
+					disk_incarnation: [1; 16],
+				}
+			})
+			.collect::<Vec<_>>();
+		let members = disks.iter().map(|disk| disk.worker_id).collect();
+		Tablet {
+			id: [9; 16],
+			hash_range: PartitionKeyHashRange::full(),
+			maintainer: Some(workers[0].as_bytes().to_owned()),
+			tablet_grant_epoch: 1,
+			granted_at: 0,
+			replica_set: TabletReplicaSet {
+				disks,
+				tablet_replica_set_version: 1,
+				members,
+				phase: TabletPhase::Stable,
+			},
+			phase_started_at: 0,
+			split: None,
+			parent_tablet_id: None,
+			parent_range_start: None,
+			version_marks: Vec::new(),
+		}
+	}
+
+	fn saturate_forget_window(state: &mut MaintainerState) {
+		let worker = worker(1);
+		let dummy = volume_log_key(b'z');
+		let cold = VolumeLogPosition {
+			volume_seq: 0,
+			client_epoch: 0,
+		};
+		let max = state.config.tuning().max_forgets_in_flight as usize;
+		for id in 1..=max {
+			state.operations.insert(
+				OpId(id as u64),
+				Operation::ForgetVolumes {
+					worker: worker.clone(),
+					volumes: vec![(dummy.clone(), cold.clone())],
+					detached: BTreeSet::new(),
+				},
+			);
+		}
+		state.next_op_id = max as u64;
+	}
+
+	fn register_for_filesystem(
+		state: &mut MaintainerState,
+		key: &VolumeLogKey,
+		record: FsVolumeRecord,
+	) {
+		if state.filesystem.volumes.contains_key(key) {
+			return;
+		}
+		let cold = record.cold.clone();
+		state.filesystem.volumes.insert(
+			key.clone(),
+			filesystem::Volume {
+				applied: cold.clone(),
+				settled: cold.clone(),
+				resolver: depot_fs_core::txn::Resolver::new(claims::base_of(key).1, cold.clone()),
+				epochs: Default::default(),
+				record: SharedRecord::new(record),
+				record_persisted: true,
+				unflushed_bytes: 0,
+				due_boot_ms: None,
+				flush_requested: false,
+				retention_checked_boot_ms: state.now_boot_ms,
+				retention_checkpoint_seq: None,
+				retry_wait: false,
+				unavailable_sources: BTreeSet::new(),
+				entry_bytes: 0,
+			},
+		);
+		filesystem::mark_candidate(state, key);
+	}
+
+	fn forgetting_state() -> MaintainerState {
+		let workers = [worker(1), worker(2), worker(3)];
+		let mut state =
+			MaintainerState::new(tablet(&workers), MaintainerConfig::default()).expect("tablet");
+		state.phase = MaintainerPhase::Serving;
+
+		let cold_seq = 10;
+		for name in [b'a', b'b'] {
+			let key = volume_log_key(name);
+			let row = volume_row(&key, cold_seq);
+			let mut volume = loaded_volume(&workers, cold_seq, cold_seq);
+			volume.stored_row = Some(SharedRecord::new(row));
+			state.loaded_volumes.insert(key.clone(), volume);
+			state
+				.unloading
+				.insert(key.clone(), unloading_at_row(&workers));
+			register_for_filesystem(&mut state, &key, volume_row(&key, cold_seq));
+		}
+
+		let recovery_key = volume_log_key(b'c');
+		let recovery_row = volume_row(&recovery_key, cold_seq);
+		let mut recovery_volume = loaded_volume(&workers, cold_seq, cold_seq + 5);
+		recovery_volume.stored_row = Some(SharedRecord::new(recovery_row.clone()));
+		register_for_filesystem(&mut state, &recovery_key, recovery_row);
+		state
+			.loaded_volumes
+			.insert(recovery_key.clone(), recovery_volume);
+		state
+			.unloading
+			.insert(recovery_key.clone(), unloading_at_row(&workers));
+
+		saturate_forget_window(&mut state);
+		// Incremental pass: only the volume whose row read just finished is marked.
+		state.unload_drive.dirty.insert(recovery_key);
+		state
+	}
+
+	fn recover_volume_started(state: &MaintainerState, key: &VolumeLogKey) -> bool {
+		state.operations.values().any(|operation| {
+			matches!(
+				operation,
+				Operation::RecoverVolume { key: volume, .. } if volume == key
+			)
+		})
+	}
+
+	#[test]
+	fn full_unload_pass_starts_recovery_behind_saturated_forget_window() {
+		let recovery_key = volume_log_key(b'c');
+		let clocks = Clocks {
+			boot_ms: 0,
+			unix_ms: 0,
+		};
+
+		let mut full = forgetting_state();
+		mark_all(&mut full);
+		let mut effects = Effects::new(clocks);
+		drive(&mut full, &mut effects);
+		assert!(
+			recover_volume_started(&full, &recovery_key),
+			"full pass must start unload recovery for a later volume"
+		);
+		assert!(
+			full.unload_drive
+				.window_waiting
+				.contains(&volume_log_key(b'a')),
+			"earlier volumes park in the forget window wait set"
+		);
+
+		let mut incremental = forgetting_state();
+		let mut effects = Effects::new(clocks);
+		drive(&mut incremental, &mut effects);
+		assert!(
+			recover_volume_started(&incremental, &recovery_key),
+			"incremental pass must start the same recovery"
+		);
+	}
+
+	#[test]
+	fn incremental_drive_oracle_matches_full_pass_at_saturated_forget_window() {
+		let mut state = forgetting_state();
+		let mut effects = Effects::new(Clocks {
+			boot_ms: 0,
+			unix_ms: 0,
+		});
+		check_incremental_drives(&mut state, Entropy([0u8; 32]), &mut effects)
+			.expect("incremental and full maintainer drives must agree");
+	}
 }
