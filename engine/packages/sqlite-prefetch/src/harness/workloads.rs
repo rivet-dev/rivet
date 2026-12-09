@@ -571,3 +571,36 @@ fn b4_measure(h: &mut Harness) {
 	}
 	h.mark("ops");
 }
+
+#[cfg(test)]
+mod issue_6036 {
+	use super::Harness;
+	use crate::harness::server::Strategy;
+
+	/// Matches the overflow LRU thrash from rivet-dev/rivet#6036: more than
+	/// [`crate::overflow::ROW_CACHE_ROWS`] suspect chains during one commit must not walk all
+	/// [`crate::driver::COMMIT_LOOKUP_ROUNDS`] lookup rounds.
+	#[test]
+	fn commit_prefetch_purges_after_row_cache_eviction() {
+		let h = &mut Harness::new(Strategy::Library);
+		h.exec("CREATE TABLE blobs (id INTEGER PRIMARY KEY, data BLOB)");
+		h.exec(
+			"WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 10_000)
+			INSERT INTO blobs SELECT i, zeroblob(8192) FROM n",
+		);
+		h.reopen();
+		h.set_pager_cache_pages(64);
+		h.query("SELECT id, data FROM blobs");
+		h.begin();
+		h.exec("BEGIN");
+		h.exec("DELETE FROM blobs WHERE id <= 9000");
+		h.exec("COMMIT");
+		let report = h.report("issue_6036_mass_delete", Strategy::Library);
+		assert!(
+			report.commit_lookups < 1_000,
+			"commit prefetch should purge once the row cache evicts during lookup rounds, got {} depot lookups during commit planning",
+			report.commit_lookups
+		);
+		h.leak_check("issue_6036_mass_update");
+	}
+}

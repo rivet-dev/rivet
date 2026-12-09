@@ -141,6 +141,10 @@ pub struct OverflowMap {
 	pub(crate) read_trunks: BTreeMap<Pgno, page::Trunk>,
 	geometry: Geometry,
 	pub(crate) stats: MapStats,
+	/// Whether a commit's lookup rounds are touching the LRU row cache.
+	commit_lookups_active: bool,
+	/// Set when [`Self::evict`] drops a chain while [`Self::commit_lookups_active`].
+	row_cache_evicted_during_commit_lookups: bool,
 }
 
 /// Counts the testing VFS reports.
@@ -164,6 +168,19 @@ impl OverflowMap {
 
 	pub fn cached_rows(&self) -> usize {
 		self.cached_rows
+	}
+
+	pub(crate) fn begin_commit_lookups(&mut self) {
+		self.commit_lookups_active = true;
+		self.row_cache_evicted_during_commit_lookups = false;
+	}
+
+	pub(crate) fn finish_commit_lookups(&mut self) {
+		self.commit_lookups_active = false;
+	}
+
+	pub(crate) fn row_cache_evicted_during_commit_lookups(&self) -> bool {
+		self.row_cache_evicted_during_commit_lookups
 	}
 
 	/// Bytes this map holds in memory, roughly, for the process cache budget.
@@ -303,6 +320,9 @@ impl OverflowMap {
 			self.chain_ticks.remove(&head);
 			self.forget_chain(head);
 			self.empty = false;
+			if self.commit_lookups_active {
+				self.row_cache_evicted_during_commit_lookups = true;
+			}
 		}
 	}
 
