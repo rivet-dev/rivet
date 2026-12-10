@@ -340,6 +340,7 @@ impl RegistryDispatcher {
 			conn_id = ?conn.id(),
 			"inspector RPC: dispatching to actor task"
 		);
+		let request_connection = DisconnectOnDrop::new(conn.clone());
 		let output = dispatch_action_through_task(
 			&instance.dispatch,
 			&instance.ctx,
@@ -357,7 +358,7 @@ impl RegistryDispatcher {
 			),
 			Err(error) => tracing::warn!(action_name, ?error, "inspector RPC: action errored"),
 		}
-		if let Err(error) = conn.disconnect(None).await {
+		if let Err(error) = request_connection.disconnect().await {
 			tracing::warn!(
 				?error,
 				action_name,
