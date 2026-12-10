@@ -215,7 +215,10 @@ describeDriverMatrix("Actor Conn Hibernation", (driverTestConfig) => {
 				await hibernatingActor.triggerSleep();
 				expect(await slowPing).toBe("pong");
 
-				await waitFor(driverTestConfig, HIBERNATION_SLEEP_TIMEOUT + 100);
+				await waitFor(
+					driverTestConfig,
+					HIBERNATION_SLEEP_TIMEOUT + 100,
+				);
 
 				// The message that wakes the actor must be delivered on the same socket.
 				expect(await hibernatingActor.ping()).toBe("pong");
@@ -224,7 +227,8 @@ describeDriverMatrix("Actor Conn Hibernation", (driverTestConfig) => {
 				expect(actorCounts.sleepCount).toBe(1);
 				expect(actorCounts.wakeCount).toBe(2);
 
-				const lifecycle = await hibernatingActor.getConnLifecycleCounts();
+				const lifecycle =
+					await hibernatingActor.getConnLifecycleCounts();
 				expect(lifecycle.connectCount).toBe(1);
 				expect(lifecycle.disconnectCount).toBe(0);
 				expect(openCount).toBe(1);
