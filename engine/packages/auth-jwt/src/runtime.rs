@@ -101,6 +101,144 @@ struct CacheState {
 	last_attempt_boot_ms: Option<u64>,
 	last_unknown_boot_ms: Option<u64>,
 }
+/// A token whose signature already verified, with the key and ring parameters it was decoded
+/// against. Signature verification is a pure function of the token and the public key, so a hit
+/// for the same public key, issuer and audience only re-runs the time- and ring-dependent checks.
+struct VerifiedSignature {
+	public_key: [u8; crate::keys::PUBLIC_KEY_BYTES],
+	issuer: String,
+	audience: String,
+	token: DecodedToken,
+}
+
+/// Bound on remembered verified tokens. Clients reuse one token for many requests, so a few
+/// thousand entries cover every live client.
+const VERIFIED_SIGNATURES_CAPACITY: usize = 4096;
+
+/// Tokens whose Ed25519 signature verified, by SHA-256 of the token text. When full, each new
+/// token evicts the oldest one, so no insertion drops more than one entry under the lock.
+#[derive(Default)]
+struct VerifiedSignatures {
+	entries: std::collections::HashMap<[u8; 32], VerifiedSignature>,
+	order: std::collections::VecDeque<[u8; 32]>,
+}
+
+impl VerifiedSignatures {
+	/// The decoded token, when this text verified against the same public key, issuer and
+	/// audience.
+	fn get(
+		&self,
+		digest: &[u8; 32],
+		public_key: &[u8; crate::keys::PUBLIC_KEY_BYTES],
+		issuer: &str,
+		audience: &str,
+	) -> Option<DecodedToken> {
+		self.entries
+			.get(digest)
+			.filter(|hit| {
+				&hit.public_key == public_key && hit.issuer == issuer && hit.audience == audience
+			})
+			.map(|hit| hit.token.clone())
+	}
+
+	/// Remembers `verified`, and returns the entry it evicted, for the caller to drop after it
+	/// releases the lock.
+	fn insert(
+		&mut self,
+		digest: [u8; 32],
+		verified: VerifiedSignature,
+	) -> Option<VerifiedSignature> {
+		if let Some(entry) = self.entries.get_mut(&digest) {
+			*entry = verified;
+			return None;
+		}
+		let evicted = if self.entries.len() >= VERIFIED_SIGNATURES_CAPACITY {
+			self.order
+				.pop_front()
+				.and_then(|oldest| self.entries.remove(&oldest))
+		} else {
+			None
+		};
+		self.order.push_back(digest);
+		self.entries.insert(digest, verified);
+		evicted
+	}
+}
+
+/// The checks `decode` makes against the current time, which a remembered token runs again.
+fn check_token_times(claims: &Claims, now_seconds: u64) -> Result<(), TokenError> {
+	if claims.iat > now_seconds.saturating_add(PROTOCOL_CLOCK_SKEW) {
+		return Err(TokenError::IssuedInFuture);
+	}
+	if now_seconds >= claims.exp.saturating_add(PROTOCOL_CLOCK_SKEW) {
+		return Err(TokenError::Expired);
+	}
+	Ok(())
+}
+
+/// Verifies `token`, signed with key `kid`, against `ring` at `now` (Unix ms): the key must be in
+/// the ring and not past its retiring deadline, the signature must verify (or have verified
+/// before against the same public key, issuer and audience), and the time and lifecycle checks
+/// run every time.
+fn verify_against_ring(
+	verified: &parking_lot::Mutex<VerifiedSignatures>,
+	ring: &SigningKeyRing,
+	token: &str,
+	kid: KeyId,
+	now: i64,
+) -> Result<DecodedToken> {
+	let key = ring
+		.all_public_keys()
+		.find(|key| key.kid == kid)
+		.ok_or(TokenError::InvalidKeyId)?;
+	if ring
+		.retiring
+		.iter()
+		.any(|key| key.key.kid == kid && now >= key.verify_until_ts)
+	{
+		return Err(TokenError::Expired.into());
+	}
+	let now_seconds: u64 = now.div_euclid(1000).try_into()?;
+	let issuer = &ring.issuer_state.active.issuer;
+	let digest: [u8; 32] = {
+		use sha2::Digest;
+		sha2::Sha256::digest(token.as_bytes()).into()
+	};
+	let cached = verified
+		.lock()
+		.get(&digest, &key.public_key, issuer, &ring.audience);
+	let decoded = match cached {
+		Some(cached) => {
+			check_token_times(&cached.claims, now_seconds)?;
+			cached
+		}
+		None => {
+			let decoded = decode(
+				token,
+				&key.verification_key(),
+				DecodeOptions {
+					issuer,
+					audience: &ring.audience,
+					now: now_seconds,
+				},
+			)?;
+			let evicted = verified.lock().insert(
+				digest,
+				VerifiedSignature {
+					public_key: key.public_key,
+					issuer: issuer.clone(),
+					audience: ring.audience.clone(),
+					token: decoded.clone(),
+				},
+			);
+			drop(evicted);
+			decoded
+		}
+	};
+	crate::validation::validate_lifecycle(&decoded, ring, kid, now_seconds)?;
+	Ok(decoded)
+}
+
 /// Shared by EngineContext clones. Construction performs no I/O or task spawning.
 /// Concurrent misses coalesce under this mutex; successful verification needs only memory.
 pub struct Cache {
@@ -108,6 +246,9 @@ pub struct Cache {
 	store: Arc<dyn ObjectStore>,
 	config: Config,
 	state: Mutex<CacheState>,
+	/// Tokens whose Ed25519 signature verified, by SHA-256 of the token text. Ed25519
+	/// verification dominates per-request auth cost (~60 us); a hit skips only that.
+	verified: parking_lot::Mutex<VerifiedSignatures>,
 }
 impl Cache {
 	pub fn new(env: Arc<dyn Env>, store: Arc<dyn ObjectStore>, config: Config) -> Self {
@@ -116,6 +257,7 @@ impl Cache {
 			store,
 			config,
 			state: Mutex::new(CacheState::default()),
+			verified: parking_lot::Mutex::new(VerifiedSignatures::default()),
 		}
 	}
 	async fn ring(&self, signing: bool, kid: Option<KeyId>) -> Result<SigningKeyRing> {
@@ -237,32 +379,7 @@ impl Cache {
 			.await
 			.map_err(|_| rivet_auth_policy::errors::Auth::VerificationUnavailable.build())?;
 		let now = self.env.clock().observe()?.unix_ms;
-		let key = ring
-			.all_public_keys()
-			.find(|key| key.kid == kid)
-			.ok_or(TokenError::InvalidKeyId)?;
-		if ring
-			.retiring
-			.iter()
-			.any(|key| key.key.kid == kid && now >= key.verify_until_ts)
-		{
-			return Err(TokenError::Expired.into());
-		}
-		let token = decode(
-			token,
-			&key.verification_key(),
-			DecodeOptions {
-				issuer: &ring.issuer_state.active.issuer,
-				audience: &ring.audience,
-				now: now.div_euclid(1000).try_into()?,
-			},
-		)?;
-		crate::validation::validate_lifecycle(
-			&token,
-			&ring,
-			kid,
-			now.div_euclid(1000).try_into()?,
-		)?;
+		let token = verify_against_ring(&self.verified, &ring, token, kid, now)?;
 		let authorization_deadline = token.claims.exp.saturating_add(PROTOCOL_CLOCK_SKEW);
 		Ok(VerifiedJwt {
 			token,
@@ -330,4 +447,232 @@ fn refresh_deadline(ring: &SigningKeyRing, config: &Config, now: rivet_env::Cloc
 		lease
 	};
 	Ok(now.boot_ms.saturating_add(delay))
+}
+
+#[cfg(test)]
+mod verified_signature_tests {
+	use super::*;
+	use rivet_auth_policy::{OperationKind, OwnedGrant, ResourceKind, Scope};
+
+	const ISSUER: &str = "https://issuer.test";
+	const AUDIENCE: &str = "rivet";
+	const NOW_SECONDS: u64 = 1_800_000_000;
+	const NOW: i64 = NOW_SECONDS as i64 * 1000;
+
+	fn ring(active: SigningKeyRecord, retiring: Vec<RetiringKey>) -> SigningKeyRing {
+		SigningKeyRing {
+			claims_version: CLAIMS_VERSION,
+			issuer_state: IssuerState {
+				active: ActiveIssuer {
+					issuer: ISSUER.into(),
+					activated_ts: 0,
+					config_generation: 1,
+				},
+				retiring: Vec::new(),
+				history: Vec::new(),
+			},
+			audience: AUDIENCE.into(),
+			leader_datacenter_id: 1,
+			leader_epoch: 1,
+			leader_config_generation: 1,
+			generation: 1,
+			active: ActiveKey {
+				key: active,
+				activated_ts: 0,
+				sign_until_ts: i64::MAX / 2,
+			},
+			pending: None,
+			retiring,
+			last_emergency_receipt: None,
+		}
+	}
+
+	fn sign(key: &SigningKey, iat: u64, exp: u64) -> String {
+		let grants = ValidatedGrantSet::new(
+			"ns".to_string(),
+			[OwnedGrant {
+				namespace: Scope::Id("ns".to_string()),
+				resource: ResourceKind::Actor,
+				target: Scope::Any,
+				operations: vec![OperationKind::Read],
+			}],
+		)
+		.unwrap();
+		let claims = Claims {
+			rivet_ver: CLAIMS_VERSION,
+			iss: ISSUER.into(),
+			aud: AUDIENCE.into(),
+			sub: None,
+			iat,
+			exp,
+			jti: TokenId::from_bytes([7; 16]).to_string(),
+			rivet_ns: "ns".into(),
+			rivet_grants: encode_grants(&grants).unwrap(),
+		};
+		encode(key, &claims).unwrap()
+	}
+
+	fn verify(
+		cache: &parking_lot::Mutex<VerifiedSignatures>,
+		ring: &SigningKeyRing,
+		token: &str,
+		now: i64,
+	) -> Result<DecodedToken> {
+		verify_against_ring(cache, ring, token, peek_header(token).unwrap().kid, now)
+	}
+
+	fn token_error(result: Result<DecodedToken>) -> TokenError {
+		result.unwrap_err().downcast::<TokenError>().unwrap()
+	}
+
+	fn remembered(cache: &parking_lot::Mutex<VerifiedSignatures>) -> usize {
+		cache.lock().entries.len()
+	}
+
+	#[test]
+	fn a_verified_token_is_remembered_and_then_accepted_from_memory() {
+		let active = SigningKeyRecord::generate(0).unwrap();
+		let token = sign(&active.signing_key, NOW_SECONDS, NOW_SECONDS + 600);
+		let ring = ring(active, Vec::new());
+		let cache = parking_lot::Mutex::new(VerifiedSignatures::default());
+
+		let first = verify(&cache, &ring, &token, NOW).unwrap();
+		assert_eq!(remembered(&cache), 1);
+		let second = verify(&cache, &ring, &token, NOW + 1_000).unwrap();
+		assert_eq!(first.claims, second.claims);
+		assert_eq!(remembered(&cache), 1);
+	}
+
+	#[test]
+	fn a_remembered_token_still_expires_and_still_refuses_a_future_issue_time() {
+		let active = SigningKeyRecord::generate(0).unwrap();
+		let token = sign(&active.signing_key, NOW_SECONDS, NOW_SECONDS + 600);
+		let ring = ring(active, Vec::new());
+		let cache = parking_lot::Mutex::new(VerifiedSignatures::default());
+		verify(&cache, &ring, &token, NOW).unwrap();
+
+		let expired = NOW + ((600 + PROTOCOL_CLOCK_SKEW) as i64) * 1000;
+		assert!(matches!(
+			token_error(verify(&cache, &ring, &token, expired)),
+			TokenError::Expired
+		));
+		let before_issue = NOW - ((PROTOCOL_CLOCK_SKEW + 1) as i64) * 1000;
+		assert!(matches!(
+			token_error(verify(&cache, &ring, &token, before_issue)),
+			TokenError::IssuedInFuture
+		));
+	}
+
+	#[test]
+	fn a_remembered_token_is_refused_once_its_key_leaves_the_ring() {
+		let revoked = SigningKeyRecord::generate(0).unwrap();
+		let token = sign(&revoked.signing_key, NOW_SECONDS, NOW_SECONDS + 600);
+		let cache = parking_lot::Mutex::new(VerifiedSignatures::default());
+		verify(&cache, &ring(revoked, Vec::new()), &token, NOW).unwrap();
+
+		// An emergency rotation replaces the active key without keeping it as retiring.
+		let replacement = ring(SigningKeyRecord::generate(0).unwrap(), Vec::new());
+		assert!(matches!(
+			token_error(verify(&cache, &replacement, &token, NOW)),
+			TokenError::InvalidKeyId
+		));
+	}
+
+	#[test]
+	fn a_remembered_token_is_refused_past_its_retiring_keys_verify_deadline() {
+		let old = SigningKeyRecord::generate(0).unwrap();
+		let token = sign(&old.signing_key, NOW_SECONDS, NOW_SECONDS + 600);
+		let cache = parking_lot::Mutex::new(VerifiedSignatures::default());
+		let retiring = RetiringKey {
+			key: old.public.clone(),
+			retired_ts: NOW,
+			max_token_exp_ts: NOW + 600_000,
+			verify_until_ts: NOW + 60_000,
+		};
+		let rotated = ring(SigningKeyRecord::generate(0).unwrap(), vec![retiring]);
+		verify(&cache, &ring(old, Vec::new()), &token, NOW).unwrap();
+		verify(&cache, &rotated, &token, NOW + 1_000).unwrap();
+
+		assert!(matches!(
+			token_error(verify(&cache, &rotated, &token, NOW + 60_000)),
+			TokenError::Expired
+		));
+	}
+
+	#[test]
+	fn the_same_key_id_with_other_key_material_is_not_a_hit() {
+		let original = SigningKeyRecord::generate(0).unwrap();
+		let token = sign(&original.signing_key, NOW_SECONDS, NOW_SECONDS + 600);
+		let cache = parking_lot::Mutex::new(VerifiedSignatures::default());
+		verify(&cache, &ring(original.clone(), Vec::new()), &token, NOW).unwrap();
+
+		let impostor =
+			SigningKey::from_seed(original.public.kid, [9; crate::keys::PRIVATE_KEY_BYTES]);
+		assert_ne!(impostor.public_key(), original.public.public_key);
+		let reused_kid = ring(
+			SigningKeyRecord {
+				public: PublicKeyRecord {
+					kid: original.public.kid,
+					algorithm: Algorithm::Ed25519,
+					public_key: impostor.public_key(),
+					created_ts: 0,
+				},
+				signing_key: impostor,
+			},
+			Vec::new(),
+		);
+		assert!(matches!(
+			token_error(verify(&cache, &reused_kid, &token, NOW)),
+			TokenError::InvalidSignature
+		));
+	}
+
+	#[test]
+	fn a_changed_issuer_or_audience_is_not_a_hit() {
+		let active = SigningKeyRecord::generate(0).unwrap();
+		let token = sign(&active.signing_key, NOW_SECONDS, NOW_SECONDS + 600);
+		let ring = ring(active, Vec::new());
+		let cache = parking_lot::Mutex::new(VerifiedSignatures::default());
+		verify(&cache, &ring, &token, NOW).unwrap();
+
+		let mut other_issuer = ring.clone();
+		other_issuer.issuer_state.active.issuer = "https://other.test".into();
+		assert!(matches!(
+			token_error(verify(&cache, &other_issuer, &token, NOW)),
+			TokenError::InvalidClaims
+		));
+		let mut other_audience = ring.clone();
+		other_audience.audience = "other".into();
+		assert!(matches!(
+			token_error(verify(&cache, &other_audience, &token, NOW)),
+			TokenError::InvalidClaims
+		));
+	}
+
+	#[test]
+	fn a_full_cache_evicts_its_oldest_token_one_at_a_time() {
+		let active = SigningKeyRecord::generate(0).unwrap();
+		let token = sign(&active.signing_key, NOW_SECONDS, NOW_SECONDS + 600);
+		let ring = ring(active, Vec::new());
+		let cache = parking_lot::Mutex::new(VerifiedSignatures::default());
+		let decoded = verify(&cache, &ring, &token, NOW).unwrap();
+		let entry = || VerifiedSignature {
+			public_key: ring.active.key.public.public_key,
+			issuer: ISSUER.into(),
+			audience: AUDIENCE.into(),
+			token: decoded.clone(),
+		};
+		let mut guard = cache.lock();
+		for i in 1..VERIFIED_SIGNATURES_CAPACITY {
+			let mut digest = [0; 32];
+			digest[..8].copy_from_slice(&(i as u64).to_le_bytes());
+			assert!(guard.insert(digest, entry()).is_none());
+		}
+		assert_eq!(guard.entries.len(), VERIFIED_SIGNATURES_CAPACITY);
+		assert!(guard.insert([0xff; 32], entry()).is_some());
+		assert_eq!(guard.entries.len(), VERIFIED_SIGNATURES_CAPACITY);
+		drop(guard);
+		// The oldest entry was the real token, so it verifies again from scratch.
+		verify(&cache, &ring, &token, NOW).unwrap();
+	}
 }
