@@ -18,6 +18,94 @@ pub struct LifecycleState {
 	pub transition: Transition,
 	pub alarm_ts: Option<i64>,
 	pub retry_backoff_state: RetryBackoffState,
+	/// Set while a start that delivers a due alarm has not reached a running actor yet.
+	#[serde(default)]
+	pub alarm_delivery: Option<AlarmDelivery>,
+}
+
+/// A due alarm whose wake has not reached a running actor yet. When the start fails, the
+/// workflow sets a new alarm from this instead of dropping the alarm.
+#[derive(Deserialize, Serialize)]
+pub struct AlarmDelivery {
+	/// Failed starts so far, which sets the wait before the next wake.
+	pub attempt: u32,
+	/// When the latest start for this alarm began.
+	pub start_ts: i64,
+	/// Alarm to set once the current batch of signals is processed. See `apply_alarm_retry`.
+	#[serde(default)]
+	pub pending_retry_ts: Option<i64>,
+}
+
+impl AlarmDelivery {
+	/// Records a start that delivers a due alarm, keeping the count of earlier failed starts.
+	pub fn record_start(delivery: &mut Option<AlarmDelivery>, now: i64) {
+		let attempt = delivery.as_ref().map_or(0, |d| d.attempt);
+		*delivery = Some(AlarmDelivery {
+			attempt,
+			start_ts: now,
+			pending_retry_ts: None,
+		});
+	}
+
+	/// Schedules another wake after a failed start: 2s doubling per failed start, capped at
+	/// 60s, plus up to a quarter more that is fixed per actor so actors sharing an alarm time
+	/// spread out.
+	pub fn schedule_retry(&mut self, actor_id: Id) {
+		const BASE_MS: i64 = 2_000;
+		const MAX_MS: i64 = 60_000;
+
+		let delay = (BASE_MS << self.attempt.min(5)).min(MAX_MS);
+		let seed = actor_id
+			.to_string()
+			.bytes()
+			.fold(0xcbf29ce484222325u64, |h, b| {
+				(h ^ b as u64).wrapping_mul(0x100000001b3)
+			})
+			.wrapping_add(self.attempt as u64);
+		let jitter = (seed % (delay as u64 / 4 + 1)) as i64;
+
+		self.pending_retry_ts = Some(self.start_ts + delay + jitter);
+		self.attempt = self.attempt.saturating_add(1);
+
+		tracing::warn!(
+			?actor_id,
+			attempt = self.attempt,
+			retry_ts = self.start_ts + delay + jitter,
+			"start for a due alarm failed, will wake the actor again. check that the runner pool is reachable",
+		);
+	}
+}
+
+/// Sets the alarm scheduled by `AlarmDelivery::schedule_retry` if the actor is still asleep.
+///
+/// This runs after every signal of an iteration is processed rather than when the start
+/// fails. Whether `alarm_ts` is set decides if a `Wake` or `Lost` reads the time, so setting it
+/// mid-batch would make later signals run activities that older engines do not. That would make
+/// workflow history diverge when an engine of the other version replays the iteration during
+/// a rolling deploy or rollback.
+pub fn apply_alarm_retry(state: &mut LifecycleState) {
+	let Some(retry_ts) = state
+		.alarm_delivery
+		.as_mut()
+		.and_then(|d| d.pending_retry_ts.take())
+	else {
+		return;
+	};
+
+	match state.transition {
+		Transition::Sleeping => {
+			state.alarm_ts = Some(state.alarm_ts.map_or(retry_ts, |ts| ts.min(retry_ts)));
+		}
+		// A later signal in the batch already started the actor again.
+		Transition::Allocating { .. }
+		| Transition::Starting { .. }
+		| Transition::Running { .. }
+		| Transition::SleepIntent { .. }
+		| Transition::StopIntent { .. }
+		| Transition::GoingAway { .. }
+		| Transition::Destroying { .. }
+		| Transition::Reallocating { .. } => {}
+	}
 }
 
 impl LifecycleState {
@@ -30,6 +118,7 @@ impl LifecycleState {
 			},
 			alarm_ts: None,
 			retry_backoff_state: RetryBackoffState::default(),
+			alarm_delivery: None,
 		}
 	}
 }
@@ -668,8 +757,28 @@ pub async fn handle_stopped(
 
 		if now >= alarm_ts {
 			state.alarm_ts = None;
+			AlarmDelivery::record_start(&mut state.alarm_delivery, now);
 			decision = Decision::Reallocate;
 		}
+	}
+
+	// A start that was delivering an alarm failed before the actor ran. Wake the actor again
+	// later instead of letting it sleep with no alarm. The actor still goes to Sleeping, so a
+	// request wakes it right away. A start that was going to destroy the actor is not retried.
+	if let (
+		Decision::Sleep,
+		Transition::Allocating {
+			destroy_after_start: false,
+			..
+		}
+		| Transition::Starting {
+			destroy_after_start: false,
+			..
+		},
+		Some(delivery),
+	) = (&decision, &state.transition, &mut state.alarm_delivery)
+	{
+		delivery.schedule_retry(input.actor_id);
 	}
 
 	let stopped_res = match decision {

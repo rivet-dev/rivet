@@ -267,6 +267,8 @@ pub async fn pegboard_actor2(ctx: &mut WorkflowCtx, input: &Input) -> Result<()>
 					}
 				}
 
+				runtime::apply_alarm_retry(state);
+
 				Ok(Loop::Continue)
 			}
 			.boxed()
@@ -610,6 +612,10 @@ async fn listen_for_signals(
 			{
 				state.transition = Transition::Sleeping;
 
+				if let Some(delivery) = &mut state.alarm_delivery {
+					delivery.schedule_retry(input.actor_id);
+				}
+
 				Vec::new()
 			} else {
 				let signals = if let Some(next_retry_ts) = next_retry_ts {
@@ -798,6 +804,9 @@ async fn process_signal(
 									})
 									.await?;
 								} else {
+									// The actor runs any due alarm itself from here on.
+									state.alarm_delivery = None;
+
 									// Transition to starting
 									state.transition = Transition::Running {
 										envoy: runtime::EnvoyState::new(sig.envoy_key.clone(), now),
@@ -903,6 +912,22 @@ async fn process_signal(
 
 				if now >= alarm_ts {
 					state.alarm_ts = None;
+
+					// Remember the alarm until the actor runs, so a failed start wakes it again.
+					// A running actor already handles its own alarms.
+					match &state.transition {
+						Transition::Running { .. } => {}
+						Transition::Allocating { .. }
+						| Transition::Starting { .. }
+						| Transition::SleepIntent { .. }
+						| Transition::StopIntent { .. }
+						| Transition::GoingAway { .. }
+						| Transition::Destroying { .. }
+						| Transition::Sleeping
+						| Transition::Reallocating { .. } => {
+							runtime::AlarmDelivery::record_start(&mut state.alarm_delivery, now);
+						}
+					}
 				}
 			}
 
@@ -965,6 +990,10 @@ async fn process_signal(
 				Transition::Reallocating { .. } => {
 					// Stop reallocating
 					state.transition = Transition::Sleeping;
+
+					if let Some(delivery) = &mut state.alarm_delivery {
+						delivery.schedule_retry(input.actor_id);
+					}
 				}
 				Transition::SleepIntent { .. }
 				| Transition::StopIntent { .. }
