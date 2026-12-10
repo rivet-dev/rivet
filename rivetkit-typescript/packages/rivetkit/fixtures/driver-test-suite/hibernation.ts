@@ -14,6 +14,9 @@ export const hibernationActor = actor({
 		sleepCount: 0,
 		wakeCount: 0,
 	},
+	events: {
+		hibernationTick: event<void>(),
+	},
 	createConnState: (_c): HibernationConnState => {
 		return {
 			count: 0,
@@ -36,6 +39,11 @@ export const hibernationActor = actor({
 	actions: {
 		// Basic RPC that returns a simple value
 		ping: (_c) => {
+			return "pong";
+		},
+		// Holds the action open so later messages are acked before this one
+		slowPing: async (_c, delayMs: number) => {
+			await new Promise((resolve) => setTimeout(resolve, delayMs));
 			return "pong";
 		},
 		// Increment the connection's count
