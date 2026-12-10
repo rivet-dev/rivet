@@ -62,10 +62,6 @@ on:
         type: boolean
         default: false
 
-env:
-  # Depot project ID (rivet-dev/rivet-engine).
-  DEPOT_PROJECT_ID: 1rcpv5rn8n
-
 jobs:
   # ---------------------------------------------------------------------------
   # context — resolve PublishContext once, pin as job outputs
@@ -242,7 +238,6 @@ jobs:
     runs-on: depot-ubuntu-24.04-8
     permissions:
       contents: read
-      id-token: write # required for depot OIDC trust
       packages: read
     steps:
       - name: Skip release-only and out-of-scope targets
@@ -263,7 +258,7 @@ jobs:
         if: steps.gate.outputs.skip != 'true'
         with:
           lfs: ${{ needs.context.outputs.trigger == 'release' }}
-      - uses: depot/setup-action@v1
+      - uses: docker/setup-buildx-action@v3
         if: steps.gate.outputs.skip != 'true'
       - name: Log in to ghcr.io
         if: steps.gate.outputs.skip != 'true'
@@ -277,14 +272,10 @@ jobs:
           else
             echo "build_mode=debug" >> $GITHUB_OUTPUT
           fi
-      - name: Build via depot
+      - name: Build native artifacts
         if: steps.gate.outputs.skip != 'true'
-        env:
-          DEPOT_TOKEN: ${{ secrets.DEPOT_TOKEN }}
         run: |
-          depot build \
-            --project ${{ env.DEPOT_PROJECT_ID }} \
-            --secret id=DEPOT_TOKEN,env=DEPOT_TOKEN \
+          docker buildx build \
             --build-arg BUILD_TARGET=${{ matrix.build_target }} \
             --build-arg BUILD_MODE=${{ steps.mode.outputs.build_mode }} \
             --build-arg BUILD_FRONTEND=${{ matrix.build_target == 'engine' && 'true' || 'false' }} \
