@@ -182,6 +182,56 @@ describeDriverMatrix("Actor Conn Hibernation", (driverTestConfig) => {
 				await connection.dispose();
 			});
 
+			test("a message acked before an earlier action finishes survives hibernation", async (c) => {
+				const { client } = await setupDriverTest(c, driverTestConfig);
+
+				const hibernatingActor = client.hibernationActor
+					.getOrCreate(["out-of-order-ack"])
+					.connect();
+
+				let openCount = 0;
+				hibernatingActor.onOpen(() => {
+					openCount += 1;
+				});
+
+				// Poll until the connection handshake finishes and the async onOpen callback has fired.
+				await vi.waitFor(
+					() => {
+						expect(hibernatingActor.isConnected).toBe(true);
+						expect(openCount).toBe(1);
+					},
+					{
+						timeout: CONNECTION_READY_TIMEOUT_MS,
+						interval: 100,
+					},
+				);
+
+				// The subscription and the sleep request are acked as soon as they are
+				// handled, while the action sent before them is acked only when it
+				// finishes. The action's ack is therefore the last one before sleep.
+				const slowPing = hibernatingActor.slowPing(300);
+				await waitFor(driverTestConfig, 50);
+				hibernatingActor.on("hibernationTick", () => {});
+				await hibernatingActor.triggerSleep();
+				expect(await slowPing).toBe("pong");
+
+				await waitFor(driverTestConfig, HIBERNATION_SLEEP_TIMEOUT + 100);
+
+				// The message that wakes the actor must be delivered on the same socket.
+				expect(await hibernatingActor.ping()).toBe("pong");
+
+				const actorCounts = await hibernatingActor.getActorCounts();
+				expect(actorCounts.sleepCount).toBe(1);
+				expect(actorCounts.wakeCount).toBe(2);
+
+				const lifecycle = await hibernatingActor.getConnLifecycleCounts();
+				expect(lifecycle.connectCount).toBe(1);
+				expect(lifecycle.disconnectCount).toBe(0);
+				expect(openCount).toBe(1);
+
+				await hibernatingActor.dispose();
+			});
+
 			test("closing connection during hibernation", async (c) => {
 				const { client } = await setupDriverTest(c, driverTestConfig);
 

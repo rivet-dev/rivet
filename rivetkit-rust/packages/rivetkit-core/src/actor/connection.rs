@@ -8,6 +8,7 @@ use std::time::Duration;
 use anyhow::{Context, Result};
 use futures::future::BoxFuture;
 use parking_lot::{RwLock, RwLockReadGuard};
+use rivet_envoy_client::utils::wrapping_lt_u16;
 use rivet_error::RivetError;
 use rivetkit_actor_persist::{generated::v4 as persist_v4, versioned as persist_versioned};
 use serde::Serialize;
@@ -345,12 +346,25 @@ impl ConnHandle {
 		*self.0.state_change_handler.write() = handler;
 	}
 
+	/// Records `message_index` as the last handled server message and returns the
+	/// metadata to persist and ack.
+	///
+	/// Messages finish out of order: a subscription is acked when it arrives,
+	/// while an action sent before it is acked when it completes. The gateway
+	/// drops every buffered message at or below an ack, so the index must never
+	/// move backwards, or the restored index after a wake would be below the
+	/// next replayed message and the socket would close with
+	/// `ws.message_index_skip`. Returns `None` for a non-hibernatable connection
+	/// and for an index older than the one already recorded, which needs no ack.
 	pub(crate) fn set_server_message_index(
 		&self,
 		message_index: u16,
 	) -> Option<HibernatableConnectionMetadata> {
 		let mut hibernation = self.0.hibernation.write();
 		let hibernation = hibernation.as_mut()?;
+		if wrapping_lt_u16(message_index, hibernation.server_message_index) {
+			return None;
+		}
 		hibernation.server_message_index = message_index;
 		Some(hibernation.clone())
 	}
