@@ -1,6 +1,6 @@
 {
 	"name": "@rivetkit/rivetkit-napi-linux-arm64-gnu",
-	"version": "2.3.35",
+	"version": "2.3.36",
 	"os": [
 		"linux"
 	],

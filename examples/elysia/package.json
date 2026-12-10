@@ -15,7 +15,7 @@
 	},
 	"dependencies": {
 		"elysia": "^1.4.0",
-		"rivetkit": "^2.3.35"
+		"rivetkit": "^2.3.36"
 	},
 	"stableVersion": "0.8.0",
 	"license": "MIT"

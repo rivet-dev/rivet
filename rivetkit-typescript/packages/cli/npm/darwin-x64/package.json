@@ -1,6 +1,6 @@
 {
 	"name": "@rivetkit/cli-darwin-x64",
-	"version": "2.3.35",
+	"version": "2.3.36",
 	"description": "Rivet CLI for macOS x64",
 	"license": "LicenseRef-RivetEnterprise",
 	"os": [
