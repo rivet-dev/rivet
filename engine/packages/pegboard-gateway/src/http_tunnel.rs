@@ -1,13 +1,19 @@
 //! Bounded HTTP duplex forwarding; response ownership cancels unfinished actor work.
 use anyhow::{Context, Result, anyhow, bail, ensure};
-use axum::{body::Body, response::Response};
+use axum::{
+	body::{Body, BodyDataStream},
+	response::Response,
+};
 use bytes::Bytes;
-use futures_util::StreamExt;
 use rivet_envoy_protocol as protocol;
 use std::sync::Arc;
 use tokio::sync::{mpsc, oneshot, watch};
 use universalpubsub::{DuplexStream, PacketSender};
 use vbare::Versioned;
+
+use crate::http_upload::{
+	DrainBudget, DrainEnd, Upload, UploadDrains, UploadHalf, drain_upload, record_drain,
+};
 
 /// The request and response bodies advance independently under protocol byte credit.
 /// Keeping the task scope in the response body ties cancellation to the HTTP client. Every
@@ -19,6 +25,7 @@ pub async fn proxy(
 	body: Body,
 	message_id: protocol::MessageId,
 	start: protocol::ToEnvoyRequestStart,
+	drains: Option<UploadDrains>,
 ) -> Result<Response> {
 	let scope = Arc::new(env.task_scope());
 
@@ -42,6 +49,22 @@ pub async fn proxy(
 		)
 		.await;
 
+		let result = match result {
+			Ok(Some((upload, budget))) => {
+				// The response is complete: end its body before draining the rest of the upload.
+				drop(body_tx);
+				// The finished response body drops this scope, so the drain needs guard's.
+				let drained = drains.as_ref().is_some_and(|drains| {
+					drains.spawn(drain_upload(clock.clone(), upload, budget))
+				});
+				if !drained {
+					record_drain(DrainEnd::NotDrained);
+				}
+				return;
+			}
+			Ok(None) => Ok(()),
+			Err(error) => Err(error),
+		};
 		if let Err(error) = result {
 			if let Some(headers) = headers.take() {
 				let _ = headers.send(Err(error));
@@ -187,7 +210,7 @@ async fn forward(
 	headers: &mut Option<oneshot::Sender<Result<ResponseHead>>>,
 	output: &mpsc::Sender<Result<Bytes>>,
 	mut response_consumed: watch::Receiver<u64>,
-) -> Result<()> {
+) -> Result<Option<(BodyDataStream, DrainBudget)>> {
 	let (mut sender, mut receiver) = stream.split();
 
 	send(
@@ -198,9 +221,7 @@ async fn forward(
 	)
 	.await?;
 
-	let mut upload = body.into_data_stream();
-	let mut pending = Bytes::new();
-	let mut uploading = true;
+	let mut upload = UploadHalf::new(body.into_data_stream());
 	let mut sent = 0u64;
 	let mut consumed = 0u64;
 	// The envoy closes its input as soon as it has sent the final response chunk, which can
@@ -218,22 +239,7 @@ async fn forward(
 		};
 
 		// Split frames into bounded protocol packets; do not poll upstream without credit.
-		let next_upload = async {
-			if peer_input_closed || !uploading || available == 0 {
-				return std::future::pending().await;
-			}
-
-			if pending.is_empty() {
-				match upload.next().await {
-					Some(bytes) => pending = bytes?,
-					None => return Ok::<_, axum::Error>(None),
-				}
-			}
-
-			let length = pending.len().min(64 * 1024).min(available as usize);
-
-			Ok(Some(pending.split_to(length)))
-		};
+		let next_upload = upload.next(clock, available, peer_input_closed);
 
 		rivet_env::select_biased!("actor cancellation and response credit precede additional upload bytes",
 			message = receiver.recv() => {
@@ -261,10 +267,7 @@ async fn forward(
 						consumed = update.consumed_bytes;
 					}
 					protocol::ToRivetTunnelMessageKind::ToRivetRequestBodyCancel => {
-						uploading = false;
-						pending = Bytes::new();
-						// Dropping upstream is independent of the actor response lifetime.
-						upload = Body::empty().into_data_stream();
+						upload.cancel(clock)?;
 					}
 					protocol::ToRivetTunnelMessageKind::ToRivetResponseStart(mut start) => {
 						let bytes = start.body.take();
@@ -276,7 +279,7 @@ async fn forward(
 						}
 						if finished {
 							finish_after_response(clock, sender).await;
-							return Ok(());
+							return upload.unwanted(clock);
 						}
 					}
 					protocol::ToRivetTunnelMessageKind::ToRivetResponseChunk(chunk) => {
@@ -288,14 +291,14 @@ async fn forward(
 
 						if chunk.finish {
 							finish_after_response(clock, sender).await;
-							return Ok(());
+							return upload.unwanted(clock);
 						}
 					}
 					protocol::ToRivetTunnelMessageKind::ToRivetResponseAbort(abort) => {
 						if lost_after_send(&abort.reason) && let Some(headers) = headers.take() {
 							tracing::debug!(detail = ?abort.reason.detail, "actor lost a request before its HTTP response headers; its outcome is unknown");
 							headers.send(Ok(ResponseHead::OutcomeUnknown)).map_err(|_| anyhow!("HTTP caller disconnected"))?;
-							return Ok(());
+							return Ok(None);
 						}
 						return Err(ResponseAborted {
 							kind: abort.reason.kind,
@@ -324,7 +327,10 @@ async fn forward(
 				peer_input_closed = peer_closed_input(result)?;
 			},
 			bytes = next_upload => {
-				let bytes = bytes?;
+				let bytes = match bytes? {
+					Upload::Chunk(bytes) => bytes,
+					Upload::Discarded => continue,
+				};
 				let finish = bytes.is_none();
 				let bytes = bytes.unwrap_or_default();
 				sent = sent.checked_add(bytes.len() as u64).context("request byte count overflow")?;
@@ -340,10 +346,6 @@ async fn forward(
 					)
 				).await;
 				peer_input_closed = peer_closed_input(result)?;
-
-				if finish {
-					uploading = false;
-				}
 			},
 		);
 	}
@@ -432,5 +434,215 @@ async fn finish_after_response(clock: &dyn rivet_env::Clock, sender: PacketSende
 		Err(_) => {
 			tracing::debug!("HTTP tunnel peer did not take the upload finish in time");
 		}
+	}
+}
+
+/// `proxy` against an in-process UPS stream whose other end the test drives as the envoy.
+#[cfg(test)]
+mod tests {
+	use super::*;
+	use http_body_util::BodyExt;
+	use std::time::Duration;
+
+	const SUBJECT: &[u8] = b"test.http_tunnel";
+
+	/// The envoy end of a tunnel and the gateway end to hand to `proxy`.
+	async fn tunnel(
+		env: &Arc<dyn rivet_env::Env>,
+	) -> (universalpubsub::PubSub, DuplexStream, DuplexStream) {
+		let topology = rivet_topology::topology::Topology::new(
+			env.clone(),
+			Arc::new(object_store::memory::InMemory::new()),
+			Default::default(),
+		)
+		.unwrap();
+		let client = Arc::new(
+			rivet_env::backends::production::http::ReqwestClient::for_peers("test").unwrap(),
+		);
+		let ups = universalpubsub::PubSub::new(
+			env.clone(),
+			rivet_topology::worker::WorkerId::from_bytes([7; 16]),
+			uuid::Uuid::from_bytes([8; 16]),
+			topology,
+			client,
+			Default::default(),
+		)
+		.unwrap();
+		let mut subscriber = ups.subscribe_stream(SUBJECT).unwrap();
+		let gateway = ups
+			.open_bidirectional_stream(
+				ups.worker_id(),
+				SUBJECT,
+				universalpubsub::StreamOptions::new(universalpubsub::RequestClass::GatewayHttp),
+			)
+			.await
+			.unwrap();
+		let envoy = subscriber.next().await.unwrap().unwrap();
+		(ups, gateway, envoy)
+	}
+
+	fn message_id() -> protocol::MessageId {
+		protocol::MessageId {
+			gateway_id: [1, 2, 3, 4],
+			request_id: [5, 6, 7, 8],
+			message_index: 0,
+		}
+	}
+
+	fn start() -> protocol::ToEnvoyRequestStart {
+		protocol::ToEnvoyRequestStart {
+			actor_id: "actor".into(),
+			actor_generation: Some(1),
+			method: "POST".into(),
+			path: "/cancel".into(),
+			headers: Default::default(),
+			body: None,
+			stream: true,
+			response_stream: true,
+			group: None,
+		}
+	}
+
+	fn to_rivet(kind: protocol::ToRivetTunnelMessageKind) -> Bytes {
+		Bytes::from(
+			protocol::versioned::ToRivet::serialize_with_embedded_version(
+				&protocol::ToRivet::ToRivetTunnelMessage(protocol::ToRivetTunnelMessage {
+					message_id: message_id(),
+					message_kind: kind,
+				}),
+				protocol::PROTOCOL_VERSION,
+			)
+			.unwrap(),
+		)
+	}
+
+	fn to_envoy(bytes: Bytes) -> protocol::ToEnvoyTunnelMessageKind {
+		match protocol::versioned::ToEnvoy::decode(bytes).unwrap() {
+			protocol::ToEnvoy::ToEnvoyTunnelMessage(message) => message.message_kind,
+			_ => panic!("not a tunnel message"),
+		}
+	}
+
+	/// Waits until the gateway has read everything queued on the caller's upload. Fails if the
+	/// gateway dropped the upload instead.
+	async fn read_by_gateway(tx: &mpsc::Sender<Result<Bytes, std::io::Error>>) {
+		tokio::time::timeout(Duration::from_secs(5), async {
+			while tx.capacity() < tx.max_capacity() {
+				assert!(!tx.is_closed(), "the gateway dropped the caller's upload");
+				tokio::time::sleep(Duration::from_millis(5)).await;
+			}
+		})
+		.await
+		.expect("the gateway stopped reading the caller's upload");
+		assert!(!tx.is_closed(), "the gateway dropped the caller's upload");
+	}
+
+	/// The regression path end to end: the actor cancels its body and answers while the caller
+	/// is still uploading. The gateway keeps reading without forwarding, answers the caller, and
+	/// hands the rest of the upload to the drain owner it was given.
+	#[tokio::test(flavor = "multi_thread")]
+	async fn a_cancelled_upload_is_read_through_the_answer_by_the_configured_owner() {
+		let env: Arc<dyn rivet_env::Env> = Arc::new(rivet_env::ProductionEnv::new().unwrap());
+		let (_ups, gateway, envoy) = tunnel(&env).await;
+		let owner = Arc::new(env.task_scope());
+
+		let (tx, mut rx) = mpsc::channel::<Result<Bytes, std::io::Error>>(16);
+		let upload = Body::from_stream(futures_util::stream::poll_fn(move |cx| rx.poll_recv(cx)));
+		let response = tokio::spawn({
+			let env = env.clone();
+			let drains = UploadDrains::new(Arc::downgrade(&owner));
+			async move {
+				proxy(
+					&env,
+					protocol::PROTOCOL_VERSION,
+					gateway,
+					upload,
+					message_id(),
+					start(),
+					Some(drains),
+				)
+				.await
+			}
+		});
+
+		let (mut to_gateway, mut from_gateway) = envoy.split();
+		assert!(matches!(
+			to_envoy(from_gateway.recv().await.unwrap().unwrap()),
+			protocol::ToEnvoyTunnelMessageKind::ToEnvoyRequestStart(_)
+		));
+		tx.send(Ok(Bytes::from_static(b"forwarded"))).await.unwrap();
+		match to_envoy(from_gateway.recv().await.unwrap().unwrap()) {
+			protocol::ToEnvoyTunnelMessageKind::ToEnvoyRequestChunk(chunk) => {
+				assert_eq!(chunk.body, b"forwarded".to_vec());
+			}
+			_ => panic!("expected the first upload chunk"),
+		}
+
+		// The actor cancels its body; the caller keeps sending.
+		to_gateway
+			.send(to_rivet(
+				protocol::ToRivetTunnelMessageKind::ToRivetRequestBodyCancel,
+			))
+			.await
+			.unwrap();
+		for _ in 0..3 {
+			tx.send(Ok(Bytes::from(vec![0u8; 1024])))
+				.await
+				.expect("the gateway dropped the caller's upload");
+		}
+		read_by_gateway(&tx).await;
+
+		// The actor answers; the caller gets the whole answer while still uploading.
+		to_gateway
+			.send(to_rivet(
+				protocol::ToRivetTunnelMessageKind::ToRivetResponseStart(
+					protocol::ToRivetResponseStart {
+						status: 200,
+						headers: Default::default(),
+						body: Some(b"cancelled\n".to_vec().into()),
+						stream: false,
+					},
+				),
+			))
+			.await
+			.unwrap();
+		let response = tokio::time::timeout(Duration::from_secs(5), response)
+			.await
+			.unwrap()
+			.unwrap()
+			.unwrap();
+		assert_eq!(response.status(), 200);
+		let answer = tokio::time::timeout(Duration::from_secs(5), response.into_body().collect())
+			.await
+			.unwrap()
+			.unwrap()
+			.to_bytes();
+		assert_eq!(answer, Bytes::from_static(b"cancelled\n"));
+
+		// Nothing read after the cancel reached the actor.
+		while let Some(packet) = tokio::time::timeout(Duration::from_secs(5), from_gateway.recv())
+			.await
+			.unwrap()
+			.unwrap()
+		{
+			assert!(
+				!matches!(
+					to_envoy(packet),
+					protocol::ToEnvoyTunnelMessageKind::ToEnvoyRequestChunk(_)
+				),
+				"an upload chunk was forwarded after the actor cancelled the body"
+			);
+		}
+
+		// After the answer, the rest of the upload is still read, by the given owner.
+		tx.send(Ok(Bytes::from(vec![0u8; 1024])))
+			.await
+			.expect("the gateway dropped the caller's upload");
+		read_by_gateway(&tx).await;
+		owner.shutdown().await;
+		assert!(
+			tx.is_closed(),
+			"the drain belongs to the owner that was shut down"
+		);
 	}
 }
