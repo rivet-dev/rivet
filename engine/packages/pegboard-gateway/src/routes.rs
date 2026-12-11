@@ -141,6 +141,7 @@ pub async fn gateway(
 	axum::Extension(waits): axum::Extension<Arc<StartWaits>>,
 	axum::Extension(budget): axum::Extension<Arc<RetryBudget>>,
 	axum::Extension(fallbacks): axum::Extension<Arc<NamespaceFallbacks>>,
+	drains: Option<axum::Extension<crate::UploadDrains>>,
 	request: Option<axum::Extension<RequestContext>>,
 	OriginalUri(original_uri): OriginalUri,
 	Path(selector): Path<String>,
@@ -393,8 +394,17 @@ pub async fn gateway(
 				stream.peer_worker_id(),
 				pegboard::envoy_protocol::InternalMessage::Tunnel,
 			);
-			match crate::http_tunnel::proxy(ctx.env(), version, stream, body, message_id, start)
-				.await
+			let drains = drains.map(|axum::Extension(drains)| drains);
+			match crate::http_tunnel::proxy(
+				ctx.env(),
+				version,
+				stream,
+				body,
+				message_id,
+				start,
+				drains,
+			)
+			.await
 			{
 				Ok(response) => response,
 				Err(error) => GatewayError::from(error).into_response(),
@@ -794,6 +804,7 @@ pub async fn direct(
 	axum::Extension(waits): axum::Extension<Arc<StartWaits>>,
 	axum::Extension(budget): axum::Extension<Arc<RetryBudget>>,
 	axum::Extension(fallbacks): axum::Extension<Arc<NamespaceFallbacks>>,
+	drains: Option<axum::Extension<crate::UploadDrains>>,
 	request: Option<axum::Extension<RequestContext>>,
 	OriginalUri(uri): OriginalUri,
 	method: Method,
@@ -830,6 +841,7 @@ pub async fn direct(
 		axum::Extension(waits),
 		axum::Extension(budget),
 		axum::Extension(fallbacks),
+		drains,
 		request,
 		OriginalUri(uri.clone()),
 		Path(actor_id.to_string()),

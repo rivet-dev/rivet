@@ -69,6 +69,9 @@ async fn serve(
 	// Shared state between all requests
 	let proxy_state = ProxyState::new(&ctx);
 	let start_waits = pegboard_gateway::start_waits(&ctx);
+	// Reading an upload the actor no longer wants can outlast its response; guard's HTTP scope
+	// owns those reads, so shutdown cancels and joins them.
+	let upload_drains = pegboard_gateway::UploadDrains::new(http_tasks.clone());
 	let retry_budget = Arc::new(pegboard_gateway::RetryBudget::from_config(&ctx));
 	let router = Router::new()
 		.merge(readiness_router(ctx.clone()))
@@ -95,7 +98,8 @@ async fn serve(
 			&ctx,
 			&start_waits,
 			retry_budget,
-		));
+		))
+		.layer(axum::Extension(upload_drains));
 
 	// Set up HTTP server
 	let http_addr: std::net::SocketAddr =

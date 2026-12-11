@@ -21,4 +21,14 @@ lazy_static::lazy_static! {
 		&["credential"],
 		*REGISTRY
 	).unwrap();
+
+	/// Uploads the gateway read after the actor no longer wanted them, by how the reading
+	/// ended: `finished`, `failed`, `exhausted_time` or `exhausted_bytes` (the body was dropped
+	/// at its budget), or `not_drained` (no owner, as during shutdown).
+	pub(crate) static ref GATEWAY_UNREAD_UPLOAD_DRAINS_TOTAL: IntCounterVec = register_int_counter_vec_with_registry!(
+		Opts::new("gateway_unread_upload_drains_total",
+		"Total number of unread HTTP uploads the gateway read and dropped, by how the reading ended."),
+		&["end"],
+		*REGISTRY
+	).unwrap();
 }

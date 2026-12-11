@@ -41,3 +41,9 @@ universalpubsub.workspace = true
 uuid.workspace = true
 vbare.workspace = true
 
+
+[dev-dependencies]
+object_store.workspace = true
+http-body-util.workspace = true
+hyper-util.workspace = true
+tokio = { workspace = true, features = ["net", "rt-multi-thread"] }

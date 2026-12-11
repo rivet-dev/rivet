@@ -7,6 +7,7 @@ use rivet_engine_context::EngineContext;
 mod acquire;
 mod cors;
 mod http_tunnel;
+mod http_upload;
 mod metrics;
 pub mod migrate_from_v2;
 mod namespace_fallback;
@@ -17,6 +18,7 @@ mod start_wait;
 pub mod start_waits;
 mod websocket_tunnel;
 
+pub use http_upload::UploadDrains;
 pub use retry_budget::{Refusal, Retries, RetryBudget, legacy_actor_moving_error};
 
 /// The process's start waits, shared by every gateway request. Building them starts nothing:
