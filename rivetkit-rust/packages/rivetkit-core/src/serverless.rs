@@ -744,7 +744,10 @@ fn handles_listener_request(base_path: &str, url: &str) -> bool {
 		return true;
 	};
 	let request_path = parsed.path();
-	if request_path != base_path && !request_path.starts_with(&format!("{base_path}/")) {
+	if base_path != "/"
+		&& request_path != base_path
+		&& !request_path.starts_with(&format!("{base_path}/"))
+	{
 		return false;
 	}
 	let path = route_path(base_path, url).expect("URL was parsed and the same base path is valid");
@@ -977,6 +980,43 @@ fn normalize_regional_hostname(hostname: &str) -> String {
 
 fn is_loopback_address(hostname: &str) -> bool {
 	matches!(hostname, "127.0.0.1" | "0.0.0.0" | "::1" | "[::1]")
+}
+
+#[cfg(test)]
+mod tests {
+	use super::{handles_listener_request, normalize_base_path};
+
+	#[test]
+	fn root_base_path_reserves_framework_routes() {
+		let base_path = normalize_base_path(Some("/"));
+		for path in ["/", "/health", "/metadata", "/start"] {
+			assert!(
+				handles_listener_request(&base_path, &format!("http://internal{path}")),
+				"root base path should reserve {path}"
+			);
+		}
+		assert!(!handles_listener_request(
+			&base_path,
+			"http://internal/application"
+		));
+	}
+
+	#[test]
+	fn nested_base_path_only_reserves_its_own_routes() {
+		let base_path = normalize_base_path(Some("/api"));
+		assert!(handles_listener_request(
+			&base_path,
+			"http://internal/api/start"
+		));
+		assert!(!handles_listener_request(
+			&base_path,
+			"http://internal/api/application"
+		));
+		assert!(!handles_listener_request(
+			&base_path,
+			"http://internal/start"
+		));
+	}
 }
 
 // Test shim keeps moved tests in crate-root tests/ with private-module access.
