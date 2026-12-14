@@ -1,4 +1,4 @@
-use napi::bindgen_prelude::Buffer;
+use crate::buffer::Buffer;
 use napi_derive::napi;
 /// Options for KV list operations.
 #[napi(object)]

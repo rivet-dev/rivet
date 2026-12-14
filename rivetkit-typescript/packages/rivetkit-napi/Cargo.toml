@@ -25,6 +25,7 @@ tracing-stackdriver.workspace = true
 tracing-subscriber.workspace = true
 parking_lot.workspace = true
 scc.workspace = true
+uuid.workspace = true
 rivet-error.workspace = true
 rivetkit-core = { workspace = true, features = ["sqlite"] }
 

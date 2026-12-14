@@ -63,6 +63,18 @@ pub struct Pegboard {
 	/// Actors one gateway process waits on at once for a start notice (default 65536,
 	/// 1..=1048576). When full, a new request waits on its fallback poll alone.
 	pub gateway_start_waits_capacity: Option<usize>,
+	/// Running actors one gateway process keeps a route handle for, each with one idle stream
+	/// parked on the actor's envoy connection (default 1024, 0..=65536). Parked streams count
+	/// against `pubsub.classes.gateway_http` on both workers, so keep this well below that cap.
+	/// When full, a request to an actor without a handle routes by reading the actor; 0 turns
+	/// route handles off.
+	pub gateway_route_handles_capacity: Option<usize>,
+	/// How long a route handle with no request stays open before it closes its parked stream.
+	/// Unit is in milliseconds (default 60000, 1000..=3600000).
+	pub gateway_route_handle_idle_ms: Option<u64>,
+	/// Streams one route handle opens at once for a burst of requests that find no parked
+	/// stream (default 16, 1..=256). A burst larger than this waits for the opens in flight.
+	pub gateway_route_handle_open_concurrency: Option<usize>,
 	/// Retries of refused requests one gateway process allows, as a percentage of the requests
 	/// it receives (default 10, 0..=100). A refused request past this budget fails with
 	/// `guard.service_unavailable` and its retry hint, so the client owns the next attempt.
@@ -103,8 +115,10 @@ pub struct Pegboard {
 	// === Envoy Settings ===
 	/// How long a disconnected node keeps its actors before stopping them, advertised to the
 	/// node on connect. The engine waits as long after a connection closes before it judges the
-	/// node's actors lost, so both sides agree. It must exceed the node client's longest
-	/// reconnect backoff (30 s), or an engine restart stops every actor.
+	/// node's actors lost, so both sides agree. It must leave a node time to reconnect after an
+	/// engine restart, or that restart stops every actor: the node waits at most 4 seconds between
+	/// attempts, or up to 10 seconds when the engine sheds its connect, and never longer than half
+	/// this threshold.
 	///
 	/// Unit is in milliseconds (default 40000).
 	#[serde(rename = "node_lost_threshold")]
@@ -112,8 +126,9 @@ pub struct Pegboard {
 	/// How long the engine waits after sending an actor's start for the node to acknowledge
 	/// receiving it. Past it the start is given up: the node is told to stop that epoch, and the
 	/// actor starts again once the node reports it stopped, is proven gone, or the stop
-	/// threshold passes. Once the node acknowledges the start, the wait for it to report the
-	/// actor running is `actor_lost_threshold` instead.
+	/// threshold passes. Once the node acknowledges the start, the actor may take as long as it
+	/// needs to report running: the engine only checks that its node is still alive, and stops
+	/// waiting once the node is proven gone.
 	///
 	/// Unit is in milliseconds (default 30000, 30 seconds).
 	pub actor_start_threshold: Option<u64>,
@@ -121,23 +136,29 @@ pub struct Pegboard {
 	/// lost. The engine resends an unacknowledged stop, and once the longer of this threshold
 	/// and `node_lost_threshold`, plus a 5 second margin, has passed since the first stop it ends
 	/// the actor's run as lost and moves on, as if the node were gone. Once the node acknowledges
-	/// the stop, the wait for it to report the actor stopped is `actor_lost_threshold` plus the
-	/// margin instead. It is also advertised to the node on connect as the time each actor is given to stop: a node
+	/// the stop, the actor may take as long as it needs to report stopped: the engine resends the
+	/// stop once per `node_lost_threshold` to check that its node is still alive, and ends the run
+	/// once the node is proven gone. It is also advertised to the node on connect as the time each
+	/// actor is given to stop: a node
 	/// shutting down drains its actors within its pool's eviction delay and period plus this
 	/// budget, and RivetKit uses that sum as the default shutdown grace period.
 	///
 	/// Unit is in milliseconds (default 30000, 30 seconds).
 	pub actor_stop_threshold: Option<u64>,
-	/// How long the engine waits for an actor to report running, or stopped, after the node
-	/// acknowledged its start or stop. Past it the start is given up as for
-	/// `actor_start_threshold`, or the stop ends the actor's run as lost as for
-	/// `actor_stop_threshold`. It bounds actor startup and shutdown work, which can take far
-	/// longer than delivering the command. When set, it must be at least `actor_start_threshold`,
-	/// `actor_stop_threshold` and `node_lost_threshold`. When unset, the default is raised to the
-	/// longest of them if that is longer.
+	/// Deprecated and ignored: once a node acknowledges an actor's start or stop, the engine
+	/// waits for as long as the node lives, checking its liveness once per `node_lost_threshold`.
 	///
-	/// Unit is in milliseconds (default 300000, 5 minutes).
-	pub actor_lost_threshold: Option<u64>,
+	/// Legacy: 3.1.2-rc.10 bounded the wait for an acknowledged start or stop by this threshold.
+	/// It is still accepted, so a config that sets it keeps loading, and setting it only logs a
+	/// warning at startup.
+	#[serde(
+		rename = "actor_lost_threshold",
+		skip_serializing_if = "Option::is_none"
+	)]
+	#[deprecated(
+		note = "acknowledged starts and stops wait on node liveness; remove pegboard.actor_lost_threshold"
+	)]
+	pub legacy_actor_lost_threshold: Option<u64>,
 	/// How long the engine waits, after an actor's alarm fired, for the node to acknowledge
 	/// that every scheduled action due by then ran, or to report that a pass is still running.
 	/// Past it the engine stops the actor, puts it to sleep and lists it in the namespace's
@@ -233,29 +254,22 @@ pub struct Pegboard {
 }
 
 impl Pegboard {
+	/// Legacy: whether the config sets the deprecated `pegboard.actor_lost_threshold`, which the
+	/// engine ignores.
+	#[allow(
+		deprecated,
+		reason = "reading the deprecated field is how its warning is raised"
+	)]
+	pub fn legacy_sets_actor_lost_threshold(&self) -> bool {
+		self.legacy_actor_lost_threshold.is_some()
+	}
+
 	pub fn validate(&self) -> Result<()> {
 		if self.actor_start_threshold() == 0 {
 			bail!("pegboard.actor_start_threshold must be greater than 0");
 		}
 		if self.actor_stop_threshold() == 0 {
 			bail!("pegboard.actor_stop_threshold must be greater than 0");
-		}
-		if let Some(actor_lost_threshold) = self.actor_lost_threshold {
-			if actor_lost_threshold < self.actor_start_threshold() {
-				bail!(
-					"pegboard.actor_lost_threshold must be at least pegboard.actor_start_threshold"
-				);
-			}
-			if actor_lost_threshold < self.actor_stop_threshold() {
-				bail!(
-					"pegboard.actor_lost_threshold must be at least pegboard.actor_stop_threshold"
-				);
-			}
-			if actor_lost_threshold < self.envoy_lost_threshold() {
-				bail!(
-					"pegboard.actor_lost_threshold must be at least pegboard.node_lost_threshold"
-				);
-			}
 		}
 		if !(1_000..=3_600_000).contains(&self.alarm_ack_timeout_ms()) {
 			bail!("pegboard.alarm_ack_timeout_ms must be in 1000..=3600000");
@@ -357,6 +371,15 @@ impl Pegboard {
 		}
 		if !(1..=1_048_576).contains(&self.gateway_start_waits_capacity()) {
 			bail!("pegboard.gateway_start_waits_capacity must be in 1..=1048576");
+		}
+		if self.gateway_route_handles_capacity() > 65_536 {
+			bail!("pegboard.gateway_route_handles_capacity must be in 0..=65536");
+		}
+		if !(1_000..=3_600_000).contains(&self.gateway_route_handle_idle_ms()) {
+			bail!("pegboard.gateway_route_handle_idle_ms must be in 1000..=3600000");
+		}
+		if !(1..=256).contains(&self.gateway_route_handle_open_concurrency()) {
+			bail!("pegboard.gateway_route_handle_open_concurrency must be in 1..=256");
 		}
 		if self.gateway_retry_budget_percent() > 100 {
 			bail!("pegboard.gateway_retry_budget_percent must be in 0..=100");
@@ -489,6 +512,18 @@ impl Pegboard {
 		self.actor_start_notice_timeout_ms.unwrap_or(2_000)
 	}
 
+	pub fn gateway_route_handles_capacity(&self) -> usize {
+		self.gateway_route_handles_capacity.unwrap_or(1_024)
+	}
+
+	pub fn gateway_route_handle_idle_ms(&self) -> u64 {
+		self.gateway_route_handle_idle_ms.unwrap_or(60_000)
+	}
+
+	pub fn gateway_route_handle_open_concurrency(&self) -> usize {
+		self.gateway_route_handle_open_concurrency.unwrap_or(16)
+	}
+
 	pub fn gateway_websocket_open_timeout_ms(&self) -> u64 {
 		self.gateway_websocket_open_timeout_ms.unwrap_or(15_000)
 	}
@@ -579,16 +614,6 @@ impl Pegboard {
 	/// lost thresholds if one of them is longer, so an acknowledged start or stop never gets a
 	/// shorter deadline than an unacknowledged one. A set value is used as given; validation
 	/// refuses one shorter than those thresholds.
-	pub fn actor_lost_threshold(&self) -> u64 {
-		match self.actor_lost_threshold {
-			Some(actor_lost_threshold) => actor_lost_threshold,
-			None => 300_000
-				.max(self.actor_start_threshold())
-				.max(self.actor_stop_threshold())
-				.max(self.envoy_lost_threshold()),
-		}
-	}
-
 	pub fn alarm_ack_timeout_ms(&self) -> u64 {
 		self.alarm_ack_timeout_ms.unwrap_or(300_000)
 	}

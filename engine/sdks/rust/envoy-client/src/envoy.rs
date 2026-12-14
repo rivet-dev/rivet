@@ -81,7 +81,7 @@ pub struct EnvoyContext {
 	pub stopped_generation_floors: crate::commands::StoppedGenerationFloors,
 	/// Highest command index processed per `(actor_id, generation)`, used to
 	/// drop repeated commands for a hosted generation. `remove_actor` forgets the
-	/// actor's entries and `handle_commands` forgets entries of generations it
+	/// generation's entry and `handle_commands` forgets entries of generations it
 	/// does not host, so the map is bounded by the hosted generations.
 	pub processed_command_idx: HashMap<(String, u32), i64>,
 	/// Deadlines of in-flight requests and retired event sets. The loop sleeps until the
@@ -92,7 +92,6 @@ pub struct EnvoyContext {
 pub struct HttpRequestRoute {
 	pub actor_id: String,
 	pub actor_generation: Option<u32>,
-	pub actor_admitted: bool,
 	pub session: u64,
 	pub gateway_id: protocol::GatewayId,
 	pub request_id: protocol::RequestId,
@@ -234,6 +233,23 @@ pub enum ToEnvoyMessage {
 		intent: protocol::ActorIntent,
 		error: Option<String>,
 	},
+	/// **When**
+	///
+	/// The host lost the runtime of a running generation, so nothing in it can run a stop hook.
+	///
+	/// **State**
+	///
+	/// None here; the generation leaves routing when its stopped report passes through.
+	///
+	/// **Effects**
+	///
+	/// The actor stops without an engine command and reports stopped with `error`. A stop already
+	/// in progress wins.
+	ActorLost {
+		actor_id: String,
+		generation: Option<u32>,
+		error: String,
+	},
 	SetAlarm {
 		actor_id: String,
 		generation: Option<u32>,
@@ -264,6 +280,41 @@ pub enum ToEnvoyMessage {
 	HttpRequestComplete {
 		gateway_id: protocol::GatewayId,
 		request_id: protocol::RequestId,
+	},
+	/// **When**
+	///
+	/// An actor dropped its side of a WebSocket that does not hibernate.
+	///
+	/// **State**
+	///
+	/// Removes the socket's route and liveness entry.
+	///
+	/// **Effects**
+	///
+	/// None. The engine already closed the gateway's side, or does so on the stopped report.
+	WebSocketEnded {
+		gateway_id: protocol::GatewayId,
+		request_id: protocol::RequestId,
+	},
+	/// **When**
+	///
+	/// An actor closed a WebSocket and its close was sent to the gateway. The gateway sends no
+	/// close back for it.
+	///
+	/// **State**
+	///
+	/// Removes the socket's route if it still belongs to the generation that closed it.
+	///
+	/// **Effects**
+	///
+	/// Tells that generation the socket closed, so it drops the socket and runs its close
+	/// handlers. A stopped generation gets nothing.
+	WebSocketClosedByActor {
+		actor_id: String,
+		actor_generation: u32,
+		gateway_id: protocol::GatewayId,
+		request_id: protocol::RequestId,
+		close: protocol::ToEnvoyWebSocketClose,
 	},
 	GetActor {
 		actor_id: String,
@@ -395,10 +446,9 @@ impl EnvoyContext {
 	}
 
 	pub fn remove_actor(&mut self, actor_id: &str, generation: u32) {
-		// The floor, not the per-generation index, keeps a stopped generation from
-		// starting again, so every index entry of this actor can go.
+		// The floor, not the command index, keeps a stopped generation from starting again.
 		self.processed_command_idx
-			.retain(|(id, _), _| id != actor_id);
+			.remove(&(actor_id.to_owned(), generation));
 		self.stopped_generation_floors.record(
 			actor_id,
 			generation,
@@ -429,6 +479,14 @@ impl EnvoyContext {
 		}
 		drop(shared);
 		self.shared.actors_notify.notify_waiters();
+	}
+
+	pub(crate) fn http_request_route(
+		&self,
+		message_id: &protocol::MessageId,
+	) -> Option<&HttpRequestRoute> {
+		self.http_request_routes
+			.get(&[&message_id.gateway_id, &message_id.request_id])
 	}
 
 	pub fn get_actor(&self, actor_id: &str, generation: Option<u32>) -> Option<&ActorEntry> {
@@ -702,7 +760,8 @@ async fn envoy_loop(
 					}
 					ToEnvoyMessage::ActorFinished { actor_id, generation } => {
 						ctx.unfinished_actors.remove(&(actor_id, generation));
-						// A failed start leaves the entry in place, but its closed handle changes the count.
+						// A task that ended without a stopped report keeps its entry, but its closed
+						// handle changes the count.
 						ctx.shared.actors_notify.notify_waiters();
 					}
 					ToEnvoyMessage::KvRequest { actor_id, data, response_tx } => {
@@ -720,6 +779,11 @@ async fn envoy_loop(
 					ToEnvoyMessage::ActorIntent { actor_id, generation, intent, error } => {
 						if let Some(entry) = ctx.get_actor(&actor_id, generation) {
 							let _ = entry.handle.send(ToActor::Intent { intent, error });
+						}
+					}
+					ToEnvoyMessage::ActorLost { actor_id, generation, error } => {
+						if let Some(entry) = ctx.get_actor(&actor_id, generation) {
+							let _ = entry.handle.send(ToActor::Lost { error });
 						}
 					}
 					ToEnvoyMessage::SetAlarm { actor_id, generation, alarm_ts, ack_tx } => {
@@ -757,6 +821,23 @@ async fn envoy_loop(
 					}
 					ToEnvoyMessage::HttpRequestComplete { gateway_id, request_id } => {
 						crate::tunnel::complete_http_request(&mut ctx, gateway_id, request_id);
+					}
+					ToEnvoyMessage::WebSocketEnded { gateway_id, request_id } => {
+						crate::tunnel::remove_websocket_route(&mut ctx, gateway_id, request_id);
+					}
+					ToEnvoyMessage::WebSocketClosedByActor { actor_id, actor_generation, gateway_id, request_id, close } => {
+						let message_id = protocol::MessageId {
+							gateway_id,
+							request_id,
+							message_index: 0,
+						};
+						crate::tunnel::handle_ws_closed_by_actor(
+							&mut ctx,
+							&actor_id,
+							actor_generation,
+							message_id,
+							close,
+						);
 					}
 					ToEnvoyMessage::GetActor { actor_id, generation, response_tx } => {
 						let info = ctx.get_actor(&actor_id, generation).map(|entry| {
@@ -1011,6 +1092,15 @@ async fn handle_conn_message(
 				"ignoring an engine-internal SQLite tail proof request sent to the envoy; the engine forwarded a message it should answer"
 			);
 		}
+		protocol::ToEnvoy::ToEnvoyRouteBind(bind) => {
+			// Pegboard-envoy parks the gateway stream this binds and answers it itself, so it
+			// never reaches the WebSocket. One that does is from a faulty engine and is ignored.
+			tracing::warn!(
+				actor_id = %bind.actor_id,
+				generation = bind.generation,
+				"ignoring an engine-internal gateway route bind sent to the envoy; the engine forwarded a message it should answer"
+			);
+		}
 		protocol::ToEnvoy::ToEnvoyPreConnect(_) => {
 			// The connection task consumes the pre-connect before the session starts.
 			tracing::warn!("ignoring a pre-connect message after the connection was chosen");
@@ -1059,7 +1149,9 @@ fn stop_all_actors_lost(ctx: &mut EnvoyContext) -> usize {
 			for (_g, entry) in gens {
 				if !entry.handle.is_closed() {
 					entry.signal_startup_stop(protocol::StopActorReason::Lost);
-					let _ = entry.handle.send(ToActor::Lost);
+					let _ = entry.handle.send(ToActor::Lost {
+						error: "actor lost due to timeout".to_owned(),
+					});
 				}
 			}
 		}

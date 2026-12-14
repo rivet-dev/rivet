@@ -516,7 +516,8 @@ pub(super) async fn handle_response_body_window_update(
 			kind: protocol::HttpStreamAbortReasonKind::InternalError,
 			detail: Some(error.to_string().into()),
 		};
-		handle_req_abort(ctx, message_id, reason.clone());
+		handle_req_abort(ctx, message_id.clone(), reason.clone());
+		complete_request(&ctx.shared, &message_id);
 		send_response_abort(&tunnel_sender, reason).await;
 	}
 }
@@ -573,13 +574,37 @@ fn complete_phase(ctx: &mut ActorContext, message_id: protocol::MessageId, phase
 	}
 
 	ctx.http_requests.pending.remove(&key);
+	complete_request(&ctx.shared, &message_id);
+}
+
+/// Tells the envoy loop to release the request's route, which it otherwise keeps until the
+/// engine connection closes.
+fn complete_request(shared: &crate::context::SharedContext, message_id: &protocol::MessageId) {
 	let _ = crate::envoy::send_to_envoy_tx(
-		&ctx.shared,
+		shared,
 		crate::envoy::ToEnvoyMessage::HttpRequestComplete {
 			gateway_id: message_id.gateway_id,
 			request_id: message_id.request_id,
 		},
 	);
+}
+
+/// Completes every request a stopped actor leaves behind, running or still in its inbox. The
+/// engine answers their gateways when it handles the stopped report, and sends the envoy nothing
+/// more for them.
+pub(super) fn complete_unfinished_requests(
+	ctx: &mut ActorContext,
+	rx: &mut mpsc::UnboundedReceiver<ToActor>,
+) {
+	rx.close();
+	while let Ok(message) = rx.try_recv() {
+		if let ToActor::ReqStart { message_id, .. } = message {
+			complete_request(&ctx.shared, &message_id);
+		}
+	}
+	for pending in ctx.http_requests.pending.remove_where(|_| true) {
+		complete_request(&ctx.shared, &pending.message_id);
+	}
 }
 
 pub(super) fn handle_req_abort(
@@ -643,13 +668,7 @@ pub(super) async fn handle_connection_closed(ctx: &mut ActorContext, session: u6
 			});
 		}
 		pending.tunnel_sender.queue_transport_abort().await;
-		let _ = crate::envoy::send_to_envoy_tx(
-			&ctx.shared,
-			crate::envoy::ToEnvoyMessage::HttpRequestComplete {
-				gateway_id: pending.message_id.gateway_id,
-				request_id: pending.message_id.request_id,
-			},
-		);
+		complete_request(&ctx.shared, &pending.message_id);
 	}
 }
 
@@ -708,6 +727,7 @@ async fn send_response(
 						.collect(),
 					body: Some(buffered.into()),
 					stream: false,
+					refusal: None,
 				},
 			))
 			.await;
@@ -737,6 +757,7 @@ async fn send_response(
 					body.clone().map(Into::into)
 				},
 				stream: is_streaming,
+				refusal: None,
 			},
 		))
 		.await
@@ -852,6 +873,7 @@ pub(super) async fn reject_unstarted(
 	req: &protocol::ToEnvoyRequestStart,
 	connection_session: u64,
 ) {
+	complete_request(&shared, &message_id);
 	let tunnel_sender = HttpTunnelSender::new(
 		shared,
 		message_id.gateway_id,
@@ -886,6 +908,7 @@ pub(super) async fn reject_unstarted(
 					.collect(),
 				body: Some(body.into()),
 				stream: false,
+				refusal: Some(protocol::AdmissionRefusal::ActorNotFound),
 			},
 		))
 		.await;
@@ -911,6 +934,7 @@ async fn send_fetch_error_response(tunnel_sender: &HttpTunnelSender) {
 					.collect(),
 				body: Some(body.into()),
 				stream: false,
+				refusal: None,
 			},
 		))
 		.await;

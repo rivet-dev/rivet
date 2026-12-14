@@ -17,7 +17,11 @@ import {
 	RegistryConfigSchema,
 } from "./config";
 import { logger } from "./log";
-import { buildConfiguredRegistry } from "./native";
+import {
+	attachWorkerThreadRegistry,
+	buildConfiguredRegistry,
+	type ConfiguredRegistry,
+} from "./native";
 import { convertNativeHttpResponse } from "./native-http";
 import type {
 	CancellationTokenHandle,
@@ -26,10 +30,16 @@ import type {
 	RuntimeHttpResponseBodyStream,
 	RuntimeServerlessResponseHead,
 } from "./runtime";
+import {
+	ATTACH_WORKER_THREAD,
+	callerFile,
+	isActorWorkerThread,
+	WORKER_THREAD_REGISTRIES,
+	type WorkerThreadData,
+	type WorkerThreadPool,
+} from "./worker-threads";
 
 type ShutdownSignal = "SIGINT" | "SIGTERM";
-
-type ConfiguredRegistry = Awaited<ReturnType<typeof buildConfiguredRegistry>>;
 
 const REGISTRY_READY_TIMEOUT_MS = 30_000;
 // A managed Engine restart can wait for the old process to release storage and
@@ -161,6 +171,8 @@ export interface RegistryDeps {
 
 export class Registry<A extends RegistryActors> {
 	#config: RegistryConfigInput<A>;
+	/** The file that called `setup()`, the default `workerThreads.entrypoint`. */
+	#setupCallerFile?: string;
 	#buildConfiguredRegistry: typeof buildConfiguredRegistry;
 	public readonly routes: RegistryRoutes;
 
@@ -169,7 +181,17 @@ export class Registry<A extends RegistryActors> {
 	}
 
 	parseConfig(): RegistryConfig {
-		return RegistryConfigSchema.parse(this.#config);
+		const config = RegistryConfigSchema.parse(this.#config);
+		if (
+			config.workerThreads &&
+			config.workerThreads.entrypoint === undefined
+		) {
+			config.workerThreads = {
+				...config.workerThreads,
+				entrypoint: this.#setupCallerFile,
+			};
+		}
+		return config;
 	}
 
 	#runtimeServePromise?: Promise<void>;
@@ -191,6 +213,20 @@ export class Registry<A extends RegistryActors> {
 
 	constructor(config: RegistryConfigInput<A>, deps?: Partial<RegistryDeps>) {
 		this.#config = config;
+		if (
+			config.workerThreads !== undefined &&
+			config.workerThreads.entrypoint === undefined
+		) {
+			// Skips every frame up to and including setup(), so this is the file that
+			// called it. A registry built with `new Registry()` finds no file.
+			this.#setupCallerFile = callerFile(setup);
+		}
+		const collecting = (globalThis as Record<symbol, unknown>)[
+			WORKER_THREAD_REGISTRIES
+		] as unknown[] | undefined;
+		if (collecting) {
+			collecting.push(this);
+		}
 		if (config.logging?.baseLogger) {
 			configureBaseLogger(config.logging.baseLogger);
 		}
@@ -465,6 +501,8 @@ export class Registry<A extends RegistryActors> {
 	 * ```
 	 */
 	public async listen(opts: RegistryListenOptions = {}): Promise<void> {
+		// Actor worker threads only attach to the main thread's pool. See start().
+		if (isActorWorkerThread()) return;
 		if (!opts.application) {
 			rejectServerless();
 		}
@@ -532,7 +570,7 @@ export class Registry<A extends RegistryActors> {
 		});
 
 		// Background fire; the retry loop tolerates engine warm-up.
-		this.#ensureServerlessPoolConfigured(config);
+		void this.#ensureServerlessPoolConfigured(config);
 
 		const { runtime, registry, serveConfig } =
 			await configuredRegistryPromise;
@@ -556,14 +594,17 @@ export class Registry<A extends RegistryActors> {
 	 */
 	async #healthRoute(): Promise<Response> {
 		const configured = await this.#activeConfiguredRegistry();
-		if (!configured) {
+		if (
+			!configured ||
+			(configured.workerThreadPool &&
+				!configured.workerThreadPool.hasReadyWorker())
+		) {
 			return jsonRouteResponse(503, {
 				status: "not_started",
 				runtime: "rivetkit",
 				version: VERSION,
 			});
 		}
-
 		const { runtime, registry } = configured;
 		if (!runtime.registryHealth) {
 			return jsonRouteResponse(501, {
@@ -653,9 +694,25 @@ export class Registry<A extends RegistryActors> {
 	}
 
 	/**
+	 * Hands this registry's actors to the main thread's worker pool. Each actor
+	 * worker thread calls this after it imports `workerThreads.entrypoint`.
+	 *
+	 * @internal
+	 */
+	async [ATTACH_WORKER_THREAD](data: WorkerThreadData): Promise<void> {
+		await attachWorkerThreadRegistry(this.parseConfig(), data);
+	}
+
+	/**
 	 * Starts an actor envoy for standalone server deployments.
 	 */
 	#startEnvoy(config: RegistryConfig, printWelcome: boolean) {
+		// Every public entry point returns early in a worker thread, so this never runs there.
+		if (isActorWorkerThread()) {
+			throw new Error(
+				"RivetKit bug: tried to start an envoy inside an actor worker thread",
+			);
+		}
 		if (!this.#runtimeServePromise) {
 			const configuredEnvoyVersion = this.#config.node?.version;
 			const envoyVersionSource =
@@ -702,8 +759,19 @@ export class Registry<A extends RegistryActors> {
 				() => undefined,
 			);
 			this.#runtimeServeLifecyclePromise = configuredRegistryPromise.then(
-				async ({ runtime, registry, serveConfig }) => {
-					await runtime.serveRegistry(registry, serveConfig);
+				async ({
+					runtime,
+					registry,
+					serveConfig,
+					workerThreadPool,
+				}) => {
+					try {
+						await runtime.serveRegistry(registry, serveConfig);
+					} finally {
+						// Serving has ended on every path here, so no actor still needs a
+						// worker thread. Close the pool so a failed serve leaks no threads.
+						await workerThreadPool?.close();
+					}
 				},
 			);
 			this.#runtimeServePromise =
@@ -813,6 +881,7 @@ export class Registry<A extends RegistryActors> {
 		const modeAPromise = this.#runtimeServeConfiguredPromise;
 		const modeBPromise = this.#runtimeServerlessPromise;
 		const runtimes = new Set<CoreRuntime>();
+		const workerThreadPools = new Set<WorkerThreadPool>();
 
 		const localDevSignal =
 			signalDriven &&
@@ -837,40 +906,30 @@ export class Registry<A extends RegistryActors> {
 			// (`start()`) and Mode B (`handler()`) each build a separate
 			// runtime registry, so one drain fans out to both to honor the
 			// spec invariant "single shutdown tears down both modes".
-			const registries: Promise<void>[] = [];
-			if (modeAPromise !== undefined) {
-				registries.push(
-					(async () => {
-						try {
-							const { runtime, registry } = await modeAPromise;
-							runtimes.add(runtime);
-							await runtime.shutdownRegistry(registry);
-						} catch (err) {
-							logger().warn(
-								{ err },
-								"runtime registry shutdown errored (mode A)",
-							);
-						}
-					})(),
-				);
-			}
-			if (modeBPromise !== undefined) {
-				registries.push(
-					(async () => {
-						try {
-							const { runtime, registry } = await modeBPromise;
-							runtimes.add(runtime);
-							await runtime.shutdownRegistry(registry);
-						} catch (err) {
-							logger().warn(
-								{ error: err },
-								"runtime registry shutdown errored (mode B)",
-							);
-						}
-					})(),
-				);
-			}
-			await Promise.all(registries);
+			const shutDown = async (
+				configured: Promise<ConfiguredRegistry> | undefined,
+				mode: string,
+			) => {
+				if (configured === undefined) return;
+				try {
+					const { runtime, registry, workerThreadPool } =
+						await configured;
+					runtimes.add(runtime);
+					if (workerThreadPool) {
+						workerThreadPools.add(workerThreadPool);
+					}
+					await runtime.shutdownRegistry(registry);
+				} catch (err) {
+					logger().warn(
+						{ err },
+						`runtime registry shutdown errored (mode ${mode})`,
+					);
+				}
+			};
+			await Promise.all([
+				shutDown(modeAPromise, "A"),
+				shutDown(modeBPromise, "B"),
+			]);
 
 			const runtimeServePromise = this.#runtimeServePromise;
 			if (runtimeServePromise !== undefined) {
@@ -889,6 +948,9 @@ export class Registry<A extends RegistryActors> {
 				setTimeout(resolve, gracePeriodMs).unref?.(),
 			),
 		]);
+		// Actors on worker threads have stopped once serving ended. Past the
+		// grace period this terminates threads whose actors did not stop.
+		await Promise.all([...workerThreadPools].map((pool) => pool.close()));
 		await Promise.all(
 			[...runtimes].map((runtime) => runtime.shutdownTelemetry?.()),
 		);
@@ -929,6 +991,8 @@ export class Registry<A extends RegistryActors> {
 	}
 
 	public startEnvoy() {
+		// Actor worker threads only attach to the main thread's pool. See start().
+		if (isActorWorkerThread()) return;
 		this.#startEnvoy(this.parseConfig(), true);
 	}
 
@@ -941,6 +1005,8 @@ export class Registry<A extends RegistryActors> {
 	 * merely because an HTTP health endpoint is listening.
 	 */
 	public startAndWait(): Promise<void> {
+		// Actor worker threads only attach to the main thread's pool. See start().
+		if (isActorWorkerThread()) return Promise.resolve();
 		if (this.#shutdownInFlight !== null) {
 			return Promise.reject(
 				new Error(
@@ -948,7 +1014,9 @@ export class Registry<A extends RegistryActors> {
 				),
 			);
 		}
-		if (this.#runtimeReadyPromise) return this.#runtimeReadyPromise;
+		if (this.#runtimeReadyPromise !== undefined) {
+			return this.#runtimeReadyPromise;
+		}
 		try {
 			if (getRivetkitRuntimeMode() === "serverless") {
 				return Promise.reject(
@@ -1034,6 +1102,10 @@ export class Registry<A extends RegistryActors> {
 	 * ```
 	 */
 	public start() {
+		// A worker thread can reach this call through a module its entrypoint imports. Only
+		// the main thread connects to the Engine; the worker thread bootstrap attaches this
+		// registry to the main thread's pool.
+		if (isActorWorkerThread()) return;
 		if (getRivetkitRuntimeMode() === "serverless") {
 			// start() defaults publicDir to "/public" unless overridden by env.
 			const publicDir = getRivetkitPublicDir() ?? "/public";

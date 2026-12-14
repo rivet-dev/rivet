@@ -8,20 +8,38 @@ Start a Rivet node and expose health and metrics routes from your application's 
 
 ## Start a node
 
-Call `registry.start()` to connect your app to the control plane and run Actors:
+Define your actors in `registry.ts`. Call `registry.start()` from `server.ts` to connect your app to the control plane. This starts the Rivet node without opening an HTTP port for your app.
 
-<CodeSnippet file="examples/docs/general-http-server/index.ts" title="index.ts" />
+<CodeGroup workspace>
 
-Run the file with `npx tsx --watch index.ts` for Node.js, or `bun --watch index.ts` for Bun. In local development, RivetKit starts a control plane at `http://localhost:6420`. Actor clients connect to that control plane.
+<CodeSnippet file="examples/docs/general-http-server/index.ts" title="server.ts" />
+
+<CodeSnippet file="examples/docs/general-http-server/registry.ts" title="registry.ts" />
+
+</CodeGroup>
+
+Run `pnpm exec tsx server.ts` for Node.js or `bun server.ts` for Bun. In local development, RivetKit starts a control plane at `http://localhost:6420`. Actor clients connect to that control plane.
 
 In production, set [RIVET_ENDPOINT](/docs/endpoints) and run the process continuously. See [Deploy Nodes](/docs/deploy/self-host/nodes/).
 
 ## Add health and metrics routes
 
-Your app can run an HTTP server alongside its Rivet node. Mount `registry.routes.health()` and `registry.routes.prometheusMetrics()` in your router for probes and scraping:
+To serve `/health` and `/metrics` alongside your own routes, add an HTTP listener to `server.ts`:
+
+<CodeGroup workspace>
 
 <CodeSnippet file="examples/docs/general-http-server/node-hono.ts" title="server.ts" />
 
-The app's HTTP listener serves these routes. Actor requests continue to reach the node through its outbound connection to the control plane.
+<CodeSnippet file="examples/docs/general-http-server/registry.ts" title="registry.ts" />
+
+</CodeGroup>
+
+With [worker threads](/docs/actors/worker-threads), each thread imports `registry.ts`. Keep `serve()` in `server.ts` so only the main thread opens the port. You can add custom routes to the same Hono app.
+
+If you bundle everything into one file, import `isMainThread` from `node:worker_threads` and wrap `serve()` in `if (isMainThread)`. Keep `setup()` outside that block so every thread can load the actors.
+
+With worker threads enabled, `/health` returns `503` until a worker is ready. If it stays at `503`, check the logs for `EADDRINUSE`. A worker may be trying to open the HTTP port again.
+
+Actor requests continue to reach the node through its outbound connection to the control plane.
 
 For Actor-specific HTTP handlers, see [HTTP & WebSockets](/docs/actors/request-handler).

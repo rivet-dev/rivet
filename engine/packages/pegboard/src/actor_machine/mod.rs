@@ -12,10 +12,10 @@ pub mod executor;
 
 const EFFECT_TIMEOUT_MS: u64 = 15 * 1000;
 const EFFECT_MAX_ATTEMPTS: u32 = 10;
-/// How long a stop command goes unanswered before it is sent again. It is resent until the
-/// envoy reports the epoch stopped, the executor proves the envoy gone, or the stop deadline
-/// passes, even after the envoy acknowledged it. The interval bounds how late after the envoy's
-/// lost threshold the proof comes.
+/// How long an unacknowledged stop command goes unanswered before it is sent again. It is
+/// resent until the envoy reports the epoch stopped, the executor proves the envoy gone, or the
+/// stop deadline passes. Once the envoy acknowledges it, it is resent every envoy lost threshold
+/// instead, until the stopped report or the envoy's proven absence ends the epoch.
 const STOP_RESEND_MS: u64 = 5 * 1000;
 /// How far past the stop threshold an unanswered stop ends its epoch as lost. The margin covers
 /// the stop's delivery and the node's own grace, which RivetKit counts from when it receives
@@ -120,7 +120,6 @@ impl DurableStateMachine for ActorStateMachine {
 			selection,
 			start_threshold_ms,
 			stop_threshold_ms,
-			lost_threshold_ms,
 			start_waiters_capacity,
 			envoy_lost_threshold_ms,
 			alarm_ack_timeout_ms,
@@ -131,7 +130,7 @@ impl DurableStateMachine for ActorStateMachine {
 		let now_unix_ms = raw_event.now.unix_ms;
 		let stop_deadline = StopDeadline {
 			wait_ms: stop_threshold_ms.max(envoy_lost_threshold_ms),
-			lost_threshold_ms,
+			envoy_lost_threshold_ms,
 			write_version,
 			now_unix_ms,
 		};
@@ -459,21 +458,47 @@ impl DurableStateMachine for ActorStateMachine {
 						}
 					}
 				}
-				// The envoy never acknowledged the start within the start threshold, or acknowledged
-				// it but never reported running within the actor lost threshold. The first points at
-				// delivery or the envoy, the second at the actor's own startup, so they count under
-				// separate reasons.
+				// The envoy never acknowledged the start within the start threshold, which points
+				// at the start's delivery or at the envoy, so the epoch is stopped and the failure
+				// counted. Legacy: an acknowledged start of a state written before acknowledged
+				// starts waited on their envoy instead carries a timer the actor lost threshold
+				// armed; it moves the start to the envoy checks an ack now arms.
 				RuntimeEvent::Timer(wire::ActorTimer::StartTimeout(timeout)) => {
 					if timeout.epoch == state.epoch {
 						let allocation = phase.allocation.clone();
-						let reason = match phase.delivery {
-							wire::CommandDelivery::Sent => "start_timeout",
-							wire::CommandDelivery::Acknowledged => "start_lost",
-						};
-						stop_actor(state, effects, allocation, stop_deadline);
-						if !pending_destroy(state) {
-							count_failure(state, effects, reason, failure);
+						match phase.delivery {
+							wire::CommandDelivery::Sent => {
+								stop_actor(state, effects, allocation, stop_deadline);
+								if !pending_destroy(state) {
+									count_failure(state, effects, "start_timeout", failure);
+								}
+							}
+							wire::CommandDelivery::Acknowledged => check_envoy(
+								state,
+								effects,
+								allocation,
+								envoy_lost_threshold_ms,
+								write_version,
+							),
 						}
+					}
+				}
+				// An acknowledged start is still waiting for its running report. The actor may take
+				// as long as it needs while its envoy lives, so the check only asks whether the envoy
+				// is gone, which reallocates the epoch, or reconnected elsewhere, which updates its
+				// route, and runs again one envoy lost threshold later.
+				RuntimeEvent::Timer(wire::ActorTimer::EnvoyCheckTimeout(timeout)) => {
+					if timeout.epoch == state.epoch
+						&& phase.delivery == wire::CommandDelivery::Acknowledged
+					{
+						let allocation = phase.allocation.clone();
+						check_envoy(
+							state,
+							effects,
+							allocation,
+							envoy_lost_threshold_ms,
+							write_version,
+						);
 					}
 				}
 				RuntimeEvent::Input(wire::ActorEvent::ToEnvoyEvent(event)) => {
@@ -481,8 +506,13 @@ impl DurableStateMachine for ActorStateMachine {
 						match event.kind {
 							wire::ToEnvoyEventKind::ToEnvoyEventKindRunning(running) => {
 								let allocation = phase.allocation.clone();
+								// The start's envoy check ends with it; a fired alarm's ack wait
+								// arms its own below.
 								effects.cancel_timer(wire::ActorTimer::StartTimeout(
 									wire::StartTimeout { epoch: state.epoch },
+								));
+								effects.cancel_timer(wire::ActorTimer::EnvoyCheckTimeout(
+									wire::EnvoyCheckTimeout { epoch: state.epoch },
 								));
 
 								if !state.start_waiters.is_empty() {
@@ -553,20 +583,28 @@ impl DurableStateMachine for ActorStateMachine {
 							// The running report comes first, so nothing is pending yet.
 							wire::ToEnvoyEventKind::ToEnvoyEventKindAckAlarm(_)
 							| wire::ToEnvoyEventKind::ToEnvoyEventKindAlarmProgress => {}
-							// The envoy received the start, so only the actor's own startup is left.
-							// The start timer moves to the actor lost threshold, counted from the
-							// first ack: a repeated one finds the start acknowledged and changes
-							// nothing.
+							// The envoy received the start, so only the actor's own startup is left,
+							// which may take as long as it needs while the envoy lives. The start
+							// timer gives way to a periodic envoy check, first run one envoy lost
+							// threshold after the ack, since the ack shows the envoy is alive now. A
+							// repeated ack finds the start acknowledged and changes nothing. Where
+							// the actor's volume cannot store the check's timer, the ack changes
+							// nothing either and the start threshold still bounds the start.
 							wire::ToEnvoyEventKind::ToEnvoyEventKindCommandAck(ack) => {
 								if phase.delivery == wire::CommandDelivery::Sent
 									&& ack.command_index >= state.command_index
+									&& write_version >= ENVOY_CHECK_TIMER_VERSION
 								{
 									phase.delivery = wire::CommandDelivery::Acknowledged;
+									effects.cancel_timer(wire::ActorTimer::StartTimeout(
+										wire::StartTimeout { epoch: state.epoch },
+									));
 									effects.arm_timer_after(
-										wire::ActorTimer::StartTimeout(wire::StartTimeout {
-											epoch: state.epoch,
-										}),
-										lost_threshold_ms,
+										wire::ActorTimer::EnvoyCheckTimeout(
+											wire::EnvoyCheckTimeout { epoch: state.epoch },
+										),
+										envoy_lost_threshold_ms
+											.saturating_add(ENVOY_GONE_MARGIN_MS),
 									);
 								}
 							}
@@ -880,47 +918,54 @@ impl DurableStateMachine for ActorStateMachine {
 				// envoy has since replaced while it keeps the epoch running, so short silence
 				// proves nothing: the same stop is sent again and the timer re-armed. It is
 				// resent even once acknowledged, because a resend that reaches no connection is
-				// how a gone envoy is found; an envoy hosting the epoch drops the copy.
+				// how a gone envoy is found; an envoy hosting the epoch drops the copy. An
+				// acknowledged stop is resent only once per envoy lost threshold, since the actor
+				// may take as long as it needs to stop while its envoy lives, and the envoy cannot
+				// be proven gone any sooner.
 				RuntimeEvent::Timer(wire::ActorTimer::StopResendTimeout(timeout)) => {
 					if timeout.epoch == state.epoch {
 						let allocation = phase.allocation.clone();
+						let interval_ms = match phase.delivery {
+							wire::CommandDelivery::Sent => STOP_RESEND_MS,
+							wire::CommandDelivery::Acknowledged => {
+								stop_deadline.envoy_lost_threshold_ms
+							}
+						};
 						let jitter_ms = entropy.rng().gen_range(0..STOP_RESEND_JITTER_MS);
-						resend_stop(state, effects, allocation, jitter_ms);
+						resend_stop(state, effects, allocation, interval_ms + jitter_ms);
 					}
 				}
-				// The stop went unanswered past its deadline and margin. Unacknowledged, the
-				// deadline is the longer of the stop and envoy lost thresholds: a node that received
-				// any of the resent stops has stopped the epoch within its grace, and one cut off
-				// from the engine has stopped every actor past its lost threshold. Acknowledged, it
-				// is the actor lost threshold, which bounds the actor's own shutdown. A node that
-				// never answers, such as one that never received the epoch, would otherwise hold
-				// the actor in `Stopping` forever. The epoch ends as lost, as for a gone envoy. A
-				// deadline of an earlier epoch is ignored.
+				// The stop went unacknowledged past its deadline and margin, the longer of the stop
+				// and envoy lost thresholds: a node that received any of the resent stops has
+				// stopped the epoch within its grace, and one cut off from the engine has stopped
+				// every actor past its lost threshold. A node that never answers, such as one on a
+				// protocol without acks that never received the epoch, would otherwise hold the
+				// actor in `Stopping` forever. The epoch ends as lost, as for a gone envoy. A
+				// deadline of an earlier epoch is ignored. Legacy: an acknowledged stop of a state
+				// written before acknowledged stops waited on their envoy instead carries a
+				// deadline the actor lost threshold armed; it is dropped, and the resends that
+				// check the envoy go on.
 				RuntimeEvent::Timer(wire::ActorTimer::StopTimeout(timeout)) => {
 					if timeout.epoch == state.epoch {
-						let waited_ms = now_unix_ms.saturating_sub(timeout.stop_unix_ms);
 						match phase.delivery {
-							wire::CommandDelivery::Sent => tracing::warn!(
-								epoch = timeout.epoch,
-								waited_ms,
-								stop_threshold_ms,
-								"actor stop went unacknowledged past the stop threshold, ending the epoch as lost; the node may not hold the epoch or may be unresponsive"
-							),
-							wire::CommandDelivery::Acknowledged => tracing::warn!(
-								epoch = timeout.epoch,
-								waited_ms,
-								lost_threshold_ms,
-								"actor acknowledged its stop but never reported stopped within the actor lost threshold, ending the epoch as lost; the actor's shutdown may be hung"
-							),
+							wire::CommandDelivery::Sent => {
+								tracing::warn!(
+									epoch = timeout.epoch,
+									waited_ms = now_unix_ms.saturating_sub(timeout.stop_unix_ms),
+									stop_threshold_ms,
+									"actor stop went unacknowledged past the stop threshold, ending the epoch as lost; the node may not hold the epoch or may be unresponsive"
+								);
+								handle_stopped(
+									state,
+									effects,
+									&selection,
+									start_threshold_ms,
+									EpochEndReason::Gone,
+									failure,
+								);
+							}
+							wire::CommandDelivery::Acknowledged => {}
 						}
-						handle_stopped(
-							state,
-							effects,
-							&selection,
-							start_threshold_ms,
-							EpochEndReason::Gone,
-							failure,
-						);
 					}
 				}
 				// The executor found the envoy disconnected for longer than its lost
@@ -978,22 +1023,19 @@ impl DurableStateMachine for ActorStateMachine {
 								ack_alarm(state, effects, ack.through_unix_ms);
 							}
 							wire::ToEnvoyEventKind::ToEnvoyEventKindAlarmProgress => {}
-							// The envoy received the stop, so only the actor's own shutdown is left
-							// and the deadline moves to the actor lost threshold. The resends go on,
-							// since they also find a gone envoy. A repeated ack, such as the one each
-							// resend draws, finds the stop acknowledged and changes nothing. An ack
-							// of the epoch's start, below the stop's index, is ignored.
+							// The envoy received the stop, so only the actor's own shutdown is left,
+							// which may take as long as it needs while the envoy lives. The deadline
+							// is dropped. The resends go on, once per envoy lost threshold from the
+							// next, since they are how a gone envoy is found. A repeated ack, such as
+							// the one each resend draws, finds the stop acknowledged and changes
+							// nothing. An ack of the epoch's start, below the stop's index, is
+							// ignored.
 							wire::ToEnvoyEventKind::ToEnvoyEventKindCommandAck(ack) => {
 								if phase.delivery == wire::CommandDelivery::Sent
 									&& ack.command_index >= state.command_index
 								{
 									phase.delivery = wire::CommandDelivery::Acknowledged;
-									arm_stop_deadline(
-										effects,
-										state.epoch,
-										stop_deadline.lost_threshold_ms,
-										stop_deadline,
-									);
+									cancel_stop_deadline(effects, state.epoch);
 								}
 							}
 						}
@@ -1638,20 +1680,21 @@ impl DurableStateMachine for ActorStateMachine {
 pub struct Preparation {
 	/// What `prepare` found when it looked for a node for a start this event may cause.
 	pub selection: Selection,
-	/// How long a start waits for the envoy's ack before the epoch is stopped;
+	/// How long a start waits for the envoy's ack before the epoch is stopped. Once the envoy
+	/// acknowledges it, the start waits for as long as the envoy lives;
 	/// `pegboard.actor_start_threshold`.
 	pub start_threshold_ms: u64,
-	/// How long a stop goes unanswered, past the stop's margin, before the epoch ends as lost;
+	/// How long a stop goes unacknowledged, past the stop's margin, before the epoch ends as
+	/// lost. Once the envoy acknowledges it, the stop waits for as long as the envoy lives;
 	/// `pegboard.actor_stop_threshold`.
 	pub stop_threshold_ms: u64,
-	/// How long an acknowledged start waits for the running report, or an acknowledged stop,
-	/// past the stop's margin, for the stopped report; `pegboard.actor_lost_threshold`.
-	pub lost_threshold_ms: u64,
 	/// Most start waiters the actor keeps for its next start; a waiter past it is left out and
 	/// reported as such. `pegboard.actor_start_waiters_capacity`.
 	pub start_waiters_capacity: u32,
 	/// How long an envoy may go without the engine before it stops every actor it holds, and
 	/// so how long the engine waits before judging its record; `pegboard.envoy_lost_threshold`.
+	/// It is also how often an acknowledged start or stop checks its envoy, since an envoy can
+	/// be proven gone no sooner.
 	pub envoy_lost_threshold_ms: u64,
 	/// How long the engine waits for the runtime's ack or progress after an alarm fired before
 	/// it gives the alarm up; `pegboard.alarm_ack_timeout_ms`.
@@ -1704,7 +1747,6 @@ impl Default for Preparation {
 			selection: Selection::NoAnswer,
 			start_threshold_ms: defaults.actor_start_threshold(),
 			stop_threshold_ms: defaults.actor_stop_threshold(),
-			lost_threshold_ms: defaults.actor_lost_threshold(),
 			start_waiters_capacity: defaults.actor_start_waiters_capacity(),
 			envoy_lost_threshold_ms: defaults.envoy_lost_threshold(),
 			alarm_ack_timeout_ms: defaults.alarm_ack_timeout_ms(),
@@ -4380,8 +4422,9 @@ fn allocate_actor(
 
 /// Sends the start command for the current epoch to `allocation` and waits for the envoy to
 /// report running. The start timer bounds the wait for the envoy's ack to `start_threshold_ms`;
-/// the ack moves it to the actor lost threshold. The waiters are told where the actor is starting
-/// and kept for the running notice.
+/// the ack replaces it with a periodic envoy check, so the actor may take as long as it needs to
+/// start while its envoy lives. The waiters are told where the actor is starting and kept for
+/// the running notice.
 fn start_actor(
 	state: &mut wire::ActorState,
 	effects: &mut Effects<Effect, wire::ActorTimer, WriteEffect>,
@@ -4486,8 +4529,9 @@ struct StopDeadline {
 	/// engine keeps running its actors until its lost threshold passes, so ending the epoch any
 	/// sooner could start the next epoch while the old one still runs.
 	wait_ms: u64,
-	/// How long an acknowledged stop waits for the stopped report; `pegboard.actor_lost_threshold`.
-	lost_threshold_ms: u64,
+	/// How often an acknowledged stop is resent: each resend checks the envoy, which cannot be
+	/// proven gone sooner than its lost threshold anyway.
+	envoy_lost_threshold_ms: u64,
 	write_version: u16,
 	now_unix_ms: i64,
 }
@@ -4495,9 +4539,10 @@ struct StopDeadline {
 /// Moves the actor to `Stopping`: the stop command goes to its allocation, the resend timer
 /// sends it again until the envoy reports stopped or is proven gone, and the stop deadline ends
 /// the epoch as lost once the longer of the stop and envoy lost thresholds, plus its margin,
-/// passes unanswered. The envoy's ack moves the deadline to the actor lost threshold. Every path
-/// into `Stopping` comes through here, so the deadline is first armed once per epoch, from its
-/// first stop.
+/// passes unacknowledged. The envoy's ack drops the deadline, so an acknowledged stop waits for as
+/// long as its envoy lives. Every path into `Stopping` comes through here, so the deadline is
+/// armed once per epoch, from its first stop. A start's or an alarm's envoy check is cancelled,
+/// since the resends check the envoy while the actor stops.
 fn stop_actor(
 	state: &mut wire::ActorState,
 	effects: &mut Effects<Effect, wire::ActorTimer, WriteEffect>,
@@ -4515,7 +4560,10 @@ fn stop_actor(
 		wire::ActorTimer::StopResendTimeout(wire::StopResendTimeout { epoch: state.epoch }),
 		STOP_RESEND_MS,
 	);
-	arm_stop_deadline(effects, state.epoch, deadline.wait_ms, deadline);
+	arm_stop_deadline(effects, state.epoch, deadline);
+	effects.cancel_timer(wire::ActorTimer::EnvoyCheckTimeout(
+		wire::EnvoyCheckTimeout { epoch: state.epoch },
+	));
 
 	state.phase = wire::ActorPhase::Stopping(wire::Stopping {
 		allocation,
@@ -4523,14 +4571,13 @@ fn stop_actor(
 	});
 }
 
-/// Arms `epoch`'s stop deadline `wait_ms` plus its margin from the event's time, replacing any
-/// earlier one, and records that time on the timer for the warning it logs. It is armed only
-/// where the actor's volume can store it: until every live storage worker reads the version that
-/// carries it, the stop waits as before.
+/// Arms `epoch`'s stop deadline the deadline's wait plus its margin from the event's time,
+/// replacing any earlier one, and records that time on the timer for the warning it logs. It is
+/// armed only where the actor's volume can store it: until every live storage worker reads the
+/// version that carries it, the stop waits as before.
 fn arm_stop_deadline(
 	effects: &mut Effects<Effect, wire::ActorTimer, WriteEffect>,
 	epoch: u32,
-	wait_ms: u64,
 	deadline: StopDeadline,
 ) {
 	if deadline.write_version < STOP_THRESHOLD_TIMER_VERSION {
@@ -4542,7 +4589,7 @@ fn arm_stop_deadline(
 			epoch,
 			stop_unix_ms: deadline.now_unix_ms,
 		}),
-		wait_ms.saturating_add(STOP_LOST_MARGIN_MS),
+		deadline.wait_ms.saturating_add(STOP_LOST_MARGIN_MS),
 	);
 }
 
@@ -4559,12 +4606,12 @@ fn cancel_stop_deadline(effects: &mut Effects<Effect, wire::ActorTimer, WriteEff
 /// timer. Nothing advances the command index while `Stopping`, so the index is the original
 /// stop's: an envoy hosting the epoch drops the copy as a duplicate, and one without it reports
 /// the epoch stopped. The copy carries the current pending action as its reason, which matters
-/// only when the original stop never arrived. `jitter_ms` delays the next resend.
+/// only when the original stop never arrived. The next resend is `delay_ms` away.
 fn resend_stop(
 	state: &mut wire::ActorState,
 	effects: &mut Effects<Effect, wire::ActorTimer, WriteEffect>,
 	allocation: wire::ActorAllocation,
-	jitter_ms: u64,
+	delay_ms: u64,
 ) {
 	effects.execute(Effect::SendStopCommand {
 		epoch: state.epoch,
@@ -4574,7 +4621,7 @@ fn resend_stop(
 	});
 	effects.arm_timer_after(
 		wire::ActorTimer::StopResendTimeout(wire::StopResendTimeout { epoch: state.epoch }),
-		STOP_RESEND_MS + jitter_ms,
+		delay_ms,
 	);
 }
 

@@ -71,14 +71,8 @@ pub(crate) fn recover(
 	// A recovery client can commit a claim entry even if its owner later times out.
 	// Revoke initial-load permission before dispatch, retaining the newest row
 	// known to exist in cold storage.
-	if let Some(volume) = s.loaded_volumes.get_mut(&key)
-		&& let Some(row) = volume.unacknowledged_cold_open.take()
-		&& volume
-			.stored_row
-			.as_ref()
-			.is_none_or(|stored| stored.cold.volume_seq < row.cold.volume_seq)
-	{
-		volume.stored_row = Some((*row).into());
+	if let Some(volume) = s.loaded_volumes.get_mut(&key) {
+		volume.end_unacknowledged_cold_open();
 	}
 	// The recovery client claims the volume at an epoch this maintainer issues, above every
 	// epoch its members hold. Without an epoch to issue, the recovery waits for the next

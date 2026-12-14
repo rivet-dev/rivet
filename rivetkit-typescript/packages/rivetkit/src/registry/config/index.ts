@@ -57,6 +57,40 @@ export const WasmRuntimeConfigSchema = z.object({
 });
 export type WasmRuntimeConfig = z.infer<typeof WasmRuntimeConfigSchema>;
 
+const MAX_U32 = 0xffff_ffff;
+
+/** Setting it runs actor JavaScript on worker threads; leaving it out keeps every actor on the main thread. */
+export const WorkerThreadsConfigSchema = z
+	.object({
+		/**
+		 * Module every worker thread imports, as a file URL or absolute path.
+		 * Importing it must call `setup()` and must not start a server.
+		 * Defaults to the file that calls `setup()`.
+		 */
+		entrypoint: z
+			.union([z.string().min(1), z.instanceof(URL)])
+			.transform((entrypoint) =>
+				typeof entrypoint === "string" ? entrypoint : entrypoint.href,
+			)
+			.optional(),
+		/**
+		 * Most actors on one worker thread, counting actors that are starting
+		 * or stopping. An actor that blocks its thread delays at most
+		 * `maxActorsPerThread - 1` others, at any load. `1` gives every actor
+		 * its own thread; larger values use less memory per actor.
+		 */
+		maxActorsPerThread: z.number().int().positive().max(MAX_U32),
+		/**
+		 * Most worker threads of this registry. It holds at most
+		 * `maxThreads * maxActorsPerThread` awake actors; a start beyond that
+		 * is refused and logged as `actor.worker_threads_full`. Defaults to half
+		 * the process memory limit divided by 64 MiB, rounded down to a minimum of one.
+		 */
+		maxThreads: z.number().int().positive().max(MAX_U32).optional(),
+	})
+	.strict();
+export type WorkerThreadsConfig = z.output<typeof WorkerThreadsConfigSchema>;
+
 export const SqliteConfigSchema = z
 	.union([
 		SqliteBackendSchema,
@@ -125,6 +159,16 @@ export const RegistryConfigSchema = z
 		 * WebAssembly runtime configuration.
 		 * */
 		wasm: WasmRuntimeConfigSchema.optional().default(() => ({})),
+
+		/**
+		 * @experimental
+		 *
+		 * Runs actor JavaScript on worker threads instead of the main thread,
+		 * at most `maxActorsPerThread` actors per thread. Leave it out to run
+		 * every actor on the main thread. Requires the native runtime on
+		 * Node.js or Bun.
+		 * */
+		workerThreads: WorkerThreadsConfigSchema.optional(),
 
 		/**
 		 * @experimental
@@ -572,6 +616,34 @@ export const DocSqliteConfigSchema = z
 
 export const DocRegistryConfigSchema = z
 	.object({
+		workerThreads: z
+			.object({
+				entrypoint: z
+					.string()
+					.optional()
+					.describe(
+						"Module every worker thread imports, as a file URL or absolute path. Importing it must call setup(). Default: the file that calls setup()",
+					),
+				maxActorsPerThread: z
+					.number()
+					.int()
+					.positive()
+					.describe(
+						"Most actors on one worker thread, counting actors that are starting or stopping. An actor that blocks its thread delays at most maxActorsPerThread - 1 others, at any load. 1 gives every actor its own thread; larger values use less memory per actor. Required",
+					),
+				maxThreads: z
+					.number()
+					.int()
+					.positive()
+					.optional()
+					.describe(
+						"Most worker threads of this registry. It holds at most maxThreads * maxActorsPerThread awake actors; a start beyond that is refused and logged as actor.worker_threads_full. Default: half the process memory limit divided by 64 MiB, rounded down to a minimum of one",
+					),
+			})
+			.optional()
+			.describe(
+				"Experimental. Runs actor JavaScript on worker threads, at most maxActorsPerThread actors per thread. Leave it out to run every actor on the main thread. Requires the native runtime on Node.js or Bun.",
+			),
 		use: z
 			.record(z.string(), z.unknown())
 			.describe(

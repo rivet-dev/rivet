@@ -1,0 +1,117 @@
+---
+title: "Worker Threads"
+description: "Spread actors over several threads, so one busy actor does not slow down all the others."
+skill: true
+---
+
+By default, all actors in a process share one JavaScript thread. If one actor is busy for two seconds, every other actor can wait two seconds. Worker threads spread your actors over several threads, so a busy actor only delays the few that share its thread.
+
+Worker threads are off by default. Turn them on when:
+
+- Your actors do CPU-heavy work.
+- One process runs hundreds of active actors.
+
+Memory use grows with the number of threads. [`maxThreads`](#memory-and-maxthreads) limits how many can run.
+
+## Quickstart
+
+Set `workerThreads` in `registry.ts`. Each worker imports this file to load your actors. Start the app from `server.ts` so only the main thread runs your startup code.
+
+<CodeGroup workspace>
+
+<CodeSnippet file="examples/docs/actors-worker-threads/registry.ts" title="registry.ts" />
+
+<CodeSnippet file="examples/docs/actors-worker-threads/server.ts" title="server.ts" />
+
+<CodeSnippet file="examples/docs/actors-worker-threads/actors.ts" title="actors.ts" />
+
+</CodeGroup>
+
+Run `pnpm exec tsx server.ts` on Node.js or `bun server.ts` on Bun. The limits above are examples. Sleeping actors don't count toward the actor limit.
+
+If your app serves health checks, metrics, or custom routes, [start the HTTP server in `server.ts`](/docs/actors/http-server#add-health-and-metrics-routes) too. Otherwise, every worker would try to open the same port.
+
+## How many actors should share a thread?
+
+Only one actor can run JavaScript on a thread at a time. While A waits for a network response, the others can run. During a long synchronous computation, A blocks every other actor on its thread.
+
+<svg viewBox="0 0 480 223" role="img" aria-label="On one shared thread, actors B, C and D wait for A. When C and D move to a separate thread, they can run while B still waits." style="display:block;width:100%;max-width:540px;height:auto;margin:1.5rem auto;font-family:system-ui,sans-serif">
+  <g fill="currentColor" font-size="14" font-weight="600">
+    <text x="2" y="16">One shared thread</text>
+    <text x="2" y="130">Separate threads</text>
+  </g>
+  <g fill="none" stroke="currentColor" stroke-opacity=".45" stroke-dasharray="5 4">
+    <rect x="1" y="27" width="478" height="78" rx="10"/>
+    <rect x="1" y="141" width="233" height="78" rx="10"/>
+    <rect x="246" y="141" width="233" height="78" rx="10"/>
+  </g>
+  <g fill="#ffdbbd" stroke="#c65d15">
+    <rect x="12" y="38" width="100" height="56" rx="6"/>
+    <rect x="12" y="152" width="100" height="56" rx="6"/>
+  </g>
+  <g fill="currentColor" fill-opacity=".08" stroke="currentColor" stroke-opacity=".25">
+    <rect x="123" y="38" width="100" height="56" rx="6"/>
+    <rect x="257" y="38" width="100" height="56" rx="6"/>
+    <rect x="368" y="38" width="100" height="56" rx="6"/>
+    <rect x="123" y="152" width="100" height="56" rx="6"/>
+  </g>
+  <g fill="#cdebd8" stroke="#438261">
+    <rect x="257" y="152" width="100" height="56" rx="6"/>
+    <rect x="368" y="152" width="100" height="56" rx="6"/>
+  </g>
+  <g text-anchor="middle" font-size="14" font-weight="600" fill="currentColor">
+    <text x="62" y="61" fill="#783308">Actor A<tspan x="62" dy="19" font-weight="400">Busy</tspan></text>
+    <text x="173" y="61">Actor B<tspan x="173" dy="19" font-weight="400">Waiting</tspan></text>
+    <text x="307" y="61">Actor C<tspan x="307" dy="19" font-weight="400">Waiting</tspan></text>
+    <text x="418" y="61">Actor D<tspan x="418" dy="19" font-weight="400">Waiting</tspan></text>
+    <text x="62" y="175" fill="#783308">Actor A<tspan x="62" dy="19" font-weight="400">Busy</tspan></text>
+    <text x="173" y="175">Actor B<tspan x="173" dy="19" font-weight="400">Waiting</tspan></text>
+    <text x="307" y="175" fill="#15472c">Actor C<tspan x="307" dy="19" font-weight="400">Can run</tspan></text>
+    <text x="418" y="175" fill="#15472c">Actor D<tspan x="418" dy="19" font-weight="400">Can run</tspan></text>
+  </g>
+</svg>
+
+**If a busy actor delays other requests**, lower `maxActorsPerThread`. In the example above, C and D can now run without waiting for A.
+
+**If the node runs low on memory**, raise `maxActorsPerThread` so the same actors fit on fewer threads. Check that requests still finish fast enough under your usual load.
+
+## Memory and maxThreads
+
+By default, RivetKit allows one thread for every 64 MiB in half of the process memory limit, and always at least one.
+
+The 64 MiB per thread is an estimate. Lower `maxThreads` if your threads use more memory or if several registries share one process. Each registry has its own limit.
+
+## When all threads are full
+
+Running actors keep working. If another actor needs to start or wake up, Rivet retries automatically. An actor going to sleep frees up a spot.
+
+If you often see `actor.worker_threads_full` in your logs, you can:
+
+- Run more nodes to spread the load.
+- Increase `maxActorsPerThread` to let more actors share each thread.
+- Increase `maxThreads` if the node has memory to spare.
+
+## When a thread stops responding
+
+If JavaScript blocks a thread for 60 seconds, RivetKit stops the thread and logs `actor.worker_thread_lost`. Each actor on that thread starts again on its next request. Actors on other threads keep running.
+
+Split long calculations into smaller steps. Between steps, call `await setImmediate()` from `node:timers/promises` so other actors can run.
+
+## Requirements
+
+- **Trusted code only:** threads share a process. For untrusted code, see [Secure Code Execution](/docs/actors/secure-code-execution).
+- **Runtime:** Node.js or Bun. Serverless deployments are not supported.
+- **No shared variables:** each thread has its own copy of global and module variables, so actors on different threads cannot share data through them.
+- **TypeScript:** include `.ts` in relative imports. Some Node.js versions don't load `tsx` inside workers. If you compile with `tsc`, enable `rewriteRelativeImportExtensions` so the output imports `.js` files.
+
+## Options
+
+| `workerThreads` option | Description |
+|---|---|
+| `maxActorsPerThread` | Required. Maximum actors per thread, including those starting or stopping. |
+| `maxThreads` | Maximum threads per registry. Defaults to the [memory-based limit](#memory-and-maxthreads). |
+| `entrypoint` | Absolute path or file URL to import. Defaults to the file that calls `setup()`. |
+
+If you bundle your app into one file, [guard the HTTP listener](/docs/actors/http-server#add-health-and-metrics-routes) so only the main thread opens the port.
+
+See [Worker thread limits](/docs/actors/limits#worker-threads) for startup and idle timeouts.

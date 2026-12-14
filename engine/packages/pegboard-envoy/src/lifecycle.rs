@@ -91,6 +91,24 @@ pub(crate) fn is_stopped(event: &p::EventWrapper) -> bool {
 	)
 }
 
+/// Whether the event ends its epoch's parked route streams: the actor asked to sleep or stop, or
+/// its epoch stopped. Either way the generation is going away, so it takes no more requests
+/// through parked streams.
+pub(crate) fn closes_parked_routes(event: &p::EventWrapper) -> bool {
+	match &event.inner {
+		p::Event::EventActorIntent(p::EventActorIntent { intent }) => match intent {
+			p::ActorIntent::ActorIntentSleep | p::ActorIntent::ActorIntentStop => true,
+		},
+		p::Event::EventActorStateUpdate(p::EventActorStateUpdate { state }) => match state {
+			p::ActorState::ActorStateStopped(_) => true,
+			p::ActorState::ActorStateRunning => false,
+		},
+		p::Event::EventActorSetAlarm(_)
+		| p::Event::EventActorAckAlarm(_)
+		| p::Event::EventActorAlarmProgress => false,
+	}
+}
+
 /// Delivers one envoy event to the actor state machine. Returns `false` when the delivery
 /// budget ran out, leaving the event unacknowledged so the envoy replays it after reconnecting.
 /// An event for an actor that is gone, or whose record is not in the connection's namespace, is

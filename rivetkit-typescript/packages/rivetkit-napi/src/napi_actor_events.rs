@@ -20,16 +20,13 @@ use crate::NapiInvalidState;
 use crate::actor_context::{ActorContext, RegisteredTask, state_deltas_from_payload};
 use crate::actor_factory::{
 	ActionPayload, AdapterConfig, BeforeActionResponsePayload, BeforeConnectPayload,
-	BeforeSubscribePayload, CallbackBindings, ConnectionPayload, CreateConnStatePayload,
-	CreateStatePayload, LifecyclePayload, MigratePayload, QueueSendPayload, SerializeStatePayload,
-	WebSocketPayload, WorkflowHistoryPayload, WorkflowReplayPayload, call_buffer,
-	call_optional_buffer, call_queue_send, call_state_delta_payload, call_void,
+	BeforeSubscribePayload, CallbackBindings, CallbackTsfn, ConnectionPayload,
+	CreateConnStatePayload, CreateStatePayload, LifecyclePayload, MigratePayload, QueueSendPayload,
+	SerializeStatePayload, WebSocketPayload, WorkflowHistoryPayload, WorkflowReplayPayload,
+	call_buffer, call_optional_buffer, call_queue_send, call_state_delta_payload, call_void,
 };
+use crate::buffer::Buffer;
 use crate::http::{HttpRequestPayload, call_request};
-
-// Restart hooks are synchronous callback slots; the guard is only held while
-// swapping task handles, never while awaiting a task shutdown.
-type RunHandlerSlot = Arc<Mutex<Option<JoinHandle<()>>>>;
 
 struct RunHandlerActiveGuard {
 	ctx: CoreActorContext,
@@ -86,6 +83,46 @@ where
 impl Drop for DispatchCancelGuard {
 	fn drop(&mut self) {
 		self.token.cancel();
+	}
+}
+
+/// The actor's detached `run` task, aborted on drop. Only the adapter future owns it: core drops
+/// that future when the worker thread hosting the actor exits, and the task must not outlive it
+/// while it waits for a thread that is gone.
+struct RunHandler {
+	callback: CallbackTsfn<LifecyclePayload>,
+	ctx: ActorContext,
+	// Only held while swapping the task handle, never while awaiting a task shutdown.
+	task: Mutex<Option<JoinHandle<()>>>,
+}
+
+impl RunHandler {
+	fn restart(&self, run_wake: Option<(i64, u64)>) {
+		let mut task = self.task.lock();
+		if let Some(task) = task.take() {
+			task.abort();
+		}
+		*task = Some(spawn_run_handler(
+			self.callback.clone(),
+			self.ctx.clone(),
+			run_wake,
+		));
+	}
+
+	async fn stop(&self) {
+		let task = self.task.lock().take();
+		if let Some(task) = task {
+			task.abort();
+			let _ = task.await;
+		}
+	}
+}
+
+impl Drop for RunHandler {
+	fn drop(&mut self) {
+		if let Some(task) = self.task.get_mut().take() {
+			task.abort();
+		}
 	}
 }
 
@@ -183,7 +220,9 @@ pub(crate) async fn run_adapter_loop(
 	)
 	.await;
 
-	stop_run_handler(&run_handler).await;
+	if let Some(run_handler) = &run_handler {
+		run_handler.stop().await;
+	}
 	abort.cancel();
 	drain_tasks(&mut tasks, &mut registered_task_rx).await;
 	Ok(())
@@ -246,7 +285,7 @@ async fn run_preamble(
 	snapshot: Option<Vec<u8>>,
 	hibernated: Vec<(rivetkit_core::ConnHandle, Vec<u8>)>,
 	fork: Option<rivetkit_core::ActorForkStart>,
-) -> Result<RunHandlerSlot> {
+) -> Result<Option<Arc<RunHandler>>> {
 	let snapshot = normalize_startup_snapshot(bindings.create_state.is_some(), snapshot);
 
 	// Run database migrations before any user lifecycle hook so `c.db` is
@@ -386,8 +425,8 @@ async fn run_preamble(
 			.await?;
 	}
 
-	let run_handler = configure_run_handler(bindings, ctx);
-	if bindings.run.is_some() {
+	let run_handler = start_run_handler(bindings, ctx);
+	if run_handler.is_some() {
 		tokio::task::yield_now().await;
 	}
 
@@ -406,35 +445,30 @@ fn normalize_startup_snapshot(
 	}
 }
 
-fn configure_run_handler(bindings: &CallbackBindings, ctx: &ActorContext) -> RunHandlerSlot {
-	let run_handler = Arc::new(Mutex::new(None));
-	let Some(callback) = bindings.run.as_ref().cloned() else {
-		return run_handler;
-	};
+fn start_run_handler(bindings: &CallbackBindings, ctx: &ActorContext) -> Option<Arc<RunHandler>> {
+	let run_handler = Arc::new(RunHandler {
+		callback: bindings.run.clone()?,
+		ctx: ctx.clone(),
+		task: Mutex::new(None),
+	});
 
-	let restart_slot = Arc::clone(&run_handler);
-	let restart_ctx = ctx.clone();
-	let restart_callback = callback.clone();
-
+	// The context holds this hook and the run handler holds the context, so a strong reference
+	// here would keep both alive forever.
+	let restartable = Arc::downgrade(&run_handler);
 	ctx.attach_run_restart(move |run_wake| {
-		let mut guard = restart_slot.lock();
-		if let Some(handle) = guard.take() {
-			handle.abort();
-		}
-		*guard = Some(spawn_run_handler(
-			restart_callback.clone(),
-			restart_ctx.clone(),
-			run_wake,
-		));
+		let run_handler = restartable.upgrade().ok_or_else(|| {
+			NapiInvalidState {
+				state: "run handler restart".to_owned(),
+				reason: "the actor stopped".to_owned(),
+			}
+			.build()
+		})?;
+		run_handler.restart(run_wake);
 		Ok(())
 	});
 
-	{
-		let mut guard = run_handler.lock();
-		*guard = Some(spawn_run_handler(callback, ctx.clone(), None));
-	}
-
-	run_handler
+	run_handler.restart(None);
+	Some(run_handler)
 }
 
 #[tracing::instrument(
@@ -602,7 +636,7 @@ pub(crate) async fn dispatch_event(
 							};
 							Ok(QueueSendResult {
 								status,
-								response: result.response.map(|buffer| buffer.to_vec()),
+								response: result.response.map(Buffer::into_vec),
 							})
 						},
 					)
@@ -970,18 +1004,6 @@ fn pump_registered_tasks(
 	}
 }
 
-async fn stop_run_handler(run_handler: &RunHandlerSlot) {
-	let handle = {
-		let mut guard = run_handler.lock();
-		guard.take()
-	};
-
-	if let Some(handle) = handle {
-		handle.abort();
-		let _ = handle.await;
-	}
-}
-
 async fn with_timeout<T, F>(callback_name: &str, duration: Duration, future: F) -> Result<T>
 where
 	F: std::future::Future<Output = Result<T>>,
@@ -1061,7 +1083,7 @@ fn callback_timeout_metadata(
 }
 
 fn spawn_run_handler(
-	callback: crate::actor_factory::CallbackTsfn<LifecyclePayload>,
+	callback: CallbackTsfn<LifecyclePayload>,
 	ctx: ActorContext,
 	run_wake: Option<(i64, u64)>,
 ) -> JoinHandle<()> {

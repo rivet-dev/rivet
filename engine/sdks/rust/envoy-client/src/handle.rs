@@ -240,6 +240,19 @@ impl EnvoyHandle {
 		);
 	}
 
+	/// Stops an actor whose runtime is gone and reports it stopped with `error`, without asking
+	/// the engine first. An actor that can still run its stop hooks uses [`Self::sleep_actor`].
+	pub fn actor_lost(&self, actor_id: String, generation: Option<u32>, error: String) {
+		let _ = crate::envoy::send_to_envoy_tx(
+			&self.shared,
+			ToEnvoyMessage::ActorLost {
+				actor_id,
+				generation,
+				error,
+			},
+		);
+	}
+
 	pub async fn get_actor(&self, actor_id: &str, generation: Option<u32>) -> Option<ActorInfo> {
 		let (tx, rx) = tokio::sync::oneshot::channel();
 		crate::envoy::send_to_envoy_tx(

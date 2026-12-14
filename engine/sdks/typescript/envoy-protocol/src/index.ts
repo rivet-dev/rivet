@@ -2712,11 +2712,61 @@ export function writeToEnvoyRequestAbort(bc: bare.ByteCursor, x: ToEnvoyRequestA
  */
 export type ToEnvoyRequestBodyCancel = null
 
+/**
+ * Why an actor's host refused a request or WebSocket open before the actor admitted it, so the
+ * gateway may send it again once the actor runs. Only the envoy client and pegboard-envoy set
+ * it; an actor's own response or close never carries one.
+ */
+export enum AdmissionRefusal {
+    ActorNotFound = "ActorNotFound",
+    ActorGenerationMismatch = "ActorGenerationMismatch",
+}
+
+export function readAdmissionRefusal(bc: bare.ByteCursor): AdmissionRefusal {
+    const offset = bc.offset
+    const tag = bare.readU8(bc)
+    switch (tag) {
+        case 0:
+            return AdmissionRefusal.ActorNotFound
+        case 1:
+            return AdmissionRefusal.ActorGenerationMismatch
+        default: {
+            bc.offset = offset
+            throw new bare.BareError(offset, "invalid tag")
+        }
+    }
+}
+
+export function writeAdmissionRefusal(bc: bare.ByteCursor, x: AdmissionRefusal): void {
+    switch (x) {
+        case AdmissionRefusal.ActorNotFound: {
+            bare.writeU8(bc, 0)
+            break
+        }
+        case AdmissionRefusal.ActorGenerationMismatch: {
+            bare.writeU8(bc, 1)
+            break
+        }
+    }
+}
+
+function read27(bc: bare.ByteCursor): AdmissionRefusal | null {
+    return bare.readBool(bc) ? readAdmissionRefusal(bc) : null
+}
+
+function write27(bc: bare.ByteCursor, x: AdmissionRefusal | null): void {
+    bare.writeBool(bc, x != null)
+    if (x != null) {
+        writeAdmissionRefusal(bc, x)
+    }
+}
+
 export type ToRivetResponseStart = {
     readonly status: u16
     readonly headers: ReadonlyMap<string, string>
     readonly body: ArrayBuffer | null
     readonly stream: boolean
+    readonly refusal: AdmissionRefusal | null
 }
 
 export function readToRivetResponseStart(bc: bare.ByteCursor): ToRivetResponseStart {
@@ -2725,6 +2775,7 @@ export function readToRivetResponseStart(bc: bare.ByteCursor): ToRivetResponseSt
         headers: read25(bc),
         body: read18(bc),
         stream: bare.readBool(bc),
+        refusal: read27(bc),
     }
 }
 
@@ -2733,6 +2784,7 @@ export function writeToRivetResponseStart(bc: bare.ByteCursor, x: ToRivetRespons
     write25(bc, x.headers)
     write18(bc, x.body)
     bare.writeBool(bc, x.stream)
+    write27(bc, x.refusal)
 }
 
 export type ToRivetResponseChunk = {
@@ -2840,11 +2892,11 @@ export function writeToEnvoyWebSocketMessage(bc: bare.ByteCursor, x: ToEnvoyWebS
     bare.writeBool(bc, x.binary)
 }
 
-function read27(bc: bare.ByteCursor): u16 | null {
+function read28(bc: bare.ByteCursor): u16 | null {
     return bare.readBool(bc) ? bare.readU16(bc) : null
 }
 
-function write27(bc: bare.ByteCursor, x: u16 | null): void {
+function write28(bc: bare.ByteCursor, x: u16 | null): void {
     bare.writeBool(bc, x != null)
     if (x != null) {
         bare.writeU16(bc, x)
@@ -2858,13 +2910,13 @@ export type ToEnvoyWebSocketClose = {
 
 export function readToEnvoyWebSocketClose(bc: bare.ByteCursor): ToEnvoyWebSocketClose {
     return {
-        code: read27(bc),
+        code: read28(bc),
         reason: read17(bc),
     }
 }
 
 export function writeToEnvoyWebSocketClose(bc: bare.ByteCursor, x: ToEnvoyWebSocketClose): void {
-    write27(bc, x.code)
+    write28(bc, x.code)
     write17(bc, x.reason)
 }
 
@@ -2917,20 +2969,23 @@ export type ToRivetWebSocketClose = {
     readonly code: u16 | null
     readonly reason: string | null
     readonly hibernate: boolean
+    readonly refusal: AdmissionRefusal | null
 }
 
 export function readToRivetWebSocketClose(bc: bare.ByteCursor): ToRivetWebSocketClose {
     return {
-        code: read27(bc),
+        code: read28(bc),
         reason: read17(bc),
         hibernate: bare.readBool(bc),
+        refusal: read27(bc),
     }
 }
 
 export function writeToRivetWebSocketClose(bc: bare.ByteCursor, x: ToRivetWebSocketClose): void {
-    write27(bc, x.code)
+    write28(bc, x.code)
     write17(bc, x.reason)
     bare.writeBool(bc, x.hibernate)
+    write27(bc, x.refusal)
 }
 
 /**
@@ -3169,7 +3224,7 @@ export function writeToEnvoyPing(bc: bare.ByteCursor, x: ToEnvoyPing): void {
     bare.writeI64(bc, x.ts)
 }
 
-function read28(bc: bare.ByteCursor): ReadonlyMap<string, ActorName> {
+function read29(bc: bare.ByteCursor): ReadonlyMap<string, ActorName> {
     const len = bare.readUintSafe(bc)
     const result = new Map<string, ActorName>()
     for (let i = 0; i < len; i++) {
@@ -3184,7 +3239,7 @@ function read28(bc: bare.ByteCursor): ReadonlyMap<string, ActorName> {
     return result
 }
 
-function write28(bc: bare.ByteCursor, x: ReadonlyMap<string, ActorName>): void {
+function write29(bc: bare.ByteCursor, x: ReadonlyMap<string, ActorName>): void {
     bare.writeUintSafe(bc, x.size)
     for (const kv of x) {
         bare.writeString(bc, kv[0])
@@ -3192,22 +3247,22 @@ function write28(bc: bare.ByteCursor, x: ReadonlyMap<string, ActorName>): void {
     }
 }
 
-function read29(bc: bare.ByteCursor): ReadonlyMap<string, ActorName> | null {
-    return bare.readBool(bc) ? read28(bc) : null
+function read30(bc: bare.ByteCursor): ReadonlyMap<string, ActorName> | null {
+    return bare.readBool(bc) ? read29(bc) : null
 }
 
-function write29(bc: bare.ByteCursor, x: ReadonlyMap<string, ActorName> | null): void {
+function write30(bc: bare.ByteCursor, x: ReadonlyMap<string, ActorName> | null): void {
     bare.writeBool(bc, x != null)
     if (x != null) {
-        write28(bc, x)
+        write29(bc, x)
     }
 }
 
-function read30(bc: bare.ByteCursor): Json | null {
+function read31(bc: bare.ByteCursor): Json | null {
     return bare.readBool(bc) ? readJson(bc) : null
 }
 
-function write30(bc: bare.ByteCursor, x: Json | null): void {
+function write31(bc: bare.ByteCursor, x: Json | null): void {
     bare.writeBool(bc, x != null)
     if (x != null) {
         writeJson(bc, x)
@@ -3230,15 +3285,15 @@ export type ToRivetMetadata = {
 
 export function readToRivetMetadata(bc: bare.ByteCursor): ToRivetMetadata {
     return {
-        prepopulateActorNames: read29(bc),
-        metadata: read30(bc),
+        prepopulateActorNames: read30(bc),
+        metadata: read31(bc),
         actorCount: bare.readU32(bc),
     }
 }
 
 export function writeToRivetMetadata(bc: bare.ByteCursor, x: ToRivetMetadata): void {
-    write29(bc, x.prepopulateActorNames)
-    write30(bc, x.metadata)
+    write30(bc, x.prepopulateActorNames)
+    write31(bc, x.metadata)
     bare.writeU32(bc, x.actorCount)
 }
 
@@ -3263,7 +3318,7 @@ export function writeToRivetEvents(bc: bare.ByteCursor, x: ToRivetEvents): void 
     }
 }
 
-function read31(bc: bare.ByteCursor): readonly ActorCheckpoint[] {
+function read32(bc: bare.ByteCursor): readonly ActorCheckpoint[] {
     const len = bare.readUintSafe(bc)
     if (len === 0) {
         return []
@@ -3275,7 +3330,7 @@ function read31(bc: bare.ByteCursor): readonly ActorCheckpoint[] {
     return result
 }
 
-function write31(bc: bare.ByteCursor, x: readonly ActorCheckpoint[]): void {
+function write32(bc: bare.ByteCursor, x: readonly ActorCheckpoint[]): void {
     bare.writeUintSafe(bc, x.length)
     for (let i = 0; i < x.length; i++) {
         writeActorCheckpoint(bc, x[i])
@@ -3288,12 +3343,12 @@ export type ToRivetAckCommands = {
 
 export function readToRivetAckCommands(bc: bare.ByteCursor): ToRivetAckCommands {
     return {
-        lastCommandCheckpoints: read31(bc),
+        lastCommandCheckpoints: read32(bc),
     }
 }
 
 export function writeToRivetAckCommands(bc: bare.ByteCursor, x: ToRivetAckCommands): void {
-    write31(bc, x.lastCommandCheckpoints)
+    write32(bc, x.lastCommandCheckpoints)
 }
 
 export type ToRivetStopping = null
@@ -3474,6 +3529,15 @@ export function writeToRivetSqliteExecuteBatchRequest(bc: bare.ByteCursor, x: To
     writeSqliteExecuteBatchRequest(bc, x.data)
 }
 
+/**
+ * Pegboard-envoy's reply on a gateway route stream it closes before a request claimed it: the
+ * actor's generation began to stop or stopped, or the connection is ending. The gateway refuses
+ * a request that crossed the close retryably, since the actor never saw it. Engine-internal: it
+ * travels only on UPS, and pegboard-envoy rejects it from an envoy. Added in v13; a v12 receiver
+ * cannot take it.
+ */
+export type ToRivetRouteClosed = null
+
 export type ToRivet =
     | { readonly tag: "ToRivetMetadata"; readonly val: ToRivetMetadata }
     | { readonly tag: "ToRivetEvents"; readonly val: ToRivetEvents }
@@ -3490,6 +3554,7 @@ export type ToRivet =
     | { readonly tag: "ToRivetSqliteExecRequest"; readonly val: ToRivetSqliteExecRequest }
     | { readonly tag: "ToRivetSqliteExecuteRequest"; readonly val: ToRivetSqliteExecuteRequest }
     | { readonly tag: "ToRivetSqliteExecuteBatchRequest"; readonly val: ToRivetSqliteExecuteBatchRequest }
+    | { readonly tag: "ToRivetRouteClosed"; readonly val: ToRivetRouteClosed }
 
 export function readToRivet(bc: bare.ByteCursor): ToRivet {
     const offset = bc.offset
@@ -3525,6 +3590,8 @@ export function readToRivet(bc: bare.ByteCursor): ToRivet {
             return { tag: "ToRivetSqliteExecuteRequest", val: readToRivetSqliteExecuteRequest(bc) }
         case 14:
             return { tag: "ToRivetSqliteExecuteBatchRequest", val: readToRivetSqliteExecuteBatchRequest(bc) }
+        case 15:
+            return { tag: "ToRivetRouteClosed", val: null }
         default: {
             bc.offset = offset
             throw new bare.BareError(offset, "invalid tag")
@@ -3606,6 +3673,10 @@ export function writeToRivet(bc: bare.ByteCursor, x: ToRivet): void {
         case "ToRivetSqliteExecuteBatchRequest": {
             bare.writeU8(bc, 14)
             writeToRivetSqliteExecuteBatchRequest(bc, x.val)
+            break
+        }
+        case "ToRivetRouteClosed": {
+            bare.writeU8(bc, 15)
             break
         }
     }
@@ -3709,12 +3780,12 @@ export type ToEnvoyAckEvents = {
 
 export function readToEnvoyAckEvents(bc: bare.ByteCursor): ToEnvoyAckEvents {
     return {
-        lastEventCheckpoints: read31(bc),
+        lastEventCheckpoints: read32(bc),
     }
 }
 
 export function writeToEnvoyAckEvents(bc: bare.ByteCursor, x: ToEnvoyAckEvents): void {
-    write31(bc, x.lastEventCheckpoints)
+    write32(bc, x.lastEventCheckpoints)
 }
 
 export type ToEnvoyKvResponse = {
@@ -3927,6 +3998,38 @@ export function writeToEnvoyPreConnect(bc: bare.ByteCursor, x: ToEnvoyPreConnect
     bare.writeU32(bc, x.envoyConnections)
 }
 
+/**
+ * Parks a gateway stream on the pegboard-envoy connection hosting generation `generation` of
+ * actor `actorId`, for the gateway's next HTTP request to it. The stream's next message is that
+ * request's `ToEnvoyRequestStart`, and the stream then serves it as an ordinary tunnel. If the
+ * generation begins to stop or stops, or the connection ends, before a request arrives,
+ * pegboard-envoy answers `ToRivetRouteClosed` and ends the stream instead. Engine-internal: the
+ * gateway sends it over UPS and pegboard-envoy answers it itself. It never travels on the envoy
+ * WebSocket. Added in v13; a v12 receiver cannot take it.
+ */
+export type ToEnvoyRouteBind = {
+    readonly actorId: Id
+    readonly generation: u32
+    /**
+     * The volume group of the namespace the gateway routed in, as in `ToEnvoyRequestStart`.
+     */
+    readonly group: ArrayBuffer | null
+}
+
+export function readToEnvoyRouteBind(bc: bare.ByteCursor): ToEnvoyRouteBind {
+    return {
+        actorId: readId(bc),
+        generation: bare.readU32(bc),
+        group: read18(bc),
+    }
+}
+
+export function writeToEnvoyRouteBind(bc: bare.ByteCursor, x: ToEnvoyRouteBind): void {
+    writeId(bc, x.actorId)
+    bare.writeU32(bc, x.generation)
+    write18(bc, x.group)
+}
+
 export type ToEnvoy =
     | { readonly tag: "ToEnvoyInit"; readonly val: ToEnvoyInit }
     | { readonly tag: "ToEnvoyCommands"; readonly val: ToEnvoyCommands }
@@ -3944,6 +4047,7 @@ export type ToEnvoy =
     | { readonly tag: "ToEnvoySqliteExecuteBatchResponse"; readonly val: ToEnvoySqliteExecuteBatchResponse }
     | { readonly tag: "ToEnvoySqliteProveTail"; readonly val: ToEnvoySqliteProveTail }
     | { readonly tag: "ToEnvoyPreConnect"; readonly val: ToEnvoyPreConnect }
+    | { readonly tag: "ToEnvoyRouteBind"; readonly val: ToEnvoyRouteBind }
 
 export function readToEnvoy(bc: bare.ByteCursor): ToEnvoy {
     const offset = bc.offset
@@ -3981,6 +4085,8 @@ export function readToEnvoy(bc: bare.ByteCursor): ToEnvoy {
             return { tag: "ToEnvoySqliteProveTail", val: readToEnvoySqliteProveTail(bc) }
         case 15:
             return { tag: "ToEnvoyPreConnect", val: readToEnvoyPreConnect(bc) }
+        case 16:
+            return { tag: "ToEnvoyRouteBind", val: readToEnvoyRouteBind(bc) }
         default: {
             bc.offset = offset
             throw new bare.BareError(offset, "invalid tag")
@@ -4068,6 +4174,11 @@ export function writeToEnvoy(bc: bare.ByteCursor, x: ToEnvoy): void {
         case "ToEnvoyPreConnect": {
             bare.writeU8(bc, 15)
             writeToEnvoyPreConnect(bc, x.val)
+            break
+        }
+        case "ToEnvoyRouteBind": {
+            bare.writeU8(bc, 16)
+            writeToEnvoyRouteBind(bc, x.val)
             break
         }
     }
@@ -4342,4 +4453,4 @@ function assert(condition: boolean, message?: string): asserts condition {
     if (!condition) throw new Error(message ?? "Assertion failed")
 }
 
-export const VERSION = 12;
+export const VERSION = 13;

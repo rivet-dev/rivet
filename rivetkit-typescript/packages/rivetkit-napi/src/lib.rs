@@ -1,9 +1,12 @@
 pub mod actor_context;
 pub mod actor_factory;
+mod async_promise;
+pub mod buffer;
 pub mod cancellation_token;
 pub mod connection;
 pub mod database;
 mod http;
+mod js_callback;
 pub mod kv;
 pub mod napi_actor_events;
 pub mod queue;
@@ -12,6 +15,7 @@ pub mod schedule;
 mod telemetry;
 pub mod types;
 pub mod websocket;
+mod worker_pool;
 
 use std::sync::Once;
 
@@ -180,10 +184,13 @@ pub fn set_telemetry_log_sink(env: Env, callback: JsFunction) -> napi::Result<()
 	telemetry::install(env, callback)
 }
 
-#[napi]
-pub async fn shutdown_telemetry() {
-	rivetkit_core::telemetry::export::shutdown_best_effort().await;
-	telemetry::uninstall();
+#[napi(ts_return_type = "Promise<void>")]
+pub fn shutdown_telemetry(env: Env) -> napi::Result<napi::JsObject> {
+	async_promise::spawn_promise(env, async {
+		rivetkit_core::telemetry::export::shutdown_best_effort().await;
+		telemetry::uninstall();
+		Ok(())
+	})
 }
 
 fn env_flag(name: &str) -> bool {

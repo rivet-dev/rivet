@@ -1,4 +1,6 @@
-use napi::bindgen_prelude::Buffer;
+use crate::async_promise::spawn_promise;
+use crate::buffer::Buffer;
+use napi::{Env, JsObject};
 use napi_derive::napi;
 use rivetkit_core::{ActorContext as CoreActorContext, ListOpts};
 
@@ -19,116 +21,129 @@ impl Kv {
 #[napi]
 #[allow(deprecated)]
 impl Kv {
-	#[napi]
-	pub async fn get(&self, key: Buffer) -> napi::Result<Option<Buffer>> {
-		self.inner
-			.kv_batch_get(&[key.as_ref()])
-			.await
-			.map(|mut values| values.pop().flatten().map(Buffer::from))
-			.map_err(napi_anyhow_error)
+	#[napi(ts_return_type = "Promise<Buffer | null>")]
+	pub fn get(&self, env: Env, key: Buffer) -> napi::Result<JsObject> {
+		let inner = self.inner.clone();
+		spawn_promise(env, async move {
+			inner
+				.kv_batch_get(&[key.as_ref()])
+				.await
+				.map(|mut values| values.pop().flatten().map(Buffer::from))
+				.map_err(napi_anyhow_error)
+		})
 	}
 
-	#[napi]
-	pub async fn put(&self, key: Buffer, value: Buffer) -> napi::Result<()> {
-		self.inner
-			.kv_batch_put(&[(key.as_ref(), value.as_ref())])
-			.await
-			.map_err(napi_anyhow_error)
+	#[napi(ts_return_type = "Promise<void>")]
+	pub fn put(&self, env: Env, key: Buffer, value: Buffer) -> napi::Result<JsObject> {
+		let inner = self.inner.clone();
+		spawn_promise(env, async move {
+			inner
+				.kv_batch_put(&[(key.as_ref(), value.as_ref())])
+				.await
+				.map_err(napi_anyhow_error)
+		})
 	}
 
-	#[napi]
-	pub async fn delete(&self, key: Buffer) -> napi::Result<()> {
-		self.inner
-			.kv_batch_delete(&[key.as_ref()])
-			.await
-			.map_err(napi_anyhow_error)
+	#[napi(ts_return_type = "Promise<void>")]
+	pub fn delete(&self, env: Env, key: Buffer) -> napi::Result<JsObject> {
+		let inner = self.inner.clone();
+		spawn_promise(env, async move {
+			inner
+				.kv_batch_delete(&[key.as_ref()])
+				.await
+				.map_err(napi_anyhow_error)
+		})
 	}
 
-	#[napi]
-	pub async fn delete_range(&self, start: Buffer, end: Buffer) -> napi::Result<()> {
-		self.inner
-			.kv_delete_range(start.as_ref(), end.as_ref())
-			.await
-			.map_err(napi_anyhow_error)
+	#[napi(ts_return_type = "Promise<void>")]
+	pub fn delete_range(&self, env: Env, start: Buffer, end: Buffer) -> napi::Result<JsObject> {
+		let inner = self.inner.clone();
+		spawn_promise(env, async move {
+			inner
+				.kv_delete_range(start.as_ref(), end.as_ref())
+				.await
+				.map_err(napi_anyhow_error)
+		})
 	}
 
-	#[napi]
-	pub async fn list_prefix(
+	#[napi(ts_return_type = "Promise<Array<JsKvEntry>>")]
+	pub fn list_prefix(
 		&self,
+		env: Env,
 		prefix: Buffer,
 		options: Option<JsKvListOptions>,
-	) -> napi::Result<Vec<JsKvEntry>> {
-		self.inner
-			.kv_list_prefix(prefix.as_ref(), list_opts(options)?)
-			.await
-			.map(|entries| {
-				entries
-					.into_iter()
-					.map(|(key, value)| JsKvEntry {
-						key: Buffer::from(key),
-						value: Buffer::from(value),
-					})
-					.collect()
-			})
-			.map_err(napi_anyhow_error)
+	) -> napi::Result<JsObject> {
+		let inner = self.inner.clone();
+		spawn_promise(env, async move {
+			inner
+				.kv_list_prefix(prefix.as_ref(), list_opts(options)?)
+				.await
+				.map(js_kv_entries)
+				.map_err(napi_anyhow_error)
+		})
 	}
 
-	#[napi]
-	pub async fn list_range(
+	#[napi(ts_return_type = "Promise<Array<JsKvEntry>>")]
+	pub fn list_range(
 		&self,
+		env: Env,
 		start: Buffer,
 		end: Buffer,
 		options: Option<JsKvListOptions>,
-	) -> napi::Result<Vec<JsKvEntry>> {
-		self.inner
-			.kv_list_range(start.as_ref(), end.as_ref(), list_opts(options)?)
-			.await
-			.map(|entries| {
-				entries
-					.into_iter()
-					.map(|(key, value)| JsKvEntry {
-						key: Buffer::from(key),
-						value: Buffer::from(value),
-					})
-					.collect()
-			})
-			.map_err(napi_anyhow_error)
+	) -> napi::Result<JsObject> {
+		let inner = self.inner.clone();
+		spawn_promise(env, async move {
+			inner
+				.kv_list_range(start.as_ref(), end.as_ref(), list_opts(options)?)
+				.await
+				.map(js_kv_entries)
+				.map_err(napi_anyhow_error)
+		})
 	}
 
-	#[napi]
-	pub async fn batch_get(&self, keys: Vec<Buffer>) -> napi::Result<Vec<Option<Buffer>>> {
-		let key_refs: Vec<&[u8]> = keys.iter().map(Buffer::as_ref).collect();
-		self.inner
-			.kv_batch_get(&key_refs)
-			.await
-			.map(|values| {
-				values
-					.into_iter()
-					.map(|value| value.map(Buffer::from))
-					.collect()
-			})
-			.map_err(napi_anyhow_error)
+	#[napi(ts_return_type = "Promise<Array<Buffer | undefined | null>>")]
+	pub fn batch_get(&self, env: Env, keys: Vec<Buffer>) -> napi::Result<JsObject> {
+		let inner = self.inner.clone();
+		spawn_promise(env, async move {
+			let key_refs: Vec<&[u8]> = keys.iter().map(Buffer::as_ref).collect();
+			inner
+				.kv_batch_get(&key_refs)
+				.await
+				.map(|values| {
+					values
+						.into_iter()
+						.map(|value| value.map(Buffer::from))
+						.collect::<Vec<_>>()
+				})
+				.map_err(napi_anyhow_error)
+		})
 	}
 
-	#[napi]
-	pub async fn batch_put(&self, entries: Vec<JsKvEntry>) -> napi::Result<()> {
-		let entry_refs: Vec<(&[u8], &[u8])> = entries
-			.iter()
-			.map(|entry| (entry.key.as_ref(), entry.value.as_ref()))
-			.collect();
-		self.inner
-			.kv_batch_put(&entry_refs)
-			.await
-			.map_err(napi_anyhow_error)
+	#[napi(ts_return_type = "Promise<void>")]
+	pub fn batch_put(&self, env: Env, entries: Vec<JsKvEntry>) -> napi::Result<JsObject> {
+		let inner = self.inner.clone();
+		spawn_promise(env, async move {
+			let entry_refs: Vec<(&[u8], &[u8])> = entries
+				.iter()
+				.map(|entry| (entry.key.as_ref(), entry.value.as_ref()))
+				.collect();
+			inner
+				.kv_batch_put(&entry_refs)
+				.await
+				.map_err(napi_anyhow_error)
+		})
 	}
 
-	#[napi]
-	pub async fn batch_delete(&self, keys: Vec<Buffer>) -> napi::Result<()> {
-		let key_refs: Vec<&[u8]> = keys.iter().map(Buffer::as_ref).collect();
-		self.inner
-			.kv_batch_delete(&key_refs)
-			.await
-			.map_err(napi_anyhow_error)
+	#[napi(ts_return_type = "Promise<void>")]
+	pub fn batch_delete(&self, env: Env, keys: Vec<Buffer>) -> napi::Result<JsObject> {
+		let inner = self.inner.clone();
+		spawn_promise(env, async move {
+			let key_refs: Vec<&[u8]> = keys.iter().map(Buffer::as_ref).collect();
+			inner
+				.kv_batch_delete(&key_refs)
+				.await
+				.map_err(napi_anyhow_error)
+		})
 	}
 }
 
@@ -160,4 +175,14 @@ fn list_opts(options: Option<JsKvListOptions>) -> napi::Result<ListOpts> {
 	};
 
 	Ok(ListOpts { reverse, limit })
+}
+
+fn js_kv_entries(entries: Vec<(Vec<u8>, Vec<u8>)>) -> Vec<JsKvEntry> {
+	entries
+		.into_iter()
+		.map(|(key, value)| JsKvEntry {
+			key: Buffer::from(key),
+			value: Buffer::from(value),
+		})
+		.collect()
 }

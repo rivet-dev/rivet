@@ -572,6 +572,34 @@ export declare class QueueMessage {
 export declare class CoreRegistry {
   constructor()
   register(name: string, factory: NapiActorFactory): void
+  /**
+   * Registers an actor that runs on worker threads. The main thread keeps only its
+   * configuration; every worker thread registers the factory.
+   */
+  registerActorConfig(name: string, config: JsActorConfig): void
+  /**
+   * Starts the worker thread pool that runs the actors registered with
+   * `registerActorConfig`, and returns the id worker threads attach with.
+   * `spawnWorker(workerId)` must start a thread that calls `attachWorker`, and report
+   * its exit with `workerStopped`. `terminateWorker(workerId)` must stop a thread.
+   * The pool keeps `initialThreads` threads, grows to `maxThreads`, and places at most
+   * `actorsPerThread` actors on one thread. `detectStuckThreads` replaces a thread that stops
+   * calling `workerHeartbeat`; pass false while a debugger is attached.
+   */
+  startWorkerPool(initialThreads: number, maxThreads: number, actorsPerThread: number, detectStuckThreads: boolean, spawnWorker: (workerId: number) => void, terminateWorker: (workerId: number) => void): string
+  /**
+   * Hands this worker thread's actor factories to the main thread's pool. Consumes the
+   * registry: from now on the pool runs actors through these factories. Returns the
+   * interval in milliseconds at which the thread must call `workerHeartbeat`.
+   */
+  attachWorker(poolId: string, workerId: number): number
+  /**
+   * Reports from a worker thread's own event loop that the loop is running. Ignored once the
+   * pool is gone.
+   */
+  workerHeartbeat(poolId: string, workerId: number): void
+  /** Reports that a worker thread has exited or could not be created, which frees its place. */
+  workerStopped(workerId: number, reason: string): void
   serve(config: JsServeConfig): Promise<void>
   /**
    * Wait until the serverful envoy has completed its Engine registration.

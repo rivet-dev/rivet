@@ -1,8 +1,9 @@
 //! Resource and statement guards for a connection that runs SQL sent by an untrusted peer.
 //!
 //! An engine that executes an Envoy's SQL on its own threads bounds the work of each command,
-//! the database's size, the largest value and each statement's result size, and refuses statements that would change the
-//! VFS's journal, page or locking assumptions or open another database file.
+//! the largest value and each statement's result size. It can also bound the database's size.
+//! The guard refuses statements that would change the VFS's journal, page or locking assumptions
+//! or open another database file.
 //!
 //! Every connection, guarded or not, also gets a progress handler through [`CommandProgress`],
 //! which lets an owner interrupt the command running on it. The handler is installed when the
@@ -45,7 +46,7 @@ const DENIED_PRAGMA_WRITES: &[&str] = &[
 
 #[derive(Clone, Copy, Debug)]
 pub struct ConnectionGuard {
-	/// The database's largest size in pages.
+	/// The database's largest size in pages. Zero keeps SQLite's own limit.
 	pub max_page_count: u32,
 	/// The largest string or blob in bytes.
 	pub max_length_bytes: i32,
@@ -166,15 +167,16 @@ impl InstalledGuard {
 		}
 	}
 
-	/// Sets the size cap, then installs the length limit and the authorizer. The size cap is
-	/// set first because the authorizer then refuses to change it. The work budget is checked by
-	/// the [`CommandProgress`] progress handler.
+	/// Applies the configured limits before installing the authorizer. The [`CommandProgress`]
+	/// progress handler checks the work budget.
 	fn install(&self, db: *mut sqlite3) -> Result<()> {
-		crate::vfs::sqlite_exec(
-			db,
-			&format!("PRAGMA max_page_count = {};", self.config.max_page_count),
-		)
-		.map_err(anyhow::Error::msg)?;
+		if self.config.max_page_count != 0 {
+			crate::vfs::sqlite_exec(
+				db,
+				&format!("PRAGMA max_page_count = {};", self.config.max_page_count),
+			)
+			.map_err(anyhow::Error::msg)?;
+		}
 		unsafe {
 			sqlite3_limit(db, SQLITE_LIMIT_LENGTH, self.config.max_length_bytes);
 		}

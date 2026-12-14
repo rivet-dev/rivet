@@ -610,16 +610,15 @@ fn failed_later(state: &MaintainerState, op: &MaintainerOp) -> bool {
 	)
 }
 
-/// Whether store work in flight on the op's volume conflicts with applying the op, which
-/// writes that volume's rows. The replay drive runs after every event and tries it again.
+/// A tablet-wide pending-work scan or conflicting store work on the op's volume holds
+/// replay. The replay drive tries again after every event.
 fn busy(state: &MaintainerState, op: &MaintainerOp) -> bool {
-	super::super::logged_ops::op_volume(op).is_some_and(|volume_key| {
-		super::super::footprint::volume_conflict(
-			state,
-			&super::super::footprint::StoreVolume::from(&volume_key),
-			super::super::footprint::VolumeAccess::Write,
-		)
-	})
+	use super::super::footprint::{StoreVolume, TabletInFlight, VolumeAccess, volume_conflict};
+
+	TabletInFlight::of(state).pending_scan
+		|| super::super::logged_ops::op_volume(op).is_some_and(|volume_key| {
+			volume_conflict(state, &StoreVolume::from(&volume_key), VolumeAccess::Write)
+		})
 }
 
 /// Whether a recovered op of `name` logged before `token` is still queued, waiting or in

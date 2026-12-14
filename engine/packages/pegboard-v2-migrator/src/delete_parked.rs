@@ -9,6 +9,11 @@
 //! `migrate_from_v2.backup` is set, that its backup is complete. An actor that fails
 //! a check is skipped and reported, and the saved cursor stops before it, so a later run checks it
 //! again.
+//!
+//! V2 destroys an actor through its workflow, which can fail instead, for example when it no longer
+//! replays its history. V2 reports such a workflow and the actor is skipped at once. With
+//! `destroy_failed_workflows`, V2 instead silences the failed workflow and destroys the actor
+//! outside it.
 
 use std::time::Duration;
 
@@ -33,6 +38,8 @@ pub struct DeleteOptions {
 	pub concurrency: usize,
 	/// The V2 datacenters to delete in, or every configured one.
 	pub datacenter_labels: Option<Vec<u16>>,
+	/// Has V2 destroy an actor whose workflow failed outside the workflow, instead of skipping it.
+	pub destroy_failed_workflows: bool,
 }
 
 #[derive(Debug, Default, Serialize)]
@@ -78,13 +85,21 @@ pub async fn delete_parked(
 		None => v2.datacenter_labels(),
 	};
 	let concurrency = options.concurrency.max(1);
+	let destroy_failed_workflows = options.destroy_failed_workflows;
 	let page_limit = usize::try_from(migration.parked_page_limit())
 		.context("migrate_from_v2.parked_page_limit does not fit in usize")?;
 
 	let mut summaries = Vec::new();
 	for datacenter_label in datacenter_labels {
-		let summary =
-			delete_in_datacenter(ctx, &v2, datacenter_label, concurrency, page_limit).await?;
+		let summary = delete_in_datacenter(
+			ctx,
+			&v2,
+			datacenter_label,
+			concurrency,
+			page_limit,
+			destroy_failed_workflows,
+		)
+		.await?;
 		summaries.push(summary);
 	}
 	Ok(summaries)
@@ -97,6 +112,7 @@ async fn delete_in_datacenter(
 	datacenter_label: u16,
 	concurrency: usize,
 	page_limit: usize,
+	destroy_failed_workflows: bool,
 ) -> Result<DatacenterSummary> {
 	let mut summary = DatacenterSummary {
 		datacenter_label,
@@ -118,7 +134,7 @@ async fn delete_in_datacenter(
 			let ctx = ctx.clone();
 			let v2 = v2.clone();
 			async move {
-				let deletion = delete_one(&ctx, &v2, &actor).await;
+				let deletion = delete_one(&ctx, &v2, &actor, destroy_failed_workflows).await;
 				(actor, deletion)
 			}
 		});
@@ -193,6 +209,7 @@ async fn delete_one(
 	ctx: &EngineContext,
 	v2: &V2Client,
 	actor: &proto::ParkedActor,
+	destroy_failed_workflow: bool,
 ) -> Result<Deletion> {
 	if actor.deleted_at.is_some() {
 		return Ok(Deletion::AlreadyDeleted);
@@ -208,6 +225,7 @@ async fn delete_one(
 
 	let request = proto::DeleteRequest {
 		v3_actor_id: actor.v3_actor_id.clone(),
+		destroy_failed_workflow,
 	};
 	let clock = ctx.env().clock();
 	let deadline_ms = clock
@@ -221,6 +239,13 @@ async fn delete_one(
 				return Ok(Deletion::Skipped(
 					"V2 no longer holds the actor parked; it may have been recovered".into(),
 				));
+			}
+			proto::DeleteResponse::WorkflowFailed(failed) => {
+				let error = failed.error.as_deref().unwrap_or("no error recorded");
+				return Ok(Deletion::Skipped(format!(
+					"V2's workflow failed instead of destroying the actor ({error}); \
+					 run again with --destroy-failed-workflows to destroy it outside the workflow"
+				)));
 			}
 			proto::DeleteResponse::Deleting => {}
 		}

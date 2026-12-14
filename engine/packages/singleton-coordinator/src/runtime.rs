@@ -14,7 +14,7 @@ use anyhow::{Context, Result, ensure};
 use rivet_env::{Env, TaskScope};
 use rivet_state_machine_ephemeral::{Runner, RunnerHandle};
 use rivet_topology::{
-	Topology,
+	FenceReason, Topology,
 	worker::{WorkerIdentity, WorkerRole},
 };
 use std::sync::{
@@ -211,17 +211,27 @@ fn watch_worker(
 	let identity = identity.clone();
 	let inbox = runner.inbox.clone();
 	let owned_env = env.clone();
+	let topology = topology.clone();
 	tasks.spawn(async move {
 		let mut last_sent: Option<WorkerLeaseView> = None;
 		let mut hinted: Option<WorkerIdentity> = None;
 		loop {
 			// Conservatively fencing this candidate must end its heartbeat lifetime as well. Otherwise
 			// a surviving Topology renewal could keep an abandoned coordinator grant live indefinitely.
+			// Fencing the topology lease stops renewal, and the process's background owner exits on
+			// that fence.
 			if coordinator.borrow_and_update().worker_fenced {
-				tracing::error!(
-					"singleton coordinator fenced this worker's lease; exiting process so its heartbeat lifetime ends too"
+				tracing::warn!(
+					"singleton coordinator fenced this worker's lease; fencing its topology lease so renewal stops"
 				);
-				match owned_env.exit(1).await {}
+				if let Err(error) = topology.fence(FenceReason::DependentFailed).await {
+					tracing::error!(
+						?error,
+						"could not fence this worker's topology lease after the singleton coordinator fenced it; exiting process so its heartbeat lifetime ends"
+					);
+					match owned_env.exit(1).await {}
+				}
+				return;
 			}
 			let now_boot_ms = match owned_env.clock().boot_ms() {
 				Ok(now_boot_ms) => now_boot_ms,

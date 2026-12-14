@@ -14,6 +14,7 @@ pub mod metrics;
 pub(crate) mod migrate_kv_to_sqlite;
 pub mod persist;
 pub mod queue;
+pub(crate) mod runtime_signals;
 pub mod schedule;
 pub mod sleep;
 pub mod sqlite;

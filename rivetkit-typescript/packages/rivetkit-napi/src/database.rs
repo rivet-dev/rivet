@@ -1,7 +1,9 @@
 use std::time::Duration;
 
 use crate::actor_context::{StateDeltaPayload, state_deltas_from_payload};
-use napi::bindgen_prelude::Buffer;
+use crate::async_promise::spawn_promise;
+use crate::buffer::Buffer;
+use napi::{Env, JsObject};
 use napi_derive::napi;
 use rivetkit_core::ActorStateTransaction as CoreActorStateTransaction;
 use rivetkit_core::sqlite::{
@@ -129,166 +131,210 @@ impl JsNativeDatabase {
 		})
 	}
 
-	#[napi]
-	pub async fn run(
+	#[napi(ts_return_type = "Promise<ExecuteResult>")]
+	pub fn run(
 		&self,
+		env: Env,
 		sql: String,
 		params: Option<Vec<JsBindParam>>,
-	) -> napi::Result<ExecuteResult> {
-		let params = params.map(js_bind_params_to_core).transpose()?;
-		let result = self
-			.db
-			.run(sql, params)
-			.await
-			.map_err(crate::napi_anyhow_error)?;
-		Ok(ExecuteResult {
-			changes: result.changes,
+	) -> napi::Result<JsObject> {
+		let db = self.db.clone();
+		spawn_promise(env, async move {
+			let params = params.map(js_bind_params_to_core).transpose()?;
+			let result = db
+				.run(sql, params)
+				.await
+				.map_err(crate::napi_anyhow_error)?;
+			Ok(ExecuteResult {
+				changes: result.changes,
+			})
 		})
 	}
 
-	#[napi]
-	pub async fn query(
+	#[napi(ts_return_type = "Promise<QueryResult>")]
+	pub fn query(
 		&self,
+		env: Env,
 		sql: String,
 		params: Option<Vec<JsBindParam>>,
-	) -> napi::Result<QueryResult> {
-		let params = params.map(js_bind_params_to_core).transpose()?;
-		let result = self
-			.db
-			.query(sql, params)
-			.await
-			.map_err(crate::napi_anyhow_error)?;
-		Ok(core_query_result_to_js(result))
+	) -> napi::Result<JsObject> {
+		let db = self.db.clone();
+		spawn_promise(env, async move {
+			let params = params.map(js_bind_params_to_core).transpose()?;
+			let result = db
+				.query(sql, params)
+				.await
+				.map_err(crate::napi_anyhow_error)?;
+			Ok(core_query_result_to_js(result))
+		})
 	}
 
-	#[napi]
-	pub async fn execute(
+	#[napi(ts_return_type = "Promise<NativeExecuteResult>")]
+	pub fn execute(
 		&self,
+		env: Env,
 		sql: String,
 		params: Option<Vec<JsBindParam>>,
-	) -> napi::Result<NativeExecuteResult> {
-		let params = params.map(js_bind_params_to_core).transpose()?;
-		let result = self
-			.db
-			.execute(sql, params)
-			.await
-			.map_err(crate::napi_anyhow_error)?;
-		Ok(core_execute_result_to_js(result))
+	) -> napi::Result<JsObject> {
+		let db = self.db.clone();
+		spawn_promise(env, async move {
+			let params = params.map(js_bind_params_to_core).transpose()?;
+			let result = db
+				.execute(sql, params)
+				.await
+				.map_err(crate::napi_anyhow_error)?;
+			Ok(core_execute_result_to_js(result))
+		})
 	}
 
-	#[napi]
-	pub async fn execute_batch(
+	#[napi(ts_return_type = "Promise<Array<NativeExecuteResult>>")]
+	pub fn execute_batch(
 		&self,
+		env: Env,
 		statements: Vec<JsSqliteBatchStatement>,
-	) -> napi::Result<Vec<NativeExecuteResult>> {
-		let statements = js_batch_statements_to_core(statements)?;
-		let results = self
-			.db
-			.execute_batch(statements)
-			.await
-			.map_err(crate::napi_anyhow_error)?;
-		Ok(results.into_iter().map(core_execute_result_to_js).collect())
+	) -> napi::Result<JsObject> {
+		let db = self.db.clone();
+		spawn_promise(env, async move {
+			let statements = js_batch_statements_to_core(statements)?;
+			let results = db
+				.execute_batch(statements)
+				.await
+				.map_err(crate::napi_anyhow_error)?;
+			Ok(results
+				.into_iter()
+				.map(core_execute_result_to_js)
+				.collect::<Vec<_>>())
+		})
 	}
 
-	#[napi]
-	pub async fn exec(&self, sql: String) -> napi::Result<QueryResult> {
-		let result = self.db.exec(sql).await.map_err(crate::napi_anyhow_error)?;
-		Ok(core_query_result_to_js(result))
+	#[napi(ts_return_type = "Promise<QueryResult>")]
+	pub fn exec(&self, env: Env, sql: String) -> napi::Result<JsObject> {
+		let db = self.db.clone();
+		spawn_promise(env, async move {
+			let result = db.exec(sql).await.map_err(crate::napi_anyhow_error)?;
+			Ok(core_query_result_to_js(result))
+		})
 	}
 
-	#[napi]
-	pub async fn close(&self) -> napi::Result<()> {
-		self.db.close().await.map_err(crate::napi_anyhow_error)
+	#[napi(ts_return_type = "Promise<void>")]
+	pub fn close(&self, env: Env) -> napi::Result<JsObject> {
+		let db = self.db.clone();
+		spawn_promise(env, async move {
+			db.close().await.map_err(crate::napi_anyhow_error)
+		})
 	}
 
-	#[napi]
-	pub async fn begin_transaction(
+	#[napi(ts_return_type = "Promise<JsSqliteTransaction>")]
+	pub fn begin_transaction(
 		&self,
+		env: Env,
 		timeout_ms: Option<f64>,
 		name: Option<String>,
-	) -> napi::Result<JsSqliteTransaction> {
-		let timeout = timeout_ms.map(transaction_timeout).transpose()?;
-		let transaction = self
-			.db
-			.begin_named_transaction(name.as_deref(), timeout)
-			.await
-			.map_err(crate::napi_anyhow_error)?;
-		Ok(JsSqliteTransaction { transaction })
+	) -> napi::Result<JsObject> {
+		let db = self.db.clone();
+		spawn_promise(env, async move {
+			let timeout = timeout_ms.map(transaction_timeout).transpose()?;
+			let transaction = db
+				.begin_named_transaction(name.as_deref(), timeout)
+				.await
+				.map_err(crate::napi_anyhow_error)?;
+			Ok(JsSqliteTransaction { transaction })
+		})
 	}
 }
 
 #[napi]
 impl JsSqliteTransaction {
-	#[napi]
-	pub async fn execute(
+	#[napi(ts_return_type = "Promise<NativeExecuteResult>")]
+	pub fn execute(
 		&self,
+		env: Env,
 		sql: String,
 		params: Option<Vec<JsBindParam>>,
-	) -> napi::Result<NativeExecuteResult> {
-		let params = params.map(js_bind_params_to_core).transpose()?;
-		self.transaction
-			.execute(sql, params)
-			.await
-			.map(core_execute_result_to_js)
-			.map_err(crate::napi_anyhow_error)
+	) -> napi::Result<JsObject> {
+		let transaction = self.transaction.clone();
+		spawn_promise(env, async move {
+			let params = params.map(js_bind_params_to_core).transpose()?;
+			transaction
+				.execute(sql, params)
+				.await
+				.map(core_execute_result_to_js)
+				.map_err(crate::napi_anyhow_error)
+		})
 	}
 
-	#[napi]
-	pub async fn exec(&self, sql: String) -> napi::Result<QueryResult> {
-		self.transaction
-			.exec(sql)
-			.await
-			.map(core_query_result_to_js)
-			.map_err(crate::napi_anyhow_error)
+	#[napi(ts_return_type = "Promise<QueryResult>")]
+	pub fn exec(&self, env: Env, sql: String) -> napi::Result<JsObject> {
+		let transaction = self.transaction.clone();
+		spawn_promise(env, async move {
+			transaction
+				.exec(sql)
+				.await
+				.map(core_query_result_to_js)
+				.map_err(crate::napi_anyhow_error)
+		})
 	}
 
-	#[napi]
-	pub async fn commit(&self) -> napi::Result<()> {
-		self.transaction
-			.commit()
-			.await
-			.map_err(crate::napi_anyhow_error)
+	#[napi(ts_return_type = "Promise<void>")]
+	pub fn commit(&self, env: Env) -> napi::Result<JsObject> {
+		let transaction = self.transaction.clone();
+		spawn_promise(env, async move {
+			transaction.commit().await.map_err(crate::napi_anyhow_error)
+		})
 	}
 
-	#[napi]
-	pub async fn rollback(&self) -> napi::Result<()> {
-		self.transaction
-			.rollback()
-			.await
-			.map_err(crate::napi_anyhow_error)
+	#[napi(ts_return_type = "Promise<void>")]
+	pub fn rollback(&self, env: Env) -> napi::Result<JsObject> {
+		let transaction = self.transaction.clone();
+		spawn_promise(env, async move {
+			transaction
+				.rollback()
+				.await
+				.map_err(crate::napi_anyhow_error)
+		})
 	}
 }
 
 #[napi]
 impl JsActorStateTransaction {
-	#[napi]
-	pub async fn execute(
+	#[napi(ts_return_type = "Promise<NativeExecuteResult>")]
+	pub fn execute(
 		&self,
+		env: Env,
 		sql: String,
 		params: Option<Vec<JsBindParam>>,
-	) -> napi::Result<NativeExecuteResult> {
-		let params = params.map(js_bind_params_to_core).transpose()?;
-		self.transaction
-			.execute(sql, params)
-			.await
-			.map(core_execute_result_to_js)
-			.map_err(crate::napi_anyhow_error)
+	) -> napi::Result<JsObject> {
+		let transaction = self.transaction.clone();
+		spawn_promise(env, async move {
+			let params = params.map(js_bind_params_to_core).transpose()?;
+			transaction
+				.execute(sql, params)
+				.await
+				.map(core_execute_result_to_js)
+				.map_err(crate::napi_anyhow_error)
+		})
 	}
 
-	#[napi]
-	pub async fn commit(&self, payload: StateDeltaPayload) -> napi::Result<()> {
-		self.transaction
-			.commit(state_deltas_from_payload(payload))
-			.await
-			.map_err(crate::napi_anyhow_error)
+	#[napi(ts_return_type = "Promise<void>")]
+	pub fn commit(&self, env: Env, payload: StateDeltaPayload) -> napi::Result<JsObject> {
+		let transaction = self.transaction.clone();
+		spawn_promise(env, async move {
+			transaction
+				.commit(state_deltas_from_payload(payload))
+				.await
+				.map_err(crate::napi_anyhow_error)
+		})
 	}
 
-	#[napi]
-	pub async fn rollback(&self) -> napi::Result<()> {
-		self.transaction
-			.rollback()
-			.await
-			.map_err(crate::napi_anyhow_error)
+	#[napi(ts_return_type = "Promise<void>")]
+	pub fn rollback(&self, env: Env) -> napi::Result<JsObject> {
+		let transaction = self.transaction.clone();
+		spawn_promise(env, async move {
+			transaction
+				.rollback()
+				.await
+				.map_err(crate::napi_anyhow_error)
+		})
 	}
 }
 
@@ -322,10 +368,7 @@ fn js_bind_params_to_core(params: Vec<JsBindParam>) -> napi::Result<Vec<BindPara
 			"float" => Ok(BindParam::Float(param.float_value.unwrap_or_default())),
 			"text" => Ok(BindParam::Text(param.text_value.unwrap_or_default())),
 			"blob" => Ok(BindParam::Blob(
-				param
-					.blob_value
-					.map(|value| value.as_ref().to_vec())
-					.unwrap_or_default(),
+				param.blob_value.map(Buffer::into_vec).unwrap_or_default(),
 			)),
 			other => Err(napi_anyhow_error(
 				NapiInvalidArgument {

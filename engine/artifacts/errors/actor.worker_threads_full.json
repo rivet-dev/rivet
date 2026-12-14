@@ -1,0 +1,5 @@
+{
+  "code": "worker_threads_full",
+  "group": "actor",
+  "message": "No worker thread can take another actor."
+}

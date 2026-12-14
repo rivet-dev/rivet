@@ -3,8 +3,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::Result;
-use napi::bindgen_prelude::{Buffer, Promise};
-use napi::threadsafe_function::{ErrorStrategy, ThreadSafeCallContext, ThreadsafeFunction};
+use napi::bindgen_prelude::Promise;
 use napi::{Env, JsFunction, JsObject};
 use napi_derive::napi;
 use rivet_error::{ActorSpecifier, RivetError, RivetErrorKind};
@@ -16,18 +15,55 @@ use rivetkit_core::{
 };
 
 use crate::actor_context::{ActorContext, StateDeltaPayload};
+use crate::buffer::Buffer;
 use crate::cancellation_token::CancellationToken;
 use crate::connection::ConnHandle;
 use crate::http::{HttpRequestPayload, build_http_request_payload, build_request_object};
+use crate::js_callback::{JsCallback, skip_call};
 use crate::napi_actor_events::run_adapter_loop;
 use crate::websocket::WebSocket;
 use crate::{BRIDGE_RIVET_ERROR_PREFIX, NapiInvalidArgument, napi_anyhow_error};
 
-pub(crate) type CallbackTsfn<T> = ThreadsafeFunction<T, ErrorStrategy::CalleeHandled>;
+/// A JavaScript callback shared by every task of one actor, called as `(null, payload)`.
+pub(crate) type CallbackTsfn<T> = JsCallback<T>;
 
 pub(crate) trait TsfnPayloadSummary {
 	fn payload_summary(&self) -> String;
 }
+
+/// The payload of a callback that runs for one actor generation.
+trait ActorPayload {
+	fn ctx(&self) -> &CoreActorContext;
+}
+
+macro_rules! impl_actor_payload {
+	($($payload:ty),* $(,)?) => {
+		$(impl ActorPayload for $payload {
+			fn ctx(&self) -> &CoreActorContext {
+				&self.ctx
+			}
+		})*
+	};
+}
+
+impl_actor_payload!(
+	ActionPayload,
+	BeforeActionResponsePayload,
+	BeforeConnectPayload,
+	BeforeSubscribePayload,
+	ConnectionPayload,
+	CreateConnStatePayload,
+	CreateStatePayload,
+	ForkPayload,
+	HttpRequestPayload,
+	LifecyclePayload,
+	MigratePayload,
+	QueueSendPayload,
+	SerializeStatePayload,
+	WebSocketPayload,
+	WorkflowHistoryPayload,
+	WorkflowReplayPayload,
+);
 
 #[derive(RivetError, serde::Serialize, serde::Deserialize)]
 #[error(
@@ -390,9 +426,13 @@ impl NapiActorFactory {
 #[napi]
 impl NapiActorFactory {
 	#[napi(constructor)]
-	pub fn constructor(callbacks: JsObject, config: Option<JsActorConfig>) -> napi::Result<Self> {
+	pub fn constructor(
+		env: Env,
+		callbacks: JsObject,
+		config: Option<JsActorConfig>,
+	) -> napi::Result<Self> {
 		crate::init_tracing(None);
-		let bindings = Arc::new(CallbackBindings::from_js(callbacks)?);
+		let bindings = Arc::new(CallbackBindings::from_js(env, callbacks)?);
 		let js_config = config.unwrap_or_default();
 		tracing::debug!(
 			class = "NapiActorFactory",
@@ -403,10 +443,7 @@ impl NapiActorFactory {
 		let adapter_config = Arc::new(AdapterConfig::from_js_config(&js_config));
 		let adapter_bindings = Arc::clone(&bindings);
 		let loop_config = Arc::clone(&adapter_config);
-		let actor_config = ActorConfig::from_input(ActorConfigInput::from(js_config));
-		// Reject malformed config (empty ids/labels, duplicate ids, custom
-		// tabs colliding with built-in ids, etc.) before the actor starts.
-		actor_config.validate().map_err(napi_anyhow_error)?;
+		let actor_config = actor_config_from_js(js_config)?;
 		let inner = Arc::new(
 			CoreActorFactory::new_with_manual_startup_ready(actor_config, move |start| {
 				let bindings = Arc::clone(&adapter_bindings);
@@ -421,6 +458,15 @@ impl NapiActorFactory {
 			inner,
 		})
 	}
+}
+
+/// Converts and validates a JavaScript actor configuration. Rejects malformed config (empty
+/// ids or labels, duplicate ids, custom tabs colliding with built-in ids, and so on) before
+/// any actor starts.
+pub(crate) fn actor_config_from_js(js_config: JsActorConfig) -> napi::Result<ActorConfig> {
+	let actor_config = ActorConfig::from_input(ActorConfigInput::from(js_config));
+	actor_config.validate().map_err(napi_anyhow_error)?;
+	Ok(actor_config)
 }
 
 impl Drop for NapiActorFactory {
@@ -454,7 +500,7 @@ impl AdapterConfig {
 }
 
 impl CallbackBindings {
-	fn from_js(callbacks: JsObject) -> napi::Result<Self> {
+	fn from_js(env: Env, callbacks: JsObject) -> napi::Result<Self> {
 		let actions = if let Some(actions) = callbacks.get::<_, JsObject>("actions")? {
 			let mut mapped = HashMap::new();
 			for name in JsObject::keys(&actions)? {
@@ -467,7 +513,7 @@ impl CallbackBindings {
 						.build(),
 					)
 				})?;
-				mapped.insert(name, create_tsfn(callback, build_action_payload)?);
+				mapped.insert(name, actor_tsfn(env, &callback, build_action_payload)?);
 			}
 			mapped
 		} else {
@@ -475,66 +521,81 @@ impl CallbackBindings {
 		};
 
 		Ok(Self {
-			create_state: optional_tsfn(&callbacks, "createState", build_create_state_payload)?,
-			on_create: optional_tsfn(&callbacks, "onCreate", build_create_state_payload)?,
+			create_state: optional_tsfn(
+				env,
+				&callbacks,
+				"createState",
+				build_create_state_payload,
+			)?,
+			on_create: optional_tsfn(env, &callbacks, "onCreate", build_create_state_payload)?,
 			create_conn_state: optional_tsfn(
+				env,
 				&callbacks,
 				"createConnState",
 				build_create_conn_state_payload,
 			)?,
-			create_vars: optional_tsfn(&callbacks, "createVars", build_lifecycle_payload)?,
-			on_migrate: optional_tsfn(&callbacks, "onMigrate", build_migrate_payload)?,
-			on_wake: optional_tsfn(&callbacks, "onWake", build_lifecycle_payload)?,
-			on_fork: optional_tsfn(&callbacks, "onFork", build_fork_payload)?,
+			create_vars: optional_tsfn(env, &callbacks, "createVars", build_lifecycle_payload)?,
+			on_migrate: optional_tsfn(env, &callbacks, "onMigrate", build_migrate_payload)?,
+			on_wake: optional_tsfn(env, &callbacks, "onWake", build_lifecycle_payload)?,
+			on_fork: optional_tsfn(env, &callbacks, "onFork", build_fork_payload)?,
 			on_before_actor_start: optional_tsfn(
+				env,
 				&callbacks,
 				"onBeforeActorStart",
 				build_lifecycle_payload,
 			)?,
-			on_sleep: optional_tsfn(&callbacks, "onSleep", build_lifecycle_payload)?,
-			on_destroy: optional_tsfn(&callbacks, "onDestroy", build_destroy_payload)?,
+			on_sleep: optional_tsfn(env, &callbacks, "onSleep", build_lifecycle_payload)?,
+			on_destroy: optional_tsfn(env, &callbacks, "onDestroy", build_destroy_payload)?,
 			on_before_connect: optional_tsfn(
+				env,
 				&callbacks,
 				"onBeforeConnect",
 				build_before_connect_payload,
 			)?,
-			on_connect: optional_tsfn(&callbacks, "onConnect", build_connection_payload)?,
+			on_connect: optional_tsfn(env, &callbacks, "onConnect", build_connection_payload)?,
 			on_disconnect_final: optional_tsfn(
+				env,
 				&callbacks,
 				"onDisconnectFinal",
 				build_connection_payload,
 			)?
 			.or(optional_tsfn(
+				env,
 				&callbacks,
 				"onDisconnect",
 				build_connection_payload,
 			)?),
 			on_before_subscribe: optional_tsfn(
+				env,
 				&callbacks,
 				"onBeforeSubscribe",
 				build_before_subscribe_payload,
 			)?,
 			actions,
 			on_before_action_response: optional_tsfn(
+				env,
 				&callbacks,
 				"onBeforeActionResponse",
 				build_before_action_response_payload,
 			)?,
-			on_request: optional_tsfn(&callbacks, "onRequest", build_http_request_payload)?,
-			on_queue_send: optional_tsfn(&callbacks, "onQueueSend", build_queue_send_payload)?,
-			on_websocket: optional_tsfn(&callbacks, "onWebSocket", build_websocket_payload)?,
-			run: optional_tsfn(&callbacks, "run", build_lifecycle_payload)?,
+			on_request: optional_tsfn(env, &callbacks, "onRequest", build_http_request_payload)?,
+			on_queue_send: optional_tsfn(env, &callbacks, "onQueueSend", build_queue_send_payload)?,
+			on_websocket: optional_tsfn(env, &callbacks, "onWebSocket", build_websocket_payload)?,
+			run: optional_tsfn(env, &callbacks, "run", build_lifecycle_payload)?,
 			get_workflow_history: optional_tsfn(
+				env,
 				&callbacks,
 				"getWorkflowHistory",
 				build_workflow_history_payload,
 			)?,
 			replay_workflow: optional_tsfn(
+				env,
 				&callbacks,
 				"replayWorkflow",
 				build_workflow_replay_payload,
 			)?,
 			serialize_state: optional_tsfn(
+				env,
 				&callbacks,
 				"serializeState",
 				build_serialize_state_payload,
@@ -544,28 +605,48 @@ impl CallbackBindings {
 }
 
 fn optional_tsfn<T, F>(
+	env: Env,
 	callbacks: &JsObject,
 	name: &str,
 	build_args: F,
 ) -> napi::Result<Option<CallbackTsfn<T>>>
 where
-	T: Send + 'static,
+	T: ActorPayload + Send + 'static,
 	F: Fn(&Env, T) -> napi::Result<Vec<napi::JsUnknown>> + Send + Sync + 'static,
 {
 	let Some(callback) = callbacks.get::<_, JsFunction>(name)? else {
 		return Ok(None);
 	};
-	create_tsfn(callback, build_args).map(Some)
+	actor_tsfn(env, &callback, build_args).map(Some)
 }
 
-fn create_tsfn<T, F>(callback: JsFunction, build_args: F) -> napi::Result<CallbackTsfn<T>>
+/// A callback that skips the calls of a generation that is done with its worker thread.
+fn actor_tsfn<T, F>(env: Env, callback: &JsFunction, build_args: F) -> napi::Result<CallbackTsfn<T>>
+where
+	T: ActorPayload + Send + 'static,
+	F: Fn(&Env, T) -> napi::Result<Vec<napi::JsUnknown>> + Send + Sync + 'static,
+{
+	create_tsfn(env, callback, move |env, payload: T| {
+		if payload.ctx().runtime_calls_closed().is_cancelled() {
+			return Err(skip_call());
+		}
+		build_args(env, payload)
+	})
+}
+
+pub(crate) fn create_tsfn<T, F>(
+	env: Env,
+	callback: &JsFunction,
+	build_args: F,
+) -> napi::Result<CallbackTsfn<T>>
 where
 	T: Send + 'static,
 	F: Fn(&Env, T) -> napi::Result<Vec<napi::JsUnknown>> + Send + Sync + 'static,
 {
-	let build_args = Arc::new(build_args);
-	callback.create_threadsafe_function(0, move |ctx: ThreadSafeCallContext<T>| {
-		build_args(&ctx.env, ctx.value)
+	JsCallback::new(env, callback, move |env, payload| {
+		let mut args = vec![env.get_null()?.into_unknown()];
+		args.extend(build_args(env, payload)?);
+		Ok(args)
 	})
 }
 
@@ -580,7 +661,7 @@ where
 {
 	log_tsfn_invocation(callback_name, &payload);
 	let promise = callback
-		.call_async::<Promise<()>>(Ok(payload))
+		.call_async::<Promise<()>>(payload)
 		.await
 		.map_err(|error| callback_error(callback_name, error))?;
 	promise
@@ -598,7 +679,7 @@ where
 {
 	log_tsfn_invocation(callback_name, &payload);
 	let promise = callback
-		.call_async::<Promise<bool>>(Ok(payload))
+		.call_async::<Promise<bool>>(payload)
 		.await
 		.map_err(|error| callback_error(callback_name, error))?;
 	promise
@@ -617,13 +698,13 @@ where
 {
 	log_tsfn_invocation(callback_name, &payload);
 	let promise = callback
-		.call_async::<Promise<Buffer>>(Ok(payload))
+		.call_async::<Promise<Buffer>>(payload)
 		.await
 		.map_err(|error| callback_error(callback_name, error))?;
 	let buffer = promise
 		.await
 		.map_err(|error| callback_error(callback_name, error))?;
-	Ok(buffer.to_vec())
+	Ok(buffer.into_vec())
 }
 
 #[allow(dead_code)]
@@ -637,13 +718,13 @@ where
 {
 	log_tsfn_invocation(callback_name, &payload);
 	let promise = callback
-		.call_async::<Promise<Option<Buffer>>>(Ok(payload))
+		.call_async::<Promise<Option<Buffer>>>(payload)
 		.await
 		.map_err(|error| callback_error(callback_name, error))?;
 	let buffer = promise
 		.await
 		.map_err(|error| callback_error(callback_name, error))?;
-	Ok(buffer.map(|buffer| buffer.to_vec()))
+	Ok(buffer.map(Buffer::into_vec))
 }
 
 #[allow(dead_code)]
@@ -654,7 +735,7 @@ pub(crate) async fn call_queue_send(
 ) -> Result<JsQueueSendResult> {
 	log_tsfn_invocation(callback_name, &payload);
 	let promise = callback
-		.call_async::<Promise<JsQueueSendResult>>(Ok(payload))
+		.call_async::<Promise<JsQueueSendResult>>(payload)
 		.await
 		.map_err(|error| callback_error(callback_name, error))?;
 	promise
@@ -670,7 +751,7 @@ pub(crate) async fn call_state_delta_payload(
 ) -> Result<StateDeltaPayload> {
 	log_tsfn_invocation(callback_name, &payload);
 	let promise = callback
-		.call_async::<Promise<StateDeltaPayload>>(Ok(payload))
+		.call_async::<Promise<StateDeltaPayload>>(payload)
 		.await
 		.map_err(|error| callback_error(callback_name, error))?;
 	promise
@@ -940,9 +1021,10 @@ fn build_websocket_payload(
 	payload: WebSocketPayload,
 ) -> napi::Result<Vec<napi::JsUnknown>> {
 	let mut object = env.create_object()?;
+	let calls_closed = payload.ctx.runtime_calls_closed().clone();
 	object.set("ctx", ActorContext::new(payload.ctx))?;
 	object.set("conn", ConnHandle::new(payload.conn))?;
-	object.set("ws", WebSocket::new(payload.ws))?;
+	object.set("ws", WebSocket::new(payload.ws, calls_closed))?;
 	if let Some(request) = payload.request {
 		object.set("request", build_request_object(env, request)?)?;
 	}
@@ -1192,7 +1274,7 @@ impl From<JsActorTracingConfig> for ActorTracingConfig {
 	fn from(value: JsActorTracingConfig) -> Self {
 		Self {
 			sampler: value.sampler,
-			actions: value.actions.unwrap_or_default(),
+			actions: value.actions.unwrap_or_default().into_iter().collect(),
 		}
 	}
 }

@@ -37,9 +37,11 @@ pub async fn handle_send_events(ctx: &mut EnvoyContext, events: Vec<protocol::Ev
 				state: protocol::ActorState::ActorStateStopped(_),
 			})
 		) {
+			// A failed start stops without a stop command from the engine, so a stopped report
+			// alone ends hosting. `remove_actor` keeps a floor that drops a resent start.
 			if ctx
 				.get_actor_entry_mut(&event.checkpoint.actor_id, event.checkpoint.generation)
-				.is_some_and(|entry| entry.received_stop)
+				.is_some()
 			{
 				ctx.remove_actor(&event.checkpoint.actor_id, event.checkpoint.generation);
 			}
@@ -59,6 +61,8 @@ pub fn handle_ack_events(ctx: &mut EnvoyContext, ack: protocol::ToEnvoyAckEvents
 				.retain(|event| event.checkpoint.index > checkpoint.index);
 			if pending.events.is_empty() {
 				ctx.pending_events.remove(&key);
+				ctx.deadlines
+					.cancel(&DeadlineKey::TerminalEvents(key.0, key.1));
 			}
 		}
 	}

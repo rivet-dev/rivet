@@ -280,9 +280,9 @@ fn select(
 		}
 		return Selected::Dropped;
 	}
-	// A deletion's row waits until its drain has claimed and applied the final tail: the
-	// row then names that tail, and a live record flushed with the tail cannot land after
-	// it. The deletion queues its row again once the drain ends.
+	// A deletion's row waits for the drain to apply the final tail. It then names a
+	// transaction-safe position, and no live record flushed with the tail can land after it.
+	// The deletion queues its row again once the drain ends.
 	if state.deleting.contains_key(key) && super::drain::active(state, key) {
 		return Selected::Dropped;
 	}

@@ -1,4 +1,6 @@
-use napi::bindgen_prelude::Buffer;
+use crate::async_promise::spawn_promise;
+use crate::buffer::Buffer;
+use napi::{Env, JsObject};
 use napi_derive::napi;
 use rivetkit_core::ConnHandle as CoreConnHandle;
 
@@ -34,7 +36,7 @@ impl ConnHandle {
 
 	#[napi]
 	pub fn set_state(&self, state: Buffer) {
-		self.inner.set_state(state.to_vec());
+		self.inner.set_state(state.into_vec());
 	}
 
 	#[napi]
@@ -47,11 +49,14 @@ impl ConnHandle {
 		self.inner.send(&name, args.as_ref());
 	}
 
-	#[napi]
-	pub async fn disconnect(&self, reason: Option<String>) -> napi::Result<()> {
-		self.inner
-			.disconnect(reason.as_deref())
-			.await
-			.map_err(napi_anyhow_error)
+	#[napi(ts_return_type = "Promise<void>")]
+	pub fn disconnect(&self, env: Env, reason: Option<String>) -> napi::Result<JsObject> {
+		let inner = self.inner.clone();
+		spawn_promise(env, async move {
+			inner
+				.disconnect(reason.as_deref())
+				.await
+				.map_err(napi_anyhow_error)
+		})
 	}
 }

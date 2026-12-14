@@ -172,6 +172,25 @@ impl LoadedVolume {
 	pub(crate) fn idle(&self, now: u64, interval: u64) -> bool {
 		now.saturating_sub(self.last_activity) >= interval
 	}
+
+	/// Ends the unacknowledged cold open, keeping its row as the stored row unless a newer
+	/// stored row is already known, and returns whether one was ended. From then on a missing
+	/// member is reloaded `Repairing` and needs repair or an open's caught-up proof to vote.
+	/// The caller offers the volume for filesystem registration, which the stored row allows.
+	pub(crate) fn end_unacknowledged_cold_open(&mut self) -> bool {
+		let Some(row) = self.unacknowledged_cold_open.take() else {
+			return false;
+		};
+		let stored_is_older = self
+			.stored_row
+			.as_ref()
+			.is_none_or(|stored| stored.cold.volume_seq < row.cold.volume_seq);
+		if stored_is_older {
+			self.stored_row = Some((*row).into());
+		}
+		true
+	}
+
 	/// Copies the highest client claim reported by an in-sync member for a trim.
 	/// The receiving replica retains a newer claim or an equal-epoch incarnation.
 	pub(crate) fn trim_claim(&self) -> Option<ClientIdentity> {
@@ -621,6 +640,56 @@ pub(crate) struct LoadingVolume {
 	/// Replica incarnations a forget of a cancelled close removed during this attempt, by
 	/// member. An answer from such a replica is stale and never counts toward the quorum.
 	pub lost: BTreeMap<WorkerId, [u8; 16]>,
+	/// The last answer each member gave this attempt, for the warning an open that ends
+	/// without a quorum logs. Diagnostics only; nothing decides on it.
+	pub answers: BTreeMap<WorkerId, MemberAnswer>,
+}
+
+/// How a member answered an open's load, as the open last heard it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub(crate) enum MemberAnswer {
+	/// The member holds the volume in sync at or above the row's cold position and counts.
+	InSync,
+	/// The member answered with a replica that cannot vote: `Repairing` or below the row.
+	NotInSync,
+	/// The member holds a tombstone.
+	Deleted,
+	/// The shard shed the load at admission.
+	Overloaded,
+	/// The shard's replica table was full.
+	ReplicaCap,
+	/// The shard refused the load for another reason.
+	Rejected,
+	/// No answer came back: a transport error, a timeout, or a refusal by this worker's own
+	/// request queue to the member, which arrives as a transport error the maintainer cannot
+	/// tell apart without parsing its text.
+	Failed,
+	/// A cancelled close forgot the replica after it answered, so the answer no longer counts.
+	Lost,
+}
+
+impl MemberAnswer {
+	pub(crate) fn label(self) -> &'static str {
+		match self {
+			MemberAnswer::InSync => "in_sync",
+			MemberAnswer::NotInSync => "not_in_sync",
+			MemberAnswer::Deleted => "deleted",
+			MemberAnswer::Overloaded => "overloaded",
+			MemberAnswer::ReplicaCap => "replica_cap",
+			MemberAnswer::Rejected => "rejected",
+			MemberAnswer::Failed => "failed",
+			MemberAnswer::Lost => "lost",
+		}
+	}
+}
+
+/// Rate limit of the warning an open logs when it ends without a quorum, so a burst of
+/// failing opens under load logs one sample per interval with a count of the rest.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub(crate) struct OpenNoQuorumLog {
+	pub logged_at_boot_ms: Option<u64>,
+	/// Opens that ended without a quorum since the last warning, not logged on their own.
+	pub suppressed: u64,
 }
 
 /// Caught-up `Repairing` members an open forgets and loads again in sync, with the newest
@@ -802,6 +871,9 @@ pub struct MaintainerState {
 	/// Opens whose initial writes were not sent because they exceeded a budget. Cumulative;
 	/// published for a metric.
 	pub(crate) initial_writes_withheld: u64,
+	/// Rate limit of the warning an open that ended without a quorum logs; see
+	/// `lifecycle::report_no_quorum`.
+	pub(crate) open_no_quorum_log: OpenNoQuorumLog,
 	/// Volume open requests taken from the inbox. Cumulative; published so a submitter
 	/// can count the opens still queued in the inbox against its early refusal cap.
 	pub(crate) opens_received: u64,
@@ -967,6 +1039,7 @@ impl MaintainerState {
 			open_reads: BTreeMap::new(),
 			initial_bytes_held: 0,
 			initial_writes_withheld: 0,
+			open_no_quorum_log: Default::default(),
 			opens_received: 0,
 			pending_fs_reads: BTreeMap::new(),
 			lagging_opens: BTreeMap::new(),

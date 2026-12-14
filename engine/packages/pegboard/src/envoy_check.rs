@@ -200,15 +200,6 @@ pub const CONNECTION_ENDED_DETAIL: &str = "envoy.connection_ended";
 /// ended. The actor keeps running, so the client reconnects to it.
 pub const CONNECTION_ENDED_CLOSE_REASON: &str = "ws.going_away";
 
-/// Whether an envoy refused a request or WebSocket open with `code` before the actor admitted
-/// it: it does not host the actor, or not the generation the request named.
-pub fn refuses_admission(code: &str) -> bool {
-	matches!(
-		code,
-		"envoy.actor_not_found" | "envoy.actor_generation_mismatch"
-	)
-}
-
 /// Whether the peer has no registration for this connection. A live connection
 /// draining accepted work retains its registration and returns consumer_closed.
 pub fn no_responders(error: &anyhow::Error) -> bool {

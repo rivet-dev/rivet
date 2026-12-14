@@ -18,6 +18,7 @@ use crate::context::SharedContext;
 use crate::handle::EnvoyHandle;
 use crate::http::HttpRequest;
 use crate::stringify::stringify_to_rivet_tunnel_message_kind;
+use crate::tunnel::WebSocketRouteGuard;
 use crate::utils::{
 	BufferMap, id_to_str, spawn_detached, wrapping_add_u16, wrapping_lte_u16, wrapping_sub_u16,
 };
@@ -80,7 +81,11 @@ pub enum ToActor {
 		command_idx: i64,
 		reason: protocol::StopActorReason,
 	},
-	Lost,
+	/// The generation cannot go on here: the envoy lost the engine, or the host lost the actor's
+	/// runtime. It stops without an engine command and reports stopped with `error`.
+	Lost {
+		error: String,
+	},
 	SetAlarm {
 		alarm_ts: Option<i64>,
 		ack_tx: Option<oneshot::Sender<()>>,
@@ -131,6 +136,8 @@ pub enum ToActor {
 		message_id: protocol::MessageId,
 		path: String,
 		headers: BTreeMap<String, String>,
+		/// Releases the socket's route once nothing in the actor holds the socket.
+		route: Option<WebSocketRouteGuard>,
 	},
 	WsMsg {
 		message_id: protocol::MessageId,
@@ -156,6 +163,7 @@ struct WsEntry {
 	rivet_message_index: u16,
 	ws_handler: Option<WebSocketHandler>,
 	outgoing_tx: mpsc::UnboundedSender<WsOutgoing>,
+	_route: Option<WebSocketRouteGuard>,
 }
 
 struct ActorContext {
@@ -180,6 +188,7 @@ struct PreparedWebSocket {
 	handler: WebSocketHandler,
 	outgoing_tx: mpsc::UnboundedSender<WsOutgoing>,
 	outgoing_rx: mpsc::UnboundedReceiver<WsOutgoing>,
+	route: Option<WebSocketRouteGuard>,
 }
 
 type WebSocketOpenFuture =
@@ -479,7 +488,7 @@ async fn actor_inner(
 							StopProgress::Pending(stop) => pending_stop = Some(stop),
 						}
 					}
-					ToActor::Lost => {
+					ToActor::Lost { error } => {
 						if pending_stop.is_some() {
 							tracing::warn!(
 								"ignoring lost signal while actor teardown is in progress"
@@ -487,7 +496,7 @@ async fn actor_inner(
 							continue;
 						}
 
-						ctx.error = Some("actor lost due to timeout".to_string());
+						ctx.error = Some(error);
 						websocket_opens = PendingWebSocketOpens::default();
 
 						match begin_stop(
@@ -572,11 +581,12 @@ async fn actor_inner(
 						message_id,
 						path,
 						headers,
+						route,
 					} => {
 						if pending_stop.is_some() {
 							reject_ws_open(&mut ctx, message_id, 1013, "Actor Stopping").await;
 						} else {
-							handle_ws_open(&mut ctx, &handle, &mut websocket_opens, message_id, path, headers).await;
+							handle_ws_open(&mut ctx, &handle, &mut websocket_opens, message_id, path, headers, route).await;
 						}
 					}
 					ToActor::WsMsg { message_id, msg } => {
@@ -615,6 +625,7 @@ async fn actor_inner(
 	}
 
 	http::abort_and_join_tasks(&mut ctx, &mut http_request_tasks).await;
+	http::complete_unfinished_requests(&mut ctx, &mut rx);
 	tracing::debug!("envoy actor stopped");
 }
 
@@ -752,6 +763,8 @@ fn send_stopped_event(
 
 fn spawn_ws_outgoing_task(
 	shared: Arc<SharedContext>,
+	actor_id: String,
+	actor_generation: u32,
 	gateway_id: protocol::GatewayId,
 	request_id: protocol::RequestId,
 	mut outgoing_rx: mpsc::UnboundedReceiver<WsOutgoing>,
@@ -785,6 +798,7 @@ fn spawn_ws_outgoing_task(
 					let _ = tx.send(());
 				}
 				WsOutgoing::Close { code, reason } => {
+					let reason = reason.map(Into::into);
 					ws_send(
 						&shared,
 						protocol::ToRivet::ToRivetTunnelMessage(protocol::ToRivetTunnelMessage {
@@ -796,13 +810,27 @@ fn spawn_ws_outgoing_task(
 							message_kind: protocol::ToRivetTunnelMessageKind::ToRivetWebSocketClose(
 								protocol::ToRivetWebSocketClose {
 									code,
-									reason: reason.map(Into::into),
+									reason: reason.clone(),
 									hibernate: false,
+									refusal: None,
 								},
 							),
 						}),
 					)
 					.await;
+
+					// The gateway sends no close back for a close the actor started, so the
+					// actor's side of the socket is ended from here.
+					let _ = crate::envoy::send_to_envoy_tx(
+						&shared,
+						crate::envoy::ToEnvoyMessage::WebSocketClosedByActor {
+							actor_id,
+							actor_generation,
+							gateway_id,
+							request_id,
+							close: protocol::ToEnvoyWebSocketClose { code, reason },
+						},
+					);
 					break;
 				}
 			}
@@ -818,6 +846,7 @@ async fn handle_ws_open(
 	message_id: protocol::MessageId,
 	path: String,
 	headers: BTreeMap<String, String>,
+	mut route: Option<WebSocketRouteGuard>,
 ) {
 	let key = (message_id.gateway_id, message_id.request_id);
 	if pending.requests.contains_key(&key) {
@@ -835,6 +864,10 @@ async fn handle_ws_open(
 		.map(|ws| ws.is_hibernatable)
 		.unwrap_or(false);
 
+	// The socket can be new to this envoy process, so its route is too.
+	if is_restoring_hibernatable && let Some(route) = route.take() {
+		route.keep_route();
+	}
 	if !is_restoring_hibernatable {
 		ctx.websocket_requests.insert(
 			&[&message_id.gateway_id, &message_id.request_id],
@@ -857,6 +890,7 @@ async fn handle_ws_open(
 			path,
 			headers,
 			is_restoring_hibernatable,
+			route,
 		)
 		.await;
 		(message_id, result)
@@ -906,6 +940,7 @@ async fn reject_ws_open(
 				code: Some(code),
 				reason: Some(reason.to_owned().into()),
 				hibernate: false,
+				refusal: None,
 			},
 		),
 	)
@@ -930,6 +965,7 @@ async fn prepare_ws_open(
 	path: String,
 	headers: BTreeMap<String, String>,
 	is_restoring_hibernatable: bool,
+	mut route: Option<WebSocketRouteGuard>,
 ) -> anyhow::Result<PreparedWebSocket> {
 	let mut full_headers: HashMap<String, String> = headers.into_iter().collect();
 	full_headers.insert("Upgrade".to_string(), "websocket".to_string());
@@ -980,11 +1016,15 @@ async fn prepare_ws_open(
 			sender,
 		)
 		.await?;
+	if is_hibernatable && let Some(route) = route.take() {
+		route.keep_route();
+	}
 	Ok(PreparedWebSocket {
 		is_hibernatable,
 		handler,
 		outgoing_tx,
 		outgoing_rx,
+		route,
 	})
 }
 
@@ -1001,6 +1041,7 @@ async fn finish_ws_open(
 				handler: ws_handler,
 				outgoing_tx,
 				outgoing_rx,
+				route,
 			} = prepared;
 			if let Some(close) = close {
 				// No outgoing worker is started for a connection closed during setup.
@@ -1022,11 +1063,14 @@ async fn finish_ws_open(
 					rivet_message_index: message_id.message_index,
 					ws_handler: Some(ws_handler),
 					outgoing_tx,
+					_route: route,
 				},
 			);
 
 			spawn_ws_outgoing_task(
 				ctx.shared.clone(),
+				ctx.actor_id.clone(),
+				ctx.generation,
 				message_id.gateway_id,
 				message_id.request_id,
 				outgoing_rx,
@@ -1124,6 +1168,7 @@ async fn handle_ws_message(
 							code: Some(1008),
 							reason: Some(("ws.message_index_skip".to_string()).into()),
 							hibernate: false,
+							refusal: None,
 						},
 					),
 				)
@@ -1244,6 +1289,7 @@ async fn handle_hws_restore(
 							rivet_message_index: meta.rivet_message_index,
 							ws_handler: Some(ws_handler),
 							outgoing_tx: hws_outgoing_tx,
+							_route: None,
 						},
 					);
 					if !handle
@@ -1283,6 +1329,8 @@ async fn handle_hws_restore(
 					// is rebound and the restore Open frame has entered the ordered tunnel.
 					spawn_ws_outgoing_task(
 						ctx.shared.clone(),
+						ctx.actor_id.clone(),
+						ctx.generation,
 						hib_req.gateway_id,
 						hib_req.request_id,
 						hws_outgoing_rx,
@@ -1322,6 +1370,7 @@ async fn handle_hws_restore(
 								code: Some(1011),
 								reason: Some(("ws.restore_error".to_string()).into()),
 								hibernate: false,
+								refusal: None,
 							},
 						),
 					)
@@ -1346,6 +1395,7 @@ async fn handle_hws_restore(
 						code: Some(1000),
 						reason: Some(("ws.meta_not_found_during_restore".to_string()).into()),
 						hibernate: false,
+						refusal: None,
 					},
 				),
 			)

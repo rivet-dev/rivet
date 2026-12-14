@@ -1,16 +1,18 @@
-//! Wire types for V2's public `/migration/v1/` routes, which the V3 migrator calls.
+//! Wire types for V2's public `/migration/` routes, which the V3 migrator calls.
 //!
 //! This is a copy of V2's schemas (`engine/sdks/schemas/v2-migration-protocol/` on V2). Bodies
 //! are raw BARE: each route's path pins the schema version for both peers, so no version header
-//! is written. The `/migration/v1/` routes' types are byte-identical in v2, so the latest version
-//! serves every route. Keep the schemas byte-identical to V2's.
+//! is written. Each route keeps the types of the version it was added in, which are byte-identical
+//! in the latest version, so the latest version serves every route the migrator calls. The delete
+//! route's types changed in v3, so the migrator calls `/migration/v3/` for it. Keep the schemas
+//! byte-identical to V2's.
 
 use anyhow::{Context, Result, bail};
 use vbare::{Bytes, Encode, Message};
 
 pub mod generated;
 
-pub use generated::v2::*;
+pub use generated::v3::*;
 
 /// Content type of the streamed export response.
 pub const EXPORT_CONTENT_TYPE: &str = "application/x-rivet-v2-migration";

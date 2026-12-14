@@ -80,6 +80,10 @@ pub enum Command {
 		/// in `migrate_from_v2.api_urls`.
 		#[arg(long = "datacenter")]
 		datacenter_labels: Vec<u16>,
+		/// Destroy an actor whose V2 workflow failed instead of destroying it: V2 silences the
+		/// workflow and performs its destroy outside it. Without this such an actor is skipped.
+		#[arg(long)]
+		destroy_failed_workflows: bool,
 	},
 }
 
@@ -169,6 +173,7 @@ pub(crate) async fn execute(ctx: &EngineContext, command: Command) -> Result<Val
 		Command::DeleteParked {
 			concurrency,
 			datacenter_labels,
+			destroy_failed_workflows,
 		} => {
 			let datacenter_labels = if datacenter_labels.is_empty() {
 				None
@@ -180,6 +185,7 @@ pub(crate) async fn execute(ctx: &EngineContext, command: Command) -> Result<Val
 				pegboard_v2_migrator::delete_parked::DeleteOptions {
 					concurrency,
 					datacenter_labels,
+					destroy_failed_workflows,
 				},
 			)
 			.await?;

@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use napi::bindgen_prelude::{Buffer, Env, Promise};
+use napi::bindgen_prelude::{Env, Promise};
 use napi::threadsafe_function::{
 	ErrorStrategy, ThreadSafeCallContext, ThreadsafeFunction, ThreadsafeFunctionCallMode,
 };
@@ -12,19 +12,26 @@ use parking_lot::Mutex as ParkingMutex;
 use rivetkit_core::{
 	CoreRegistry as NativeCoreRegistry, CoreServerlessRuntime, EngineSpawnMode,
 	HTTP_BODY_STREAM_CHANNEL_CAPACITY, ServeConfig, ServerlessRequest,
-	registry::{CoreEnvoyHandle, ServingEnvoy},
+	registry::{
+		CoreEnvoyHandle, ServingEnvoy,
+		worker_pool::{ActorWorkerPoolConfig, WORKER_HEARTBEAT_INTERVAL},
+	},
 	serverless::ServerlessStreamError,
 	serverless_http::{
 		self, ApplicationFetch, ApplicationRequest, ApplicationResponse, ApplicationResponseBody,
 		ListenerConfig,
 	},
 };
-use tokio::sync::{Mutex as TokioMutex, Notify, mpsc};
+use tokio::sync::{Mutex as TokioMutex, Notify, mpsc, oneshot};
 use tokio_util::sync::CancellationToken as CoreCancellationToken;
 
-use crate::actor_factory::NapiActorFactory;
+use crate::actor_factory::{JsActorConfig, NapiActorFactory, actor_config_from_js};
+use crate::async_promise::spawn_promise;
+use crate::buffer::Buffer;
 use crate::cancellation_token::CancellationToken;
 use crate::http::HttpResponseBodyStream;
+use crate::js_callback::OwnedTsfn;
+use crate::worker_pool::{ListedWorkerPool, create_callbacks, lookup_pool, parse_worker_id};
 use crate::{NapiInvalidState, napi_anyhow_error};
 
 #[napi(object)]
@@ -112,6 +119,8 @@ enum ServerlessStreamEvent {
 ///
 /// Mode A (`serve`) and Mode B (`handle_serverless_request` -> `Serverless(...)`)
 /// are mutually exclusive per instance: both transition out of `Registering`.
+/// A worker thread's registry instead hands its factories to the main thread's
+/// worker pool with `attach_worker` and goes straight to `ShutDown`.
 /// `BuildingServerless` is a sentinel held across the `into_serverless_runtime`
 /// `.await` so a concurrent `shutdown()` can observe an in-flight build and
 /// either wait for it to settle into `Serverless(_)` (then tear it down) or
@@ -142,6 +151,8 @@ pub struct CoreRegistry {
 	/// a build wait for the build to settle and then re-check the fast path
 	/// instead of erroring with a misleading mode-conflict.
 	build_complete: Arc<Notify>,
+	/// The worker thread pool of a main-thread registry, listed so worker threads can attach.
+	worker_pool: Arc<ParkingMutex<Option<ListedWorkerPool>>>,
 }
 
 #[napi]
@@ -161,24 +172,22 @@ impl CoreRegistry {
 			route_package_version: Arc::new(ParkingMutex::new(None)),
 			shutdown_token: CoreCancellationToken::new(),
 			build_complete: Arc::new(Notify::new()),
+			worker_pool: Arc::new(ParkingMutex::new(None)),
 		}
 	}
 
-	#[napi]
-	pub fn register(&self, name: String, factory: &NapiActorFactory) -> napi::Result<()> {
-		// Registration runs on the sync N-API thread before any async work.
-		// `try_lock` must always succeed here: no other path holds the lock at
-		// this point. If somehow contended, surface the structured error rather
-		// than blocking.
+	/// Runs `change` on the registry before it serves. Registration runs on the sync N-API thread
+	/// before any async work, so `try_lock` succeeds unless that order was broken.
+	fn with_registering<R>(
+		&self,
+		change: impl FnOnce(&mut NativeCoreRegistry) -> anyhow::Result<R>,
+	) -> napi::Result<R> {
 		let mut guard = self
 			.state
 			.try_lock()
 			.map_err(|_| registry_register_busy_error())?;
 		match &mut *guard {
-			RegistryState::Registering(registry) => {
-				registry.register_shared(&name, factory.actor_factory());
-				Ok(())
-			}
+			RegistryState::Registering(registry) => change(registry).map_err(napi_anyhow_error),
 			RegistryState::BuildingServerless
 			| RegistryState::Serving
 			| RegistryState::Serverless(_)
@@ -188,97 +197,255 @@ impl CoreRegistry {
 	}
 
 	#[napi]
-	pub async fn serve(&self, config: JsServeConfig) -> napi::Result<()> {
-		tracing::debug!(
-			class = "CoreRegistry",
-			version = config.version,
-			endpoint = %config.endpoint,
-			namespace = %config.namespace,
-			pool_name = %config.pool_name,
-			starting_engine = config.engine_binary_path.is_some(),
-			"serving native registry"
-		);
+	pub fn register(&self, name: String, factory: &NapiActorFactory) -> napi::Result<()> {
+		self.with_registering(|registry| {
+			registry.register_shared(&name, factory.actor_factory());
+			Ok(())
+		})
+	}
+
+	/// Registers an actor that runs on worker threads. The main thread keeps only its
+	/// configuration; every worker thread registers the factory.
+	#[napi(js_name = "registerActorConfig")]
+	pub fn register_actor_config(&self, name: String, config: JsActorConfig) -> napi::Result<()> {
+		let config = actor_config_from_js(config)?;
+		self.with_registering(|registry| {
+			registry.register_config(&name, config);
+			Ok(())
+		})
+	}
+
+	/// Starts the worker thread pool that runs the actors registered with
+	/// `registerActorConfig`, and returns the id worker threads attach with.
+	/// `spawnWorker(workerId)` must start a thread that calls `attachWorker`, and report
+	/// its exit with `workerStopped`. `terminateWorker(workerId)` must stop a thread.
+	/// The pool keeps `initialThreads` threads, grows to `maxThreads`, and places at most
+	/// `actorsPerThread` actors on one thread. `detectStuckThreads` replaces a thread that stops
+	/// calling `workerHeartbeat`; pass false while a debugger is attached.
+	#[napi(
+		js_name = "startWorkerPool",
+		ts_args_type = "initialThreads: number, maxThreads: number, actorsPerThread: number, detectStuckThreads: boolean, spawnWorker: (workerId: number) => void, terminateWorker: (workerId: number) => void"
+	)]
+	#[allow(clippy::too_many_arguments)]
+	pub fn start_worker_pool(
+		&self,
+		env: Env,
+		initial_threads: u32,
+		max_threads: u32,
+		actors_per_thread: u32,
+		detect_stuck_threads: bool,
+		spawn_worker: JsFunction,
+		terminate_worker: JsFunction,
+	) -> napi::Result<String> {
+		let config = ActorWorkerPoolConfig::new(
+			initial_threads as usize,
+			max_threads as usize,
+			actors_per_thread as usize,
+			detect_stuck_threads,
+		)
+		.map_err(napi_anyhow_error)?;
+		let callbacks = create_callbacks(&env, spawn_worker, terminate_worker)?;
+		let pool =
+			self.with_registering(|registry| registry.enable_worker_pool(config, callbacks))?;
+		let listed = ListedWorkerPool::list(pool.clone());
+		let pool_id = listed.pool_id().to_owned();
+		*self.worker_pool.lock() = Some(listed);
+		pool.start();
+		Ok(pool_id)
+	}
+
+	/// Hands this worker thread's actor factories to the main thread's pool. Consumes the
+	/// registry: from now on the pool runs actors through these factories. Returns the
+	/// interval in milliseconds at which the thread must call `workerHeartbeat`.
+	#[napi(js_name = "attachWorker")]
+	pub fn attach_worker(
+		&self,
+		mut env: Env,
+		pool_id: String,
+		worker_id: f64,
+	) -> napi::Result<u32> {
+		let worker_id = parse_worker_id(worker_id)?;
+		let pool = lookup_pool(&pool_id)?;
 		let registry = {
-			let mut guard = self.state.lock().await;
-			match std::mem::replace(&mut *guard, RegistryState::Serving) {
+			let mut guard = self
+				.state
+				.try_lock()
+				.map_err(|_| registry_register_busy_error())?;
+			match std::mem::replace(&mut *guard, RegistryState::ShutDown) {
 				RegistryState::Registering(registry) => registry,
 				other => {
-					// Restore prior state so later shutdown sees the right variant.
 					*guard = other;
 					return Err(registry_not_registering_error());
 				}
 			}
 		};
-
-		let serve_config = serve_config_from_js(config, false, true);
-		*self.route_package_version.lock() = Some(serve_config.serverless_package_version.clone());
-		let metadata = metadata_response(registry.normal_metadata_payload(&serve_config))
-			.inspect_err(|_| self.active_actor_envoy.close())?;
-		*self.route_metadata.lock() = Some(metadata);
-
-		*self.serving_envoy.lock() = None;
-		let serving_envoy = self.serving_envoy.clone();
-		let serving_envoy_ready = self.serving_envoy_ready.clone();
-		let active_actor_envoy = self.active_actor_envoy.clone();
-		let result = registry
-			.serve_with_config_and_handle_observer(
-				serve_config,
-				self.shutdown_token.clone(),
-				move |handle| {
-					active_actor_envoy.attach(handle.clone());
-					*serving_envoy.lock() = Some(handle);
-					serving_envoy_ready.notify_waiters();
-				},
-			)
-			.await;
-		*self.serving_envoy.lock() = None;
-		self.active_actor_envoy.close();
-		{
-			let mut guard = self.state.lock().await;
-			if matches!(*guard, RegistryState::Serving) {
-				*guard = RegistryState::ShutDown;
+		let factories = match registry.into_worker_factories() {
+			Ok(factories) => factories,
+			Err(error) => {
+				pool.worker_boot_failed(worker_id, format!("{error:#}"));
+				return Err(napi_anyhow_error(error));
 			}
+		};
+		let turns = OwnedTsfn::new(env, None, |_, _, answer: oneshot::Sender<()>| {
+			let _ = answer.send(());
+		})?;
+		turns.unref(&env)?;
+		// Node runs environment cleanup hooks in reverse order of registration. The actor
+		// factories created their callbacks before this hook, so the pool fails this thread's
+		// actors before Node finalizes those callbacks.
+		let hook = env.add_env_cleanup_hook(Arc::downgrade(&pool), move |pool| {
+			if let Some(pool) = pool.upgrade() {
+				pool.worker_javascript_ended(worker_id);
+			}
+		});
+		if let Err(error) = hook {
+			pool.worker_boot_failed(worker_id, error.to_string());
+			return Err(error);
 		}
-		self.serving_envoy_ready.notify_waiters();
-		result.map_err(napi_anyhow_error)
+		pool.register_worker(
+			worker_id,
+			factories,
+			Arc::new(move |answer| {
+				turns.call(answer);
+			}),
+		)
+		.map_err(napi_anyhow_error)?;
+		Ok(WORKER_HEARTBEAT_INTERVAL.as_millis() as u32)
+	}
+
+	/// Reports from a worker thread's own event loop that the loop is running. Ignored once the
+	/// pool is gone.
+	#[napi(js_name = "workerHeartbeat")]
+	pub fn worker_heartbeat(&self, pool_id: String, worker_id: f64) -> napi::Result<()> {
+		let worker_id = parse_worker_id(worker_id)?;
+		if let Ok(pool) = lookup_pool(&pool_id) {
+			pool.worker_heartbeat(worker_id);
+		}
+		Ok(())
+	}
+
+	/// Reports that a worker thread has exited or could not be created, which frees its place.
+	#[napi(js_name = "workerStopped")]
+	pub fn worker_stopped(&self, worker_id: f64, reason: String) -> napi::Result<()> {
+		let worker_id = parse_worker_id(worker_id)?;
+		let pool = self
+			.worker_pool
+			.lock()
+			.as_ref()
+			.map(|listed| listed.pool().clone());
+		// A thread can exit after serving ended and the pool was unlisted.
+		if let Some(pool) = pool {
+			pool.worker_stopped(worker_id, reason);
+		}
+		Ok(())
+	}
+
+	#[napi(ts_return_type = "Promise<void>")]
+	pub fn serve(&self, env: Env, config: JsServeConfig) -> napi::Result<JsObject> {
+		let registry = self.clone();
+		spawn_promise(env, async move {
+			tracing::debug!(
+				class = "CoreRegistry",
+				version = config.version,
+				endpoint = %config.endpoint,
+				namespace = %config.namespace,
+				pool_name = %config.pool_name,
+				starting_engine = config.engine_binary_path.is_some(),
+				"serving native registry"
+			);
+			let core_registry = {
+				let mut guard = registry.state.lock().await;
+				match std::mem::replace(&mut *guard, RegistryState::Serving) {
+					RegistryState::Registering(core_registry) => core_registry,
+					other => {
+						// Restore prior state so later shutdown sees the right variant.
+						*guard = other;
+						return Err(registry_not_registering_error());
+					}
+				}
+			};
+
+			let serve_config = serve_config_from_js(config, false, true);
+			*registry.route_package_version.lock() =
+				Some(serve_config.serverless_package_version.clone());
+			let metadata = metadata_response(core_registry.normal_metadata_payload(&serve_config))
+				.inspect_err(|_| {
+					registry.active_actor_envoy.close();
+					if let Some(listed) = registry.worker_pool.lock().take() {
+						listed.pool().shutdown();
+					}
+				})?;
+			*registry.route_metadata.lock() = Some(metadata);
+
+			*registry.serving_envoy.lock() = None;
+			let serving_envoy = registry.serving_envoy.clone();
+			let serving_envoy_ready = registry.serving_envoy_ready.clone();
+			let active_actor_envoy = registry.active_actor_envoy.clone();
+			let result = core_registry
+				.serve_with_config_and_handle_observer(
+					serve_config,
+					registry.shutdown_token.clone(),
+					move |handle| {
+						active_actor_envoy.attach(handle.clone());
+						*serving_envoy.lock() = Some(handle);
+						serving_envoy_ready.notify_waiters();
+					},
+				)
+				.await;
+			*registry.serving_envoy.lock() = None;
+			registry.active_actor_envoy.close();
+			// Core shut the pool down when serving ended. Unlist it so no thread can attach.
+			registry.worker_pool.lock().take();
+			{
+				let mut guard = registry.state.lock().await;
+				if matches!(*guard, RegistryState::Serving) {
+					*guard = RegistryState::ShutDown;
+				}
+			}
+			registry.serving_envoy_ready.notify_waiters();
+			result.map_err(napi_anyhow_error)
+		})
 	}
 
 	/// Wait until the serverful envoy has completed its Engine registration.
 	///
 	/// Readiness is the envoy client's `ToEnvoyInit` signal, not HTTP health or
 	/// merely constructing the envoy handle.
-	#[napi(js_name = "waitReady")]
-	pub async fn wait_ready(&self) -> napi::Result<()> {
-		loop {
-			let notified = self.serving_envoy_ready.notified();
-			tokio::pin!(notified);
-			notified.as_mut().enable();
+	#[napi(js_name = "waitReady", ts_return_type = "Promise<void>")]
+	pub fn wait_ready(&self, env: Env) -> napi::Result<JsObject> {
+		let registry = self.clone();
+		spawn_promise(env, async move {
+			loop {
+				let notified = registry.serving_envoy_ready.notified();
+				tokio::pin!(notified);
+				notified.as_mut().enable();
 
-			let active_envoy = self.serving_envoy.lock().clone();
-			if let Some(envoy) = active_envoy {
-				return envoy.started().await.map_err(napi_anyhow_error);
-			}
-
-			{
-				let guard = self.state.lock().await;
-				match &*guard {
-					// `waitReady()` can be polled before the adjacent async `serve()`
-					// N-API call reaches its state transition. The already-armed Notify
-					// closes that race without polling.
-					RegistryState::Registering(_) => {}
-					RegistryState::BuildingServerless => {
-						return Err(registry_wrong_mode_error());
-					}
-					RegistryState::Serverless(_) => return Err(registry_wrong_mode_error()),
-					RegistryState::ShuttingDown | RegistryState::ShutDown => {
-						return Err(registry_shut_down_error());
-					}
-					RegistryState::Serving => {}
+				let active_envoy = registry.serving_envoy.lock().clone();
+				if let Some(envoy) = active_envoy {
+					return envoy.started().await.map_err(napi_anyhow_error);
 				}
-			}
 
-			notified.await;
-		}
+				{
+					let guard = registry.state.lock().await;
+					match &*guard {
+						// `waitReady()` can be polled before the adjacent async `serve()`
+						// N-API call reaches its state transition. The already-armed Notify
+						// closes that race without polling.
+						RegistryState::Registering(_) => {}
+						RegistryState::BuildingServerless => {
+							return Err(registry_wrong_mode_error());
+						}
+						RegistryState::Serverless(_) => return Err(registry_wrong_mode_error()),
+						RegistryState::ShuttingDown | RegistryState::ShutDown => {
+							return Err(registry_shut_down_error());
+						}
+						RegistryState::Serving => {}
+					}
+				}
+
+				notified.await;
+			}
+		})
 	}
 
 	/// Trip the shutdown token and tear down any live serverless runtime.
@@ -286,82 +453,97 @@ impl CoreRegistry {
 	/// Idempotent. Safe to call when neither mode has been activated.
 	/// Does not block on the `serve()` future; TS awaits that promise
 	/// separately to avoid re-entrancy.
-	#[napi]
-	pub async fn shutdown(&self) -> napi::Result<()> {
-		tracing::debug!(class = "CoreRegistry", "shutdown requested");
-		// Trip the cancel first, outside the lock, so a `serve_with_config`
-		// already past the state transition observes cancel promptly.
-		self.shutdown_token.cancel();
+	#[napi(ts_return_type = "Promise<void>")]
+	pub fn shutdown(&self, env: Env) -> napi::Result<JsObject> {
+		let registry = self.clone();
+		spawn_promise(env, async move {
+			tracing::debug!(class = "CoreRegistry", "shutdown requested");
+			// Trip the cancel first, outside the lock, so a `serve_with_config`
+			// already past the state transition observes cancel promptly.
+			registry.shutdown_token.cancel();
 
-		let (runtime, was_building) = {
-			let mut guard = self.state.lock().await;
-			let previous = std::mem::replace(&mut *guard, RegistryState::ShuttingDown);
-			// A serving registry keeps reporting while it drains; `serve()` closes it on return.
-			if !matches!(previous, RegistryState::Serving) {
-				self.active_actor_envoy.close();
-			}
-			match previous {
-				RegistryState::Registering(_) | RegistryState::Serving => (None, false),
-				RegistryState::Serverless(runtime) => (Some(runtime), false),
-				RegistryState::BuildingServerless => {
-					// An `ensure_serverless_runtime` call is mid-build. Its
-					// post-build re-check will observe `shutdown_token` and
-					// tear down the runtime itself before settling state.
-					(None, true)
+			let (runtime, was_building) = {
+				let mut guard = registry.state.lock().await;
+				let previous = std::mem::replace(&mut *guard, RegistryState::ShuttingDown);
+				// A serving registry keeps reporting while it drains; `serve()` closes it on return.
+				if !matches!(previous, RegistryState::Serving) {
+					registry.active_actor_envoy.close();
 				}
-				RegistryState::ShuttingDown | RegistryState::ShutDown => {
-					// Already in progress / done.
-					*guard = RegistryState::ShutDown;
-					self.serving_envoy_ready.notify_waiters();
-					return Ok(());
+				if matches!(previous, RegistryState::Registering(_)) {
+					// The registry never served, so nothing else shuts its pool down.
+					if let Some(listed) = registry.worker_pool.lock().take() {
+						listed.pool().shutdown();
+					}
 				}
+				match previous {
+					RegistryState::Registering(_) | RegistryState::Serving => (None, false),
+					RegistryState::Serverless(runtime) => (Some(runtime), false),
+					RegistryState::BuildingServerless => {
+						// An `ensure_serverless_runtime` call is mid-build. Its
+						// post-build re-check will observe `shutdown_token` and
+						// tear down the runtime itself before settling state.
+						(None, true)
+					}
+					RegistryState::ShuttingDown | RegistryState::ShutDown => {
+						// Already in progress / done.
+						*guard = RegistryState::ShutDown;
+						registry.serving_envoy_ready.notify_waiters();
+						return Ok(());
+					}
+				}
+			};
+
+			if let Some(runtime) = runtime {
+				runtime.shutdown().await;
 			}
-		};
 
-		if let Some(runtime) = runtime {
-			runtime.shutdown().await;
-		}
-
-		if !was_building {
-			let mut guard = self.state.lock().await;
-			*guard = RegistryState::ShutDown;
-		}
-		// Wake any `ensure_serverless_runtime` waiters parked on
-		// `BuildingServerless`. They re-check state and observe the shutdown.
-		// Also covers the case where `was_building` is true: the builder
-		// itself is not a waiter, but future callers that arrive while the
-		// builder is draining need to see `ShuttingDown` and error promptly.
-		self.build_complete.notify_waiters();
-		// `wait_ready()` may have armed its waiter while `serve()` was still
-		// registering. Wake it after the state transition so it observes shutdown.
-		self.serving_envoy_ready.notify_waiters();
-		Ok(())
+			if !was_building {
+				let mut guard = registry.state.lock().await;
+				*guard = RegistryState::ShutDown;
+			}
+			// Wake any `ensure_serverless_runtime` waiters parked on
+			// `BuildingServerless`. They re-check state and observe the shutdown.
+			// Also covers the case where `was_building` is true: the builder
+			// itself is not a waiter, but future callers that arrive while the
+			// builder is draining need to see `ShuttingDown` and error promptly.
+			registry.build_complete.notify_waiters();
+			// `wait_ready()` may have armed its waiter while `serve()` was still
+			// registering. Wake it after the state transition so it observes shutdown.
+			registry.serving_envoy_ready.notify_waiters();
+			Ok(())
+		})
 	}
 
 	/// The engine's drain period plus its actor stop threshold, the longest a graceful
 	/// shutdown takes, or `None` before the envoy received the engine's metadata.
-	#[napi(js_name = "shutdownBudgetMs")]
-	pub async fn shutdown_budget_ms(&self) -> napi::Result<Option<i64>> {
-		let (active_envoy, serverless_runtime) = {
-			let guard = self.state.lock().await;
-			match &*guard {
-				RegistryState::Serving => (self.serving_envoy.lock().clone(), None),
-				RegistryState::Serverless(runtime) => (None, Some(runtime.clone())),
-				RegistryState::Registering(_)
-				| RegistryState::BuildingServerless
-				| RegistryState::ShuttingDown
-				| RegistryState::ShutDown => (None, None),
+	#[napi(
+		js_name = "shutdownBudgetMs",
+		ts_return_type = "Promise<number | null>"
+	)]
+	pub fn shutdown_budget_ms(&self, env: Env) -> napi::Result<JsObject> {
+		let registry = self.clone();
+		spawn_promise(env, async move {
+			let (active_envoy, serverless_runtime) = {
+				let guard = registry.state.lock().await;
+				match &*guard {
+					RegistryState::Serving => (registry.serving_envoy.lock().clone(), None),
+					RegistryState::Serverless(runtime) => (None, Some(runtime.clone())),
+					RegistryState::Registering(_)
+					| RegistryState::BuildingServerless
+					| RegistryState::ShuttingDown
+					| RegistryState::ShutDown => (None, None),
+				}
+			};
+
+			if let Some(runtime) = serverless_runtime {
+				return Ok(runtime.active_envoy_shutdown_budget_ms().await);
 			}
-		};
 
-		if let Some(runtime) = serverless_runtime {
-			return Ok(runtime.active_envoy_shutdown_budget_ms().await);
-		}
-
-		match active_envoy {
-			Some(envoy) => Ok(envoy.shutdown_budget_ms().await),
-			None => Ok(None),
-		}
+			match active_envoy {
+				Some(envoy) => Ok(envoy.shutdown_budget_ms().await),
+				None => Ok(None),
+			}
+		})
 	}
 
 	/// Number of actors hosted by the serverful envoy, or zero while it is not serving.
@@ -403,60 +585,63 @@ impl CoreRegistry {
 		Ok(())
 	}
 
-	#[napi]
-	pub async fn health(&self) -> napi::Result<JsRegistryRouteResponse> {
-		let version = self.route_package_version();
-		let serverless_runtime = {
-			let guard = self.state.lock().await;
-			match &*guard {
-				RegistryState::Registering(_) => {
-					return Ok(health_response(503, "not_started", &version));
-				}
-				RegistryState::BuildingServerless => {
-					return Ok(health_response(503, "starting", &version));
-				}
-				RegistryState::Serving => match self
-					.serving_envoy
-					.lock()
-					.as_ref()
-					.map(CoreEnvoyHandle::status)
-				{
-					Some(envoy) => {
-						return Ok(health_response(
-							if envoy.ping_healthy { 200 } else { 503 },
-							if envoy.ping_healthy {
-								"ok"
-							} else {
-								"engine_ping_stale"
-							},
-							&version,
-						));
+	#[napi(ts_return_type = "Promise<JsRegistryRouteResponse>")]
+	pub fn health(&self, env: Env) -> napi::Result<JsObject> {
+		let registry = self.clone();
+		spawn_promise(env, async move {
+			let version = registry.route_package_version();
+			let serverless_runtime = {
+				let guard = registry.state.lock().await;
+				match &*guard {
+					RegistryState::Registering(_) => {
+						return Ok(health_response(503, "not_started", &version));
 					}
-					None => return Ok(health_response(503, "starting", &version)),
-				},
-				RegistryState::Serverless(runtime) => runtime.clone(),
-				RegistryState::ShuttingDown => {
-					return Ok(health_response(503, "shutting_down", &version));
+					RegistryState::BuildingServerless => {
+						return Ok(health_response(503, "starting", &version));
+					}
+					RegistryState::Serving => match registry
+						.serving_envoy
+						.lock()
+						.as_ref()
+						.map(CoreEnvoyHandle::status)
+					{
+						Some(envoy) => {
+							return Ok(health_response(
+								if envoy.ping_healthy { 200 } else { 503 },
+								if envoy.ping_healthy {
+									"ok"
+								} else {
+									"engine_ping_stale"
+								},
+								&version,
+							));
+						}
+						None => return Ok(health_response(503, "starting", &version)),
+					},
+					RegistryState::Serverless(runtime) => runtime.clone(),
+					RegistryState::ShuttingDown => {
+						return Ok(health_response(503, "shutting_down", &version));
+					}
+					RegistryState::ShutDown => {
+						return Ok(health_response(503, "shut_down", &version));
+					}
 				}
-				RegistryState::ShutDown => {
-					return Ok(health_response(503, "shut_down", &version));
-				}
-			}
-		};
+			};
 
-		let response = match serverless_runtime.active_envoy_status().await {
-			Some(envoy) => health_response(
-				if envoy.ping_healthy { 200 } else { 503 },
-				if envoy.ping_healthy {
-					"ok"
-				} else {
-					"engine_ping_stale"
-				},
-				&version,
-			),
-			None => health_response(503, "engine_ping_stale", &version),
-		};
-		Ok(response)
+			let response = match serverless_runtime.active_envoy_status().await {
+				Some(envoy) => health_response(
+					if envoy.ping_healthy { 200 } else { 503 },
+					if envoy.ping_healthy {
+						"ok"
+					} else {
+						"engine_ping_stale"
+					},
+					&version,
+				),
+				None => health_response(503, "engine_ping_stale", &version),
+			};
+			Ok(response)
+		})
 	}
 
 	#[napi]
@@ -494,36 +679,26 @@ impl CoreRegistry {
 	) -> napi::Result<JsObject> {
 		let application = application_fetch_from_tsfn(create_application_fetch_tsfn(application)?);
 		let shutdown_token = self.shutdown_token.clone();
-		let (deferred, promise) = env.create_deferred::<(), _>()?;
 
-		napi::bindgen_prelude::spawn(async move {
-			let result = async {
-				let port: u16 = listener
-					.port
-					.try_into()
-					.map_err(|_| napi_anyhow_error(anyhow::anyhow!("port out of range")))?;
-				serverless_http::serve_application(
-					ListenerConfig {
-						host: listener.host,
-						port,
-						public_dir: listener.public_dir.map(PathBuf::from),
-						application: None,
-					},
-					application,
-					config.serverless_max_start_payload_bytes as usize,
-					shutdown_token,
-				)
-				.await
-				.map_err(napi_anyhow_error)
-			}
-			.await;
-			match result {
-				Ok(()) => deferred.resolve(|_| Ok(())),
-				Err(error) => deferred.reject(error),
-			}
-		});
-
-		Ok(promise)
+		spawn_promise(env, async move {
+			let port: u16 = listener
+				.port
+				.try_into()
+				.map_err(|_| napi_anyhow_error(anyhow::anyhow!("port out of range")))?;
+			serverless_http::serve_application(
+				ListenerConfig {
+					host: listener.host,
+					port,
+					public_dir: listener.public_dir.map(PathBuf::from),
+					application: None,
+				},
+				application,
+				config.serverless_max_start_payload_bytes as usize,
+				shutdown_token,
+			)
+			.await
+			.map_err(napi_anyhow_error)
+		})
 	}
 
 	#[napi(ts_return_type = "Promise<void>")]
@@ -539,34 +714,23 @@ impl CoreRegistry {
 			.transpose()?
 			.map(application_fetch_from_tsfn);
 		let registry = self.clone();
-		let (deferred, promise) = env.create_deferred::<(), _>()?;
 
-		napi::bindgen_prelude::spawn(async move {
-			let result = async {
-				let port: u16 = listener
-					.port
-					.try_into()
-					.map_err(|_| napi_anyhow_error(anyhow::anyhow!("port out of range")))?;
-				let listener_config = ListenerConfig {
-					host: listener.host,
-					port,
-					public_dir: listener.public_dir.map(PathBuf::from),
-					application,
-				};
-				let runtime = registry.ensure_serverless_runtime(config).await?;
-				serverless_http::serve(runtime, listener_config, registry.shutdown_token.clone())
-					.await
-					.map_err(napi_anyhow_error)
-			}
-			.await;
-
-			match result {
-				Ok(()) => deferred.resolve(|_| Ok(())),
-				Err(error) => deferred.reject(error),
-			}
-		});
-
-		Ok(promise)
+		spawn_promise(env, async move {
+			let port: u16 = listener
+				.port
+				.try_into()
+				.map_err(|_| napi_anyhow_error(anyhow::anyhow!("port out of range")))?;
+			let listener_config = ListenerConfig {
+				host: listener.host,
+				port,
+				public_dir: listener.public_dir.map(PathBuf::from),
+				application,
+			};
+			let runtime = registry.ensure_serverless_runtime(config).await?;
+			serverless_http::serve(runtime, listener_config, registry.shutdown_token.clone())
+				.await
+				.map_err(napi_anyhow_error)
+		})
 	}
 
 	#[napi(ts_return_type = "Promise<JsServerlessResponseHead>")]
@@ -579,18 +743,11 @@ impl CoreRegistry {
 		config: JsServeConfig,
 	) -> napi::Result<JsObject> {
 		let stream_event = create_stream_event_tsfn(on_stream_event)?;
-		let (deferred, promise) = env.create_deferred::<JsServerlessResponseHead, _>()?;
 		let registry = self.clone();
 		let cancel_token = cancel_token.inner().clone();
 
-		napi::bindgen_prelude::spawn(async move {
-			let runtime = match registry.ensure_serverless_runtime(config).await {
-				Ok(runtime) => runtime,
-				Err(error) => {
-					deferred.reject(error);
-					return;
-				}
-			};
+		spawn_promise(env, async move {
+			let runtime = registry.ensure_serverless_runtime(config).await?;
 			let response = runtime
 				.handle_request(ServerlessRequest {
 					method: req.method,
@@ -600,7 +757,7 @@ impl CoreRegistry {
 						.into_iter()
 						.map(|(key, value)| (key.to_ascii_lowercase(), value))
 						.collect(),
-					body: req.body.to_vec(),
+					body: req.body.into_vec(),
 					cancel_token,
 				})
 				.await;
@@ -608,30 +765,33 @@ impl CoreRegistry {
 				status: response.status,
 				headers: response.headers,
 			};
-			deferred.resolve(move |_| Ok(head));
 
+			// The JavaScript caller buffers body events in its response stream, so the body
+			// may start streaming before the head settles the Promise.
 			let mut body = response.body;
-			while let Some(chunk) = body.recv().await {
-				let event = match chunk {
-					Ok(chunk) => ServerlessStreamEvent::Chunk { chunk },
-					Err(error) => ServerlessStreamEvent::End {
-						error: Some(JsServerlessStreamError::from(error)),
-					},
-				};
-				if let Err(error) = deliver_stream_event(&stream_event, event).await {
-					tracing::warn!(?error, "failed to deliver serverless stream event");
-					return;
+			napi::bindgen_prelude::spawn(async move {
+				while let Some(chunk) = body.recv().await {
+					let event = match chunk {
+						Ok(chunk) => ServerlessStreamEvent::Chunk { chunk },
+						Err(error) => ServerlessStreamEvent::End {
+							error: Some(JsServerlessStreamError::from(error)),
+						},
+					};
+					if let Err(error) = deliver_stream_event(&stream_event, event).await {
+						tracing::warn!(?error, "failed to deliver serverless stream event");
+						return;
+					}
 				}
-			}
-			if let Err(error) =
-				deliver_stream_event(&stream_event, ServerlessStreamEvent::End { error: None })
-					.await
-			{
-				tracing::warn!(?error, "failed to close serverless response stream");
-			}
-		});
+				if let Err(error) =
+					deliver_stream_event(&stream_event, ServerlessStreamEvent::End { error: None })
+						.await
+				{
+					tracing::warn!(?error, "failed to close serverless response stream");
+				}
+			});
 
-		Ok(promise)
+			Ok(head)
+		})
 	}
 
 	async fn ensure_serverless_runtime(
@@ -824,7 +984,7 @@ fn application_fetch_from_tsfn(callback: ApplicationFetchTsfn) -> ApplicationFet
 					ApplicationResponseBody::Stream(body_rx)
 				} else {
 					ApplicationResponseBody::Buffered(
-						response.body.map(|body| body.to_vec()).unwrap_or_default(),
+						response.body.map(Buffer::into_vec).unwrap_or_default(),
 					)
 				},
 			})

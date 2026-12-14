@@ -1,9 +1,8 @@
-use napi::JsFunction;
-use napi::threadsafe_function::{
-	ErrorStrategy, ThreadSafeCallContext, ThreadsafeFunction, ThreadsafeFunctionCallMode,
-};
+use napi::{Env, JsFunction};
 use napi_derive::napi;
 use tokio_util::sync::CancellationToken as CoreCancellationToken;
+
+use crate::js_callback::JsCallback;
 
 #[napi]
 pub struct CancellationToken {
@@ -49,16 +48,17 @@ impl CancellationToken {
 	/// threadsafe function, which otherwise stays alive (with its libuv handle
 	/// and JS closure) until the token is cancelled.
 	#[napi]
-	pub fn on_cancelled(&self, callback: JsFunction) -> napi::Result<CancellationListener> {
+	pub fn on_cancelled(
+		&self,
+		env: Env,
+		callback: JsFunction,
+	) -> napi::Result<CancellationListener> {
 		let token = self.inner.clone();
 		let released = CoreCancellationToken::new();
 		let listener = CancellationListener {
 			released: released.clone(),
 		};
-		let tsfn: ThreadsafeFunction<(), ErrorStrategy::CalleeHandled> = callback
-			.create_threadsafe_function(0, |_ctx: ThreadSafeCallContext<()>| {
-				Ok(Vec::<napi::JsUnknown>::new())
-			})?;
+		let tsfn = JsCallback::new(env, &callback, |_, ()| Ok(Vec::new()))?;
 
 		napi::bindgen_prelude::spawn(async move {
 			tokio::select! {
@@ -75,7 +75,7 @@ impl CancellationToken {
 						payload_summary = "cancelled=true",
 						"invoking napi TSF callback"
 					);
-					let status = tsfn.call(Ok(()), ThreadsafeFunctionCallMode::NonBlocking);
+					let status = tsfn.call(());
 					tracing::debug!(
 						kind = "cancellationToken.onCancelled",
 						?status,

@@ -165,6 +165,14 @@ impl ActorContext {
 		}
 	}
 
+	pub(crate) fn report_lost_to_envoy(&self, error: String) {
+		let envoy_handle = self.0.sleep.envoy_handle.lock().clone();
+		let generation = *self.0.sleep.generation.lock();
+		if let Some(envoy_handle) = envoy_handle {
+			envoy_handle.actor_lost(self.actor_id().to_owned(), generation, error);
+		}
+	}
+
 	pub(crate) fn set_lifecycle_started(&self, started: bool) {
 		let previous = self
 			.0

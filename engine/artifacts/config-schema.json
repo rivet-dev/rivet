@@ -2247,7 +2247,8 @@
           "minimum": 0.0
         },
         "actor_lost_threshold": {
-          "description": "How long the engine waits for an actor to report running, or stopped, after the node acknowledged its start or stop. Past it the start is given up as for `actor_start_threshold`, or the stop ends the actor's run as lost as for `actor_stop_threshold`. It bounds actor startup and shutdown work, which can take far longer than delivering the command. When set, it must be at least `actor_start_threshold`, `actor_stop_threshold` and `node_lost_threshold`. When unset, the default is raised to the longest of them if that is longer.\n\nUnit is in milliseconds (default 300000, 5 minutes).",
+          "description": "Deprecated and ignored: once a node acknowledges an actor's start or stop, the engine waits for as long as the node lives, checking its liveness once per `node_lost_threshold`.\n\nLegacy: 3.1.2-rc.10 bounded the wait for an acknowledged start or stop by this threshold. It is still accepted, so a config that sets it keeps loading, and setting it only logs a warning at startup.",
+          "deprecated": true,
           "type": [
             "integer",
             "null"
@@ -2265,7 +2266,7 @@
           "minimum": 0.0
         },
         "actor_start_threshold": {
-          "description": "How long the engine waits after sending an actor's start for the node to acknowledge receiving it. Past it the start is given up: the node is told to stop that epoch, and the actor starts again once the node reports it stopped, is proven gone, or the stop threshold passes. Once the node acknowledges the start, the wait for it to report the actor running is `actor_lost_threshold` instead.\n\nUnit is in milliseconds (default 30000, 30 seconds).",
+          "description": "How long the engine waits after sending an actor's start for the node to acknowledge receiving it. Past it the start is given up: the node is told to stop that epoch, and the actor starts again once the node reports it stopped, is proven gone, or the stop threshold passes. Once the node acknowledges the start, the actor may take as long as it needs to report running: the engine only checks that its node is still alive, and stops waiting once the node is proven gone.\n\nUnit is in milliseconds (default 30000, 30 seconds).",
           "type": [
             "integer",
             "null"
@@ -2283,7 +2284,7 @@
           "minimum": 0.0
         },
         "actor_stop_threshold": {
-          "description": "Maximum time for a node to acknowledge an actor's stop before the actor is considered lost. The engine resends an unacknowledged stop, and once the longer of this threshold and `node_lost_threshold`, plus a 5 second margin, has passed since the first stop it ends the actor's run as lost and moves on, as if the node were gone. Once the node acknowledges the stop, the wait for it to report the actor stopped is `actor_lost_threshold` plus the margin instead. It is also advertised to the node on connect as the time each actor is given to stop: a node shutting down drains its actors within its pool's eviction delay and period plus this budget, and RivetKit uses that sum as the default shutdown grace period.\n\nUnit is in milliseconds (default 30000, 30 seconds).",
+          "description": "Maximum time for a node to acknowledge an actor's stop before the actor is considered lost. The engine resends an unacknowledged stop, and once the longer of this threshold and `node_lost_threshold`, plus a 5 second margin, has passed since the first stop it ends the actor's run as lost and moves on, as if the node were gone. Once the node acknowledges the stop, the actor may take as long as it needs to report stopped: the engine resends the stop once per `node_lost_threshold` to check that its node is still alive, and ends the run once the node is proven gone. It is also advertised to the node on connect as the time each actor is given to stop: a node shutting down drains its actors within its pool's eviction delay and period plus this budget, and RivetKit uses that sum as the default shutdown grace period.\n\nUnit is in milliseconds (default 30000, 30 seconds).",
           "type": [
             "integer",
             "null"
@@ -2356,6 +2357,33 @@
             "null"
           ],
           "format": "uint32",
+          "minimum": 0.0
+        },
+        "gateway_route_handle_idle_ms": {
+          "description": "How long a route handle with no request stays open before it closes its parked stream. Unit is in milliseconds (default 60000, 1000..=3600000).",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0.0
+        },
+        "gateway_route_handle_open_concurrency": {
+          "description": "Streams one route handle opens at once for a burst of requests that find no parked stream (default 16, 1..=256). A burst larger than this waits for the opens in flight.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint",
+          "minimum": 0.0
+        },
+        "gateway_route_handles_capacity": {
+          "description": "Running actors one gateway process keeps a route handle for, each with one idle stream parked on the actor's envoy connection (default 1024, 0..=65536). Parked streams count against `pubsub.classes.gateway_http` on both workers, so keep this well below that cap. When full, a request to an actor without a handle routes by reading the actor; 0 turns route handles off.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint",
           "minimum": 0.0
         },
         "gateway_start_poll_after_ms": {
@@ -2548,7 +2576,7 @@
           "minimum": 0.0
         },
         "node_lost_threshold": {
-          "description": "How long a disconnected node keeps its actors before stopping them, advertised to the node on connect. The engine waits as long after a connection closes before it judges the node's actors lost, so both sides agree. It must exceed the node client's longest reconnect backoff (30 s), or an engine restart stops every actor.\n\nUnit is in milliseconds (default 40000).",
+          "description": "How long a disconnected node keeps its actors before stopping them, advertised to the node on connect. The engine waits as long after a connection closes before it judges the node's actors lost, so both sides agree. It must leave a node time to reconnect after an engine restart, or that restart stops every actor: the node waits at most 4 seconds between attempts, or up to 10 seconds when the engine sheds its connect, and never longer than half this threshold.\n\nUnit is in milliseconds (default 40000).",
           "type": [
             "integer",
             "null"

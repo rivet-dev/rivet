@@ -42,6 +42,7 @@ pub(crate) static TABLET_MAINTAINER_FENCES: Discard = Discard;
 pub(crate) static TABLET_FS_OPEN_APPLY_WAITS: Discard = Discard;
 pub(crate) static TABLET_UNLOAD_FORGETS: Discard = Discard;
 pub(crate) static TABLET_VOLUME_OPEN_EXPIRED: Discard = Discard;
+pub(crate) static TABLET_VOLUME_OPEN_NO_QUORUM: Discard = Discard;
 
 pub(crate) fn record_notice_apply() {}
 

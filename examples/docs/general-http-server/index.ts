@@ -1,6 +1,3 @@
-import { actor, setup } from "rivetkit";
-
-const myActor = actor({ actions: {} });
-const registry = setup({ use: { myActor } });
+import { registry } from "./registry.ts";
 
 registry.start();

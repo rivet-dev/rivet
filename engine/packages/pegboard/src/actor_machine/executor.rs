@@ -1364,7 +1364,6 @@ impl rivet_state_machine_durable::Executor<ActorStateMachine> for Executor {
 			let pegboard_config = self.ctx.config().pegboard();
 			let start_threshold_ms = pegboard_config.actor_start_threshold();
 			let stop_threshold_ms = pegboard_config.actor_stop_threshold();
-			let lost_threshold_ms = pegboard_config.actor_lost_threshold();
 			let start_waiters_capacity = pegboard_config.actor_start_waiters_capacity();
 			let envoy_lost_threshold_ms = pegboard_config.envoy_lost_threshold();
 			let alarm_ack_timeout_ms = pegboard_config.alarm_ack_timeout_ms();
@@ -1404,7 +1403,6 @@ impl rivet_state_machine_durable::Executor<ActorStateMachine> for Executor {
 					selection: Selection::NoAnswer,
 					start_threshold_ms,
 					stop_threshold_ms,
-					lost_threshold_ms,
 					start_waiters_capacity,
 					envoy_lost_threshold_ms,
 					alarm_ack_timeout_ms,
@@ -1467,7 +1465,6 @@ impl rivet_state_machine_durable::Executor<ActorStateMachine> for Executor {
 				selection,
 				start_threshold_ms,
 				stop_threshold_ms,
-				lost_threshold_ms,
 				start_waiters_capacity,
 				envoy_lost_threshold_ms,
 				alarm_ack_timeout_ms,
@@ -2349,9 +2346,9 @@ pub(crate) fn envoy_gone(
 /// in any other way is alive and may still serve the connection.
 ///
 /// An ended lease counts only because a worker whose lease ended no longer serves envoy
-/// connections: a released worker closed them first, and an expired one is assumed dead.
-/// pegboard-envoy does not yet close its connections when its lease fences, so an expired
-/// worker that is still alive breaks this assumption, as it does the envoy check.
+/// connections: a released worker closed them first, and a worker fences its own lease by its
+/// deadline, before any other worker sees it expire, and then exits with every connection it
+/// held.
 async fn connection_ended(
 	ctx: &EngineContext,
 	envoy: &wire::EnvoyData,

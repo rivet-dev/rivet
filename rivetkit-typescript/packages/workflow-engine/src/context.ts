@@ -250,6 +250,49 @@ function getTryStepFailureFromExhaustedError(
 	};
 }
 
+/**
+ * Rebuilds the error of a step that failed without retries, so a replay throws
+ * it again instead of running the step. Returns undefined for a step that ran
+ * out of retries, which may run again if `maxRetries` was raised since.
+ */
+function readTerminalStepError(
+	config: Pick<StepConfig<unknown>, "name" | "retryOnTimeout">,
+	metadata: EntryMetadata,
+): Error | undefined {
+	if (metadata.status !== "exhausted") {
+		return undefined;
+	}
+
+	const match =
+		/^(CriticalError|RollbackError|StepTimeoutError)(?:: (.*))?$/s.exec(
+			metadata.error ?? "",
+		);
+	if (!match) {
+		return undefined;
+	}
+	const [, name, message = ""] = match;
+	if (name === "StepTimeoutError" && config.retryOnTimeout) {
+		return undefined;
+	}
+
+	return attachTryStepFailure(
+		name === "RollbackError"
+			? new RollbackError(message)
+			: new CriticalError(message),
+		{
+			kind:
+				name === "RollbackError"
+					? "rollback"
+					: name === "StepTimeoutError"
+						? "timeout"
+						: "critical",
+			stepName: config.name,
+			attempts: metadata.attempts,
+			error: { name, message },
+		},
+	);
+}
+
 function mergeSchedulerYield(
 	state: SchedulerYieldState | undefined,
 	error: SleepError | MessageWaitError | StepFailedError,
@@ -943,6 +986,11 @@ export class WorkflowContextImpl implements WorkflowContextInterface {
 				stepData.output !== undefined
 			) {
 				return stepData.output as T;
+			}
+
+			const terminalError = readTerminalStepError(config, metadata);
+			if (terminalError) {
+				throw markErrorReported(terminalError);
 			}
 
 			// Check if we should retry

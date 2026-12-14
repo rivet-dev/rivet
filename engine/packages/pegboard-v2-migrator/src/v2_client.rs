@@ -97,16 +97,9 @@ impl V2Client {
 		self.api_urls.keys().copied().collect()
 	}
 
-	fn url(&self, datacenter_label: u16, path: &str) -> Result<String> {
-		self.versioned_url(datacenter_label, 1, path)
-	}
-
-	/// A route added with v2 of the migration protocol, whose bodies are v2 types.
-	fn url_v2(&self, datacenter_label: u16, path: &str) -> Result<String> {
-		self.versioned_url(datacenter_label, 2, path)
-	}
-
-	fn versioned_url(&self, datacenter_label: u16, version: u8, path: &str) -> Result<String> {
+	/// The URL of a migration route. `version` is the protocol version the route was added in,
+	/// or last changed in, which pins the types of its bodies.
+	fn url(&self, datacenter_label: u16, version: u8, path: &str) -> Result<String> {
 		let base = self
 			.api_urls
 			.get(&datacenter_label)
@@ -173,7 +166,11 @@ impl V2Client {
 			path.push_str(&base64_url(after));
 		}
 		let body = self
-			.call(Method::GET, self.url(datacenter_label, &path)?, Vec::new())
+			.call(
+				Method::GET,
+				self.url(datacenter_label, 1, &path)?,
+				Vec::new(),
+			)
 			.await?;
 		proto::decode(&body)
 	}
@@ -214,7 +211,7 @@ impl V2Client {
 			path.push_str("&resume=");
 			path.push_str(&base64_url(resume));
 		}
-		let url = self.url(v2_actor_id.label(), &path)?;
+		let url = self.url(v2_actor_id.label(), 1, &path)?;
 		let response = self
 			.http
 			.execute(self.request(Method::GET, &url, Vec::new())?)
@@ -295,7 +292,7 @@ impl V2Client {
 		let body = self
 			.call(
 				Method::GET,
-				self.url_v2(datacenter_label, &path)?,
+				self.url(datacenter_label, 2, &path)?,
 				Vec::new(),
 			)
 			.await?;
@@ -307,7 +304,7 @@ impl V2Client {
 		let body = self
 			.call(
 				Method::GET,
-				self.url_v2(datacenter_label, &self.delete_cursor_path())?,
+				self.url(datacenter_label, 2, &self.delete_cursor_path())?,
 				Vec::new(),
 			)
 			.await?;
@@ -321,7 +318,7 @@ impl V2Client {
 	) -> Result<()> {
 		self.call(
 			Method::PUT,
-			self.url_v2(datacenter_label, &self.delete_cursor_path())?,
+			self.url(datacenter_label, 2, &self.delete_cursor_path())?,
 			proto::encode(cursor),
 		)
 		.await?;
@@ -341,8 +338,9 @@ impl V2Client {
 		v2_actor_id: Id,
 		request: &proto::DeleteRequest,
 	) -> Result<proto::DeleteResponse> {
-		let url = self.url_v2(
+		let url = self.url(
 			v2_actor_id.label(),
+			3,
 			&format!(
 				"actors/{v2_actor_id}/delete?namespace={}",
 				urlencoding::encode(&self.namespace)
@@ -355,6 +353,7 @@ impl V2Client {
 	fn actor_url(&self, v2_actor_id: Id, route: &str) -> Result<String> {
 		self.url(
 			v2_actor_id.label(),
+			1,
 			&format!(
 				"actors/{v2_actor_id}/{route}?namespace={}",
 				urlencoding::encode(&self.namespace)

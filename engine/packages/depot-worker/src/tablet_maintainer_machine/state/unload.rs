@@ -1810,7 +1810,7 @@ pub(crate) fn forgotten_batch(
 /// Whether in-flight lifecycle or store work of this incarnation must finish before it may
 /// leave memory: a replica load, a filesystem load or apply, or a flush or cold write pass
 /// carrying its record.
-fn store_busy(state: &MaintainerState, key: &VolumeLogKey) -> bool {
+pub(super) fn store_busy(state: &MaintainerState, key: &VolumeLogKey) -> bool {
 	let index = state.operations.index();
 	index.loads.contains_key(key)
 		|| index.filesystem_loads.contains_key(key)

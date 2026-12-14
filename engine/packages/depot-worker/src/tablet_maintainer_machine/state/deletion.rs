@@ -1133,12 +1133,14 @@ fn adopt_drain(state: &mut MaintainerState, key: &VolumeLogKey, fx: &mut Effects
 	}) = state.deleting.get_mut(key)
 	{
 		progress.client = drain.client.clone();
-		// The deleted record's pass covers the tail the drain applied: the store then holds
-		// every row through it, and replay of the tombstones starts above it.
-		if let Some(tail) = &drain.applied_through
-			&& tail.volume_seq > progress.row.cold.volume_seq
+		// The drain can read through an open transaction. Publish the position its applied
+		// rows can safely be recovered from.
+		if let super::drain::Phase::Done {
+			applied_cold: Some(cold),
+		} = &drain.phase
+			&& cold.volume_seq > progress.row.cold.volume_seq
 		{
-			progress.row.cold = tail.clone();
+			progress.row.cold = cold.clone();
 		}
 		for (worker, claimed) in &drain.members {
 			// A member the delete would still claim or load takes the drain's claim instead.

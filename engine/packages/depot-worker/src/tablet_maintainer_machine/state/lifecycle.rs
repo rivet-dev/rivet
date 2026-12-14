@@ -243,14 +243,69 @@ pub(crate) fn capacity_full(state: &MaintainerState, slot: BudgetSlot) -> Option
 	}
 }
 
-/// Takes the pending open of `key` out of `pending`. Every removal goes through here, so a
-/// lazy fork waiter parked behind the open is offered again once it leaves.
+/// Takes the pending open of `key` out of `pending` because the open ended: it was answered,
+/// refused, expired or parked elsewhere. Every removal goes through here or through
+/// `take_pending_to_readmit`, so a lazy fork waiter parked behind the open is offered again
+/// once it leaves.
+///
+/// An ended open also ends the unacknowledged cold open of every loaded incarnation of `key`
+/// (see `end_cold_opens`), so the marker never outlives the open that set it.
 fn take_pending(state: &mut MaintainerState, key: &depot_types::VolumeKey) -> Option<PendingOpen> {
+	let pending = take_pending_to_readmit(state, key);
+	if pending.is_some() {
+		end_cold_opens(state, key);
+	}
+	pending
+}
+
+/// Takes the pending open of `key` out of `pending` so the same caller is admitted again at
+/// once. The unacknowledged cold open stays: the open sent no loads yet, so its permission to
+/// load missing members in sync still holds. The caller ends it if the readmission does not
+/// put the open back in `pending`.
+fn take_pending_to_readmit(
+	state: &mut MaintainerState,
+	key: &depot_types::VolumeKey,
+) -> Option<PendingOpen> {
 	let pending = state.pending.remove(key);
 	if pending.is_some() {
 		super::lazy_fork_waiters::key_freed(state, key);
 	}
 	pending
+}
+
+/// Ends the unacknowledged cold open of every loaded incarnation of `key` once no open of the
+/// key is pending, keeping its row as the stored row (see
+/// `LoadedVolume::end_unacknowledged_cold_open`), and offers each such incarnation for
+/// filesystem registration.
+///
+/// The marker lets an open load missing members in sync because no client has been admitted
+/// since the row. It also tells member repair, startup and stop readiness, and minority
+/// cleanup that an open owns the volume's replicas, so they leave them alone. An open that ends
+/// without its quorum, as one shed by overloaded shards during a rolling restart under load,
+/// can still have loaded a minority. Were the marker kept, nothing would ever reload the
+/// missing members: readiness would wait for an open that may never come. The next open loads
+/// the missing members `Repairing` and promotes them with its caught-up proof, which costs one
+/// forget and reload per member and only after a failed open.
+///
+/// Two alternatives were rejected. Forgetting the loaded minority when an open is refused costs
+/// a forget per loaded member on every failed open, and races late load replies that install
+/// the replica after the forget. Relaxing only the readiness gate leaves every other gate that
+/// reads the marker stuck, and the marker with them.
+fn end_cold_opens(state: &mut MaintainerState, key: &depot_types::VolumeKey) {
+	let ended = state
+		.loaded_volumes
+		.range_mut(super::incarnations(key))
+		.filter_map(|(log_key, volume)| {
+			if volume.end_unacknowledged_cold_open() {
+				Some(log_key.clone())
+			} else {
+				None
+			}
+		})
+		.collect::<Vec<_>>();
+	for log_key in ended {
+		super::filesystem::offer(state, &log_key);
+	}
 }
 
 /// Whether the volume's apply is far behind its commits and catching up, so an open that is
@@ -650,10 +705,14 @@ pub(crate) fn resume_after_repair(
 		.get(key)
 		.is_some_and(|pending| matches!(pending.step, OpenStep::WaitingForRepair))
 	{
-		let pending = take_pending(state, key).expect("waiting caller");
+		let pending = take_pending_to_readmit(state, key).expect("waiting caller");
 		effects.cancel_timer(MaintainerTimer::RepairWait(pending.caller.request_id));
 		// Re-evaluate deletion, incarnation, and cold after the recovery completion.
 		admit_open(state, pending.caller, effects);
+		// A readmission that refused the caller, or parked it outside `pending`, ended it.
+		if !state.pending.contains_key(key) {
+			end_cold_opens(state, key);
+		}
 	}
 }
 
@@ -1382,6 +1441,7 @@ fn load(
 		read_wait: false,
 		promoted: None,
 		lost: BTreeMap::new(),
+		answers: BTreeMap::new(),
 	});
 	if created {
 		effects.arm_timer_after(
@@ -1718,6 +1778,17 @@ pub(crate) fn loaded(
 			wire::RejectResponse::TooManyLoadedVolumes(_)
 		))
 	);
+	let refusal = match &result {
+		Ok(StorageWorkerResponse::ReplicaStateResponse(_)) => None,
+		Ok(StorageWorkerResponse::RejectResponse(wire::RejectResponse::Overloaded(_))) => {
+			Some(super::MemberAnswer::Overloaded)
+		}
+		Ok(StorageWorkerResponse::RejectResponse(wire::RejectResponse::TooManyLoadedVolumes(
+			_,
+		))) => Some(super::MemberAnswer::ReplicaCap),
+		Ok(_) => Some(super::MemberAnswer::Rejected),
+		Err(_) => Some(super::MemberAnswer::Failed),
+	};
 	let mut succeeded = false;
 	let mut returned_state = None;
 	let mut deleted = false;
@@ -1756,6 +1827,13 @@ pub(crate) fn loaded(
 	if let Some(returned) = returned_state {
 		loading.states.insert(worker.clone(), returned);
 	}
+	let answer = match refusal {
+		Some(refusal) => refusal,
+		None if deleted => super::MemberAnswer::Deleted,
+		None if succeeded => super::MemberAnswer::InSync,
+		None => super::MemberAnswer::NotInSync,
+	};
+	loading.answers.insert(worker.clone(), answer);
 	if succeeded {
 		loading.succeeded.insert(worker);
 	}
@@ -1811,6 +1889,9 @@ pub(crate) fn member_lost(
 		return;
 	}
 	loading.states.remove(worker);
+	loading
+		.answers
+		.insert(worker.clone(), super::MemberAnswer::Lost);
 	let was_counted = loading.succeeded.remove(worker);
 	let quorum =
 		super::membership::quorum(&state.tablet.replica_set, |w| loading.succeeded.contains(w));
@@ -2137,10 +2218,28 @@ pub(crate) fn complete_load(
 	deleted: bool,
 	effects: &mut Effects,
 ) {
-	let pending = state
-		.pending
-		.remove(&key.0.volume_key)
-		.expect("current caller");
+	let acknowledged = !deleted
+		&& state
+			.pending
+			.get(&key.0.volume_key)
+			.is_some_and(|pending| match &pending.step {
+				OpenStep::Loading(loading) => {
+					super::membership::quorum(&state.tablet.replica_set, |w| {
+						loading.succeeded.contains(w)
+					})
+				}
+				OpenStep::WaitingForRepair | OpenStep::ReadingRow => false,
+			});
+	// The quorum acknowledges the cold open: its row is the stored row, even over a stored row
+	// read since, because the members just proved it. Done before the open leaves `pending`,
+	// which ends any other cold open of the key.
+	if acknowledged
+		&& let Some(volume) = state.loaded_volumes.get_mut(&key)
+		&& let Some(row) = volume.unacknowledged_cold_open.take()
+	{
+		volume.stored_row = Some((*row).into());
+	}
+	let pending = take_pending(state, &key.0.volume_key).expect("current caller");
 	// Only a load that left the volume on fewer than every member can leave an orphaned
 	// minority behind, so only such a load queues the volume for the orphan retry. A load
 	// that reached every member arms nothing, so a stream of opens never sweeps the tablet.
@@ -2167,14 +2266,23 @@ pub(crate) fn complete_load(
 		return;
 	}
 	if !super::membership::quorum(&state.tablet.replica_set, |w| loading.succeeded.contains(w)) {
-		if state
-			.loaded_volumes
-			.get(&key)
-			.is_some_and(|volume| volume.members.is_empty() && volume.creation.is_none())
+		// An empty volume that nothing else holds leaves memory with its refused open. Work
+		// that still holds it keeps it loaded for idle cleanup: a load of an earlier open whose
+		// late answer would install a replica nobody tracks, a filesystem load, apply or flush
+		// whose completion fences the tablet when its key is gone, or a deletion. Retrying the
+		// removal once that work ends was rejected: idle cleanup already visits every loaded
+		// volume and owns its release, and a second release path would need its own timer.
+		let held = super::unload::store_busy(state, &key) || state.deleting.contains_key(&key);
+		if !held
+			&& state
+				.loaded_volumes
+				.get(&key)
+				.is_some_and(|volume| volume.members.is_empty() && volume.creation.is_none())
 		{
 			super::filesystem::forget(state, &key, effects);
 			state.remove_loaded_volume(&key);
 		}
+		report_no_quorum(state, &key, &loading, "refused");
 		reject(
 			pending.caller.request_id,
 			if loading.replica_cap_refused {
@@ -2197,9 +2305,6 @@ pub(crate) fn complete_load(
 	let volume = state.loaded_volumes.get_mut(&key).expect("loaded volume");
 	volume.last_activity = state.now_boot_ms;
 	effects.cancel_timer(MaintainerTimer::OpenRequest(pending.caller.request_id));
-	if let Some(row) = volume.unacknowledged_cold_open.take() {
-		volume.stored_row = Some((*row).into());
-	}
 	if let Some(creation) = volume.creation.as_mut() {
 		creation.acknowledged = true;
 	}
@@ -2374,11 +2479,14 @@ pub(crate) fn expired(state: &mut MaintainerState, id: RequestId, fx: &mut Effec
 		.is_some_and(|pending| pending.caller.request_id == id)
 	{
 		if let Some(pending) = take_pending(state, &key) {
-			count_expired(match pending.step {
-				OpenStep::WaitingForRepair => "waiting_for_repair",
-				OpenStep::ReadingRow => "reading_row",
-				OpenStep::Loading(_) => "loading",
-			});
+			match &pending.step {
+				OpenStep::WaitingForRepair => count_expired("waiting_for_repair"),
+				OpenStep::ReadingRow => count_expired("reading_row"),
+				OpenStep::Loading(loading) => {
+					count_expired("loading");
+					report_no_quorum(state, &loading.key, loading, "expired");
+				}
+			}
 		}
 		super::unload::mark_scope(state, super::unload::UnloadScope::Keys(vec![key.clone()]));
 		reject(id, depot_types::client::overloaded(), fx);
@@ -2391,6 +2499,70 @@ pub(crate) fn expired(state: &mut MaintainerState, id: RequestId, fx: &mut Effec
 		state.orphan_backlog.extend(loaded);
 		fx.arm_timer_after(MaintainerTimer::OrphanSweep, state.config.tuning().retry_ms);
 	}
+}
+
+/// How long an open that ended without a quorum waits before the next one logs its warning.
+const OPEN_NO_QUORUM_LOG_INTERVAL_MS: u64 = 10_000;
+
+/// Counts and logs an open of `key` that ended without a quorum of in-sync answers: refused
+/// once every load answered, or expired with loads in flight. `ending` names which. An open
+/// that reached its quorum and only waited for a read-back is not reported.
+///
+/// Such an open may leave a minority of members holding the volume; `left_loaded` says
+/// whether the maintainer knows of one. The warning lists each member's last answer, so a
+/// shard shedding loads, a member whose answers never arrive and a member that answered out
+/// of sync can be told apart. It is rate limited because a burst of opens fails together
+/// under load; the suppressed count says how many were not logged.
+fn report_no_quorum(
+	state: &mut MaintainerState,
+	key: &VolumeLogKey,
+	loading: &LoadingVolume,
+	ending: &'static str,
+) {
+	if super::membership::quorum(&state.tablet.replica_set, |w| loading.succeeded.contains(w)) {
+		return;
+	}
+	let left_loaded = state
+		.loaded_volumes
+		.get(key)
+		.is_some_and(|volume| !volume.members.is_empty());
+	let left_loaded_label = if left_loaded { "true" } else { "false" };
+	crate::metrics::TABLET_VOLUME_OPEN_NO_QUORUM
+		.with_label_values(&[ending, left_loaded_label])
+		.inc();
+
+	let now = state.now_boot_ms;
+	let log = &mut state.open_no_quorum_log;
+	let due = log
+		.logged_at_boot_ms
+		.is_none_or(|at| now.saturating_sub(at) >= OPEN_NO_QUORUM_LOG_INTERVAL_MS);
+	if !due {
+		log.suppressed += 1;
+		return;
+	}
+	let suppressed = std::mem::take(&mut log.suppressed);
+	log.logged_at_boot_ms = Some(now);
+	let member_answers = state
+		.members()
+		.iter()
+		.map(|worker| {
+			let answer = match loading.answers.get(worker) {
+				Some(answer) => answer.label(),
+				None => "unanswered",
+			};
+			(worker.to_string(), answer)
+		})
+		.collect::<Vec<_>>();
+	tracing::warn!(
+		tablet_id = %uuid::Uuid::from_bytes(state.tablet.id),
+		tablet_grant_epoch = state.tablet.tablet_grant_epoch,
+		volume = ?key,
+		ending,
+		left_loaded,
+		?member_answers,
+		suppressed,
+		"volume open ended without a quorum of in-sync members; overloaded or failed answers usually mean a member is restarting or its request queue is full"
+	);
 }
 
 /// Counts an open that reached its deadline, by the step it was waiting in, so a load run

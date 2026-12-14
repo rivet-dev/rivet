@@ -23,6 +23,7 @@ import type {
 	CancellationTokenHandle,
 	ConnHandle,
 	CoreRuntime,
+	CreateRegistryOptions,
 	RegistryHandle,
 	RuntimeActorConfig,
 	RuntimeApplicationFetch,
@@ -60,6 +61,7 @@ import type {
 	RuntimeWorkflowKvWrite,
 	SqliteTransactionHandle,
 	WebSocketHandle,
+	WorkerThreadRuntime,
 } from "./runtime";
 import { normalizeRuntimeSqlExecuteResult } from "./runtime";
 
@@ -299,7 +301,10 @@ export class NapiCoreRuntime implements CoreRuntime {
 		return this.#actorContextForOperation(ctx).sql();
 	}
 
-	createRegistry(): RegistryHandle {
+	createRegistry(options: CreateRegistryOptions = {}): RegistryHandle {
+		if (options.telemetryLogSink === false) {
+			return asRegistryHandle(new this.#bindings.CoreRegistry());
+		}
 		this.#bindings.setTelemetryLogSink(
 			(event: {
 				name: string;
@@ -324,6 +329,10 @@ export class NapiCoreRuntime implements CoreRuntime {
 		factory: ActorFactoryHandle,
 	): void {
 		asNativeRegistry(registry).register(name, asNativeFactory(factory));
+	}
+
+	workerThreads(registry: RegistryHandle): WorkerThreadRuntime {
+		return asNativeRegistry(registry);
 	}
 
 	async serveRegistry(

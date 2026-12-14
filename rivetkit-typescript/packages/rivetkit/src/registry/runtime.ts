@@ -483,15 +483,56 @@ export type RuntimeWebSocketEvent =
 			wasClean: boolean;
 	  };
 
+export interface CreateRegistryOptions {
+	/**
+	 * Routes the process-wide telemetry exporter's warnings to this thread's
+	 * logger. Default: true. Worker-thread registries pass false so they never
+	 * replace the main thread's sink.
+	 */
+	telemetryLogSink?: boolean;
+}
+
+/** What a registry offers to run its actors on worker threads. */
+export interface WorkerThreadRuntime {
+	/** Registers an actor whose factory lives on worker threads. */
+	registerActorConfig(name: string, config: RuntimeActorConfig): void;
+	/**
+	 * Starts the pool for actors registered with `registerActorConfig`. Returns the id worker
+	 * threads attach with.
+	 */
+	startWorkerPool(
+		initialThreads: number,
+		maxThreads: number,
+		actorsPerThread: number,
+		detectStuckThreads: boolean,
+		spawnWorker: (workerId: number) => void,
+		terminateWorker: (workerId: number) => void,
+	): string;
+	/**
+	 * Hands a worker thread's actor factories to the main thread's pool. Returns the
+	 * interval in milliseconds at which the thread must call `workerHeartbeat`.
+	 */
+	attachWorker(poolId: string, workerId: number): number;
+	/**
+	 * Reports from a worker thread's own event loop that the loop is running. The pool
+	 * replaces a thread that stops reporting.
+	 */
+	workerHeartbeat(poolId: string, workerId: number): void;
+	/** Reports that a worker thread has exited or could not be created, which frees its place. */
+	workerStopped(workerId: number, reason: string): void;
+}
+
 export interface CoreRuntime {
 	readonly kind: "napi" | "wasm";
 
-	createRegistry(): RegistryHandle;
+	createRegistry(options?: CreateRegistryOptions): RegistryHandle;
 	registerActor(
 		registry: RegistryHandle,
 		name: string,
 		factory: ActorFactoryHandle,
 	): void;
+	/** The worker thread side of `registry`, on runtimes that support worker threads. */
+	workerThreads?(registry: RegistryHandle): WorkerThreadRuntime;
 	serveRegistry(
 		registry: RegistryHandle,
 		config: RuntimeServeConfig,

@@ -528,12 +528,23 @@ fn log_blocker(
 			)
 		})
 		.collect::<Vec<_>>();
+	// Lifecycle owners that keep repair of the joiner from starting. An unacknowledged cold
+	// open or a pending open of the name means an open owns the replicas, a holder park means
+	// a live writer is expected to repair it, and an unload owns them until it finishes.
+	let cold_open_unacknowledged = volume.unacknowledged_cold_open.is_some();
+	let open_pending = state.pending.contains_key(&key.0.volume_key);
+	let parked_under_holder = super::holders::parked(state, key, volume);
+	let unloading = state.unloading.contains_key(key);
 	tracing::warn!(
 		tablet_id = %uuid::Uuid::from_bytes(state.tablet.id),
 		tablet_grant_epoch = state.tablet.tablet_grant_epoch,
 		joining_worker = %worker,
 		volume = ?key,
 		hot_blocker,
+		cold_open_unacknowledged,
+		open_pending,
+		parked_under_holder,
+		unloading,
 		committed = ?goal.committed,
 		quorum_bound = ?goal.bound,
 		all_voters_observed = cold_observed,

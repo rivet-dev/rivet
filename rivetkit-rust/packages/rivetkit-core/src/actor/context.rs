@@ -197,6 +197,7 @@ pub(crate) struct ActorContextInner {
 	migration_stop_reason: OnceLock<StopActorReason>,
 	shutdown_deadline: CancellationToken,
 	action_execution_revoked: CancellationToken,
+	runtime_calls_closed: CancellationToken,
 	// Forced-sync: runtime wiring slots are configured through synchronous
 	// lifecycle setup and cloned before sending events.
 	inspector: RwLock<Option<Inspector>>,
@@ -516,6 +517,7 @@ impl ActorContext {
 			migration_stop_reason: OnceLock::new(),
 			shutdown_deadline,
 			action_execution_revoked: CancellationToken::new(),
+			runtime_calls_closed: CancellationToken::new(),
 			inspector: RwLock::new(None),
 			inspector_attach_count: RwLock::new(None),
 			inspector_overlay_tx: RwLock::new(None),
@@ -642,6 +644,11 @@ impl ActorContext {
 		*self.0.fork_chain.write() = chain;
 	}
 
+	#[cfg(feature = "native-runtime")]
+	pub(crate) fn start_received_at(&self) -> Option<crate::time::Instant> {
+		*self.0.start_received_at.lock()
+	}
+
 	/// When the runtime received this generation's start, at most once.
 	pub(crate) fn take_start_received_at(&self) -> Option<crate::time::Instant> {
 		self.0.start_received_at.lock().take()
@@ -742,6 +749,16 @@ impl ActorContext {
 	/// `Destroying` for an actor that is about to resume.
 	pub fn stop_with_error(&self, message: impl Into<String>) -> Result<()> {
 		self.request_stop(Some(truncate_stop_error_message(message.into())))
+	}
+
+	/// Ends a started generation whose runtime is gone. Nothing in it can run a stop hook, so the
+	/// envoy stops it and reports it stopped with `error` now, as it does for a failed start,
+	/// instead of asking the engine for a stop that may take minutes to come.
+	pub(crate) fn stop_after_runtime_lost(&self, error: String) {
+		if !self.0.sleep_requested.swap(true, Ordering::SeqCst) {
+			self.mark_errored_stop_requested();
+		}
+		self.report_lost_to_envoy(error);
 	}
 
 	fn request_stop(&self, error: Option<String>) -> Result<()> {
@@ -875,6 +892,29 @@ impl ActorContext {
 		}
 	}
 
+	/// Runs `future` until it settles or Engine stops this generation. A stop records its
+	/// reason, so the envoy reports the start as stopped instead of failed unless the
+	/// generation was lost.
+	pub(crate) async fn run_until_startup_stop<T>(
+		&self,
+		future: impl Future<Output = Result<T>>,
+	) -> Result<T> {
+		let Some(mut stop) = self.0.startup_stop.get().cloned() else {
+			return future.await;
+		};
+		let result = tokio::select! {
+			biased;
+			_ = stop.wait_for(Option::is_some) => Err(ActorLifecycleError::Stopping.build()),
+			result = future => result,
+		};
+		let reason = stop.borrow().clone();
+		if let Some(reason) = reason {
+			let _ = self.0.migration_stop_reason.set(reason);
+			return Err(ActorLifecycleError::Stopping.build());
+		}
+		result
+	}
+
 	/// Runs the startup hook until it settles or Engine stops this generation.
 	pub async fn run_migration<T>(
 		&self,
@@ -882,21 +922,7 @@ impl ActorContext {
 		cancel_token: CancellationToken,
 		destroy_token: CancellationToken,
 	) -> Result<T> {
-		let result = if let Some(mut stop) = self.0.startup_stop.get().cloned() {
-			let result = tokio::select! {
-				biased;
-				_ = stop.wait_for(Option::is_some) => Err(ActorLifecycleError::Stopping.build()),
-				result = callback => result,
-			};
-			if let Some(reason) = stop.borrow().clone() {
-				let _ = self.0.migration_stop_reason.set(reason);
-				Err(ActorLifecycleError::Stopping.build())
-			} else {
-				result
-			}
-		} else {
-			callback.await
-		};
+		let result = self.run_until_startup_stop(callback).await;
 		if result.is_err() {
 			if self.migration_aborted_for_destroy() {
 				destroy_token.cancel();
@@ -948,6 +974,13 @@ impl ActorContext {
 	#[doc(hidden)]
 	pub fn cancel_shutdown_deadline(&self) {
 		self.0.shutdown_deadline.cancel();
+	}
+
+	/// Cancelled once this generation is done with the worker thread that runs its callbacks. A
+	/// call that is still queued for the thread must then be skipped.
+	#[doc(hidden)]
+	pub fn runtime_calls_closed(&self) -> &CancellationToken {
+		&self.0.runtime_calls_closed
 	}
 
 	pub(crate) fn revoke_action_execution(&self) {

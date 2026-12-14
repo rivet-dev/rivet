@@ -12,10 +12,15 @@ use vbare::Versioned;
 /// The request and response bodies advance independently under protocol byte credit.
 /// Keeping the task scope in the response body ties cancellation to the HTTP client. Every
 /// message of the tunnel is encoded at `version`, the one the envoy's host worker reads.
+///
+/// `parked` marks a stream a route handle parked on the envoy connection with `ToEnvoyRouteBind`.
+/// The connection answers such a stream `ToRivetRouteClosed` when it closed it before taking the
+/// request, which answers the same retryable refusal as an actor that refused admission.
 pub async fn proxy(
 	env: &Arc<dyn rivet_env::Env>,
 	version: u16,
 	stream: DuplexStream,
+	parked: bool,
 	body: Body,
 	message_id: protocol::MessageId,
 	start: protocol::ToEnvoyRequestStart,
@@ -33,6 +38,7 @@ pub async fn proxy(
 			clock.as_ref(),
 			version,
 			stream,
+			parked,
 			body,
 			message_id,
 			start,
@@ -61,6 +67,10 @@ pub async fn proxy(
 		.context("HTTP tunnel stopped before response headers")??;
 	let start = match head {
 		ResponseHead::Start(start) => start,
+		ResponseHead::Unclaimed => {
+			drop(scope);
+			return actor_stopped_while_waiting();
+		}
 		ResponseHead::OutcomeUnknown => {
 			// The actor received the request and then stopped, or its envoy connection ended,
 			// before it answered. It may have run the request, so the caller must not send it
@@ -134,6 +144,8 @@ enum ResponseHead {
 	/// The actor received the request, then its epoch stopped or its envoy connection ended
 	/// before it sent response headers.
 	OutcomeUnknown,
+	/// The envoy connection closed a parked stream before it took the request.
+	Unclaimed,
 }
 
 /// A request the actor received but never answered, because its epoch stopped or its envoy
@@ -166,6 +178,20 @@ impl std::fmt::Display for ResponseAborted {
 
 impl std::error::Error for ResponseAborted {}
 
+/// Answers the caller that the envoy connection closed its parked stream before it took the
+/// request; see [`proxy`].
+fn unclaimed(headers: &mut Option<oneshot::Sender<Result<ResponseHead>>>) -> Result<()> {
+	tracing::debug!(
+		"node connection closed a parked route stream before taking the request; refusing it retryably"
+	);
+	headers
+		.take()
+		.context("parked stream ended after response headers")?
+		.send(Ok(ResponseHead::Unclaimed))
+		.map_err(|_| anyhow!("HTTP caller disconnected"))?;
+	Ok(())
+}
+
 /// Whether an abort is pegboard-envoy reporting that a request it had sent to the actor lost its
 /// actor: the actor's epoch stopped, or the envoy connection carrying the request ended. Either
 /// way the actor may have run the request.
@@ -184,6 +210,7 @@ async fn forward(
 	clock: &dyn rivet_env::Clock,
 	version: u16,
 	stream: DuplexStream,
+	parked: bool,
 	body: Body,
 	mut identity: protocol::MessageId,
 	start: protocol::ToEnvoyRequestStart,
@@ -193,13 +220,18 @@ async fn forward(
 ) -> Result<()> {
 	let (mut sender, mut receiver) = stream.split();
 
-	send(
+	let sent_start = send(
 		&mut sender,
 		&mut identity,
 		version,
 		protocol::ToEnvoyTunnelMessageKind::ToEnvoyRequestStart(start),
 	)
-	.await?;
+	.await;
+	// A parked stream whose connection stopped taking packets never delivered the request.
+	if parked && peer_closed_input(sent_start)? {
+		return unclaimed(headers);
+	}
+	let mut replied = false;
 
 	let mut upload = body.into_data_stream();
 	let mut pending = Bytes::new();
@@ -245,8 +277,12 @@ async fn forward(
 				// Decoding shares the packet, so response bodies reach the client without a copy.
 				let message = match protocol::versioned::ToRivet::decode(bytes)? {
 					protocol::ToRivet::ToRivetTunnelMessage(message) => message,
+					protocol::ToRivet::ToRivetRouteClosed if parked && !replied => {
+						return unclaimed(headers);
+					}
 					_ => bail!("unexpected tunnel response"),
 				};
+				replied = true;
 
 				ensure!(
 					message.message_id.gateway_id == identity.gateway_id &&
@@ -391,14 +427,11 @@ async fn send(
 	Ok(())
 }
 
-/// These reserved runtime headers prove rejection before application admission.
-/// Transport failure or an ordinary application error gives no such proof.
+/// Only the response's `refusal` field proves rejection before application admission. The envoy
+/// client and pegboard-envoy set it, and the actor's own response cannot, whatever its status and
+/// headers. Transport failure or an ordinary application error gives no such proof.
 fn admission_rejection(start: &protocol::ToRivetResponseStart) -> Result<Option<Response>> {
-	if start.status != 503
-		|| !start.headers.iter().any(|(name, value)| {
-			name.eq_ignore_ascii_case("x-rivet-error")
-				&& pegboard::envoy_check::refuses_admission(value.as_str())
-		}) {
+	if start.refusal.is_none() {
 		return Ok(None);
 	}
 	Ok(Some(actor_stopped_while_waiting()?))

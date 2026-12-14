@@ -37,8 +37,6 @@ pub(crate) struct Drain {
 	pub phase: Phase,
 	/// The owner's last known cold position, used when the store row is not loaded.
 	pub cold_floor: Option<VolumeLogPosition>,
-	/// The tail the drain applied, once it is done; the owner's record covers it.
-	pub applied_through: Option<VolumeLogPosition>,
 	/// Whether the tail came from a recovered delete's tombstones rather than a claim quorum.
 	/// Claiming a tombstone reports it absent, so such a drain never claims: it waits for a
 	/// member holding the tail, re-driven by its retry deadline.
@@ -69,8 +67,11 @@ pub(crate) enum Phase {
 	/// A claim quorum fixed the final tail. Apply treats entries through it as committed, and
 	/// the drain waits until apply reaches it.
 	Applying { through: VolumeLogPosition },
-	/// Everything of the incarnation is in the store.
-	Done,
+	/// The drain finished. If it applied a tail, `applied_cold` is the transaction-safe
+	/// position the owner's next cold pass can publish.
+	Done {
+		applied_cold: Option<VolumeLogPosition>,
+	},
 }
 
 /// Starts draining `key` with the owner's fencing identity, unless a drain already runs. It
@@ -109,7 +110,6 @@ pub(crate) fn start(
 			members,
 			phase: Phase::Claiming,
 			cold_floor,
-			applied_through: None,
 			from_tombstones: false,
 			started_boot_ms: state.now_boot_ms,
 		},
@@ -144,7 +144,6 @@ pub(crate) fn start_tail(
 			members,
 			phase: Phase::Applying { through },
 			cold_floor: None,
-			applied_through: None,
 			from_tombstones: true,
 			started_boot_ms: state.now_boot_ms,
 		},
@@ -191,7 +190,7 @@ pub(crate) fn finished(state: &MaintainerState, key: &VolumeLogKey) -> bool {
 	state
 		.drains
 		.get(key)
-		.is_some_and(|drain| drain.phase == Phase::Done)
+		.is_some_and(|drain| matches!(drain.phase, Phase::Done { .. }))
 }
 
 /// Whether a drain still runs for `key`, so its owner must wait before cleanup.
@@ -199,7 +198,7 @@ pub(crate) fn active(state: &MaintainerState, key: &VolumeLogKey) -> bool {
 	state
 		.drains
 		.get(key)
-		.is_some_and(|drain| drain.phase != Phase::Done)
+		.is_some_and(|drain| !matches!(drain.phase, Phase::Done { .. }))
 }
 
 /// Whether a drain of `key` is kept, running or finished. Its owner keeps a finished drain
@@ -244,7 +243,7 @@ pub(crate) fn through<'a>(
 ) -> Option<&'a VolumeLogPosition> {
 	match &state.drains.get(key)?.phase {
 		Phase::Applying { through } => Some(through),
-		Phase::Claiming | Phase::Done => None,
+		Phase::Claiming | Phase::Done { .. } => None,
 	}
 }
 
@@ -378,11 +377,13 @@ fn fix_tail(state: &mut MaintainerState, key: &VolumeLogKey) {
 	// An incarnation whose stored record is lost has nothing to apply its tail into; the tail
 	// stays in the replicas until the delete forgets them. See `filesystem::record_missing`.
 	let phase = if super::filesystem::is_record_missing(state, key) {
-		Phase::Done
+		Phase::Done { applied_cold: None }
 	} else {
 		match (tail, cold) {
-			(None, _) => Phase::Done,
-			(Some(tail), Some(cold)) if tail.volume_seq <= cold.volume_seq => Phase::Done,
+			(None, _) => Phase::Done { applied_cold: None },
+			(Some(tail), Some(cold)) if tail.volume_seq <= cold.volume_seq => {
+				Phase::Done { applied_cold: None }
+			}
 			(Some(tail), _) => {
 				crate::metrics::DELETE_DRAINS_APPLIED.inc();
 				Phase::Applying { through: tail }
@@ -391,7 +392,7 @@ fn fix_tail(state: &mut MaintainerState, key: &VolumeLogKey) {
 	};
 	let drain = state.drains.get_mut(key).expect("checked drain");
 	drain.phase = phase;
-	if drain.phase == Phase::Done {
+	if matches!(drain.phase, Phase::Done { .. }) {
 		observe_finished(drain, state.now_boot_ms);
 	}
 }
@@ -405,7 +406,7 @@ fn apply(state: &mut MaintainerState, key: &VolumeLogKey) {
 	if super::filesystem::is_record_missing(state, key) {
 		let now = state.now_boot_ms;
 		let drain = state.drains.get_mut(key).expect("applying drain");
-		drain.phase = Phase::Done;
+		drain.phase = Phase::Done { applied_cold: None };
 		observe_finished(drain, now);
 		return;
 	}
@@ -450,8 +451,9 @@ fn apply(state: &mut MaintainerState, key: &VolumeLogKey) {
 	if volume.applied.volume_seq >= through.volume_seq {
 		let now = state.now_boot_ms;
 		let drain = state.drains.get_mut(key).expect("applying drain");
-		drain.phase = Phase::Done;
-		drain.applied_through = Some(through);
+		drain.phase = Phase::Done {
+			applied_cold: Some(volume.resolver.cold().clone()),
+		};
 		observe_finished(drain, now);
 		return;
 	}

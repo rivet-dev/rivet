@@ -24,7 +24,8 @@ pub(crate) fn actor_id(message: &p::ToRivet) -> Result<&str> {
 		| p::ToRivet::ToRivetStopping
 		| p::ToRivet::ToRivetPong(_)
 		| p::ToRivet::ToRivetKvRequest(_)
-		| p::ToRivet::ToRivetTunnelMessage(_) => anyhow::bail!("not a SQLite request"),
+		| p::ToRivet::ToRivetTunnelMessage(_)
+		| p::ToRivet::ToRivetRouteClosed => anyhow::bail!("not a SQLite request"),
 	})
 }
 
@@ -45,7 +46,8 @@ pub(crate) fn expected_epoch(message: &p::ToRivet) -> Option<u64> {
 		| p::ToRivet::ToRivetStopping
 		| p::ToRivet::ToRivetPong(_)
 		| p::ToRivet::ToRivetKvRequest(_)
-		| p::ToRivet::ToRivetTunnelMessage(_) => None,
+		| p::ToRivet::ToRivetTunnelMessage(_)
+		| p::ToRivet::ToRivetRouteClosed => None,
 	}
 }
 
@@ -351,7 +353,8 @@ impl ReplyTo {
 			| p::ToRivet::ToRivetStopping
 			| p::ToRivet::ToRivetPong(_)
 			| p::ToRivet::ToRivetKvRequest(_)
-			| p::ToRivet::ToRivetTunnelMessage(_) => return None,
+			| p::ToRivet::ToRivetTunnelMessage(_)
+			| p::ToRivet::ToRivetRouteClosed => return None,
 		};
 		Some(Self { kind, request_id })
 	}

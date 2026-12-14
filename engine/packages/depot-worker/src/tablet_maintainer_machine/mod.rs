@@ -957,6 +957,22 @@ impl EphemeralStateMachine for TabletMaintainerMachine {
 			held == state.initial_bytes_held,
 			"initial_bytes_held disagrees with the retained grants"
 		);
+		// An unacknowledged cold open lives only as long as an open of its name is pending:
+		// every exit from `pending` ends it, or member repair and readiness would wait on an
+		// open that is gone. An ending lifetime drops its opens wholesale and serves nothing.
+		let lifetime_ending = matches!(
+			state.phase,
+			state::MaintainerPhase::Fenced
+				| state::MaintainerPhase::Draining
+				| state::MaintainerPhase::Stopped
+		);
+		if !lifetime_ending
+			&& let Some((key, _)) = state.loaded_volumes.iter().find(|(key, volume)| {
+				volume.unacknowledged_cold_open.is_some()
+					&& !state.pending.contains_key(&key.0.volume_key)
+			}) {
+			anyhow::bail!("unacknowledged cold open of {key:?} outlived its pending open");
+		}
 		state::poll::validate(state)?;
 		state::maintainer_log::validate(state)?;
 		state::unload::validate(state)?;

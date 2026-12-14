@@ -513,10 +513,16 @@ impl EngineContext {
 			!self.0.background_started.swap(true, Ordering::AcqRel),
 			"Engine background services already started"
 		);
-		let owner = EngineBackground(self.clone());
+		let owner = EngineBackground {
+			ctx: self.clone(),
+			fence_watch: rivet_env::TaskScope::new(self.env().clone()),
+		};
 		let participates = registration.is_some();
 		self.0.depot.topology.start(registration).await?;
 		if participates {
+			owner
+				.fence_watch
+				.spawn(exit_on_fence(self.env().clone(), self.topology()));
 			let service = crate::services::depot_client::start(
 				self.0.config.depot(),
 				self.ups()?,
@@ -1003,22 +1009,28 @@ impl EngineContext {
 }
 
 /// Process lifetime guard. Dropping it cancels tasks even while context clones survive.
-pub struct EngineBackground(EngineContext);
+pub struct EngineBackground {
+	ctx: EngineContext,
+	/// Owns a registered worker's [`exit_on_fence`] watch. Shutdown and drop cancel it before
+	/// they fence the lease themselves, so only a fence they did not ask for exits the process.
+	fence_watch: rivet_env::TaskScope,
+}
 
 impl EngineBackground {
 	pub async fn shutdown(self) -> Result<()> {
+		self.fence_watch.shutdown().await;
 		// Legacy: backfill name record writes are best effort, so they are cancelled, not
 		// awaited to completion.
-		self.0.0.legacy_backfill_name_tasks.shutdown().await;
+		self.ctx.0.legacy_backfill_name_tasks.shutdown().await;
 		// Namespace status re-reads only refresh a cache, so they are cancelled too.
-		self.0.0.namespace_refresh_tasks.shutdown().await;
-		if let Some(epoxy) = self.0.0.epoxy.get() {
+		self.ctx.0.namespace_refresh_tasks.shutdown().await;
+		if let Some(epoxy) = self.ctx.0.epoxy.get() {
 			epoxy.shutdown().await?;
 		}
-		self.0.close_depot_clients().await?;
+		self.ctx.close_depot_clients().await?;
 		// The worker releases its heartbeat after closing storage. If it did not,
 		// this background guard cannot certify cleanup and must leave the lease to expire.
-		let topology = self.0.topology();
+		let topology = self.ctx.topology();
 		let _ = topology
 			.fence(rivet_topology::FenceReason::DependentFailed)
 			.await;
@@ -1028,9 +1040,10 @@ impl EngineBackground {
 
 impl Drop for EngineBackground {
 	fn drop(&mut self) {
-		let topology = self.0.topology();
-		let ctx = self.0.clone();
-		self.0.env().spawn(Box::pin(async move {
+		self.fence_watch.cancel();
+		let topology = self.ctx.topology();
+		let ctx = self.ctx.clone();
+		self.ctx.env().spawn(Box::pin(async move {
 			// Drop cannot confirm dependent cleanup; leave the heartbeat to expire.
 			let _ = topology
 				.fence(rivet_topology::FenceReason::DependentFailed)
@@ -1043,4 +1056,34 @@ impl Drop for EngineBackground {
 			}
 		}));
 	}
+}
+
+/// Exits the process once this worker's topology lease fences. A fenced worker may no longer
+/// serve and cannot win its lease back in place, so it fails fast: its connections close with the
+/// process, peers judge what it held by its ended lease, such as an envoy whose connection it
+/// served, and the supervisor restarts it under a fresh registration. A dependent that can no
+/// longer serve safely fences the lease through `Topology::fence` rather than exiting itself, so
+/// this is the one place a lost lease ends the process.
+async fn exit_on_fence(env: Arc<dyn rivet_env::Env>, topology: Arc<Topology>) {
+	let mut snapshot = match topology.subscribe() {
+		std::result::Result::Ok(snapshot) => snapshot,
+		Err(error) => {
+			tracing::error!(
+				?error,
+				"could not watch this worker's topology lease; exiting the process, since a fence would go unnoticed"
+			);
+			match env.exit(1).await {}
+		}
+	};
+	let fenced = snapshot
+		.wait_for(|snapshot| matches!(snapshot.status, rivet_topology::LeaseStatus::Fenced { .. }))
+		.await
+		.is_ok();
+	if !fenced {
+		return;
+	}
+	tracing::error!(
+		"this worker's topology lease fenced; exiting the process so its connections close and its supervisor restarts it"
+	);
+	match env.exit(1).await {}
 }

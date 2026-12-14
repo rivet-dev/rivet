@@ -36,7 +36,7 @@ lazy_static::lazy_static! {
 lazy_static::lazy_static! {
 	pub static ref ACTOR_WAKE_FAILURES: IntCounterVec = register_int_counter_vec_with_registry!(
 		Opts::new("pegboard_actor_wake_failures_total",
-		"Actor starts that failed and were retried or recorded lost, by reason: start_timeout (never acknowledged), start_lost (acknowledged but never running), start_failed, start_error, lost_before_ack, stopped_before_ack or ack_timeout."),
+		"Actor starts that failed and were retried or recorded lost, by reason: start_timeout (never acknowledged), start_failed, start_error, lost_before_ack, stopped_before_ack or ack_timeout."),
 		&["reason"],
 		*REGISTRY
 	).unwrap();

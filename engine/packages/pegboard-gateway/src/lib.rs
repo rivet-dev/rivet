@@ -12,6 +12,7 @@ pub mod migrate_from_v2;
 mod namespace_fallback;
 mod raw_rest_path;
 mod retry_budget;
+mod route_handles;
 mod routes;
 mod start_wait;
 pub mod start_waits;
@@ -74,6 +75,8 @@ pub fn router_with_retry_budget(
 		.layer(axum::Extension(std::sync::Arc::new(
 			namespace_fallback::NamespaceFallbacks::default(),
 		)))
+		// Requests to an actor share its route handle across this process.
+		.layer(axum::Extension(route_handles::RouteHandles::new(ctx)))
 		// Outermost, so preflights are answered before any lookup, wake or auth.
 		.layer(axum::middleware::from_fn(cors::cors))
 		.with_state(ctx.clone())

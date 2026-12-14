@@ -118,37 +118,29 @@ async function pumpResponseBody(
 	reader: ReadableStreamDefaultReader<Uint8Array>,
 	stream: NativeHttpResponseBodyStream,
 ) {
-	// Awaiting each write applies native-side backpressure. Racing the next read
-	// against cancellation also stops an otherwise unbounded SSE response when
-	// its downstream receiver disappears.
-	const cancelled = stream
-		.cancelled()
-		.then(() => ({ cancelled: true }) as const);
+	// Awaiting each write applies native-side backpressure. When the downstream receiver
+	// disappears, cancelling the reader ends a pending read at once, so an otherwise unbounded
+	// SSE response stops without waiting for the source's cancel callback.
+	// Do not race each read against the cancellation promise. Every race adds a reaction to
+	// that one long-lived promise, and each reaction keeps its chunk until the response ends.
+	let cancelled = false;
+	let finished = false;
+	void stream.cancelled().then(() => {
+		if (finished) return;
+		cancelled = true;
+		reader
+			.cancel(new Error("native http response stream receiver dropped"))
+			.catch((error) => {
+				logger().debug({
+					msg: "failed to cancel native http response reader",
+					error,
+				});
+			});
+	});
 	try {
 		for (;;) {
-			const read = reader
-				.read()
-				.then((next) => ({ cancelled: false, next }) as const);
-			const result = await Promise.race([read, cancelled]);
-			if (result.cancelled) {
-				// Web Streams closes pending reads before waiting for the source's cancel
-				// callback. Do not let an arbitrary user cancel promise retain the native
-				// request and connection cleanup indefinitely.
-				void reader
-					.cancel(
-						new Error(
-							"native http response stream receiver dropped",
-						),
-					)
-					.catch((error) => {
-						logger().debug({
-							msg: "failed to cancel native http response reader",
-							error,
-						});
-					});
-				return;
-			}
-			const { next } = result;
+			const next = await reader.read();
+			if (cancelled) return;
 			if (next.done) {
 				await stream.end();
 				return;
@@ -170,6 +162,7 @@ async function pumpResponseBody(
 			// Reader may already be closed after a native-side disconnect.
 		});
 	} finally {
+		finished = true;
 		try {
 			reader.releaseLock();
 		} catch (error) {

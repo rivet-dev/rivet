@@ -13,19 +13,20 @@ use pegboard::{
 	wire,
 };
 use rivet_data::families::VersionFamily;
-use rivet_engine_context::EngineContext;
+use rivet_engine_context::{EngineContext, ingress::IngressDrain};
 use rivet_env::{
 	TaskScope,
 	capabilities::websocket::{CloseFrame, Message, WebSocket},
 };
 use rivet_envoy_protocol as p;
+use rivet_metrics::GaugeGuardExt;
 use rivetkit_shared_types::actor_key;
 use std::sync::{
 	Arc,
 	atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, Ordering},
 };
 use tokio::sync::{Mutex, mpsc};
-use universalpubsub::{RequestClass, Turn, Turns};
+use universalpubsub::{PacketReceiver, PacketSender, RequestClass, Turn, Turns};
 
 use uuid::Uuid;
 use vbare::Versioned;
@@ -88,6 +89,8 @@ struct Connection {
 	/// Notified whenever a gateway stream leaves `gateway_handles`, so [`end_tunnels`] can wait
 	/// for every answered stream to finish.
 	tunnel_removed: tokio::sync::Notify,
+	/// Gateway route streams parked for their actor epoch's next request.
+	parked_routes: crate::parked_routes::ParkedRoutes,
 	actor_handles: scc::HashMap<String, Arc<ActorHandle>>,
 	actor_handle_budget: crate::admission::ActorHandleBudget,
 	/// The envoy's command acks, held briefly so a start or stop that reports back quickly
@@ -276,6 +279,7 @@ pub async fn run(
 		gateway_handles: scc::HashMap::new(),
 		tunnels_ending: AtomicBool::new(false),
 		tunnel_removed: tokio::sync::Notify::new(),
+		parked_routes: crate::parked_routes::ParkedRoutes::new(),
 		actor_handles: scc::HashMap::new(),
 		actor_handle_budget,
 		command_acks: crate::command_acks::CommandAcks::new(
@@ -296,7 +300,7 @@ pub async fn run(
 	let tasks2 = tasks.clone();
 	let mut shutdown = service.stopping.subscribe();
 	let incoming_sub_task = tasks.spawn_result(async move {
-		let http = rivet_engine_context::ingress::IngressDrain::default();
+		let http = IngressDrain::default();
 		let mut draining = false;
 		// Spawn a new task for every gateway stream opened, as well as any other msgs sent to this envoy
 		loop {
@@ -306,6 +310,7 @@ pub async fn run(
 				rivet_env::select_biased!("withdraw runner admission before draining accepted streams",
 					_ = shutdown.wait_for(|stopping| *stopping) => {
 						incoming_sub.close();
+						conn2.parked_routes.close_all();
 						draining = true;
 						continue;
 					},
@@ -349,7 +354,7 @@ pub async fn run(
 			tasks2.spawn(async move {
 				let _http_owner = http_owner;
 				let result = handle_sub_stream(
-					ctx3, conn3, tasks3, class, peer, stream_tx, stream_rx, arrival,
+					ctx3, conn3, tasks3, class, peer, stream_tx, stream_rx, arrival, None,
 				)
 				.await;
 				let end = SubStreamEnd::classify(&result);
@@ -797,12 +802,14 @@ async fn disconnect(ctx: &EngineContext, conn: &Connection) {
 
 /// The request class a stream must be opened under, decided by its first message. Commands are
 /// `EnvoyCommand`; a tunnel starts with `ToEnvoyRequestStart` (`GatewayHttp`) or
-/// `ToEnvoyWebSocketOpen` (`GatewayWebSocket`). Any other first message is invalid.
+/// `ToEnvoyWebSocketOpen` (`GatewayWebSocket`), and a parked stream with `ToEnvoyRouteBind`
+/// (`GatewayHttp`), since it carries one HTTP request. Any other first message is invalid.
 fn expected_class(first: &p::ToEnvoy) -> Result<universalpubsub::RequestClass> {
 	match first {
 		p::ToEnvoy::ToEnvoyCommands(_) | p::ToEnvoy::ToEnvoySqliteProveTail(_) => {
 			Ok(universalpubsub::RequestClass::EnvoyCommand)
 		}
+		p::ToEnvoy::ToEnvoyRouteBind(_) => Ok(universalpubsub::RequestClass::GatewayHttp),
 		p::ToEnvoy::ToEnvoyTunnelMessage(message) => match &message.message_kind {
 			p::ToEnvoyTunnelMessageKind::ToEnvoyRequestStart(_) => {
 				Ok(universalpubsub::RequestClass::GatewayHttp)
@@ -868,16 +875,19 @@ impl SubStreamEnd {
 
 /// A held tunnel's task lives as long as its client socket, so every await other than the
 /// loop's own select is boxed: inline, the largest of them would be reserved for every held
-/// socket while it is idle.
+/// socket while it is idle. `first_payload` is the stream's first message when a parked route
+/// stream already read it; see [`park_route`].
+#[allow(clippy::too_many_arguments)]
 async fn handle_sub_stream(
 	ctx: EngineContext,
 	conn: Arc<Connection>,
 	tasks: Arc<TaskScope>,
 	class: RequestClass,
 	peer: universalpubsub::WorkerId,
-	mut stream_tx: universalpubsub::PacketSender,
-	mut stream_rx: universalpubsub::PacketReceiver,
+	mut stream_tx: PacketSender,
+	mut stream_rx: PacketReceiver,
 	arrival: Option<CommandArrival>,
+	first_payload: Option<Bytes>,
 ) -> Result<()> {
 	let (to_recipient_tx, mut to_recipient_rx) = crate::queue::channel(
 		crate::queue::QueueKind::Tunnel,
@@ -894,7 +904,10 @@ async fn handle_sub_stream(
 			p::versioned::MIN_PROTOCOL_VERSION,
 		),
 		None => {
-			let first_payload = stream_rx.recv().await?.context("expected request")?;
+			let first_payload = match first_payload {
+				Some(first_payload) => first_payload,
+				None => stream_rx.recv().await?.context("expected request")?,
+			};
 			let message = p::versioned::ToEnvoy::deserialize_with_embedded_version(&first_payload)?;
 			let request_version = embedded_version(&first_payload)?;
 			(message, Vec::new(), request_version)
@@ -914,6 +927,20 @@ async fn handle_sub_stream(
 	}
 
 	match first_msg {
+		p::ToEnvoy::ToEnvoyRouteBind(bind) => {
+			return Box::pin(park_route(
+				ctx,
+				conn,
+				tasks,
+				class,
+				peer,
+				stream_tx,
+				stream_rx,
+				bind,
+				request_version,
+			))
+			.await;
+		}
 		// If we receive commands, we don't expect to receive more than one payload from the same stream
 		p::ToEnvoy::ToEnvoyCommands(commands) => {
 			Box::pin(async move {
@@ -984,6 +1011,12 @@ async fn handle_sub_stream(
 						p::Command::CommandStartActor(_) => Some(command.checkpoint.generation),
 						p::Command::CommandStopActor(_) => None,
 					};
+					// A stopping epoch takes no more requests through parked streams.
+					if let p::Command::CommandStopActor(_) = &command.inner {
+						conn.parked_routes
+							.close_epoch(actor_id, command.checkpoint.generation)
+							.await;
+					}
 					if let p::Command::CommandStartActor(start) = &command.inner {
 						// The group check above admitted only a command naming this connection's
 						// group, or none for a legacy actor, so that is the group the instance's
@@ -1175,6 +1208,7 @@ async fn handle_sub_stream(
 									code: Some(1012),
 									reason: Some(ACTOR_STOPPED_DETAIL.into()),
 									hibernate: false,
+									refusal: None,
 								})
 							} else {
 								p::ToRivetTunnelMessageKind::ToRivetResponseAbort(p::ToRivetResponseAbort {
@@ -1313,6 +1347,133 @@ async fn handle_sub_stream(
 // queued/in-progress backlog of each class to that size, not 128 maximum-size frames.
 // Lifecycle memory is reserved separately so one executing storage frame cannot starve it.
 const SOCKET_INBOUND_BYTES: usize = 32 * 1024 * 1024;
+
+/// How long a closed parked stream keeps reading what the gateway sent across the close, so the
+/// gateway's end arrives before this side drops the stream and no reset is needed.
+const ROUTE_CLOSE_GRACE: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// Serves a gateway stream parked by `ToEnvoyRouteBind`: holds it for the epoch the bind names
+/// until a request claims it, then serves that request as an ordinary gateway tunnel. A close of
+/// the epoch or of the connection first answers `ToRivetRouteClosed` and ends the stream; see
+/// [`crate::parked_routes`]. The caller holds the stream's HTTP ingress owner throughout, so a
+/// connection drain waits for it, and the drain's `close_all` ends it while parked.
+#[allow(clippy::too_many_arguments)]
+async fn park_route(
+	ctx: EngineContext,
+	conn: Arc<Connection>,
+	tasks: Arc<TaskScope>,
+	class: RequestClass,
+	peer: universalpubsub::WorkerId,
+	stream_tx: PacketSender,
+	mut stream_rx: PacketReceiver,
+	bind: p::ToEnvoyRouteBind,
+	request_version: u16,
+) -> Result<()> {
+	let actor_id = bind.actor_id.to_string();
+	let epoch = bind.generation;
+
+	// A bind naming another group was made from another namespace's allocation, and its request
+	// would be refused the same way, so the stream closes unclaimed instead.
+	let checked = check_group(&conn.scope, bind.group.as_deref(), &mut None, || {
+		pegboard::catalog::legacy_read_namespace_group(&conn.ctx, &conn.scope.namespace)
+	})
+	.await?;
+	if matches!(checked, GroupCheck::Foreign) {
+		crate::metrics::ROUTE_STREAMS_TOTAL
+			.with_label_values(&["foreign"])
+			.inc();
+		close_unclaimed(&ctx, &peer, request_version, stream_tx, stream_rx).await;
+		return Ok(());
+	}
+
+	// Register before checking that the epoch runs here, so a stop between the two still closes
+	// the stream: a stop after the registration closes its watch, and one before it left a
+	// tombstone or removed the actor's handle.
+	let (mut epoch_closed, mut connection_closed) = conn.parked_routes.park(&actor_id, epoch).await;
+	let hosted = conn
+		.actor_handles
+		.read_async(&actor_id, |_, handle| handle.epoch() == Some(epoch))
+		.await
+		.unwrap_or(false);
+	let claimed = match hosted {
+		true => {
+			let _parked = crate::metrics::PARKED_ROUTE_STREAMS.inc_guard();
+			rivet_env::select_biased!("a close of the parked stream wins over a request that crossed it",
+				_ = epoch_closed.wait_for(|closed| *closed) => Ok(None),
+				_ = connection_closed.wait_for(|closed| *closed) => Ok(None),
+				first = stream_rx.recv() => first,
+			)
+		}
+		false => Ok(None),
+	};
+	drop(epoch_closed);
+	drop(connection_closed);
+	conn.parked_routes.unpark(&actor_id, epoch).await;
+
+	let Some(first_payload) = claimed? else {
+		crate::metrics::ROUTE_STREAMS_TOTAL
+			.with_label_values(&[match hosted {
+				true => "closed",
+				false => "not_hosted",
+			}])
+			.inc();
+		close_unclaimed(&ctx, &peer, request_version, stream_tx, stream_rx).await;
+		return Ok(());
+	};
+	crate::metrics::ROUTE_STREAMS_TOTAL
+		.with_label_values(&["claimed"])
+		.inc();
+	Box::pin(handle_sub_stream(
+		ctx,
+		conn,
+		tasks,
+		class,
+		peer,
+		stream_tx,
+		stream_rx,
+		None,
+		Some(first_payload),
+	))
+	.await
+}
+
+/// Ends a parked stream no request was forwarded from: answers `ToRivetRouteClosed`, which the
+/// gateway reads as a refusal before admission, finishes the reply half, and reads and drops
+/// what the gateway sent across the close until it ends its half or [`ROUTE_CLOSE_GRACE`]
+/// passes. Reading to the end lets both halves close without a stream reset.
+async fn close_unclaimed(
+	ctx: &EngineContext,
+	gateway: &universalpubsub::WorkerId,
+	request_version: u16,
+	mut stream_tx: PacketSender,
+	mut stream_rx: PacketReceiver,
+) {
+	let version = pegboard::envoy_protocol::reply_version(ctx, gateway, request_version);
+	let closed = p::versioned::ToRivet::serialize_with_embedded_version(
+		&p::ToRivet::ToRivetRouteClosed,
+		version,
+	);
+	let sent = match closed {
+		Ok(closed) => stream_tx.send(Bytes::from(closed)).await,
+		Err(error) => Err(anyhow::Error::from(error)),
+	};
+	if let Err(error) = sent {
+		tracing::debug!(%error, "gateway route stream peer closed before its close");
+		return;
+	}
+	if let Err(error) = stream_tx.finish().await {
+		tracing::debug!(%error, "gateway route stream peer closed before its close finished");
+		return;
+	}
+	let clock = ctx.env().clock();
+	let drained = rivet_env::timeout(clock.as_ref(), ROUTE_CLOSE_GRACE, async {
+		while let Ok(Some(_)) = stream_rx.recv().await {}
+	})
+	.await;
+	if drained.is_err() {
+		tracing::debug!("gateway did not end a closed route stream within its grace");
+	}
+}
 
 struct SocketInbound {
 	message: p::ToRivet,
@@ -1713,6 +1874,11 @@ async fn handle_ws_msg(
 				.await?;
 		}
 		p::ToRivet::ToRivetPong(pong) => record_pong(ctx, conn, &pong)?,
+		p::ToRivet::ToRivetRouteClosed => {
+			// Only pegboard-envoy sends this, to a gateway over UPS. An envoy that sends it is
+			// faulty, so its connection ends instead of trusting anything else it sends.
+			bail!("envoy sent the engine-internal ToRivetRouteClosed");
+		}
 		p::ToRivet::ToRivetStopping => {
 			// The record is written first so a heartbeat racing this cannot re-enter the index.
 			write_record(ctx, conn, false, |entry| {
@@ -2666,6 +2832,11 @@ impl ActorHandle {
 			InboundMsg::Event(event) => {
 				let checkpoint = event.checkpoint.clone();
 				let stopped = crate::lifecycle::is_stopped(&event);
+				if crate::lifecycle::closes_parked_routes(&event) {
+					conn.parked_routes
+						.close_epoch(actor_id, checkpoint.generation)
+						.await;
+				}
 				// A stop is delivered only after every storage request queued before it ran, as
 				// when both shared one lane: the stopped epoch's writes finish before the
 				// actor may start elsewhere, and none of them can reopen the volume afterward.
@@ -2727,6 +2898,11 @@ impl ActorHandle {
 							let _ = entry.remove_entry();
 						}
 					}
+					// The epoch's handle is gone or bound to a later epoch, so a stream bound to
+					// this epoch from now on closes without its tombstone.
+					conn.parked_routes
+						.forget_epoch(actor_id, checkpoint.generation)
+						.await;
 				}
 			}
 		}
@@ -3568,6 +3744,7 @@ fn ended_tunnel_answer(sent: bool, identity: TunnelIdentity<'_>) -> Result<p::To
 						code: Some(1001),
 						reason: Some(CONNECTION_ENDED_CLOSE_REASON.into()),
 						hibernate: false,
+						refusal: None,
 					})
 				}
 				false => {
@@ -3629,6 +3806,7 @@ async fn answer_ended_tunnel(
 /// streams to finish; one still sending then is cancelled as before.
 async fn end_tunnels(conn: &Connection) {
 	conn.tunnels_ending.store(true, Ordering::Release);
+	conn.parked_routes.close_all();
 	conn.gateway_handles
 		.iter_async(|_, handle| {
 			handle.connection_ended.notify_one();
@@ -3865,8 +4043,8 @@ where
 /// The answer to a gateway request this connection refused before the actor could see it: one
 /// naming another namespace's group, or one still unsent when the connection ended. It is the
 /// envoy's own refusal of an actor it does not host, a 503 `envoy.actor_not_found` for HTTP and a
-/// close with that reason for a WebSocket, which the gateway treats as a refusal before admission
-/// and retries.
+/// close with that reason for a WebSocket. Its `refusal` field marks it as a refusal before
+/// admission, which the gateway retries.
 fn refusal_before_admission(
 	message_id: p::MessageId,
 	is_websocket: bool,
@@ -3878,6 +4056,7 @@ fn refusal_before_admission(
 			code: Some(1011),
 			reason: Some("envoy.actor_not_found".into()),
 			hibernate: false,
+			refusal: Some(p::AdmissionRefusal::ActorNotFound),
 		})
 	} else {
 		let body = serde_json::to_vec(&serde_json::json!({
@@ -3902,6 +4081,7 @@ fn refusal_before_admission(
 				.collect(),
 			body: Some(body.into()),
 			stream: false,
+			refusal: Some(p::AdmissionRefusal::ActorNotFound),
 		})
 	};
 	Ok(p::ToRivet::ToRivetTunnelMessage(p::ToRivetTunnelMessage {

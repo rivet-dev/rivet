@@ -34,6 +34,11 @@ pub const ALARM_ACK_PROTOCOL_VERSION: u16 = 11;
 /// holds instead.
 pub const ACTOR_COUNT_PROTOCOL_VERSION: u16 = 12;
 
+/// The first envoy protocol version whose pegboard-envoy parks gateway streams bound with
+/// `ToEnvoyRouteBind`. The gateway keeps route handles only for envoy connections on engine
+/// workers that read it, and routes every request to the others by reading the actor.
+pub const ROUTE_BIND_PROTOCOL_VERSION: u16 = 13;
+
 /// The kind of engine-internal envoy message being encoded, for the downgrade counter.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum InternalMessage {
@@ -45,6 +50,8 @@ pub enum InternalMessage {
 	ProveTail,
 	/// A gateway tunnel to the envoy's host worker, counted once per tunnel.
 	Tunnel,
+	/// A gateway stream parked on the envoy's host worker, counted once per stream.
+	RouteBind,
 	/// Pegboard-envoy's replies to the gateway on one tunnel, counted once per tunnel.
 	TunnelReply,
 }
@@ -56,6 +63,7 @@ impl InternalMessage {
 			Self::Stop => "stop",
 			Self::ProveTail => "prove_tail",
 			Self::Tunnel => "tunnel",
+			Self::RouteBind => "route_bind",
 			Self::TunnelReply => "tunnel_reply",
 		}
 	}
@@ -88,6 +96,13 @@ pub fn version_for_worker(ctx: &EngineContext, worker: &WorkerId, message: Inter
 	let version = peer_version(ctx, worker);
 	record(version, message);
 	version
+}
+
+/// Whether `worker` parks gateway streams: it reads [`ROUTE_BIND_PROTOCOL_VERSION`] by
+/// topology's in-memory view, or is this worker. A worker the view does not know does not, so a
+/// gateway parks streams only on workers known to take them. Reads memory only.
+pub fn parks_routes(ctx: &EngineContext, worker: &WorkerId) -> bool {
+	receiver_version(ctx, worker).is_some_and(|version| version >= ROUTE_BIND_PROTOCOL_VERSION)
 }
 
 /// The version pegboard-envoy encodes its tunnel replies to `gateway` at: the version the

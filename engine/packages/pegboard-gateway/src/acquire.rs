@@ -97,7 +97,7 @@ impl CreateActor {
 /// Checks whether a request may reach an existing actor through its gateway. `namespace` is
 /// the one the request named: the record names none, and the group it was read through proves
 /// which namespace it is read in.
-fn authorize_read(
+pub(crate) fn authorize_read(
 	credential: &rivet_guard_core::auth::Credential,
 	now_unix_ms: i64,
 	namespace: &str,
@@ -279,11 +279,12 @@ pub(crate) async fn acquire(
 	};
 	let acquired = rivet_env::timeout_at(clock.as_ref(), deadline.boot_ms, acquire.run()).await;
 	let result = match acquired {
-		Ok(Ok((epoch, stream))) => Ok(Acquired {
+		Ok(Ok((epoch, stream, learned))) => Ok(Acquired {
 			epoch,
 			stream,
 			actor_id: acquire.target.actor_id,
 			group: acquire.target.group,
+			learned,
 		}),
 		Ok(Err(error)) => Err(error),
 		Err(rivet_env::TimeoutError::Elapsed) if acquire.wait.no_nodes() => {
@@ -307,6 +308,9 @@ pub(crate) struct Acquired {
 	pub(crate) stream: universalpubsub::DuplexStream,
 	pub(crate) actor_id: Id,
 	pub(crate) group: Option<rivet_keys::keys::codec::GroupId>,
+	/// The route of an actor the stream found running, for a route handle; `None` when the
+	/// request followed a start, or the actor's namespace is unknown without its record.
+	pub(crate) learned: Option<crate::route_handles::LearnedRoute>,
 }
 
 /// Whether a failed stream open to an envoy connection may succeed through the envoy fallback:
@@ -391,7 +395,13 @@ struct Acquire<'a> {
 }
 
 impl Acquire<'_> {
-	async fn run(&mut self) -> Result<(u32, universalpubsub::DuplexStream)> {
+	async fn run(
+		&mut self,
+	) -> Result<(
+		u32,
+		universalpubsub::DuplexStream,
+		Option<crate::route_handles::LearnedRoute>,
+	)> {
 		let ctx = self.ctx;
 		let clock = ctx.env().clock();
 		let mut stream_retry_delay = STREAM_RETRY_INITIAL_DELAY;
@@ -431,7 +441,12 @@ impl Acquire<'_> {
 					// The notice names where the actor runs, so route there before reading
 					// it. Only a failed open needs the actor's data, for the envoy fallback.
 					None => match self.open_noticed(&allocation).await? {
-						Some(stream) => return Ok((epoch, stream)),
+						Some(stream) => {
+							let learned = Route::of_allocation(&allocation)
+								.ok()
+								.and_then(|route| self.learned_route(epoch, route, None));
+							return Ok((epoch, stream, learned));
+						}
 						None => {
 							next = Next::Read;
 							continue;
@@ -448,7 +463,7 @@ impl Acquire<'_> {
 				}
 				Next::Starting { epoch, allocation } => match self.open_noticed(&allocation).await?
 				{
-					Some(stream) => return Ok((epoch, stream)),
+					Some(stream) => return Ok((epoch, stream, None)),
 					None => {
 						next = Next::Wait;
 						continue;
@@ -543,7 +558,10 @@ impl Acquire<'_> {
 				wire::ActorPhase::Running(wire::Running { allocation, .. }) => {
 					let route = Route::of_allocation(&allocation)?;
 					let error = match self.open(&route).await {
-						Ok(stream) => return Ok((epoch, stream)),
+						Ok(stream) => {
+							let learned = self.learned_route(epoch, route, Some(&actor));
+							return Ok((epoch, stream, learned));
+						}
 						Err(error) => error,
 					};
 					if !retryable_open_error(&error) {
@@ -563,6 +581,8 @@ impl Acquire<'_> {
 					{
 						EnvoyCheck::Newer(newer) => match self.open(&newer).await {
 							Ok(stream) => {
+								let learned =
+									self.learned_route(epoch, newer.clone(), Some(&actor));
 								// The allocation's route is stale for the rest of the epoch
 								// unless someone records what this request learned.
 								repair_route(
@@ -573,7 +593,7 @@ impl Acquire<'_> {
 									&allocation,
 									newer,
 								);
-								return Ok((epoch, stream));
+								return Ok((epoch, stream, learned));
 							}
 							Err(error) if no_responders(&error) => {
 								// This newer route ended too. The stop executor reads the record
@@ -619,6 +639,26 @@ impl Acquire<'_> {
 				wire::ActorPhase::MigratingFromV2(_) => return Err(HeldByMigrateFromV2.into()),
 			}
 		}
+	}
+
+	/// What a later request needs to route to this running actor without reading it: the route,
+	/// and for an actor at the legacy unprefixed keys reached by id, the namespace its record
+	/// names. `None` when that record is not at hand.
+	fn learned_route(
+		&self,
+		epoch: u32,
+		route: Route,
+		actor: Option<&wire::ActorData>,
+	) -> Option<crate::route_handles::LearnedRoute> {
+		let legacy_namespace = match self.target.in_request_namespace() {
+			true => None,
+			false => Some(actor?.legacy_namespace.as_deref()?.to_owned()),
+		};
+		Some(crate::route_handles::LearnedRoute {
+			epoch,
+			route,
+			legacy_namespace,
+		})
 	}
 
 	/// Opens a stream to `route` on this request's class.

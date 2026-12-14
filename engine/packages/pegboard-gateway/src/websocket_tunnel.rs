@@ -28,12 +28,10 @@ pub(crate) enum OpenReply {
 }
 
 /// Whether the actor's host refused the open before the actor admitted it, so the same open
-/// may succeed against the actor once it runs.
+/// may succeed against the actor once it runs. Only the close's `refusal` field says so; a close
+/// reason the actor chose never does.
 pub(crate) fn refused_before_admission(close: &p::ToRivetWebSocketClose) -> bool {
-	close
-		.reason
-		.as_deref()
-		.is_some_and(pegboard::envoy_check::refuses_admission)
+	close.refusal.is_some()
 }
 
 /// Sends the open and waits for the actor's answer. The actor sends nothing else before it.

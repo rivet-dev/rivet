@@ -1,6 +1,8 @@
 use std::time::Duration;
 
-use napi::bindgen_prelude::Buffer;
+use crate::async_promise::spawn_promise;
+use crate::buffer::Buffer;
+use napi::{Env, JsObject};
 use napi_derive::napi;
 use rivetkit_core::ActorContext as CoreActorContext;
 use rivetkit_core::actor::schedule::{
@@ -63,146 +65,191 @@ impl Schedule {
 
 #[napi]
 impl Schedule {
-	#[napi]
-	pub async fn after(
+	#[napi(ts_return_type = "Promise<string>")]
+	pub fn after(
 		&self,
+		env: Env,
 		duration_ms: i64,
 		action_name: String,
 		args: Buffer,
-	) -> napi::Result<String> {
-		let duration_ms = u64::try_from(duration_ms).map_err(|_| {
-			napi_anyhow_error(
-				NapiInvalidArgument {
-					argument: "durationMs".to_owned(),
-					reason: "must be non-negative".to_owned(),
-				}
-				.build(),
-			)
-		})?;
-		self.inner
-			.after(
-				Duration::from_millis(duration_ms),
-				&action_name,
-				args.as_ref(),
-			)
-			.await
-			.map_err(napi_anyhow_error)
+	) -> napi::Result<JsObject> {
+		let inner = self.inner.clone();
+		spawn_promise(env, async move {
+			let duration_ms = u64::try_from(duration_ms).map_err(|_| {
+				napi_anyhow_error(
+					NapiInvalidArgument {
+						argument: "durationMs".to_owned(),
+						reason: "must be non-negative".to_owned(),
+					}
+					.build(),
+				)
+			})?;
+			inner
+				.after(
+					Duration::from_millis(duration_ms),
+					&action_name,
+					args.as_ref(),
+				)
+				.await
+				.map_err(napi_anyhow_error)
+		})
 	}
 
-	#[napi]
-	pub async fn at(
+	#[napi(ts_return_type = "Promise<string>")]
+	pub fn at(
 		&self,
+		env: Env,
 		timestamp_ms: i64,
 		action_name: String,
 		args: Buffer,
-	) -> napi::Result<String> {
-		self.inner
-			.at(timestamp_ms, &action_name, args.as_ref())
-			.await
-			.map_err(napi_anyhow_error)
+	) -> napi::Result<JsObject> {
+		let inner = self.inner.clone();
+		spawn_promise(env, async move {
+			inner
+				.at(timestamp_ms, &action_name, args.as_ref())
+				.await
+				.map_err(napi_anyhow_error)
+		})
 	}
 
-	#[napi]
-	pub async fn cancel(&self, id: String) -> napi::Result<bool> {
-		self.inner
-			.cancel_schedule(&id)
-			.await
-			.map_err(napi_anyhow_error)
+	#[napi(ts_return_type = "Promise<boolean>")]
+	pub fn cancel(&self, env: Env, id: String) -> napi::Result<JsObject> {
+		let inner = self.inner.clone();
+		spawn_promise(env, async move {
+			inner.cancel_schedule(&id).await.map_err(napi_anyhow_error)
+		})
 	}
 
-	#[napi]
-	pub async fn get(&self, id: String) -> napi::Result<Option<JsScheduledEventInfo>> {
-		self.inner
-			.get_scheduled_event(&id)
-			.await
-			.map(|event| event.map(JsScheduledEventInfo::from))
-			.map_err(napi_anyhow_error)
+	#[napi(ts_return_type = "Promise<JsScheduledEventInfo | null>")]
+	pub fn get(&self, env: Env, id: String) -> napi::Result<JsObject> {
+		let inner = self.inner.clone();
+		spawn_promise(env, async move {
+			inner
+				.get_scheduled_event(&id)
+				.await
+				.map(|event| event.map(JsScheduledEventInfo::from))
+				.map_err(napi_anyhow_error)
+		})
 	}
 
-	#[napi]
-	pub async fn list(&self) -> napi::Result<Vec<JsScheduledEventInfo>> {
-		self.inner
-			.list_scheduled_events()
-			.await
-			.map(|events| events.into_iter().map(Into::into).collect())
-			.map_err(napi_anyhow_error)
+	#[napi(ts_return_type = "Promise<Array<JsScheduledEventInfo>>")]
+	pub fn list(&self, env: Env) -> napi::Result<JsObject> {
+		let inner = self.inner.clone();
+		spawn_promise(env, async move {
+			inner
+				.list_scheduled_events()
+				.await
+				.map(|events| {
+					events
+						.into_iter()
+						.map(JsScheduledEventInfo::from)
+						.collect::<Vec<_>>()
+				})
+				.map_err(napi_anyhow_error)
+		})
 	}
 
-	#[napi]
-	pub async fn cron_set(
+	#[napi(ts_return_type = "Promise<void>")]
+	#[allow(
+		clippy::too_many_arguments,
+		reason = "the arguments mirror the JavaScript `cronSet` signature"
+	)]
+	pub fn cron_set(
 		&self,
+		env: Env,
 		name: String,
 		expression: String,
 		timezone: Option<String>,
 		action_name: String,
 		args: Buffer,
 		max_history: Option<i64>,
-	) -> napi::Result<()> {
-		self.inner
-			.cron_set(
-				&name,
-				&expression,
-				timezone.as_deref(),
-				&action_name,
-				args.as_ref(),
-				max_history,
-			)
-			.await
-			.map_err(napi_anyhow_error)
+	) -> napi::Result<JsObject> {
+		let inner = self.inner.clone();
+		spawn_promise(env, async move {
+			inner
+				.cron_set(
+					&name,
+					&expression,
+					timezone.as_deref(),
+					&action_name,
+					args.as_ref(),
+					max_history,
+				)
+				.await
+				.map_err(napi_anyhow_error)
+		})
 	}
 
-	#[napi]
-	pub async fn cron_every(
+	#[napi(ts_return_type = "Promise<void>")]
+	pub fn cron_every(
 		&self,
+		env: Env,
 		name: String,
 		interval_ms: i64,
 		action_name: String,
 		args: Buffer,
 		max_history: Option<i64>,
-	) -> napi::Result<()> {
-		self.inner
-			.cron_every(&name, interval_ms, &action_name, args.as_ref(), max_history)
-			.await
-			.map_err(napi_anyhow_error)
+	) -> napi::Result<JsObject> {
+		let inner = self.inner.clone();
+		spawn_promise(env, async move {
+			inner
+				.cron_every(&name, interval_ms, &action_name, args.as_ref(), max_history)
+				.await
+				.map_err(napi_anyhow_error)
+		})
 	}
 
-	#[napi]
-	pub async fn cron_get(&self, name: String) -> napi::Result<Option<JsCronJobInfo>> {
-		self.inner
-			.cron_get(&name)
-			.await
-			.map(|job| job.map(JsCronJobInfo::from))
-			.map_err(napi_anyhow_error)
+	#[napi(ts_return_type = "Promise<JsCronJobInfo | null>")]
+	pub fn cron_get(&self, env: Env, name: String) -> napi::Result<JsObject> {
+		let inner = self.inner.clone();
+		spawn_promise(env, async move {
+			inner
+				.cron_get(&name)
+				.await
+				.map(|job| job.map(JsCronJobInfo::from))
+				.map_err(napi_anyhow_error)
+		})
 	}
 
-	#[napi]
-	pub async fn cron_list(&self) -> napi::Result<Vec<JsCronJobInfo>> {
-		self.inner
-			.cron_list()
-			.await
-			.map(|jobs| jobs.into_iter().map(Into::into).collect())
-			.map_err(napi_anyhow_error)
+	#[napi(ts_return_type = "Promise<Array<JsCronJobInfo>>")]
+	pub fn cron_list(&self, env: Env) -> napi::Result<JsObject> {
+		let inner = self.inner.clone();
+		spawn_promise(env, async move {
+			inner
+				.cron_list()
+				.await
+				.map(|jobs| {
+					jobs.into_iter()
+						.map(JsCronJobInfo::from)
+						.collect::<Vec<_>>()
+				})
+				.map_err(napi_anyhow_error)
+		})
 	}
 
-	#[napi]
-	pub async fn cron_delete(&self, name: String) -> napi::Result<bool> {
-		self.inner
-			.cron_delete(&name)
-			.await
-			.map_err(napi_anyhow_error)
+	#[napi(ts_return_type = "Promise<boolean>")]
+	pub fn cron_delete(&self, env: Env, name: String) -> napi::Result<JsObject> {
+		let inner = self.inner.clone();
+		spawn_promise(env, async move {
+			inner.cron_delete(&name).await.map_err(napi_anyhow_error)
+		})
 	}
 
-	#[napi]
-	pub async fn cron_history(
+	#[napi(ts_return_type = "Promise<Array<JsCronFire>>")]
+	pub fn cron_history(
 		&self,
+		env: Env,
 		name: String,
 		limit: Option<i64>,
-	) -> napi::Result<Vec<JsCronFire>> {
-		self.inner
-			.cron_history(&name, limit)
-			.await
-			.map(|fires| fires.into_iter().map(Into::into).collect())
-			.map_err(napi_anyhow_error)
+	) -> napi::Result<JsObject> {
+		let inner = self.inner.clone();
+		spawn_promise(env, async move {
+			inner
+				.cron_history(&name, limit)
+				.await
+				.map(|fires| fires.into_iter().map(JsCronFire::from).collect::<Vec<_>>())
+				.map_err(napi_anyhow_error)
+		})
 	}
 }
 

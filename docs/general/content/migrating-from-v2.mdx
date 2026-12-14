@@ -356,6 +356,8 @@ rivet-engine migrate-from-v2 delete-parked --concurrency 8
 
 Rivet 2 destroys each parked actor through its normal destroy steps, which delete its key-value and SQLite data, and records the deletion. **This cannot be undone, and a deleted actor can no longer be returned to Rivet 2 with `recover`.** An actor is only deleted once it has finished moving to Rivet 3 and, when a backup store is configured, its backup is complete. Any other actor is skipped and listed in the result.
 
-Rivet 2 keeps the command's progress, so running it again continues where it stopped and checks the skipped actors again. Pass `--datacenter <label>` to delete in one Rivet 2 datacenter only; by default it runs through every datacenter in `api_urls`. Deleting needs Rivet 2.3.33 or later, and a Rivet 2 token that may delete actors.
+Rivet 2 keeps the command's progress, so running it again continues where it stopped and checks the skipped actors again. Pass `--datacenter <label>` to delete in one Rivet 2 datacenter only; by default it runs through every datacenter in `api_urls`. Deleting needs Rivet 2.3.37 or later, and a Rivet 2 token that may delete actors.
+
+An actor whose Rivet 2 workflow fails instead of destroying it, for example one whose workflow stopped running after an earlier Rivet 2 upgrade, is skipped with the workflow's error. To delete those actors too, run the command again with `--destroy-failed-workflows`: Rivet 2 stops the failed workflow for good and deletes the actor's data without it.
 
 To move another namespace, point `namespace` at it, either in the configuration file or with a [dynamic update](#changing-settings-without-a-restart), and start again from [Set up Rivet 3 beside Rivet 2](#set-up-rivet-3-beside-rivet-2).

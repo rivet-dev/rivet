@@ -54,7 +54,7 @@ Each Rivet Actor has one durable volume that holds its [SQLite database](/docs/a
 
 ### Actor SQLite Storage
 
-These limits apply to the [SQLite database](/docs/actors/sqlite).
+Local and remote [SQLite](/docs/actors/sqlite) use the actor's durable volume and support the same database sizes, subject to SQLite's own limits. The limits below apply to individual transactions and queued operations.
 
 | Name | Soft Limit | Hard Limit | Description |
 |------|------------|------------|-------------|
@@ -94,8 +94,20 @@ If a transaction fails with `sqlite.transaction_too_large`, split the work into 
 |------|------------|------------|-------------|
 | Actor start threshold | N/A | 30 seconds | Maximum time for a node to acknowledge an actor's start before the start is given up and retried. |
 | Actor stop threshold | N/A | 30 seconds | Time a node is given to stop each actor once asked; each actor's own budget is `sleepGracePeriod`. A stop the node never acknowledges is treated as lost after about 45 seconds. |
-| Actor lost threshold | N/A | 5 minutes | Maximum time for an actor to report running once its node acknowledged the start, or stopped once its node acknowledged the stop. Past it the start is given up and retried, or the stop is treated as lost. |
+| Actor startup and shutdown | N/A | None while the node is alive | Once its node acknowledges a start or stop, an actor may take as long as it needs to report running or stopped. The run ends without the report only once the node is proven gone, about 45 seconds after it disconnects. |
 | Node drain | N/A | Pool eviction delay plus period | Time over which the control plane stops a shutting-down node's actors, set by the pool's `actor_eviction_delay` and `actor_eviction_period`. RivetKit uses it plus the actor stop threshold as the default `shutdown.gracePeriodMs`. See [Node shutdown](/docs/nodes#node-shutdown). |
+
+### Worker Threads
+
+These apply only when `workerThreads` is set. See [Worker Threads](/docs/actors/worker-threads).
+
+| Name | Soft Limit | Hard Limit | Description |
+|------|------------|------------|-------------|
+| Actors per worker thread | N/A | `workerThreads.maxActorsPerThread` | Required when `workerThreads` is set. A thread never holds more. |
+| Worker threads per registry | N/A | Half the process memory limit ÷ 64 MiB, rounded down to a minimum of one | Set with `workerThreads.maxThreads`. A start beyond `maxThreads × maxActorsPerThread` awake actors is refused and logged as `actor.worker_threads_full`. |
+| Worker thread wait | N/A | 15 seconds | Time a start waits for a thread that is still booting. Past it, the start fails with `actor.worker_acquire_timed_out`. |
+| Worker thread boot | N/A | 30 seconds | Time a thread has to import its entrypoint and register. Past it, RivetKit terminates the thread. |
+| Idle worker thread | N/A | 30 seconds | Time without an actor after which a thread beyond one per vCPU stops. |
 
 ### Forks
 

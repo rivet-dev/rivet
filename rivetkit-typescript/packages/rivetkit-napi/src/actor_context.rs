@@ -8,10 +8,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, LazyLock, Weak};
 
 use anyhow::Error;
-use napi::bindgen_prelude::{Buffer, Promise};
-use napi::threadsafe_function::{
-	ErrorStrategy, ThreadSafeCallContext, ThreadsafeFunction, ThreadsafeFunctionCallMode,
-};
+use napi::bindgen_prelude::Promise;
 use napi::{Env, JsFunction, JsObject, Ref};
 use napi_derive::napi;
 use parking_lot::Mutex;
@@ -28,17 +25,19 @@ use scc::HashMap as SccHashMap;
 use tokio::sync::mpsc::UnboundedSender;
 use tokio_util::sync::CancellationToken as CoreCancellationToken;
 
-use crate::actor_factory::{BridgeRivetErrorContext, anyhow_error_from_js_reason};
+use crate::actor_factory::{BridgeRivetErrorContext, anyhow_error_from_js_reason, create_tsfn};
+use crate::async_promise::spawn_promise;
+use crate::buffer::Buffer;
 use crate::connection::ConnHandle;
 use crate::database::{JsActorStateTransaction, JsNativeDatabase, transaction_timeout};
+use crate::js_callback::JsCallback;
 use crate::kv::Kv;
 use crate::queue::Queue;
 use crate::schedule::Schedule;
 use crate::{NapiInvalidArgument, NapiInvalidState, napi_anyhow_error};
 
-type AbortSignalTsfn = ThreadsafeFunction<(), ErrorStrategy::CalleeHandled>;
-type DisconnectPredicateTsfn =
-	ThreadsafeFunction<DisconnectPredicatePayload, ErrorStrategy::CalleeHandled>;
+type AbortSignalTsfn = JsCallback<()>;
+type DisconnectPredicateTsfn = JsCallback<DisconnectPredicatePayload>;
 type RunRestartHook = Arc<dyn Fn(Option<(i64, u64)>) -> anyhow::Result<()> + Send + Sync + 'static>;
 pub(crate) type RegisteredTask = Pin<Box<dyn Future<Output = ()> + Send + 'static>>;
 
@@ -387,14 +386,18 @@ impl ActorContext {
 			})
 	}
 
-	#[napi]
-	pub async fn start_workflow_span(&self) -> WorkflowSpan {
-		let span = self.inner.start_workflow_span().await;
-		WorkflowSpan {
-			ctx: span.ctx(),
-			shared: self.shared.clone(),
-			span: Mutex::new(Some(span)),
-		}
+	#[napi(ts_return_type = "Promise<WorkflowSpan>")]
+	pub fn start_workflow_span(&self, env: Env) -> napi::Result<JsObject> {
+		let inner = self.inner.clone();
+		let shared = self.shared.clone();
+		spawn_promise(env, async move {
+			let span = inner.start_workflow_span().await;
+			Ok(WorkflowSpan {
+				ctx: span.ctx(),
+				shared,
+				span: Arc::new(Mutex::new(Some(span))),
+			})
+		})
 	}
 
 	/// Returns nothing outside a workflow run or when tracing is off.
@@ -442,19 +445,26 @@ impl ActorContext {
 		});
 	}
 
-	#[napi]
-	pub async fn request_save_and_wait(&self, opts: Option<JsRequestSaveOpts>) -> napi::Result<()> {
-		let opts = opts.unwrap_or(JsRequestSaveOpts {
-			immediate: None,
-			max_wait_ms: None,
-		});
-		self.inner
-			.request_save_and_wait(RequestSaveOpts {
-				immediate: opts.immediate.unwrap_or(false),
-				max_wait_ms: opts.max_wait_ms,
-			})
-			.await
-			.map_err(napi_anyhow_error)
+	#[napi(ts_return_type = "Promise<void>")]
+	pub fn request_save_and_wait(
+		&self,
+		env: Env,
+		opts: Option<JsRequestSaveOpts>,
+	) -> napi::Result<JsObject> {
+		let inner = self.inner.clone();
+		spawn_promise(env, async move {
+			let opts = opts.unwrap_or(JsRequestSaveOpts {
+				immediate: None,
+				max_wait_ms: None,
+			});
+			inner
+				.request_save_and_wait(RequestSaveOpts {
+					immediate: opts.immediate.unwrap_or(false),
+					max_wait_ms: opts.max_wait_ms,
+				})
+				.await
+				.map_err(napi_anyhow_error)
+		})
 	}
 
 	#[napi]
@@ -489,20 +499,27 @@ impl ActorContext {
 		}
 	}
 
-	#[napi(js_name = "verifyInspectorAuth")]
-	pub async fn verify_inspector_auth_js(&self, bearer_token: Option<String>) -> napi::Result<()> {
-		rivetkit_core::inspector::InspectorAuth::new()
-			.verify(&self.inner, bearer_token.as_deref())
-			.await
-			.map_err(|error| {
-				let message = error.to_string();
-				napi_anyhow_error(error.context(BridgeRivetErrorContext {
-					message: Some(message),
-					public_: Some(true),
-					status_code: Some(401),
-					ray_id: None,
-				}))
-			})
+	#[napi(js_name = "verifyInspectorAuth", ts_return_type = "Promise<void>")]
+	pub fn verify_inspector_auth_js(
+		&self,
+		env: Env,
+		bearer_token: Option<String>,
+	) -> napi::Result<JsObject> {
+		let inner = self.inner.clone();
+		spawn_promise(env, async move {
+			rivetkit_core::inspector::InspectorAuth::new()
+				.verify(&inner, bearer_token.as_deref())
+				.await
+				.map_err(|error| {
+					let message = error.to_string();
+					napi_anyhow_error(error.context(BridgeRivetErrorContext {
+						message: Some(message),
+						public_: Some(true),
+						status_code: Some(401),
+						ray_id: None,
+					}))
+				})
+		})
 	}
 
 	#[napi]
@@ -529,45 +546,56 @@ impl ActorContext {
 			.collect()
 	}
 
-	#[napi]
-	pub async fn save_state(&self, payload: StateDeltaPayload) -> napi::Result<()> {
-		self.inner
-			.save_state(state_deltas_from_payload(payload))
-			.await
-			.map_err(napi_anyhow_error)
+	#[napi(ts_return_type = "Promise<void>")]
+	pub fn save_state(&self, env: Env, payload: StateDeltaPayload) -> napi::Result<JsObject> {
+		let inner = self.inner.clone();
+		spawn_promise(env, async move {
+			inner
+				.save_state(state_deltas_from_payload(payload))
+				.await
+				.map_err(napi_anyhow_error)
+		})
 	}
 
-	#[napi]
-	pub async fn begin_state_transaction(
+	#[napi(ts_return_type = "Promise<JsActorStateTransaction>")]
+	pub fn begin_state_transaction(
 		&self,
+		env: Env,
 		timeout_ms: Option<f64>,
 		name: Option<String>,
-	) -> napi::Result<JsActorStateTransaction> {
-		let timeout = timeout_ms.map(transaction_timeout).transpose()?;
-		self.inner
-			.begin_named_state_transaction(name.as_deref(), timeout)
-			.await
-			.map(JsActorStateTransaction::new)
-			.map_err(napi_anyhow_error)
+	) -> napi::Result<JsObject> {
+		let inner = self.inner.clone();
+		spawn_promise(env, async move {
+			let timeout = timeout_ms.map(transaction_timeout).transpose()?;
+			inner
+				.begin_named_state_transaction(name.as_deref(), timeout)
+				.await
+				.map(JsActorStateTransaction::new)
+				.map_err(napi_anyhow_error)
+		})
 	}
 
-	#[napi]
-	pub async fn save_state_and_workflow_batch(
+	#[napi(ts_return_type = "Promise<void>")]
+	pub fn save_state_and_workflow_batch(
 		&self,
+		env: Env,
 		writes: Vec<WorkflowKvWritePayload>,
-	) -> napi::Result<()> {
-		self.inner
-			.save_state_and_workflow_batch(
-				writes
-					.into_iter()
-					.map(|write| WorkflowKvWrite {
-						key: write.key.to_vec(),
-						value: write.value.to_vec(),
-					})
-					.collect(),
-			)
-			.await
-			.map_err(napi_anyhow_error)
+	) -> napi::Result<JsObject> {
+		let inner = self.inner.clone();
+		spawn_promise(env, async move {
+			inner
+				.save_state_and_workflow_batch(
+					writes
+						.into_iter()
+						.map(|write| WorkflowKvWrite {
+							key: write.key.into_vec(),
+							value: write.value.into_vec(),
+						})
+						.collect(),
+				)
+				.await
+				.map_err(napi_anyhow_error)
+		})
 	}
 
 	#[napi]
@@ -617,9 +645,13 @@ impl ActorContext {
 		self.inner.is_destroy_requested()
 	}
 
-	#[napi]
-	pub async fn wait_for_destroy_completion(&self) {
-		self.inner.wait_for_destroy_completion_public().await;
+	#[napi(ts_return_type = "Promise<void>")]
+	pub fn wait_for_destroy_completion(&self, env: Env) -> napi::Result<JsObject> {
+		let inner = self.inner.clone();
+		spawn_promise(env, async move {
+			inner.wait_for_destroy_completion_public().await;
+			Ok(())
+		})
 	}
 
 	#[napi]
@@ -661,12 +693,15 @@ impl ActorContext {
 		self.shared.run_restart(Some((wake_at, wake_revision)))
 	}
 
-	#[napi]
-	pub async fn set_run_wake_at(&self, timestamp_ms: Option<i64>) -> napi::Result<()> {
-		self.inner
-			.set_run_wake_at(timestamp_ms)
-			.await
-			.map_err(napi_anyhow_error)
+	#[napi(ts_return_type = "Promise<void>")]
+	pub fn set_run_wake_at(&self, env: Env, timestamp_ms: Option<i64>) -> napi::Result<JsObject> {
+		let inner = self.inner.clone();
+		spawn_promise(env, async move {
+			inner
+				.set_run_wake_at(timestamp_ms)
+				.await
+				.map_err(napi_anyhow_error)
+		})
 	}
 
 	#[napi]
@@ -724,7 +759,7 @@ impl ActorContext {
 				payload_summary = %format!("actor_id={actor_id}"),
 				"invoking napi TSF callback"
 			);
-			let status = abort.call(Ok(()), ThreadsafeFunctionCallMode::NonBlocking);
+			let status = abort.call(());
 			tracing::debug!(kind = "abortSignal", ?status, "napi TSF callback returned");
 			if status != napi::Status::Ok {
 				tracing::warn!(actor_id, ?status, "failed to deliver abort signal");
@@ -739,29 +774,32 @@ impl ActorContext {
 		self.inner.conns().map(ConnHandle::new).collect()
 	}
 
-	#[napi]
-	pub async fn connect_conn(
+	#[napi(ts_return_type = "Promise<ConnHandle>")]
+	pub fn connect_conn(
 		&self,
+		env: Env,
 		params: Buffer,
 		request: Option<JsHttpRequest>,
-	) -> napi::Result<ConnHandle> {
-		let request = request.map(js_http_request_to_core_request).transpose()?;
-		let conn = self
-			.inner
-			.connect_conn_with_request(params.to_vec(), request, async {
-				Ok::<Vec<u8>, Error>(Vec::new())
-			})
-			.await
-			.map_err(napi_anyhow_error)?;
-		Ok(ConnHandle::new(conn))
+	) -> napi::Result<JsObject> {
+		let inner = self.inner.clone();
+		spawn_promise(env, async move {
+			let request = request.map(js_http_request_to_core_request).transpose()?;
+			let conn = inner
+				.connect_conn_with_request(params.into_vec(), request, async {
+					Ok::<Vec<u8>, Error>(Vec::new())
+				})
+				.await
+				.map_err(napi_anyhow_error)?;
+			Ok(ConnHandle::new(conn))
+		})
 	}
 
-	#[napi]
-	pub async fn disconnect_conn(&self, id: String) -> napi::Result<()> {
-		self.inner
-			.disconnect_conn(id)
-			.await
-			.map_err(napi_anyhow_error)
+	#[napi(ts_return_type = "Promise<void>")]
+	pub fn disconnect_conn(&self, env: Env, id: String) -> napi::Result<JsObject> {
+		let inner = self.inner.clone();
+		spawn_promise(env, async move {
+			inner.disconnect_conn(id).await.map_err(napi_anyhow_error)
+		})
 	}
 
 	#[napi(ts_return_type = "Promise<void>")]
@@ -770,27 +808,24 @@ impl ActorContext {
 		env: Env,
 		predicate: JsFunction,
 	) -> napi::Result<napi::JsObject> {
-		let predicate = create_disconnect_predicate(&env, predicate)?;
+		let predicate = create_disconnect_predicate(env, predicate)?;
 		let ctx = self.inner.clone();
 
-		env.execute_tokio_future(
-			async move {
-				let mut ids = BTreeSet::new();
-				let conns = ctx.conns().collect::<Vec<_>>();
+		spawn_promise(env, async move {
+			let mut ids = BTreeSet::new();
+			let conns = ctx.conns().collect::<Vec<_>>();
 
-				for conn in conns {
-					if call_disconnect_predicate(&predicate, conn.clone()).await? {
-						ids.insert(conn.id().to_owned());
-					}
+			for conn in conns {
+				if call_disconnect_predicate(&predicate, conn.clone()).await? {
+					ids.insert(conn.id().to_owned());
 				}
+			}
 
-				ctx.disconnect_conns(move |conn| ids.contains(conn.id()))
-					.await
-					.map_err(napi_anyhow_error)?;
-				Ok(())
-			},
-			|env, ()| env.get_undefined(),
-		)
+			ctx.disconnect_conns(move |conn| ids.contains(conn.id()))
+				.await
+				.map_err(napi_anyhow_error)?;
+			Ok(())
+		})
 	}
 
 	#[napi]
@@ -808,14 +843,21 @@ impl ActorContext {
 		Ok(())
 	}
 
-	#[napi]
-	pub async fn wait_for_tracked_shutdown_work(&self) -> bool {
-		self.inner.wait_for_tracked_shutdown_work().await
+	#[napi(ts_return_type = "Promise<boolean>")]
+	pub fn wait_for_tracked_shutdown_work(&self, env: Env) -> napi::Result<JsObject> {
+		let inner = self.inner.clone();
+		spawn_promise(env, async move {
+			Ok(inner.wait_for_tracked_shutdown_work().await)
+		})
 	}
 
-	#[napi]
-	pub async fn wait_for_tracked_shutdown_work_unbounded(&self) {
-		self.inner.wait_for_tracked_shutdown_work_unbounded().await;
+	#[napi(ts_return_type = "Promise<void>")]
+	pub fn wait_for_tracked_shutdown_work_unbounded(&self, env: Env) -> napi::Result<JsObject> {
+		let inner = self.inner.clone();
+		spawn_promise(env, async move {
+			inner.wait_for_tracked_shutdown_work_unbounded().await;
+			Ok(())
+		})
 	}
 
 	#[napi]
@@ -1060,7 +1102,7 @@ pub(crate) fn state_deltas_from_payload(payload: StateDeltaPayload) -> Vec<State
 	let mut deltas = Vec::new();
 
 	if let Some(state) = payload.state {
-		deltas.push(StateDelta::ActorState(state.to_vec()));
+		deltas.push(StateDelta::ActorState(state.into_vec()));
 	}
 
 	deltas.extend(
@@ -1069,7 +1111,7 @@ pub(crate) fn state_deltas_from_payload(payload: StateDeltaPayload) -> Vec<State
 			.into_iter()
 			.map(|entry| StateDelta::ConnHibernation {
 				conn: entry.conn_id,
-				bytes: entry.bytes.to_vec(),
+				bytes: entry.bytes.into_vec(),
 			}),
 	);
 
@@ -1084,19 +1126,14 @@ pub(crate) fn state_deltas_from_payload(payload: StateDeltaPayload) -> Vec<State
 }
 
 fn create_disconnect_predicate(
-	env: &Env,
+	env: Env,
 	callback: JsFunction,
 ) -> napi::Result<DisconnectPredicateTsfn> {
 	let wrap_predicate: JsFunction =
 		env.run_script("(callback => async payload => Boolean(await callback(payload)))")?;
 	let wrapped = JsFunction::try_from(wrap_predicate.call(None, &[callback])?)?;
 
-	wrapped.create_threadsafe_function(
-		0,
-		|ctx: ThreadSafeCallContext<DisconnectPredicatePayload>| {
-			build_disconnect_predicate_payload(&ctx.env, ctx.value)
-		},
-	)
+	create_tsfn(env, &wrapped, build_disconnect_predicate_payload)
 }
 
 async fn call_disconnect_predicate(
@@ -1110,7 +1147,7 @@ async fn call_disconnect_predicate(
 		"invoking napi TSF callback"
 	);
 	let promise = callback
-		.call_async::<Promise<bool>>(Ok(DisconnectPredicatePayload { conn }))
+		.call_async::<Promise<bool>>(DisconnectPredicatePayload { conn })
 		.await
 		.map_err(disconnect_predicate_error)?;
 
@@ -1155,9 +1192,7 @@ fn create_abort_signal(env: Env) -> napi::Result<(JsObject, AbortSignalTsfn)> {
 	)?;
 	let signal = bridge.get_named_property::<JsObject>("signal")?;
 	let abort = bridge.get_named_property::<JsFunction>("abort")?;
-	let mut abort = abort.create_threadsafe_function(0, |_ctx: ThreadSafeCallContext<()>| {
-		Ok(Vec::<napi::JsUnknown>::new())
-	})?;
+	let abort = JsCallback::new(env, &abort, |_, ()| Ok(Vec::new()))?;
 	abort.unref(&env)?;
 
 	Ok((signal, abort))
@@ -1168,7 +1203,7 @@ fn js_http_request_to_core_request(request: JsHttpRequest) -> napi::Result<CoreR
 		&request.method,
 		&request.uri,
 		request.headers.unwrap_or_default(),
-		request.body.map(|body| body.to_vec()).unwrap_or_default(),
+		request.body.map(Buffer::into_vec).unwrap_or_default(),
 	)
 	.map_err(napi_anyhow_error)
 }
@@ -1216,7 +1251,7 @@ impl OutboundCall {
 pub struct WorkflowSpan {
 	ctx: CoreActorContext,
 	shared: Arc<ActorContextShared>,
-	span: Mutex<Option<CoreWorkflowRunInvocation>>,
+	span: Arc<Mutex<Option<CoreWorkflowRunInvocation>>>,
 }
 
 #[napi]
@@ -1230,14 +1265,18 @@ impl WorkflowSpan {
 		}
 	}
 
-	#[napi]
-	pub async fn finish(&self, outcome: String) -> napi::Result<()> {
-		let outcome = WorkflowRunOutcome::parse(&outcome).map_err(napi_anyhow_error)?;
-		let Some(span) = self.span.lock().take() else {
-			return Ok(());
-		};
-		self.ctx.finish_workflow_span(span, outcome).await;
-		Ok(())
+	#[napi(ts_return_type = "Promise<void>")]
+	pub fn finish(&self, env: Env, outcome: String) -> napi::Result<JsObject> {
+		let ctx = self.ctx.clone();
+		let span = self.span.clone();
+		spawn_promise(env, async move {
+			let outcome = WorkflowRunOutcome::parse(&outcome).map_err(napi_anyhow_error)?;
+			let Some(span) = span.lock().take() else {
+				return Ok(());
+			};
+			ctx.finish_workflow_span(span, outcome).await;
+			Ok(())
+		})
 	}
 }
 

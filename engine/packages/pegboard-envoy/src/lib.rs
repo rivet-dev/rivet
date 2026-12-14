@@ -15,6 +15,7 @@ mod kv;
 mod lifecycle;
 mod metrics;
 mod missing_pools;
+mod parked_routes;
 mod pre_connect;
 mod queue;
 mod rejection;

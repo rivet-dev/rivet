@@ -203,6 +203,7 @@ struct ConnHandleInner {
 	event_sender: RwLock<Option<EventSendCallback>>,
 	transport_disconnect_handler: RwLock<Option<DisconnectCallback>>,
 	disconnect_handler: RwLock<Option<DisconnectCallback>>,
+	transport_disconnecting: AtomicBool,
 }
 
 impl ConnHandle {
@@ -224,6 +225,7 @@ impl ConnHandle {
 			event_sender: RwLock::new(None),
 			transport_disconnect_handler: RwLock::new(None),
 			disconnect_handler: RwLock::new(None),
+			transport_disconnecting: AtomicBool::new(false),
 		}))
 	}
 
@@ -438,11 +440,20 @@ impl ConnHandle {
 		self.disconnect_handler()
 	}
 
+	/// Closes the transport of a connection that the caller then removes. Until then, the close
+	/// event this causes must not remove the connection too, or `onDisconnect` would run twice.
 	pub(crate) async fn disconnect_transport_only(&self, reason: Option<&str>) -> Result<()> {
 		let Some(handler) = self.transport_disconnect_handler() else {
 			return Ok(());
 		};
-		handler(reason.map(str::to_owned)).await
+		self.0.transport_disconnecting.store(true, Ordering::SeqCst);
+		let result = handler(reason.map(str::to_owned)).await;
+		if result.is_err() {
+			self.0
+				.transport_disconnecting
+				.store(false, Ordering::SeqCst);
+		}
+		result
 	}
 
 	fn transport_disconnect_handler(&self) -> Option<DisconnectCallback> {
@@ -871,6 +882,12 @@ impl ActorContext {
 	}
 
 	async fn disconnect_managed(&self, conn_id: &str, reason: Option<String>) -> Result<()> {
+		let removed_by_transport_disconnect = self
+			.connection(conn_id)
+			.is_some_and(|conn| conn.0.transport_disconnecting.load(Ordering::SeqCst));
+		if removed_by_transport_disconnect {
+			return Ok(());
+		}
 		let Some(conn) = self.remove_existing_for_disconnect(conn_id) else {
 			tracing::debug!(
 				actor_id = %self.actor_id(),

@@ -28,6 +28,7 @@ use crate::migrate_from_v2::{self, V3Actor, decision, proxy};
 use crate::namespace_fallback::{NamespaceFallbacks, RouteKind};
 use crate::raw_rest_path::RawRestPath;
 use crate::retry_budget::RetryBudget;
+use crate::route_handles::{RouteHandle, RouteHandles};
 use crate::start_waits::StartWaits;
 use crate::{ActorNotFound, GatewayError, QueryInvalidParams};
 use pegboard::legacy_volumes::ResolvedRead;
@@ -141,6 +142,7 @@ pub async fn gateway(
 	axum::Extension(waits): axum::Extension<Arc<StartWaits>>,
 	axum::Extension(budget): axum::Extension<Arc<RetryBudget>>,
 	axum::Extension(fallbacks): axum::Extension<Arc<NamespaceFallbacks>>,
+	axum::Extension(handles): axum::Extension<Arc<RouteHandles>>,
 	request: Option<axum::Extension<RequestContext>>,
 	OriginalUri(original_uri): OriginalUri,
 	Path(selector): Path<String>,
@@ -174,6 +176,7 @@ pub async fn gateway(
 	let preparing = prepare(
 		&ctx,
 		&waits,
+		&handles,
 		&budget,
 		&fallbacks,
 		dynamic.as_deref(),
@@ -266,6 +269,7 @@ pub async fn gateway(
 		path,
 		request_headers,
 		credential,
+		handle,
 	} = prepared;
 
 	match ws {
@@ -393,14 +397,39 @@ pub async fn gateway(
 				stream.peer_worker_id(),
 				pegboard::envoy_protocol::InternalMessage::Tunnel,
 			);
-			match crate::http_tunnel::proxy(ctx.env(), version, stream, body, message_id, start)
-				.await
-			{
+			let parked = handle.is_some();
+			let response = crate::http_tunnel::proxy(
+				ctx.env(),
+				version,
+				stream,
+				parked,
+				body,
+				message_id,
+				start,
+			)
+			.await;
+			let response = match response {
 				Ok(response) => response,
 				Err(error) => GatewayError::from(error).into_response(),
+			};
+			// A refusal before admission means the handle's epoch or connection is gone, so the
+			// client's retry reads the actor instead of reaching the same route.
+			if let Some(handle) = &handle
+				&& refused_before_admission(&response)
+			{
+				handle.invalidate();
 			}
+			response
 		}
 	}
+}
+
+/// Whether `response` is the retryable refusal of a request the actor never admitted.
+fn refused_before_admission(response: &Response) -> bool {
+	response
+		.headers()
+		.get("x-rivet-error")
+		.is_some_and(|error| error == "guard.actor_stopped_while_waiting")
 }
 
 /// A request whose actor stream is open, with what the tunnel forwards to the actor.
@@ -417,6 +446,9 @@ struct Prepared {
 	path: String,
 	request_headers: HashMap<String, String>,
 	credential: auth::Credential,
+	/// The route handle the stream came from, which a refusal before admission closes. Its HTTP
+	/// stream was parked, so a `ToRivetRouteClosed` before any reply is such a refusal.
+	handle: Option<Arc<RouteHandle>>,
 }
 
 /// The namespace a request is routed and authorized in: the one it names; else, for a direct
@@ -468,6 +500,7 @@ fn credential_namespace(direct: bool, credential: &auth::Credential) -> Option<&
 async fn prepare(
 	ctx: &EngineContext,
 	waits: &Arc<StartWaits>,
+	handles: &Arc<RouteHandles>,
 	budget: &RetryBudget,
 	fallbacks: &NamespaceFallbacks,
 	dynamic: Option<&Root>,
@@ -605,15 +638,197 @@ async fn prepare(
 		get_or_create.clone(),
 		target.keyed.is_some(),
 	);
+
+	// A route handle left by an earlier request to the running actor routes this one without
+	// reading the actor. A migration from V2 decides per request where the actor is served, so
+	// its requests always read.
+	let from_handle = match migration {
+		Some(_) => None,
+		None => {
+			let handle = handles.get(target.group, target.actor_id).await;
+			match handle {
+				Some(handle) => {
+					let routed = route_through_handle(
+						ctx,
+						&handle,
+						&request_namespace,
+						target.keyed.is_some(),
+						class,
+						&credential,
+						deadline,
+					)
+					.await?;
+					let result = match routed {
+						Some(_) => "hit",
+						None => "fallback",
+					};
+					crate::metrics::ROUTE_HANDLE_REQUESTS_TOTAL
+						.with_label_values(&[result])
+						.inc();
+					routed.map(|stream| (stream, handle))
+				}
+				None => {
+					crate::metrics::ROUTE_HANDLE_REQUESTS_TOTAL
+						.with_label_values(&["miss"])
+						.inc();
+					None
+				}
+			}
+		}
+	};
+	let (acquired, handle) = match from_handle {
+		Some((stream, handle)) => {
+			let acquired = crate::acquire::Acquired {
+				epoch: handle.epoch,
+				stream,
+				actor_id: target.actor_id,
+				group: target.group,
+				learned: None,
+			};
+			(AcquireOutcome::Acquired(acquired), Some(handle))
+		}
+		None => {
+			let outcome = acquire_with_retries(
+				ctx,
+				waits,
+				&mut attempt_target,
+				&mut target,
+				&standing,
+				&request_namespace,
+				class,
+				&credential,
+				deadline,
+				&mut retries,
+				migration,
+				get_or_create.as_ref(),
+				direct,
+				token,
+			)
+			.await?;
+			(outcome, None)
+		}
+	};
+	let acquired = match acquired {
+		AcquireOutcome::Acquired(acquired) => acquired,
+		AcquireOutcome::V2(v2) => return Ok(Routed::V2(v2)),
+	};
+	if let Some(learned) = acquired.learned
+		&& migration.is_none()
+	{
+		handles
+			.learn(acquired.group, acquired.actor_id, learned)
+			.await;
+	}
+
+	// Reserved routing parameters must not become actor application parameters. The rest of
+	// the query is the actor's to interpret, so it is forwarded as the client sent it.
+	let path = match application_query(raw_query.as_deref()) {
+		Some(application_query) => format!("{path_rest}?{application_query}"),
+		None => path_rest,
+	};
+
+	Ok(Routed::V3(Prepared {
+		actor_id: acquired.actor_id,
+		namespace: request_namespace,
+		group: acquired.group,
+		epoch: acquired.epoch,
+		stream: acquired.stream,
+		message_id,
+		class,
+		path,
+		request_headers: forwarded_headers(ctx, headers),
+		credential,
+		handle,
+	}))
+}
+
+/// What the acquisition loop ended with: a stream to the actor, or the V2 actor that serves the
+/// request during a migration from V2.
+enum AcquireOutcome {
+	Acquired(crate::acquire::Acquired),
+	V2(V2Target),
+}
+
+/// Routes the request through `handle`: claims a parked stream for HTTP, or opens a WebSocket
+/// stream to the handle's route. `None` when the handle cannot serve it, so the request routes
+/// by reading the actor; a WebSocket stream that does not open also closes the handle.
+#[allow(clippy::too_many_arguments)]
+async fn route_through_handle(
+	ctx: &EngineContext,
+	handle: &Arc<RouteHandle>,
+	namespace: &str,
+	keyed: bool,
+	class: universalpubsub::RequestClass,
+	credential: &auth::Credential,
+	deadline: RoutingDeadline,
+) -> Result<Option<universalpubsub::DuplexStream>> {
+	if !handle.in_namespace(namespace, keyed) {
+		return Ok(None);
+	}
+	let clock = ctx.env().clock();
+	crate::acquire::authorize_read(
+		credential,
+		clock.observe()?.unix_ms,
+		namespace,
+		handle.actor_id,
+	)?;
+	match class {
+		universalpubsub::RequestClass::GatewayHttp => {
+			Ok(handle.claim(clock.as_ref(), deadline.boot_ms).await)
+		}
+		_ => {
+			let opened = ctx
+				.ups()?
+				.open_bidirectional_stream(
+					&handle.route.worker,
+					handle.route.subject(),
+					universalpubsub::StreamOptions::new(class),
+				)
+				.await;
+			match opened {
+				Ok(stream) => Ok(Some(stream)),
+				Err(error) => {
+					tracing::debug!(
+						?error,
+						"WebSocket stream open through a route handle failed; closing the handle and reading the actor"
+					);
+					handle.invalidate();
+					Ok(None)
+				}
+			}
+		}
+	}
+}
+
+/// Acquires the actor with the request's retries: a refused attempt runs again within the
+/// request deadline from where the last one left it. During a migration from V2 a request this
+/// cluster does not serve names the V2 actor instead.
+#[allow(clippy::too_many_arguments)]
+async fn acquire_with_retries(
+	ctx: &EngineContext,
+	waits: &Arc<StartWaits>,
+	attempt_target: &mut AcquireTarget,
+	target: &mut Target,
+	standing: &Arc<pegboard::NamespaceStanding>,
+	request_namespace: &str,
+	class: universalpubsub::RequestClass,
+	credential: &auth::Credential,
+	deadline: RoutingDeadline,
+	retries: &mut crate::retry_budget::Retries<'_>,
+	migration: Option<&migrate_from_v2::Active<'_>>,
+	get_or_create: Option<&CreateActor>,
+	direct: bool,
+	token: Option<&str>,
+) -> Result<AcquireOutcome> {
 	let acquired = loop {
 		let attempt = acquire(
 			ctx,
 			waits,
-			&mut attempt_target,
-			&request_namespace,
+			attempt_target,
+			request_namespace,
 			class,
 			true,
-			&credential,
+			credential,
 			deadline,
 		)
 		.await;
@@ -640,12 +855,12 @@ async fn prepare(
 				false => None,
 			};
 			authorize_v2_gateway(
-				&credential,
+				credential,
 				ctx.env().clock().observe()?.unix_ms,
-				&request_namespace,
+				request_namespace,
 				direct_actor,
 			)?;
-			return Ok(Routed::V2(V2Target {
+			return Ok(AcquireOutcome::V2(V2Target {
 				v3: Some(V3Lookup {
 					actor_id: target.actor_id,
 					group: target.group,
@@ -670,37 +885,18 @@ async fn prepare(
 			// deadline, past which the client gets the moving refusal.
 			crate::retry_budget::RefusalKind::LegacyActorMoving => {
 				let resolved =
-					legacy_resolve_moved(ctx, &mut target, &standing, deadline, refused).await?;
-				attempt_target = AcquireTarget::new(
+					legacy_resolve_moved(ctx, target, standing, deadline, refused).await?;
+				*attempt_target = AcquireTarget::new(
 					target.actor_id,
 					target.group,
 					resolved,
-					get_or_create.clone(),
+					get_or_create.cloned(),
 					target.keyed.is_some(),
 				);
 			}
 		}
 	};
-
-	// Reserved routing parameters must not become actor application parameters. The rest of
-	// the query is the actor's to interpret, so it is forwarded as the client sent it.
-	let path = match application_query(raw_query.as_deref()) {
-		Some(application_query) => format!("{path_rest}?{application_query}"),
-		None => path_rest,
-	};
-
-	Ok(Routed::V3(Prepared {
-		actor_id: acquired.actor_id,
-		namespace: request_namespace,
-		group: acquired.group,
-		epoch: acquired.epoch,
-		stream: acquired.stream,
-		message_id,
-		class,
-		path,
-		request_headers: forwarded_headers(ctx, headers),
-		credential,
-	}))
+	Ok(AcquireOutcome::Acquired(acquired))
 }
 
 /// Legacy: resolves `target` again after its actor answered the `moving` refusal, bounded by the
@@ -794,6 +990,7 @@ pub async fn direct(
 	axum::Extension(waits): axum::Extension<Arc<StartWaits>>,
 	axum::Extension(budget): axum::Extension<Arc<RetryBudget>>,
 	axum::Extension(fallbacks): axum::Extension<Arc<NamespaceFallbacks>>,
+	axum::Extension(handles): axum::Extension<Arc<RouteHandles>>,
 	request: Option<axum::Extension<RequestContext>>,
 	OriginalUri(uri): OriginalUri,
 	method: Method,
@@ -830,6 +1027,7 @@ pub async fn direct(
 		axum::Extension(waits),
 		axum::Extension(budget),
 		axum::Extension(fallbacks),
+		axum::Extension(handles),
 		request,
 		OriginalUri(uri.clone()),
 		Path(actor_id.to_string()),

@@ -42,7 +42,8 @@ impl CompletedHttpRequests {
 	}
 }
 
-/// Releases routing state once the actor finished both the upload and the response.
+/// Releases routing state once the actor finished both the upload and the response, or the
+/// request was refused. Body frames already in flight behind a refusal are then dropped.
 pub(crate) fn complete_http_request(
 	ctx: &mut EnvoyContext,
 	gateway_id: protocol::GatewayId,
@@ -319,9 +320,7 @@ async fn handle_http_protocol_violation(
 		}
 		let actor_id = route.actor_id.clone();
 		let actor_generation = route.actor_generation;
-		if route.actor_admitted
-			&& let Some(actor) = ctx.get_actor(&actor_id, actor_generation)
-		{
+		if let Some(actor) = ctx.get_actor(&actor_id, actor_generation) {
 			let _ = actor
 				.handle
 				.send(crate::actor::ToActor::ReqProtocolViolation {
@@ -363,28 +362,12 @@ async fn send_response_abort_for_session(
 }
 
 fn handle_request_body_cancel(ctx: &mut EnvoyContext, message_id: protocol::MessageId) {
-	let route = ctx
-		.http_request_routes
-		.get(&[&message_id.gateway_id, &message_id.request_id])
-		.map(|route| {
-			(
-				route.actor_id.clone(),
-				route.actor_generation,
-				route.actor_admitted,
-			)
-		});
-	if let Some((actor_id, actor_generation, true)) = &route
-		&& let Some(actor) = ctx.get_actor(actor_id, *actor_generation)
+	if let Some(route) = ctx.http_request_route(&message_id)
+		&& let Some(actor) = ctx.get_actor(&route.actor_id, route.actor_generation)
 	{
 		let _ = actor.handle.send(crate::actor::ToActor::ReqBodyCancel {
 			message_id: message_id.clone(),
 		});
-	}
-	if matches!(route, Some((_, _, false))) {
-		ctx.http_request_routes
-			.remove(&[&message_id.gateway_id, &message_id.request_id]);
-		ctx.http_message_indices
-			.remove(&[&message_id.gateway_id, &message_id.request_id]);
 	}
 }
 
@@ -393,18 +376,8 @@ fn handle_response_body_window_update(
 	message_id: protocol::MessageId,
 	consumed_bytes: u64,
 ) {
-	let route = ctx
-		.http_request_routes
-		.get(&[&message_id.gateway_id, &message_id.request_id])
-		.map(|route| {
-			(
-				route.actor_id.clone(),
-				route.actor_generation,
-				route.actor_admitted,
-			)
-		});
-	if let Some((actor_id, actor_generation, true)) = &route
-		&& let Some(actor) = ctx.get_actor(actor_id, *actor_generation)
+	if let Some(route) = ctx.http_request_route(&message_id)
+		&& let Some(actor) = ctx.get_actor(&route.actor_id, route.actor_generation)
 	{
 		let _ = actor
 			.handle
@@ -485,19 +458,14 @@ async fn handle_request_start(
 		Some((_, None)) => {
 			crate::metrics::ACTOR_QUEUED_REQUESTS_OVERLOADED.inc();
 			if request_stream {
-				drain_rejected_upload(
-					ctx,
-					connection_session,
-					&message_id,
-					&actor_id,
-					actor_generation,
-				);
+				complete_http_request(ctx, message_id.gateway_id, message_id.request_id);
 			}
 			send_error_response(
 				ctx,
 				response_stream.then_some(connection_session),
 				message_id.gateway_id,
 				message_id.request_id,
+				None,
 				"envoy.actor_overloaded",
 				"Actor has too many queued requests",
 				actor_generation.map(|generation| (actor_id.as_str(), generation)),
@@ -511,34 +479,34 @@ async fn handle_request_start(
 	let Some(actor_handle) = actor_handle else {
 		let generation_mismatch =
 			actor_generation.is_some() && ctx.get_actor(&actor_id, None).is_some();
-		let (error_code, message) = if generation_mismatch {
+		let (refusal, error_code, message) = if generation_mismatch {
 			tracing::warn!(
 				actor_id = %actor_id,
 				?actor_generation,
 				"received request for stale actor generation"
 			);
 			(
+				protocol::AdmissionRefusal::ActorGenerationMismatch,
 				"envoy.actor_generation_mismatch",
 				"Actor generation does not match",
 			)
 		} else {
 			tracing::warn!(actor_id = %actor_id, ?actor_generation, "received request for unknown actor");
-			("envoy.actor_not_found", "Actor not found")
+			(
+				protocol::AdmissionRefusal::ActorNotFound,
+				"envoy.actor_not_found",
+				"Actor not found",
+			)
 		};
 		if request_stream {
-			drain_rejected_upload(
-				ctx,
-				connection_session,
-				&message_id,
-				&actor_id,
-				actor_generation,
-			);
+			complete_http_request(ctx, message_id.gateway_id, message_id.request_id);
 		}
 		send_error_response(
 			ctx,
 			response_stream.then_some(connection_session),
 			message_id.gateway_id,
 			message_id.request_id,
+			Some(refusal),
 			error_code,
 			message,
 			actor_generation.map(|generation| (actor_id.as_str(), generation)),
@@ -554,7 +522,6 @@ async fn handle_request_start(
 		HttpRequestRoute {
 			actor_id: actor_id.clone().to_string(),
 			actor_generation,
-			actor_admitted: true,
 			session: connection_session,
 			gateway_id: message_id.gateway_id,
 			request_id: message_id.request_id,
@@ -570,15 +537,13 @@ async fn handle_request_start(
 		})
 		.is_err()
 	{
-		ctx.http_request_routes
-			.remove(&[&message_id.gateway_id, &message_id.request_id]);
-		ctx.http_message_indices
-			.remove(&[&message_id.gateway_id, &message_id.request_id]);
+		complete_http_request(ctx, message_id.gateway_id, message_id.request_id);
 		send_error_response(
 			ctx,
 			response_stream.then_some(connection_session),
 			message_id.gateway_id,
 			message_id.request_id,
+			Some(protocol::AdmissionRefusal::ActorNotFound),
 			"envoy.actor_not_found",
 			"Actor stopped before accepting request",
 			actor_generation.map(|generation| (actor_id.as_str(), generation)),
@@ -587,65 +552,19 @@ async fn handle_request_start(
 	}
 }
 
-/// Keeps a short-lived drain route for a streamed upload whose start was refused.
-/// RequestStart is deliberately not application-acknowledged, so body frames may already be in
-/// flight when the rejection reaches Gateway; its finish, cancellation, abort, or connection
-/// close removes the state.
-fn drain_rejected_upload(
-	ctx: &mut EnvoyContext,
-	connection_session: u64,
-	message_id: &protocol::MessageId,
-	actor_id: &str,
-	actor_generation: Option<u32>,
-) {
-	let key: [&[u8]; 2] = [&message_id.gateway_id, &message_id.request_id];
-	ctx.http_message_indices.insert(&key, 1);
-	ctx.http_request_routes.insert(
-		&key,
-		HttpRequestRoute {
-			actor_id: actor_id.to_string(),
-			actor_generation,
-			actor_admitted: false,
-			session: connection_session,
-			gateway_id: message_id.gateway_id,
-			request_id: message_id.request_id,
-		},
-	);
-}
-
 async fn handle_request_chunk(
 	ctx: &mut EnvoyContext,
 	message_id: protocol::MessageId,
 	chunk: protocol::ToEnvoyRequestChunk,
 ) {
-	let route = ctx
-		.http_request_routes
-		.get(&[&message_id.gateway_id, &message_id.request_id])
-		.map(|route| {
-			(
-				route.actor_id.clone(),
-				route.actor_generation,
-				route.actor_admitted,
-			)
-		});
-
-	if let Some((actor_id, actor_generation, actor_admitted)) = &route {
-		if !actor_admitted {
-			if chunk.finish {
-				ctx.http_request_routes
-					.remove(&[&message_id.gateway_id, &message_id.request_id]);
-				ctx.http_message_indices
-					.remove(&[&message_id.gateway_id, &message_id.request_id]);
-			}
-			return;
-		}
-		if let Some(actor) = ctx.get_actor(actor_id, *actor_generation) {
+	if let Some(route) = ctx.http_request_route(&message_id) {
+		if let Some(actor) = ctx.get_actor(&route.actor_id, route.actor_generation) {
 			let _ = actor.handle.send(crate::actor::ToActor::ReqChunk {
 				message_id: message_id.clone(),
 				chunk,
 			});
 		} else {
-			tracing::warn!(actor_id = %actor_id, "received request chunk for unknown actor");
+			tracing::warn!(actor_id = %route.actor_id, "received request chunk for unknown actor");
 		}
 	} else {
 		tracing::warn!(
@@ -659,6 +578,7 @@ async fn handle_request_chunk(
 			None,
 			message_id.gateway_id,
 			message_id.request_id,
+			None,
 			"envoy.request_not_found",
 			"Request start was not delivered",
 			None,
@@ -673,23 +593,13 @@ fn handle_request_abort(
 	abort: protocol::ToEnvoyRequestAbort,
 	cancellation_key: Option<HttpRequestCancellationKey>,
 ) {
-	let route = ctx
-		.http_request_routes
-		.get(&[&message_id.gateway_id, &message_id.request_id])
-		.map(|route| {
-			(
-				route.actor_id.clone(),
-				route.actor_generation,
-				route.actor_admitted,
-			)
+	if let Some(route) = ctx.http_request_route(&message_id)
+		&& let Some(actor) = ctx.get_actor(&route.actor_id, route.actor_generation)
+	{
+		let _ = actor.handle.send(crate::actor::ToActor::ReqAbort {
+			message_id: message_id.clone(),
+			reason: abort.reason,
 		});
-	if let Some((actor_id, actor_generation, true)) = &route {
-		if let Some(actor) = ctx.get_actor(actor_id, *actor_generation) {
-			let _ = actor.handle.send(crate::actor::ToActor::ReqAbort {
-				message_id: message_id.clone(),
-				reason: abort.reason,
-			});
-		}
 	}
 	if let Some(cancellation_key) = cancellation_key {
 		let now = crate::time::Instant::now();
@@ -711,6 +621,48 @@ fn handle_request_abort(
 		.remove(&[&message_id.gateway_id, &message_id.request_id]);
 }
 
+/// Releases a WebSocket's route when dropped. The engine closes an actor's sockets itself when
+/// the actor stops and sends the envoy no close for them, so the actor's side of each socket
+/// carries this. A hibernatable socket outlives its actor and keeps its route.
+pub struct WebSocketRouteGuard {
+	shared: Option<std::sync::Arc<crate::context::SharedContext>>,
+	gateway_id: protocol::GatewayId,
+	request_id: protocol::RequestId,
+}
+
+impl WebSocketRouteGuard {
+	pub(crate) fn keep_route(mut self) {
+		self.shared = None;
+	}
+}
+
+impl Drop for WebSocketRouteGuard {
+	fn drop(&mut self) {
+		if let Some(shared) = &self.shared {
+			let _ = crate::envoy::send_to_envoy_tx(
+				shared,
+				crate::envoy::ToEnvoyMessage::WebSocketEnded {
+					gateway_id: self.gateway_id,
+					request_id: self.request_id,
+				},
+			);
+		}
+	}
+}
+
+pub(crate) fn remove_websocket_route(
+	ctx: &mut EnvoyContext,
+	gateway_id: protocol::GatewayId,
+	request_id: protocol::RequestId,
+) {
+	ctx.request_to_actor.remove(&[&gateway_id, &request_id]);
+	ctx.shared
+		.live_tunnel_requests
+		.lock()
+		.expect("shared live tunnel request registry poisoned")
+		.remove(&make_ws_key(&gateway_id, &request_id));
+}
+
 async fn handle_ws_open(
 	ctx: &mut EnvoyContext,
 	message_id: protocol::MessageId,
@@ -725,16 +677,22 @@ async fn handle_ws_open(
 	let Some(actor_handle) = actor_handle else {
 		let generation_mismatch =
 			actor_generation.is_some() && ctx.get_actor(&actor_id, None).is_some();
-		let reason = if generation_mismatch {
+		let (refusal, reason) = if generation_mismatch {
 			tracing::warn!(
 				actor_id = %actor_id,
 				?actor_generation,
 				"received ws open for stale actor generation"
 			);
-			"envoy.actor_generation_mismatch"
+			(
+				protocol::AdmissionRefusal::ActorGenerationMismatch,
+				"envoy.actor_generation_mismatch",
+			)
 		} else {
 			tracing::warn!(actor_id = %actor_id, ?actor_generation, "received ws open for unknown actor");
-			"envoy.actor_not_found"
+			(
+				protocol::AdmissionRefusal::ActorNotFound,
+				"envoy.actor_not_found",
+			)
 		};
 
 		ws_send(
@@ -746,6 +704,7 @@ async fn handle_ws_open(
 						code: Some(1011),
 						reason: Some(reason.to_string().into()),
 						hibernate: false,
+						refusal: Some(refusal),
 					},
 				),
 			}),
@@ -754,6 +713,19 @@ async fn handle_ws_open(
 		return;
 	};
 
+	// A route that already exists belongs to a hibernating socket its gateway opens again.
+	let reopened = ctx
+		.request_to_actor
+		.contains_key(&[&message_id.gateway_id, &message_id.request_id]);
+	let route = if actor_generation.is_some() && !reopened {
+		Some(WebSocketRouteGuard {
+			shared: Some(ctx.shared.clone()),
+			gateway_id: message_id.gateway_id,
+			request_id: message_id.request_id,
+		})
+	} else {
+		None
+	};
 	ctx.request_to_actor.insert(
 		&[&message_id.gateway_id, &message_id.request_id],
 		WebSocketRoute {
@@ -782,16 +754,11 @@ async fn handle_ws_open(
 			message_id: message_id.clone(),
 			path: open.path.to_string(),
 			headers,
+			route,
 		})
 		.is_err()
 	{
-		ctx.request_to_actor
-			.remove(&[&message_id.gateway_id, &message_id.request_id]);
-		ctx.shared
-			.live_tunnel_requests
-			.lock()
-			.expect("shared live tunnel request registry poisoned")
-			.remove(&make_ws_key(&message_id.gateway_id, &message_id.request_id));
+		remove_websocket_route(ctx, message_id.gateway_id, message_id.request_id);
 		ws_send(
 			&ctx.shared,
 			protocol::ToRivet::ToRivetTunnelMessage(protocol::ToRivetTunnelMessage {
@@ -801,6 +768,7 @@ async fn handle_ws_open(
 						code: Some(1011),
 						reason: Some(("envoy.actor_not_found".to_string()).into()),
 						hibernate: false,
+						refusal: Some(protocol::AdmissionRefusal::ActorNotFound),
 					},
 				),
 			}),
@@ -858,13 +826,37 @@ fn handle_ws_close(
 		}
 	}
 
-	ctx.request_to_actor
-		.remove(&[&message_id.gateway_id, &message_id.request_id]);
-	ctx.shared
-		.live_tunnel_requests
-		.lock()
-		.expect("shared live tunnel request registry poisoned")
-		.remove(&make_ws_key(&message_id.gateway_id, &message_id.request_id));
+	remove_websocket_route(ctx, message_id.gateway_id, message_id.request_id);
+}
+
+/// Ends a WebSocket its actor closed. Only the generation that closed it hears about it: a
+/// later generation can hold the same hibernatable socket.
+pub(crate) fn handle_ws_closed_by_actor(
+	ctx: &mut EnvoyContext,
+	actor_id: &str,
+	actor_generation: u32,
+	message_id: protocol::MessageId,
+	close: protocol::ToEnvoyWebSocketClose,
+) {
+	let owns_route = ctx
+		.request_to_actor
+		.get(&[&message_id.gateway_id, &message_id.request_id])
+		.is_some_and(|route| {
+			route.actor_id == actor_id
+				&& route
+					.actor_generation
+					.is_none_or(|generation| generation == actor_generation)
+		});
+	if !owns_route {
+		return;
+	}
+
+	remove_websocket_route(ctx, message_id.gateway_id, message_id.request_id);
+	if let Some(actor) = ctx.get_actor(actor_id, Some(actor_generation)) {
+		let _ = actor
+			.handle
+			.send(crate::actor::ToActor::WsClose { message_id, close });
+	}
 }
 
 pub fn send_hibernatable_ws_message_ack(
@@ -928,11 +920,18 @@ pub async fn send_or_buffer_tunnel_message(
 	}
 }
 
+/// Answers a request with a 503 carrying `error_code`. `refusal` marks one the actor never
+/// admitted, which the gateway may send again; the header alone never does.
+#[allow(
+	clippy::too_many_arguments,
+	reason = "each argument is one part of the reply"
+)]
 async fn send_error_response(
 	ctx: &EnvoyContext,
 	connection_session: Option<u64>,
 	gateway_id: protocol::GatewayId,
 	request_id: protocol::RequestId,
+	refusal: Option<protocol::AdmissionRefusal>,
 	error_code: &str,
 	message: &str,
 	actor: Option<(&str, u32)>,
@@ -970,6 +969,7 @@ async fn send_error_response(
 					.collect(),
 				body: Some(body.into()),
 				stream: false,
+				refusal,
 			},
 		),
 	});

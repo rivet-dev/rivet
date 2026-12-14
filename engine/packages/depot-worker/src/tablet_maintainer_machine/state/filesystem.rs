@@ -400,6 +400,29 @@ fn needs_record_for_trim(state: &MaintainerState, key: &VolumeLogKey) -> bool {
 		})
 }
 
+/// Whether a loaded volume without an in-sync quorum would gain nothing from registering for
+/// apply, so its cold record is not read. Without a stored row there is no record to register
+/// it from. With one, registration is worth its object-store read only when a member holds
+/// entries above the row's cold position, which apply or a stop proof may need to move to
+/// cold. Otherwise every entry any member holds is already cold.
+///
+/// This is the leftover of an open refused without a quorum: its members were loaded at the
+/// row the open read, so they hold nothing above it. Every such refusal ends the cold open and
+/// keeps its row as the stored row, and refusals come in bursts while shards shed load, so
+/// registering each leftover would add one unmeasured cold read per refused open exactly when
+/// the tablet is overloaded. The next open that reaches a quorum registers the volume, and so
+/// does a member observation that shows an entry above cold. Gating the offers made when an
+/// open ends was rejected: the full pass offers every loaded volume, and this function is the
+/// one rule both passes apply.
+fn nothing_to_apply_without_quorum(loaded: &super::LoadedVolume) -> bool {
+	loaded.stored_row.as_ref().is_none_or(|row| {
+		loaded
+			.members
+			.values()
+			.all(|replica| replica.appended.volume_seq <= row.cold.volume_seq)
+	})
+}
+
 fn load_for(state: &mut MaintainerState, key: VolumeLogKey, purpose: LoadPurpose) {
 	if state.filesystem.volumes.contains_key(&key) {
 		return;
@@ -424,7 +447,6 @@ fn load_for(state: &mut MaintainerState, key: VolumeLogKey, purpose: LoadPurpose
 	// A delete applying the tail its tombstones kept reads it from one tombstone holding it:
 	// the delete fixed that tail from a quorum, and other members may already be forgotten.
 	if loaded.creation.is_none()
-		&& loaded.stored_row.is_none()
 		&& purpose == LoadPurpose::Register
 		&& !draining
 		&& !super::membership::quorum(&state.tablet.replica_set, |worker| {
@@ -432,7 +454,8 @@ fn load_for(state: &mut MaintainerState, key: VolumeLogKey, purpose: LoadPurpose
 				.members
 				.get(worker)
 				.is_some_and(|r| r.status == VolumeLogReplicaStatus::InSync)
-		}) {
+		}) && nothing_to_apply_without_quorum(loaded)
+	{
 		return;
 	}
 	if let Some(record) = state

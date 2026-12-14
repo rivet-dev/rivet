@@ -1209,6 +1209,7 @@ impl Sessions {
 							epoch,
 							&self.remote.pool,
 							sqlite_embedded::guard::ConnectionGuard {
+								max_page_count: 0,
 								max_result_bytes: self.remote.max_response_bytes as u64,
 								..Default::default()
 							},
@@ -1411,8 +1412,7 @@ impl RefusalBackoff {
 
 	/// Waits before the next send of a request refused with `hint_ms`, and returns whether it
 	/// may be sent: `false` without waiting once the lane no longer owns the actor or the wait
-	/// would end past the budget, and `false` after the wait when the lane lost the actor
-	/// meanwhile.
+	/// would end past the budget, and `false` after the wait if ownership or the budget expired.
 	async fn wait(
 		&mut self,
 		hint_ms: u64,
@@ -1430,7 +1430,7 @@ impl RefusalBackoff {
 		}
 		self.clock.sleep_until(wake).await?;
 		self.ceiling_ms = (ceiling_ms * 2).min(REFUSAL_MAX_BACKOFF_MS);
-		Ok(guard())
+		Ok(guard() && self.clock.observe()?.boot_ms < self.deadline)
 	}
 }
 
@@ -1503,11 +1503,13 @@ pub(super) async fn execute_pages(
 				arrived_boot_ms,
 			)?),
 		};
-		if !backoff.wait(hint_ms, guard).await? {
-			// The runtime gets the refusal and restarts its transaction, so the stage the
-			// refused request kept is aborted rather than met by that restart.
-			page_protocol::abandon_stage(stage, database).await;
-			return Err(error);
+		match backoff.wait(hint_ms, guard).await {
+			Ok(true) => {}
+			stopped => {
+				// The runtime can restart its transaction after this request fails.
+				page_protocol::abandon_stage(stage, database).await;
+				return Err(stopped.err().unwrap_or(error));
+			}
 		}
 		tracing::debug!(
 			hint_ms,
@@ -1517,15 +1519,16 @@ pub(super) async fn execute_pages(
 }
 
 /// The hint of a page request that depot refused without running it, or `None` for every other
-/// error. A cold read refusal qualifies for any page request. A write refusal qualifies only for
-/// a single-request commit: a staged commit's refused write does not keep its stage, so it
-/// returns to the runtime, which restarts the transaction.
+/// error. Cold read refusals qualify for any page request. Write refusals qualify for an inline
+/// commit or for opening a stage, which checks the apply backlog before accepting any pages.
+/// A refused write after the stage opens can discard it, so it returns to the runtime.
 fn refused_page_request_hint_ms(message: &p::ToRivet, error: &anyhow::Error) -> Option<u64> {
 	if let Some(hint_ms) = refused_cold_read_hint_ms(error) {
 		return Some(hint_ms);
 	}
 	match message {
-		p::ToRivet::ToRivetSqliteCommitRequest(_) => refused_write_hint_ms(error),
+		p::ToRivet::ToRivetSqliteCommitRequest(_)
+		| p::ToRivet::ToRivetSqliteCommitStageBeginRequest(_) => refused_write_hint_ms(error),
 		_ => None,
 	}
 }

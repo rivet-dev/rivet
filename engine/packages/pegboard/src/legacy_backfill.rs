@@ -87,27 +87,24 @@ const CLAIM_RETRY_MAX_INTERVAL: Duration = Duration::from_secs(5);
 /// before the sleep, then the claim, the fork, the old actor's destroy and the copy's confirm.
 const MOVE_AFTER_STOP_MS: u64 = 15_000;
 
-/// Legacy: the longest an old actor's stop runs once a move put it to sleep. The actor state
-/// machine ends an unacknowledged stop as lost once the longer of the stop and node lost
-/// thresholds, plus its margin, has passed, and an acknowledged stop once the actor lost
-/// threshold plus the margin has. A valid config keeps the actor lost threshold at least the other
-/// two, but the longest of the three is taken so it bounds every stop either way.
+/// Legacy: the longest an old actor's stop runs once a move put it to sleep, unless its node
+/// acknowledges the stop. The actor state machine ends an unacknowledged stop as lost once the
+/// longer of the stop and node lost thresholds, plus its margin, has passed. An acknowledged stop
+/// has no deadline: it runs for as long as its node lives, and a move that outlasts it fails with
+/// [`StillStopping`] for the next page to resume.
 pub(crate) fn actor_stop_deadline_ms(pegboard: &rivet_config::config::Pegboard) -> u64 {
 	pegboard
 		.actor_stop_threshold()
 		.max(pegboard.envoy_lost_threshold())
-		.max(pegboard.actor_lost_threshold())
 		.saturating_add(crate::actor_machine::STOP_LOST_MARGIN_MS)
 }
 
 /// Legacy: the page timeout the backfill runs under: `pegboard.backfill.page_timeout_ms`, raised
 /// when shorter so that the soft deadline at half a page leaves a page's first move a whole
-/// [`actor_stop_deadline_ms`] plus [`MOVE_AFTER_STOP_MS`]. A healthy actor's stop then never
-/// outlasts the move that started it, however long it takes. The page deadlines, the moving
-/// mark's lifetime and the namespace machine's page retry all use it. A shorter configured
-/// timeout is raised rather than refused at load, so a deployment that raised a threshold still
-/// starts. The default timeout is raised too: an acknowledged stop may run the whole default
-/// actor lost threshold.
+/// [`actor_stop_deadline_ms`] plus [`MOVE_AFTER_STOP_MS`]. A stop its node never acknowledges then
+/// never outlasts the move that started it. The page deadlines, the moving mark's lifetime and
+/// the namespace machine's page retry all use it. A shorter configured timeout is raised rather
+/// than refused at load, so a deployment that raised a threshold still starts.
 pub(crate) fn page_timeout_ms(pegboard: &rivet_config::config::Pegboard) -> u64 {
 	let first_move_ms = actor_stop_deadline_ms(pegboard).saturating_add(MOVE_AFTER_STOP_MS);
 	pegboard
@@ -2166,8 +2163,9 @@ async fn wait_old_ended(
 /// An actor still starting, running or stopping at `deadline_boot_ms` fails the move with
 /// [`StillStopping`]: a claim then would fence a runtime whose shutdown save has not committed.
 /// The move's undo keeps its mark, so the actor stays asleep once it stops, and the next page
-/// resumes the stop. Its stop deadline bounds how long it stops, and the page timeout leaves a
-/// page's first move more time than that; see [`page_timeout_ms`].
+/// resumes the stop. An unacknowledged stop's deadline bounds how long it stops, and the page
+/// timeout leaves a page's first move more time than that; see [`page_timeout_ms`]. An
+/// acknowledged stop has no deadline, so a slow shutdown may take several pages.
 async fn sleep_old(
 	ctx: &EngineContext,
 	legacy_volume: &VolumeKey,

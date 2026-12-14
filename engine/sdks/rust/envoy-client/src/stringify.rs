@@ -340,6 +340,7 @@ pub fn stringify_to_rivet(message: &protocol::ToRivet) -> String {
 				val.data.statements.len()
 			)
 		}
+		protocol::ToRivet::ToRivetRouteClosed => "ToRivetRouteClosed".to_string(),
 		protocol::ToRivet::ToRivetTunnelMessage(val) => {
 			format!(
 				"ToRivetTunnelMessage{{messageId: {}, messageKind: {}}}",
@@ -446,6 +447,12 @@ pub fn stringify_to_envoy(message: &protocol::ToEnvoy) -> String {
 				"ToEnvoyPreConnect{{workerId: {}, envoyConnections: {}}}",
 				uuid::Uuid::from_bytes(val.worker_id),
 				val.envoy_connections
+			)
+		}
+		protocol::ToEnvoy::ToEnvoyRouteBind(val) => {
+			format!(
+				"ToEnvoyRouteBind{{actorId: {}, generation: {}}}",
+				val.actor_id, val.generation
 			)
 		}
 	}

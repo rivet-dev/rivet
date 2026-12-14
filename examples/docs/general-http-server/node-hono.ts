@@ -1,9 +1,6 @@
 import { serve } from "@hono/node-server";
 import { Hono } from "hono";
-import { actor, setup } from "rivetkit";
-
-const counter = actor({ actions: {} });
-const registry = setup({ use: { counter } });
+import { registry } from "./registry.ts";
 
 registry.start();
 

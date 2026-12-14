@@ -1,10 +1,7 @@
 use std::{collections::HashMap, sync::Arc};
 
 use anyhow::Result;
-use napi::{
-	Env, JsObject,
-	bindgen_prelude::{Buffer, Promise},
-};
+use napi::{Env, JsObject, bindgen_prelude::Promise};
 use napi_derive::napi;
 use rivetkit_core::{
 	ActorContext as CoreActorContext, ActorHttpResponse, HTTP_BODY_STREAM_CHANNEL_CAPACITY,
@@ -16,6 +13,8 @@ use tokio::sync::{Mutex, mpsc};
 use crate::{
 	actor_context::ActorContext,
 	actor_factory::{CallbackTsfn, TsfnPayloadSummary, callback_error, log_tsfn_invocation},
+	async_promise::spawn_promise,
+	buffer::Buffer,
 	cancellation_token::CancellationToken,
 };
 
@@ -65,17 +64,8 @@ impl HttpResponseBodyStream {
 			closed_tx: tx,
 		}
 	}
-}
 
-#[napi]
-impl HttpResponseBodyStream {
-	#[napi]
-	pub async fn cancelled(&self) {
-		self.closed_tx.closed().await;
-	}
-
-	#[napi]
-	pub async fn write(&self, chunk: Buffer) -> napi::Result<()> {
+	async fn write_body(&self, chunk: Buffer) -> napi::Result<()> {
 		let tx = self.tx.lock().await;
 		let tx = tx.as_ref().ok_or_else(|| {
 			napi::Error::from_reason("http response body stream is already closed")
@@ -91,8 +81,7 @@ impl HttpResponseBodyStream {
 		Ok(())
 	}
 
-	#[napi]
-	pub async fn end(&self) -> napi::Result<()> {
+	async fn end_body(&self) -> napi::Result<()> {
 		let mut tx = self.tx.lock().await;
 		let tx = tx.take().ok_or_else(|| {
 			napi::Error::from_reason("http response body stream is already closed")
@@ -105,8 +94,7 @@ impl HttpResponseBodyStream {
 		.map_err(|_| napi::Error::from_reason("http response body stream receiver dropped"))
 	}
 
-	#[napi]
-	pub async fn error(&self, message: String) -> napi::Result<()> {
+	async fn error_body(&self, message: String) -> napi::Result<()> {
 		let mut tx = self.tx.lock().await;
 		let tx = tx.take().ok_or_else(|| {
 			napi::Error::from_reason("http response body stream is already closed")
@@ -117,8 +105,39 @@ impl HttpResponseBodyStream {
 	}
 }
 
+#[napi]
+impl HttpResponseBodyStream {
+	#[napi(ts_return_type = "Promise<void>")]
+	pub fn cancelled(&self, env: Env) -> napi::Result<JsObject> {
+		let closed_tx = self.closed_tx.clone();
+		spawn_promise(env, async move {
+			closed_tx.closed().await;
+			Ok(())
+		})
+	}
+
+	#[napi(ts_return_type = "Promise<void>")]
+	pub fn write(&self, env: Env, chunk: Buffer) -> napi::Result<JsObject> {
+		let stream = self.clone();
+		spawn_promise(env, async move { stream.write_body(chunk).await })
+	}
+
+	#[napi(ts_return_type = "Promise<void>")]
+	pub fn end(&self, env: Env) -> napi::Result<JsObject> {
+		let stream = self.clone();
+		spawn_promise(env, async move { stream.end_body().await })
+	}
+
+	#[napi(ts_return_type = "Promise<void>")]
+	pub fn error(&self, env: Env, message: String) -> napi::Result<JsObject> {
+		let stream = self.clone();
+		spawn_promise(env, async move { stream.error_body(message).await })
+	}
+}
+
 /// JavaScript-facing reader for a streaming actor HTTP request.
 #[napi]
+#[derive(Clone)]
 pub struct HttpRequestBodyStream {
 	// Core can include bytes received with the request-start message. They must be
 	// delivered before subsequent chunks from the stream channel.
@@ -135,12 +154,8 @@ impl HttpRequestBodyStream {
 			cancel: tokio_util::sync::CancellationToken::new(),
 		}
 	}
-}
 
-#[napi]
-impl HttpRequestBodyStream {
-	#[napi]
-	pub async fn read(&self) -> napi::Result<Option<Buffer>> {
+	async fn read_body(&self) -> napi::Result<Option<Buffer>> {
 		if self.cancel.is_cancelled() {
 			return Ok(None);
 		}
@@ -171,12 +186,28 @@ impl HttpRequestBodyStream {
 		}
 	}
 
-	#[napi]
-	pub async fn cancel(&self) -> napi::Result<()> {
+	async fn cancel_body(&self) {
 		self.cancel.cancel();
 		self.initial_body.lock().await.take();
 		self.rx.lock().await.take();
-		Ok(())
+	}
+}
+
+#[napi]
+impl HttpRequestBodyStream {
+	#[napi(ts_return_type = "Promise<Buffer | null>")]
+	pub fn read(&self, env: Env) -> napi::Result<JsObject> {
+		let stream = self.clone();
+		spawn_promise(env, async move { stream.read_body().await })
+	}
+
+	#[napi(ts_return_type = "Promise<void>")]
+	pub fn cancel(&self, env: Env) -> napi::Result<JsObject> {
+		let stream = self.clone();
+		spawn_promise(env, async move {
+			stream.cancel_body().await;
+			Ok(())
+		})
 	}
 }
 
@@ -192,7 +223,7 @@ pub(crate) async fn call_request(
 
 	log_tsfn_invocation(callback_name, &payload);
 	let promise = callback
-		.call_async::<Promise<JsHttpResponse>>(Ok(payload))
+		.call_async::<Promise<JsHttpResponse>>(payload)
 		.await
 		.map_err(|error| callback_error(callback_name, error))?;
 	let response = promise
@@ -207,10 +238,7 @@ pub(crate) async fn call_request(
 		Response::from_parts(
 			status,
 			headers,
-			response
-				.body
-				.unwrap_or_else(|| Buffer::from(Vec::new()))
-				.to_vec(),
+			response.body.map(Buffer::into_vec).unwrap_or_default(),
 		)
 		.map(ActorHttpResponse::Buffered)
 	}

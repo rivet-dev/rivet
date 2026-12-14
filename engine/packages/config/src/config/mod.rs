@@ -212,6 +212,11 @@ impl Root {
 				"outbound.max_redirects is deprecated and ignored because the engine follows no redirects; remove it from the config"
 			);
 		}
+		if self.pegboard().legacy_sets_actor_lost_threshold() {
+			tracing::warn!(
+				"pegboard.actor_lost_threshold is deprecated and ignored because acknowledged actor starts and stops wait on node liveness; remove it from the config"
+			);
+		}
 		self.guard().validate()?;
 		self.pegboard().validate()?;
 		self.epoxy().validate()?;
