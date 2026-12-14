@@ -3124,11 +3124,16 @@ pub fn actor_json(
 	destroy_unix_ms: Option<i64>,
 	lost_unix_ms: Option<i64>,
 ) -> Result<Value> {
-	let (connectable_unix_ms, sleep_unix_ms, scale_up_started_unix_ms) = match phase {
-		Some(wire::ActorPhase::Running(running)) => (running.connectable_unix_ms, None, None),
-		Some(wire::ActorPhase::Sleeping(sleeping)) => (None, sleeping.sleep_unix_ms, None),
+	let (node_key, connectable_unix_ms, sleep_unix_ms, scale_up_started_unix_ms) = match phase {
+		Some(wire::ActorPhase::Running(running)) => (
+			Some(&*running.allocation.envoy_key),
+			running.connectable_unix_ms,
+			None,
+			None,
+		),
+		Some(wire::ActorPhase::Sleeping(sleeping)) => (None, None, sleeping.sleep_unix_ms, None),
 		Some(wire::ActorPhase::PendingScaleUp(scaling)) => {
-			(None, None, Some(scaling.started_unix_ms))
+			(None, None, None, Some(scaling.started_unix_ms))
 		}
 		Some(
 			wire::ActorPhase::Initializing(_)
@@ -3139,7 +3144,7 @@ pub fn actor_json(
 			| wire::ActorPhase::MigratingFromV2(_)
 			| wire::ActorPhase::DelegatedToV2,
 		)
-		| None => (None, None, None),
+		| None => (None, None, None, None),
 	};
 
 	Ok(json!({
@@ -3148,6 +3153,7 @@ pub fn actor_json(
 		"key": actor.key.as_deref().map(actor_key::to_slash).unwrap_or_default(),
 		"namespace": namespace,
 		"pool": actor.pool_name,
+		"node_key": node_key,
 		"create_ts": actor.create_unix_ms,
 		"start_ts": null,
 		"pending_allocation_ts": null,
@@ -3159,4 +3165,43 @@ pub fn actor_json(
 		"lost_ts": lost_unix_ms,
 		"forked_from": forked_from_json(actor)?,
 	}))
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	#[test]
+	fn actor_node_key_tracks_the_running_allocation() -> Result<()> {
+		let actor = wire::ActorData {
+			actor_id: Id::V1([0; 18]).as_bytes().into(),
+			pool_name: "default".into(),
+			name: "counter".into(),
+			key: None,
+			input: None,
+			create_unix_ms: 1,
+			legacy_namespace: None,
+			forked_from: None,
+			legacy_moved_from: None,
+		};
+		let running = wire::ActorPhase::Running(wire::Running {
+			allocation: wire::ActorAllocation {
+				envoy_key: "node-a".into(),
+				worker_id: vec![1; 16].into(),
+				connection_id: vec![2; 16].into(),
+			},
+			connectable_unix_ms: None,
+		});
+		let sleeping = wire::ActorPhase::Sleeping(wire::Sleeping {
+			wake_retries: 0,
+			sleep_unix_ms: Some(3),
+		});
+
+		let render = |phase| actor_json(&actor, phase, "default", None, None);
+		assert_eq!(render(Some(&running))?["node_key"], "node-a");
+		for phase in [Some(&sleeping), None] {
+			assert_eq!(render(phase)?.get("node_key"), Some(&Value::Null));
+		}
+		Ok(())
+	}
 }
