@@ -190,7 +190,8 @@ pub fn classify(has_data: bool, phase: Option<&wire::ActorPhase>) -> V3Actor {
 			| wire::ActorPhase::Starting(_)
 			| wire::ActorPhase::Running(_)
 			| wire::ActorPhase::Stopping(_)
-			| wire::ActorPhase::Sleeping(_),
+			| wire::ActorPhase::Sleeping(_)
+			| wire::ActorPhase::PendingScaleUp(_),
 		) => {
 			// An actor whose data is not written yet is still being created.
 			if has_data {

@@ -206,7 +206,7 @@ impl EphemeralStateMachine for MigratorStateMachine {
 				return;
 			}
 			RuntimeEvent::Input(Event::SettingsChanged { settings }) => {
-				on_settings(state, settings, out);
+				on_settings(state, settings, now, out);
 			}
 			RuntimeEvent::Input(Event::ReadTargetGroupResponse { op, result }) => {
 				on_target_group(state, op, result, now, out);
@@ -530,11 +530,10 @@ fn on_loaded(state: &mut State, op: OpId, result: LoadResult, now: Clocks, out: 
 		start_pass(state, now);
 	}
 	if let Some(pass) = &state.pass
-		&& let Some(ended_at) = pass.ended_at
+		&& pass.ended_at.is_some()
 	{
 		state.listing = Listing::PassDone;
-		let start_at = ended_at.saturating_add(state.settings.pass_interval_ms as i64);
-		out.arm_timer_at(Timer::Pass, boot_at(now, start_at));
+		rearm_pass_timer(state, now, out);
 	}
 
 	for record in in_flight {
@@ -896,15 +895,23 @@ fn placed_v3_actor_id(
 /// Applies new settings. The group is read by the state machine, never carried in, so the
 /// settings keep the group known for their namespace; a retarget reads the new namespace's group,
 /// and admissions wait for it.
-fn on_settings(state: &mut State, mut settings: Settings, out: &mut Effects) {
+///
+/// A changed pass interval rearms a waiting pass timer from the end of the last pass, so a shorter
+/// interval starts the next pass without waiting out the old one.
+fn on_settings(state: &mut State, mut settings: Settings, now: Clocks, out: &mut Effects) {
 	let same_namespace = settings.target_namespace == state.settings.target_namespace;
 	let was_enabled = state.settings.enabled;
+	let interval_changed = settings.pass_interval_ms != state.settings.pass_interval_ms;
 	if same_namespace {
 		settings.target_group = state.settings.target_group;
 	} else {
 		settings.target_group = None;
 	}
 	state.settings = settings;
+
+	if interval_changed {
+		rearm_pass_timer(state, now, out);
+	}
 
 	let group_current = same_namespace && (was_enabled || !state.settings.enabled);
 	if group_current {
@@ -915,6 +922,19 @@ fn on_settings(state: &mut State, mut settings: Settings, out: &mut Effects) {
 	if state.phase == Phase::Running {
 		read_target_group(state, out);
 	}
+}
+
+/// Arms the pass timer for the end of the last pass plus the current interval while the migrator
+/// waits between passes. A start time already past fires the timer at once.
+fn rearm_pass_timer(state: &State, now: Clocks, out: &mut Effects) {
+	if state.listing != Listing::PassDone {
+		return;
+	}
+	let Some(ended_at) = state.pass.as_ref().and_then(|pass| pass.ended_at) else {
+		return;
+	};
+	let start_at = ended_at.saturating_add(state.settings.pass_interval_ms as i64);
+	out.arm_timer_at(Timer::Pass, boot_at(now, start_at));
 }
 
 /// The canonical V3 key of a key V2 stored in its slash form, or `None` when the V2 key is not

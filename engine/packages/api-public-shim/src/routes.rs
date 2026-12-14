@@ -947,7 +947,9 @@ pub(crate) async fn unverified_v2(
 			serde_html_form::to_string(&query)?
 		),
 	};
-	let headers = proxy::forward_headers(&parts.headers, &proxy::V2Credentials::Client, false)?;
+	// V2's API does not read the host, and `api_urls` may be behind a host-routed proxy.
+	let headers =
+		proxy::forward_headers(&parts.headers, &proxy::V2Credentials::Client, false, false)?;
 	let body = match raw.is_empty() {
 		true => None,
 		false => Some(raw),
@@ -1259,10 +1261,12 @@ async fn create_actor_inner(
 			wire::TryStartOutcome::TryStartDelegatedToV2 => return Ok(Created::DelegatedToV2),
 			// Legacy: only an unprefixed actor the backfill moves answers `LegacyMoving`, and
 			// creates go to the group.
+			// A pool without nodes still creates the actor, which starts once a node connects.
 			wire::TryStartOutcome::TryStartWaiting
 			| wire::TryStartOutcome::TryStartStarting(_)
 			| wire::TryStartOutcome::TryStartRunning(_)
 			| wire::TryStartOutcome::TryStartFull
+			| wire::TryStartOutcome::TryStartNoNodes
 			| wire::TryStartOutcome::TryStartLegacyMoving => {}
 		}
 		*progress = CreateProgress::Acknowledged(actor_id);
@@ -1371,7 +1375,8 @@ where
 		| wire::TryStartOutcome::TryStartFull
 		| wire::TryStartOutcome::TryStartLegacyMoving
 		| wire::TryStartOutcome::TryStartMigratingFromV2
-		| wire::TryStartOutcome::TryStartDelegatedToV2 => Ok(LegacyCreateStep::Sent(outcome)),
+		| wire::TryStartOutcome::TryStartDelegatedToV2
+		| wire::TryStartOutcome::TryStartNoNodes => Ok(LegacyCreateStep::Sent(outcome)),
 	}
 }
 
@@ -1784,6 +1789,7 @@ async fn fork_actor_inner(
 				| wire::TryStartOutcome::TryStartStarting(_)
 				| wire::TryStartOutcome::TryStartRunning(_)
 				| wire::TryStartOutcome::TryStartFull
+				| wire::TryStartOutcome::TryStartNoNodes
 				| wire::TryStartOutcome::TryStartLegacyMoving => {}
 			}
 			created = true;
@@ -1934,7 +1940,8 @@ fn fork_outcome(res: &wire::ActorReadResponse) -> ForkOutcome {
 		wire::ActorPhase::Starting(_)
 		| wire::ActorPhase::Running(_)
 		| wire::ActorPhase::Stopping(_)
-		| wire::ActorPhase::Sleeping(_) => ForkOutcome::Forked,
+		| wire::ActorPhase::Sleeping(_)
+		| wire::ActorPhase::PendingScaleUp(_) => ForkOutcome::Forked,
 		// A fork's own actor is never held or delegated, since neither is forked; one at its id
 		// belongs to V2.
 		wire::ActorPhase::MigratingFromV2(_) | wire::ActorPhase::DelegatedToV2 => {
@@ -2603,10 +2610,11 @@ pub async fn sleep_actor(
 	Ok(send_actor_event(&ctx, &namespace, actor_id, wire::ActorEvent::Sleep, v2_call).await?)
 }
 
-/// Moves the actor to a new allocation, as main's reschedule does: a running or stopping actor
-/// is stopped and allocated again, and a sleeping actor is allocated now. An actor that is
-/// still being created or started is left alone, since it is already allocating, and a
-/// destroyed actor has nothing to reschedule. The request body is ignored.
+/// Moves the actor to a new allocation, as main's reschedule does. The request reaches the actor
+/// whatever phase it is in, and the actor's state machine decides what it means there: a running
+/// or stopping actor is stopped and allocated again, a sleeping one is allocated now, one still
+/// starting is stopped and allocated again once it runs, and a destroyed one ignores it. The
+/// request body is ignored.
 pub async fn reschedule_actor(
 	State(ctx): State<EngineContext>,
 	Path(actor_id): Path<String>,
@@ -2618,22 +2626,20 @@ pub async fn reschedule_actor(
 	let Some(res) = read else {
 		return Err(ActorNotFound.build().into());
 	};
-	let (Some(data), Some(phase)) = (res.data, res.phase) else {
+	let (Some(data), Some(_)) = (res.data, res.phase) else {
 		return Err(ActorNotFound.build().into());
 	};
 	if !belongs(&data, &namespace) {
 		return Err(ActorNotFound.build().into());
 	}
 
-	if let Some((volume, event)) = reschedule_command(group, actor_id, &phase, res.epoch) {
-		ctx.depot().command::<ActorEvent>(&volume, event).await?;
-	}
+	let (volume, event) = reschedule_command(group, actor_id, res.epoch);
+	ctx.depot().command::<ActorEvent>(&volume, event).await?;
 
 	Ok(Json(json!({})))
 }
 
-/// The volume and event that reschedule an actor in `phase`, or `None` when there is nothing
-/// to move.
+/// The volume and event that reschedule an actor.
 ///
 /// The event goes to the actor's volume in its namespace's group, the same volume the read
 /// used, so a grouped namespace's actor receives it. The `Reallocate` carries the epoch the
@@ -2642,32 +2648,16 @@ pub async fn reschedule_actor(
 fn reschedule_command(
 	group: Option<GroupId>,
 	actor_id: Id,
-	phase: &wire::ActorPhase,
 	epoch: u32,
-) -> Option<(VolumeKey, wire::ActorEvent)> {
-	let event = reschedule_event(phase, epoch)?;
+) -> (VolumeKey, wire::ActorEvent) {
+	let event = wire::ActorEvent::Reallocate(wire::Reallocate {
+		epoch,
+		lost: false,
+		waiter: None,
+	});
 	let volume = ActorVolume::in_namespace(group, actor_id);
 
-	Some((volume, event))
-}
-
-/// The event that reschedules an actor in `phase`, or `None` when there is nothing to move.
-fn reschedule_event(phase: &wire::ActorPhase, epoch: u32) -> Option<wire::ActorEvent> {
-	match phase {
-		wire::ActorPhase::Running(_)
-		| wire::ActorPhase::Stopping(_)
-		| wire::ActorPhase::Sleeping(_) => Some(wire::ActorEvent::Reallocate(wire::Reallocate {
-			epoch,
-			lost: false,
-			waiter: None,
-		})),
-		wire::ActorPhase::Initializing(_)
-		| wire::ActorPhase::Starting(_)
-		| wire::ActorPhase::Destroying(_)
-		| wire::ActorPhase::Destroyed => None,
-		// V2 serves a held or delegated actor, so there is nothing here to move.
-		wire::ActorPhase::MigratingFromV2(_) | wire::ActorPhase::DelegatedToV2 => None,
-	}
+	(volume, event)
 }
 
 /// Sends `event` to an existing actor's state machine.
@@ -2730,6 +2720,36 @@ pub struct PoolRequest {
 	actor_eviction_period: u32,
 	actor_eviction_rate: f64,
 	metadata: Option<Value>,
+	/// Experimental: the API names the key `scale_up_experimental` so a client opts in knowingly,
+	/// since its shape may change.
+	#[serde(rename = "scale_up_experimental")]
+	scale_up: Option<ScaleUpRequest>,
+}
+
+/// The endpoint the engine asks for a node when an actor of the pool finds none. Credentials
+/// belong in the URL's path or query, like a webhook's token, since the URL is the only secret
+/// the engine sends.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ScaleUpRequest {
+	url: String,
+	#[serde(default = "default_scale_up_timeout_ms")]
+	timeout_ms: u32,
+}
+
+/// How long the engine waits for a scale-up endpoint by default.
+const DEFAULT_SCALE_UP_TIMEOUT_MS: u32 = 30_000;
+/// The longest a scale-up endpoint may take before the engine looks for a node again.
+const MAX_SCALE_UP_TIMEOUT_MS: u32 = 300_000;
+/// The longest scale-up URL a pool may store.
+const MAX_SCALE_UP_URL_BYTES: usize = 2048;
+/// The longest actor eviction delay or period a pool may set, one day.
+const MAX_ACTOR_EVICTION_SECONDS: u32 = 86_400;
+/// The most JSON a pool's metadata may hold.
+const MAX_POOL_METADATA_BYTES: usize = 16_384;
+
+fn default_scale_up_timeout_ms() -> u32 {
+	DEFAULT_SCALE_UP_TIMEOUT_MS
 }
 impl Default for PoolRequest {
 	fn default() -> Self {
@@ -2739,44 +2759,120 @@ impl Default for PoolRequest {
 			actor_eviction_period: 0,
 			actor_eviction_rate: 1.0,
 			metadata: None,
+			scale_up: None,
 		}
 	}
 }
 impl PoolRequest {
-	fn validate(self) -> Result<wire::NodePoolConfig> {
-		if !self.actor_eviction_rate.is_finite()
-			|| self.actor_eviction_rate <= 0.0
-			|| self.actor_eviction_delay > 86400
-			|| self.actor_eviction_period > 86400
-		{
-			return Err(InvalidPoolConfig.build());
+	/// Checks the configuration, and a scale-up URL against `policy`, the destination policy the
+	/// engine applies again to every request it sends there, so a URL it would never reach is
+	/// refused before it is stored.
+	fn validate(self, policy: &rivet_outbound_guard::Policy) -> Result<wire::NodePoolConfig> {
+		if !self.actor_eviction_rate.is_finite() || self.actor_eviction_rate <= 0.0 {
+			return Err(invalid_pool(
+				"actor_eviction_rate must be a positive number",
+			));
+		}
+		if self.actor_eviction_delay > MAX_ACTOR_EVICTION_SECONDS {
+			return Err(invalid_pool(format!(
+				"actor_eviction_delay must be at most {MAX_ACTOR_EVICTION_SECONDS} seconds"
+			)));
+		}
+		if self.actor_eviction_period > MAX_ACTOR_EVICTION_SECONDS {
+			return Err(invalid_pool(format!(
+				"actor_eviction_period must be at most {MAX_ACTOR_EVICTION_SECONDS} seconds"
+			)));
 		}
 		let metadata = self
 			.metadata
 			.map(|value| serde_json::to_vec(&value))
 			.transpose()?;
-		if metadata.as_ref().is_some_and(|value| value.len() > 16384) {
-			return Err(InvalidPoolConfig.build());
+		if metadata
+			.as_ref()
+			.is_some_and(|value| value.len() > MAX_POOL_METADATA_BYTES)
+		{
+			return Err(invalid_pool(format!(
+				"metadata must be at most {MAX_POOL_METADATA_BYTES} bytes of JSON"
+			)));
 		}
+		let scale_up = self
+			.scale_up
+			.map(|scale_up| validate_scale_up(scale_up, policy))
+			.transpose()?;
 		Ok(wire::NodePoolConfig {
 			drain_on_version_upgrade: self.drain_on_version_upgrade,
 			actor_eviction_delay: self.actor_eviction_delay,
 			actor_eviction_period: self.actor_eviction_period,
 			actor_eviction_rate: self.actor_eviction_rate,
 			metadata: metadata.map(Into::into),
+			scale_up,
 		})
 	}
 }
 
-fn parse_pool_request(body: Value) -> Result<wire::NodePoolConfig> {
+fn validate_scale_up(
+	scale_up: ScaleUpRequest,
+	policy: &rivet_outbound_guard::Policy,
+) -> Result<wire::PoolScaleUp> {
+	if scale_up.timeout_ms == 0 || scale_up.timeout_ms > MAX_SCALE_UP_TIMEOUT_MS {
+		return Err(invalid_pool(format!(
+			"scale_up_experimental.timeout_ms must be between 1 and {MAX_SCALE_UP_TIMEOUT_MS}"
+		)));
+	}
+	if scale_up.url.len() > MAX_SCALE_UP_URL_BYTES {
+		return Err(invalid_pool(format!(
+			"scale_up_experimental.url must be at most {MAX_SCALE_UP_URL_BYTES} bytes"
+		)));
+	}
+	let url = url::Url::parse(&scale_up.url).map_err(|err| {
+		invalid_pool(format!(
+			"scale_up_experimental.url is not a valid URL: {err}"
+		))
+	})?;
+	// A fragment never reaches the server, and the request URI cannot carry one.
+	if url.fragment().is_some() {
+		return Err(invalid_pool(
+			"scale_up_experimental.url must not have a fragment",
+		));
+	}
+	if let Err(reason) = policy.check_url(&url) {
+		return Err(invalid_pool(format!(
+			"scale_up_experimental.url is refused by the outbound destination policy: {reason}"
+		)));
+	}
+
+	// The normalized form is what the policy judged and what every scale-up sends, so it is
+	// what the pool stores. Normalizing can lengthen it, through punycode and percent-encoding,
+	// and it must still be a valid request URI.
+	let normalized = url.as_str();
+	if normalized.len() > MAX_SCALE_UP_URL_BYTES {
+		return Err(invalid_pool(format!(
+			"scale_up_experimental.url must be at most {MAX_SCALE_UP_URL_BYTES} bytes once normalized"
+		)));
+	}
+	if let Err(err) = http::Uri::try_from(normalized) {
+		return Err(invalid_pool(format!(
+			"scale_up_experimental.url is not a valid request URI once normalized: {err}"
+		)));
+	}
+	Ok(wire::PoolScaleUp {
+		url: normalized.to_owned().into(),
+		timeout_ms: scale_up.timeout_ms,
+	})
+}
+
+fn parse_pool_request(
+	body: Value,
+	policy: &rivet_outbound_guard::Policy,
+) -> Result<wire::NodePoolConfig> {
 	if body.get("serverless").is_some()
 		|| body.get("kind").and_then(Value::as_str) == Some("serverless")
 	{
 		return Err(ServerlessUnsupported.build());
 	}
 	serde_json::from_value::<PoolRequest>(body)
-		.map_err(|_| InvalidPoolConfig.build())?
-		.validate()
+		.map_err(|err| invalid_pool(err.to_string()))?
+		.validate(policy)
 }
 #[derive(Debug, rivet_error::RivetError)]
 #[error(
@@ -2799,6 +2895,10 @@ fn pool_json(name: &str, config: &wire::NodePoolConfig) -> Result<Value> {
 		"actor_eviction_period": config.actor_eviction_period,
 		"actor_eviction_rate": config.actor_eviction_rate,
 		"metadata": metadata,
+		"scale_up_experimental": config.scale_up.as_ref().map(|scale_up| json!({
+			"url": scale_up.url,
+			"timeout_ms": scale_up.timeout_ms,
+		})),
 	}))
 }
 
@@ -2809,11 +2909,12 @@ pub async fn upsert_pool(
 	Json(body): Json<Value>,
 ) -> Result<Json<Value>, ApiError> {
 	let namespace = namespace(&ctx, query.namespace.as_deref()).await?;
+	let policy = rivet_outbound_guard::Policy::from_config(ctx.config())?;
 	let reply = pegboard::catalog::pool(
 		&ctx,
 		&namespace.name,
 		&name,
-		wire::PoolOperation::PoolPut(parse_pool_request(body)?),
+		wire::PoolOperation::PoolPut(parse_pool_request(body, &policy)?),
 	)
 	.await?;
 	Ok(Json(
@@ -2856,9 +2957,26 @@ pub async fn delete_pool(
 	}
 }
 
-#[derive(Debug, rivet_error::RivetError)]
-#[error("pool", "invalid", "Node pool configuration is invalid.")]
-struct InvalidPoolConfig;
+/// A pool body the engine refuses to store. `reason` names the field and the rule it breaks,
+/// including when the engine's outbound destination policy refuses a scale-up URL it could never
+/// send a request to.
+#[derive(Debug, rivet_error::RivetError, serde::Serialize)]
+#[error(
+	"pool",
+	"invalid",
+	"Node pool configuration is invalid.",
+	"Node pool configuration is invalid: {reason}."
+)]
+struct InvalidPoolConfig {
+	reason: String,
+}
+
+fn invalid_pool(reason: impl Into<String>) -> anyhow::Error {
+	InvalidPoolConfig {
+		reason: reason.into(),
+	}
+	.build()
+}
 #[derive(Debug, rivet_error::RivetError)]
 #[error("pool", "nodes_connected", "The node pool still has connected nodes.")]
 struct PoolConnected;
@@ -2996,8 +3114,9 @@ fn forked_from_json(actor: &wire::ActorData) -> Result<Value> {
 /// An actor in main's public shape, in the namespace it was asked about. `phase` is the current
 /// incarnation's phase when the caller read it: a running actor lists when it became connectable
 /// and a sleeping one when it went to sleep, and either is null for a state written before the
-/// engine recorded them. v3 does not record when an actor first started, waited for an
-/// allocation or will next try one, so those fields are always null.
+/// engine recorded them. An actor waiting on its pool's scale-up lists when the scale-up started.
+/// v3 does not record when an actor first started, began waiting for an allocation or will next
+/// try one, so those fields are always null.
 pub fn actor_json(
 	actor: &wire::ActorData,
 	phase: Option<&wire::ActorPhase>,
@@ -3005,9 +3124,12 @@ pub fn actor_json(
 	destroy_unix_ms: Option<i64>,
 	lost_unix_ms: Option<i64>,
 ) -> Result<Value> {
-	let (connectable_unix_ms, sleep_unix_ms) = match phase {
-		Some(wire::ActorPhase::Running(running)) => (running.connectable_unix_ms, None),
-		Some(wire::ActorPhase::Sleeping(sleeping)) => (None, sleeping.sleep_unix_ms),
+	let (connectable_unix_ms, sleep_unix_ms, scale_up_started_unix_ms) = match phase {
+		Some(wire::ActorPhase::Running(running)) => (running.connectable_unix_ms, None, None),
+		Some(wire::ActorPhase::Sleeping(sleeping)) => (None, sleeping.sleep_unix_ms, None),
+		Some(wire::ActorPhase::PendingScaleUp(scaling)) => {
+			(None, None, Some(scaling.started_unix_ms))
+		}
 		Some(
 			wire::ActorPhase::Initializing(_)
 			| wire::ActorPhase::Starting(_)
@@ -3017,7 +3139,7 @@ pub fn actor_json(
 			| wire::ActorPhase::MigratingFromV2(_)
 			| wire::ActorPhase::DelegatedToV2,
 		)
-		| None => (None, None),
+		| None => (None, None, None),
 	};
 
 	Ok(json!({
@@ -3029,6 +3151,7 @@ pub fn actor_json(
 		"create_ts": actor.create_unix_ms,
 		"start_ts": null,
 		"pending_allocation_ts": null,
+		"pending_scale_up_ts": scale_up_started_unix_ms,
 		"connectable_ts": connectable_unix_ms,
 		"sleep_ts": sleep_unix_ms,
 		"reschedule_ts": null,

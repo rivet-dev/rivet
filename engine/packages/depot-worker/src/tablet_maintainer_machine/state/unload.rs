@@ -1,7 +1,8 @@
 //! Closing is background work: establish the cold row, then forget only replicas still at that position.
 
 use super::{
-	MaintainerPhase, MaintainerState, Operation, cold, store::StoreWork, volume_keys::KeyId,
+	MaintainerPhase, MaintainerState, Operation, cold, lifecycle::ReplicaOpenStep,
+	store::StoreWork, volume_keys::KeyId,
 };
 use crate::tablet_maintainer_machine::types::CLOSE_NOTICE_WAIT_MS;
 use crate::tablet_maintainer_machine::{Effects, effect::MaintainerEffect, types::*};
@@ -13,7 +14,9 @@ use rivet_data::generated::{
 		self as wire, RejectResponse, StorageWorkerRequest, StorageWorkerResponse,
 	},
 	shared_depot_fs_v2::{FsVolumeRecord, FsVolumeStatus},
-	shared_depot_types_v1::{VolumeLogPosition, VolumeLogReplicaStatus},
+	shared_depot_types_v1::{
+		ClientIdentity, TabletPhase, VolumeLogPosition, VolumeLogReplicaStatus,
+	},
 };
 use rivet_state_machine::IndexedDeadlineQueue;
 use rivet_topology::worker::WorkerId;
@@ -41,10 +44,35 @@ pub(crate) struct Unloading {
 	pub waiting: BTreeSet<WorkerId>,
 	/// A completed recovery must wait before another attempt can claim a newer client epoch.
 	pub recovery_backoff: bool,
+	/// A joined recovery may have replaced the old writer's claim.
+	pub(crate) recovery_attempted: bool,
 	/// When this unload began, for the unload duration metric only.
 	pub began_boot_ms: u64,
 	/// How far a requested close has learned its writer's last appends; see `CloseNotices`.
 	pub notices: CloseNotices,
+	/// The durable claims that a background unload is collecting before it forgets.
+	pub(crate) fence: Option<UnloadFence>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub(crate) struct UnloadFence {
+	client: ClientIdentity,
+	replica_set_version: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub(crate) struct FenceAttempt {
+	epoch: u64,
+	replica_set_version: u64,
+	step: FenceStep,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+enum FenceStep {
+	/// Install the claim and observe the tail using the shard's maintenance budget.
+	Trim,
+	/// The trim found no replica. Check the disk and assignment before accepting absence.
+	CheckAbsent,
 }
 
 /// How far a requested close has learned its writer's last appends. The writer announces
@@ -374,8 +402,10 @@ pub(crate) fn begin(state: &mut MaintainerState, key: VolumeLogKey, reason: Unlo
 			closed: None,
 			waiting: BTreeSet::new(),
 			recovery_backoff: false,
+			recovery_attempted: false,
 			began_boot_ms: state.now_boot_ms,
 			notices: CloseNotices::None,
+			fence: None,
 		},
 	);
 	state.unload_drive.dirty.insert(key.clone());
@@ -455,6 +485,11 @@ pub(crate) fn cancel(state: &mut MaintainerState, key: &VolumeLogKey, fx: &mut E
 		.remove_all(&[StoreWork::ReadUnloadRow { key: key.clone() }]);
 	fx.cancel_timer(MaintainerTimer::UnloadRetry(key.clone()));
 	fx.cancel_timer(MaintainerTimer::UnloadRecoveryRetry(key.clone()));
+	detach_forgets(state, key);
+	// An active store read keeps its reservation until completion; its result is ignored.
+}
+
+fn detach_forgets(state: &mut MaintainerState, key: &VolumeLogKey) {
 	let pending = state
 		.operations
 		.index()
@@ -469,7 +504,6 @@ pub(crate) fn cancel(state: &mut MaintainerState, key: &VolumeLogKey, fx: &mut E
 			}
 		});
 	}
-	// An active store read keeps its reservation until completion; its result is ignored.
 }
 
 /// A forget sent by a close that was cancelled before it answered. When it removed the
@@ -600,6 +634,9 @@ pub(crate) fn retry(state: &mut MaintainerState, key: VolumeLogKey, _fx: &mut Ef
 /// Back off after joined cleanup, including success, while status observations catch up with the new claim.
 pub(crate) fn recovery_finished(state: &mut MaintainerState, key: &VolumeLogKey, fx: &mut Effects) {
 	if let Some(unload) = state.unloading.get_mut(key) {
+		// Recovery issues its own client epoch, so earlier claim replies no longer fence it.
+		unload.fence = None;
+		unload.recovery_attempted = true;
 		unload.recovery_backoff = true;
 		fx.arm_timer_after(
 			MaintainerTimer::UnloadRecoveryRetry(key.clone()),
@@ -864,7 +901,12 @@ pub(crate) fn mark_all(state: &mut MaintainerState) {
 /// volume keys wait on.
 pub(crate) fn operation_finished(state: &mut MaintainerState, operation: &Operation) {
 	match operation {
-		Operation::ForgetVolumes { .. } | Operation::ForgetOrphan { .. } => {
+		Operation::ForgetVolumes { .. }
+		| Operation::ForgetOrphan { .. }
+		| Operation::Load {
+			step: ReplicaOpenStep::UnloadClaim(_),
+			..
+		} => {
 			let waiting = std::mem::take(&mut state.unload_drive.window_waiting);
 			state.unload_drive.dirty.extend(waiting);
 		}
@@ -1139,6 +1181,248 @@ fn operation_scope(operation: &Operation) -> UnloadScope {
 	}
 }
 
+fn needs_fence(state: &MaintainerState, key: &VolumeLogKey) -> bool {
+	let unload = &state.unloading[key];
+	// The assignment lists one disk per current or incoming member, so this also
+	// counts a joiner during expansion from a single voter.
+	unload.fence.is_some()
+		|| (state.tablet.replica_set.disks.len() > 1
+			&& (unload.requested_client.is_some()
+				|| unload.recovery_attempted
+				|| matches!(unload.reason, UnloadReason::Released { .. })
+				|| state.loaded_volumes[key]
+					.members
+					.values()
+					.any(|member| member.claimed_client.is_some())))
+}
+
+fn waits_for_membership(state: &MaintainerState, key: &VolumeLogKey) -> bool {
+	state.tablet.replica_set.phase != TabletPhase::Stable
+		&& needs_fence(state, key)
+		&& closed_through(state, key).is_none()
+}
+
+/// A deferred close retains its intent but lets membership copy and repair its replicas.
+pub(super) fn blocks_replica_repair(state: &MaintainerState, key: &VolumeLogKey) -> bool {
+	state.unloading.contains_key(key)
+		&& (!released(state, key) || !waits_for_membership(state, key))
+}
+
+/// Any close can leave writes in flight, including an explicit close after a failed drain.
+/// Keep the voting replicas until each member installs a newer claim or confirms absence.
+fn fence_before_forget(
+	state: &mut MaintainerState,
+	key: &VolumeLogKey,
+	cold: &VolumeLogPosition,
+	queued_forgets: usize,
+	fx: &mut Effects,
+) -> bool {
+	if !needs_fence(state, key) {
+		return true;
+	}
+	let unload = &state.unloading[key];
+	let volume = &state.loaded_volumes[key];
+	if state.tablet.replica_set.phase != TabletPhase::Stable {
+		return false;
+	}
+	let version = state.tablet.replica_set.tablet_replica_set_version;
+	let counts = state.operations.index().counts;
+	let used = (counts.forget_volume + counts.forget_orphan) as usize + queued_forgets;
+	let slots = (state.config.tuning().max_forgets_in_flight as usize).saturating_sub(used);
+	if unload
+		.fence
+		.as_ref()
+		.is_none_or(|fence| fence.replica_set_version != version)
+	{
+		if slots == 0 {
+			state.unload_drive.window_waiting.insert(key.clone());
+			return false;
+		}
+		if unload.fence.is_none() && !unload.recovery_attempted {
+			if !ready(state, key, fx) {
+				return false;
+			}
+		} else if let UnloadReason::HolderGone { holder, .. } = &unload.reason
+			&& super::holders::holder(volume).is_some_and(|current| current != *holder)
+		{
+			// A previous fencing claim may have cleared the old holder.
+			cancel(state, key, fx);
+			return false;
+		}
+		let members = state.members();
+		let unload = state.unloading.get_mut(key).unwrap();
+		if let Some(fence) = &mut unload.fence {
+			// The new assignment may have loaded a member we previously found absent.
+			fence.replica_set_version = version;
+			unload.remaining.extend(
+				members
+					.into_iter()
+					.filter(|worker| !unload.confirmed.contains(worker)),
+			);
+		} else {
+			let Some(client) = super::drain::fencing_client(
+				state,
+				key,
+				cold.client_epoch,
+				key.0.volume_incarnation,
+			) else {
+				return false;
+			};
+			state.unloading.get_mut(key).unwrap().fence = Some(UnloadFence {
+				client,
+				replica_set_version: version,
+			});
+		}
+	}
+
+	let unload = &state.unloading[key];
+	let fence = unload.fence.as_ref().unwrap();
+	let client = fence.client.clone();
+	let volume = &state.loaded_volumes[key];
+	let mut workers = unload
+		.remaining
+		.iter()
+		.filter(|worker| {
+			volume
+				.members
+				.get(worker)
+				.and_then(|replica| replica.claimed_client.as_ref())
+				!= Some(&client)
+		})
+		.cloned()
+		.collect::<Vec<_>>();
+	if workers.is_empty() {
+		return true;
+	}
+	// An empty reply is authoritative only after this assignment has listed the
+	// member and raised its tablet grant. A prior-grant load cannot land after it.
+	workers.retain(|worker| state.listed.contains(worker) && !unload.waiting.contains(worker));
+	if workers.len() > slots {
+		state.unload_drive.window_waiting.insert(key.clone());
+	}
+	for worker in workers.into_iter().take(slots) {
+		send_fence(state, key, worker, &client, FenceStep::Trim, fx);
+	}
+	false
+}
+
+fn send_fence(
+	state: &mut MaintainerState,
+	key: &VolumeLogKey,
+	worker: WorkerId,
+	client: &ClientIdentity,
+	step: FenceStep,
+	fx: &mut Effects,
+) {
+	let replica_set_version = state.tablet.replica_set.tablet_replica_set_version;
+	let request = match step {
+		FenceStep::CheckAbsent => StorageWorkerRequest::ClaimRequest(wire::ClaimRequest {
+			header: wire::ReplicaRequestHeader::ClientRequestHeader(wire::ClientRequestHeader {
+				volume_log_key: key.0.clone(),
+				client: client.clone(),
+				tablet_replica_set_version: replica_set_version,
+			}),
+			holder: None,
+		}),
+		FenceStep::Trim => StorageWorkerRequest::TrimRequest(wire::TrimRequest {
+			header: wire::ReplicaRequestHeader::MaintainerRequestHeader(
+				wire::MaintainerRequestHeader {
+					volume_log_key: key.0.clone(),
+					tablet_grant: state.grant(),
+				},
+			),
+			cold: state.loaded_volumes[key]
+				.stored_row
+				.as_ref()
+				.expect("fencing requires a durable row")
+				.cold
+				.clone(),
+			claimed_client: Some(client.clone()),
+		}),
+	};
+	let op_id = state.begin(
+		Operation::Load {
+			step: ReplicaOpenStep::UnloadClaim(FenceAttempt {
+				epoch: client.client_epoch,
+				replica_set_version,
+				step,
+			}),
+			worker: worker.clone(),
+			key: key.clone(),
+		},
+		fx,
+	);
+	fx.execute(MaintainerEffect::ReplicaRequest {
+		op_id,
+		worker_id: worker,
+		request,
+	});
+}
+
+/// A claim response also supplies its durable tail. A timeout is never proof of absence.
+pub(crate) fn claimed(
+	state: &mut MaintainerState,
+	key: VolumeLogKey,
+	worker: WorkerId,
+	attempt: FenceAttempt,
+	result: Result<StorageWorkerResponse, String>,
+	fx: &mut Effects,
+) {
+	let Some(unload) = state.unloading.get_mut(&key) else {
+		return;
+	};
+	let Some(fence) = &mut unload.fence else {
+		return;
+	};
+	if fence.client.client_epoch != attempt.epoch
+		|| fence.replica_set_version != attempt.replica_set_version
+		|| state.tablet.replica_set.tablet_replica_set_version != attempt.replica_set_version
+	{
+		return;
+	}
+	match result {
+		Ok(
+			StorageWorkerResponse::ReplicaStateResponse(wire::ReplicaStateResponse {
+				state: replica,
+			})
+			| StorageWorkerResponse::RejectResponse(RejectResponse::VolumeLogReplicaDeleted(
+				wire::VolumeLogReplicaDeleted { state: replica },
+			)),
+		) => match replica.status {
+			VolumeLogReplicaStatus::Deleted => {
+				cold::observe(state, &key, worker, replica);
+				cancel_key(state, &key.0.volume_key, fx);
+			}
+			_ if replica.claimed_client.as_ref() == Some(&fence.client) => {
+				cold::observe(state, &key, worker, replica);
+			}
+			_ => cancel(state, &key, fx),
+		},
+		Ok(StorageWorkerResponse::RejectResponse(RejectResponse::VolumeNotLoaded))
+			if attempt.step == FenceStep::Trim =>
+		{
+			let client = fence.client.clone();
+			send_fence(state, &key, worker, &client, FenceStep::CheckAbsent, fx);
+		}
+		Ok(StorageWorkerResponse::RejectResponse(RejectResponse::VolumeNotLoaded))
+			if state.listed.contains(&worker) =>
+		{
+			super::filesystem::raise_committed_floor(state, &key);
+			remove_member(state, key, worker, fx);
+		}
+		Ok(StorageWorkerResponse::RejectResponse(
+			RejectResponse::StaleClientEpoch(_) | RejectResponse::ClientConflict(_),
+		)) => cancel(state, &key, fx),
+		_ => {
+			unload.waiting.insert(worker);
+			fx.arm_timer_after(
+				MaintainerTimer::UnloadRetry(key),
+				state.config.tuning().retry_ms,
+			);
+		}
+	}
+}
+
 /// Drive row durability before forget, sharing the cleanup RPC budget with orphan cleanup.
 pub(crate) fn drive(state: &mut MaintainerState, fx: &mut Effects) {
 	if state.phase != MaintainerPhase::Serving {
@@ -1177,14 +1461,50 @@ pub(crate) fn drive(state: &mut MaintainerState, fx: &mut Effects) {
 			cancel(state, &key, fx);
 			continue;
 		};
-		if let UnloadReason::Released { client, holder } = &state.unloading[&key].reason
+		let unload = &state.unloading[&key];
+		let closing_client = match &unload.reason {
+			UnloadReason::Released { client, .. } => Some(client),
+			_ => unload.requested_client.as_ref(),
+		};
+		// The successor may have received its open before any replica reports that claim.
+		if closing_client.is_some_and(|client| {
+			super::claim_epochs::get(state, &key)
+				.open
+				.is_some_and(|open| open > client.client_epoch)
+		}) {
+			cancel(state, &key, fx);
+			continue;
+		}
+		if let UnloadReason::Released { client, holder } = &unload.reason
 			&& volume.members.values().any(|replica| {
 				replica.claimed_client.as_ref().is_some_and(|claim| {
-					claim.client_epoch > client.client_epoch
-						|| (claim != client && replica.claimed_holder.as_ref() != Some(holder))
+					!unload
+						.fence
+						.as_ref()
+						.is_some_and(|fence| &fence.client == claim)
+						&& (claim.client_epoch > client.client_epoch
+							|| (claim != client && replica.claimed_holder.as_ref() != Some(holder)))
 				})
 			}) {
 			cancel(state, &key, fx);
+			continue;
+		}
+		if waits_for_membership(state, &key) {
+			// A replacement must copy this history before the assignment can become stable.
+			// A client already told us it closed, so keep that intent for the next assignment.
+			if released(state, &key) {
+				// Membership can restore a forgotten replica. Its old reply and any late
+				// forget replies cannot count toward closing the repaired history.
+				let remaining = state.members().into_iter().collect();
+				let unload = state.unloading.get_mut(&key).unwrap();
+				unload.remaining = remaining;
+				unload.confirmed.clear();
+				unload.closed = None;
+				detach_forgets(state, &key);
+			} else {
+				cancel(state, &key, fx);
+				postpone_idle(state, &key);
+			}
 			continue;
 		}
 		// Only this lifetime's never-acknowledged create can return to orphan cleanup.
@@ -1310,6 +1630,9 @@ pub(crate) fn drive(state: &mut MaintainerState, fx: &mut Effects) {
 		if super::maintainer_log::names_volume(state, &key) {
 			continue;
 		}
+		if !fence_before_forget(state, &key, &row.cold, batches.len(), fx) {
+			continue;
+		}
 		// Each member's step ends in an operation that names this volume: its trim, or the
 		// forget batch carrying it. A full forget window parks it in `window_waiting`, and
 		// `UnloadRetry` names it after a refused forget, so it is not evaluated again until
@@ -1320,19 +1643,9 @@ pub(crate) fn drive(state: &mut MaintainerState, fx: &mut Effects) {
 			.cloned()
 			.collect::<Vec<_>>();
 		for worker in remaining {
-			let released = match &state.unloading[&key].reason {
-				UnloadReason::Released { client, .. } => Some(
-					state.loaded_volumes[&key]
-						.members
-						.get(&worker)
-						.and_then(|replica| replica.claimed_client.clone())
-						.unwrap_or_else(|| client.clone()),
-				),
-				_ => None,
-			};
 			let counts = state.operations.index().counts;
 			let requests = (counts.forget_volume + counts.forget_orphan) as usize + batches.len();
-			if (released.is_some() || !batches.contains_key(&worker))
+			if !batches.contains_key(&worker)
 				&& requests >= state.config.tuning().max_forgets_in_flight as usize
 			{
 				// Other members' open batches may still fill; without any, nothing can.
@@ -1368,34 +1681,6 @@ pub(crate) fn drive(state: &mut MaintainerState, fx: &mut Effects) {
 				if !trimming {
 					cold::trim(state, key.clone(), worker, fx);
 				}
-				continue;
-			}
-			if let Some(client) = released {
-				let op_id = state.begin(
-					Operation::ForgetVolumes {
-						worker: worker.clone(),
-						volumes: vec![(key.clone(), row.cold.clone())],
-						detached: BTreeSet::new(),
-					},
-					fx,
-				);
-				fx.execute(MaintainerEffect::ReplicaRequest {
-					op_id,
-					worker_id: worker,
-					request: StorageWorkerRequest::ForgetVolumeRequest(wire::ForgetVolumeRequest {
-						observation: None,
-						header: wire::ReplicaRequestHeader::GrantClientRequestHeader(
-							wire::GrantClientRequestHeader {
-								volume_log_key: key.0.clone(),
-								tablet_grant: state.grant(),
-								client,
-							},
-						),
-						expected_appended: Some(row.cold.clone()),
-						// The granted client header is the claim this forget checks.
-						expected_claim: None,
-					}),
-				});
 				continue;
 			}
 			let batch = batches.entry(worker.clone()).or_default();
@@ -1437,11 +1722,17 @@ fn send_forgets(
 		volumes: volumes
 			.iter()
 			.map(|(key, cold)| {
-				let expected_claim = state
-					.loaded_volumes
-					.get(key)
-					.and_then(|volume| volume.members.get(&worker))
-					.and_then(|replica| replica.claimed_client.clone());
+				let expected_claim = state.unloading[key]
+					.fence
+					.as_ref()
+					.map(|fence| fence.client.clone())
+					.or_else(|| {
+						state
+							.loaded_volumes
+							.get(key)
+							.and_then(|volume| volume.members.get(&worker))
+							.and_then(|replica| replica.claimed_client.clone())
+					});
 				wire::ForgetVolume {
 					volume_log_key: key.0.clone(),
 					expected_appended: cold.clone(),
@@ -1575,41 +1866,6 @@ pub(crate) fn forgotten(
 		return;
 	}
 	let removed = match result {
-		Ok(StorageWorkerResponse::RejectResponse(RejectResponse::NotClaimed(response)))
-			if matches!(state.unloading[&key].reason, UnloadReason::Released { .. }) =>
-		{
-			crate::metrics::TABLET_UNLOAD_FORGETS
-				.with_label_values(&["refused"])
-				.inc();
-			let UnloadReason::Released { client, holder } = &state.unloading[&key].reason else {
-				unreachable!()
-			};
-			if response
-				.state
-				.claimed_client
-				.as_ref()
-				.is_some_and(|observed| observed.client_epoch <= client.client_epoch)
-				&& response.state.claimed_holder.as_ref() == Some(holder)
-			{
-				// An unobserved older claim of the same released process is still in
-				// scope. Retain existing close confirmations and retry its exact claim.
-				cold::observe(state, &key, worker.clone(), response.state);
-				false
-			} else {
-				cancel(state, &key, fx);
-				return;
-			}
-		}
-		Ok(StorageWorkerResponse::RejectResponse(
-			RejectResponse::StaleClientEpoch(_) | RejectResponse::ClientConflict(_),
-		)) if matches!(state.unloading[&key].reason, UnloadReason::Released { .. }) => {
-			crate::metrics::TABLET_UNLOAD_FORGETS
-				.with_label_values(&["refused"])
-				.inc();
-			// Never adopt a replacement writer's claim and retry the old close against it.
-			cancel(state, &key, fx);
-			return;
-		}
 		Ok(StorageWorkerResponse::ReplicaStateResponse(response)) => {
 			let removed = response.state.status != VolumeLogReplicaStatus::Deleted
 				&& response.state.appended == expected
@@ -1703,6 +1959,15 @@ pub(crate) fn forgotten(
 			cold: row.cold.clone(),
 		});
 	}
+	remove_member(state, key, worker, fx);
+}
+
+fn remove_member(
+	state: &mut MaintainerState,
+	key: VolumeLogKey,
+	worker: WorkerId,
+	fx: &mut Effects,
+) {
 	if let Some(volume) = state.loaded_volumes.get_mut(&key) {
 		volume.members.remove(&worker);
 	}

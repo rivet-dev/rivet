@@ -32,6 +32,7 @@ export * from "./Node";
 export * from "./Pagination";
 export * from "./Pool";
 export * from "./PoolResponse";
+export * from "./PoolScaleUp";
 export * from "./PoolsDeleteResponse";
 export * from "./PoolsListNodesResponse";
 export * from "./PoolsListResponse";

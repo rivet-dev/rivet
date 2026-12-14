@@ -24,6 +24,23 @@ pub enum Command {
 	ClearConfig,
 	/// Prints the durable migration state: the current pass and every actor in flight.
 	Status,
+	/// Lists the V2 actors that have not migrated, with the reason the migrator gives for each:
+	/// `eligible` (taken on a later page or pass), `in_flight`, `not_selected` (outside
+	/// `migrate_ratio` or `actor_name`), `key_untranslatable`, `actor_v1`, `sqlite_v1`,
+	/// `too_large`, `hibernating`, `recently_awake` or `wake_soon`. It runs the migrator's
+	/// selection against the current settings and changes nothing. Each actor is printed as one
+	/// compact JSON line as its page is checked, so memory stays at one page; the summary JSON
+	/// follows. Its `counts` covers every listed actor, including `already_migrated` and
+	/// `destroyed`, which are printed only when asked for with `--reason`.
+	ListUnmigrated {
+		/// Only list actors with this reason; repeat for several.
+		#[arg(long = "reason")]
+		reasons: Vec<String>,
+		/// A V2 datacenter label to list; repeat for several. Defaults to every datacenter in
+		/// `migrate_from_v2.api_urls`.
+		#[arg(long = "datacenter")]
+		datacenter_labels: Vec<u16>,
+	},
 	/// Moves one V2 actor into this cluster now, whatever `migrate_ratio` says, and waits until
 	/// it has migrated. While the migrator is busy the command keeps retrying and prints that it
 	/// is still waiting. The JSON result names the outcome in `result`: `migrated`, `admitted`
@@ -92,6 +109,27 @@ pub(crate) async fn execute(ctx: &EngineContext, command: Command) -> Result<Val
 		// Every status read and recovery step is idempotent, so a refused attempt is sent again
 		// whole.
 		Command::Status => super::routed(ctx, || pegboard_v2_migrator::operator::status(ctx)).await,
+		// It only reads, so an operator whose run failed runs it again.
+		Command::ListUnmigrated {
+			reasons,
+			datacenter_labels,
+		} => {
+			let datacenter_labels = if datacenter_labels.is_empty() {
+				None
+			} else {
+				Some(datacenter_labels)
+			};
+			let summary = pegboard_v2_migrator::unmigrated::list_unmigrated(
+				ctx,
+				pegboard_v2_migrator::unmigrated::ListOptions {
+					datacenter_labels,
+					reasons,
+				},
+				print_line,
+			)
+			.await?;
+			Ok(serde_json::to_value(summary)?)
+		}
 		// The request is sent once: an operator who got no answer checks `status` and sends it
 		// again, which is safe.
 		Command::Migrate {
@@ -318,6 +356,16 @@ fn with_result(mut value: Value, result: &str, elapsed_s: u64) -> Value {
 	value["result"] = json!(result);
 	value["elapsed_s"] = json!(elapsed_s);
 	value
+}
+
+/// One streamed result line on stdout, ahead of the command's final result.
+#[allow(
+	clippy::disallowed_macros,
+	reason = "operator CLI results are explicitly requested stdout output, not logs"
+)]
+fn print_line(value: &pegboard_v2_migrator::unmigrated::UnmigratedActor) -> Result<()> {
+	println!("{}", serde_json::to_string(value)?);
+	Ok(())
 }
 
 /// A still-waiting notice for the operator watching the command. The result stays on stdout.

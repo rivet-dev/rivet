@@ -243,7 +243,7 @@ fn load_settings(ctx: &EngineContext) -> Result<(Settings, Option<V2Client>)> {
 	let settings = settings_from_config(&dynamic, ctx.config().dc_label());
 	let v2 = match dynamic.migrate_from_v2() {
 		Some(migration) if !migration.api_urls.is_empty() => {
-			Some(V2Client::new(ctx.external_http(), migration)?)
+			Some(V2Client::new(ctx.operator_http(), migration)?)
 		}
 		Some(_) | None => None,
 	};

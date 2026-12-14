@@ -4,6 +4,9 @@ use serde::{Deserialize, Serialize};
 
 /// Longest `storage.zone`, which every worker's heartbeat carries.
 const MAX_ZONE_BYTES: usize = 128;
+const SLATE_CACHE_CAP_BYTES: u64 = 512 * 1024 * 1024;
+const UNFLUSHED_BUDGET_CAP_BYTES: u64 = 1024 * 1024 * 1024;
+const FILESYSTEM_CACHE_CAP_BYTES: usize = 1024 * 1024 * 1024;
 
 #[derive(Debug, Serialize, Deserialize, Clone, Default, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -212,21 +215,47 @@ pub struct DepotConfig {
 const MIN_LEARNING_DEADLINE_MS: u64 = (15 + 30) * 60 * 1000;
 
 impl DepotConfig {
-	/// Size the single-process RAM caches at startup, assuming 1 GiB if probing fails.
-	pub fn cold_store_memory_cache_bytes(&self, available_bytes: Option<u64>) -> (u64, u64) {
-		const GIB: u64 = 1024 * 1024 * 1024;
-		let (block, meta) = if self.auto_provision_tablets.is_some() {
-			let ram = available_bytes.unwrap_or(GIB).min(2 * GIB);
-			let first_gib = ram.min(GIB);
-			let extra = ram - first_gib;
-			(first_gib / 32 + extra * 3 / 32, first_gib / 256)
-		} else {
-			(GIB / 2, GIB / 2)
-		};
-		(
-			self.cold_store.block_cache_bytes.unwrap_or(block.max(1)),
-			self.cold_store.meta_cache_bytes.unwrap_or(meta.max(1)),
-		)
+	/// Leave about two thirds of RAM for other Engine allocations and the OS page cache.
+	pub(crate) fn set_memory_defaults(&mut self, detected_memory_bytes: Option<u64>) {
+		let memory_bytes = detected_memory_bytes.unwrap_or(1024 * 1024 * 1024);
+		let block_cache_bytes = *self
+			.cold_store
+			.block_cache_bytes
+			.get_or_insert((memory_bytes / 16).clamp(1, SLATE_CACHE_CAP_BYTES));
+		let meta_cache_bytes = *self
+			.cold_store
+			.meta_cache_bytes
+			.get_or_insert((memory_bytes / 32).clamp(1, SLATE_CACHE_CAP_BYTES));
+		let unflushed_budget_bytes = *self
+			.cold_store
+			.unflushed_budget_bytes
+			.get_or_insert((memory_bytes / 8).clamp(1, UNFLUSHED_BUDGET_CAP_BYTES));
+		let filesystem_cache_bytes = *self
+			.filesystem
+			.max_process_cache_bytes
+			.get_or_insert((memory_bytes / 8).clamp(1, FILESYSTEM_CACHE_CAP_BYTES as u64) as usize);
+		tracing::info!(
+			?detected_memory_bytes,
+			memory_bytes,
+			block_cache_bytes,
+			meta_cache_bytes,
+			unflushed_budget_bytes,
+			filesystem_cache_bytes,
+			"resolved Depot memory budgets"
+		);
+		let total_bytes = u128::from(block_cache_bytes)
+			+ u128::from(meta_cache_bytes)
+			+ u128::from(unflushed_budget_bytes)
+			+ filesystem_cache_bytes as u128;
+		if let Some(limit) = detected_memory_bytes
+			&& total_bytes * 5 > u128::from(limit) * 3
+		{
+			tracing::warn!(
+				memory_bytes = limit,
+				%total_bytes,
+				"configured Depot memory budgets exceed 60% of the detected memory limit"
+			);
+		}
 	}
 
 	pub fn stop_poll_ms(&self) -> u64 {
@@ -676,18 +705,16 @@ pub struct LogShardConfig {
 #[derive(Debug, Serialize, Deserialize, Clone, Default, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ColdStoreConfig {
-	/// Data block cache bytes for the whole process. Defaults to 512 MiB, or
-	/// 32 MiB at 1 GiB of RAM with `storage.auto_provision_partitions` enabled,
-	/// rising to 128 MiB at 2 GiB and above.
+	/// Data block cache bytes for the whole process. Defaults to 1/16 of available RAM,
+	/// up to 512 MiB.
 	pub block_cache_bytes: Option<u64>,
-	/// Index, filter and statistics cache bytes for the whole process. Defaults to
-	/// 512 MiB, or 4 MiB at 1 GiB of RAM and above with
-	/// `storage.auto_provision_partitions` enabled. Both defaults for auto-provisioned
-	/// storage scale proportionally below 1 GiB.
+	/// Index, filter and statistics cache bytes for the whole process. Defaults to 1/32 of
+	/// available RAM, up to 512 MiB.
 	/// An index miss loads and decodes the SST's whole index, about 2% of its size.
 	pub meta_cache_bytes: Option<u64>,
 	/// Unflushed memtable bytes for the whole process, split evenly across the partitions this
-	/// worker maintains (at most 512 MiB and at least 8 MiB per partition). Defaults to 1 GiB.
+	/// worker maintains (at most 512 MiB per partition). Defaults to 1/8
+	/// of available RAM, up to 1 GiB.
 	pub unflushed_budget_bytes: Option<u64>,
 	/// Concurrent compactions per partition database. A worker maintaining more than 8 partitions
 	/// runs one per database. Defaults to 2.
@@ -721,11 +748,17 @@ pub struct ColdStoreConfig {
 }
 
 impl ColdStoreConfig {
+	pub fn memory_cache_bytes(&self) -> (u64, u64) {
+		(
+			self.block_cache_bytes.unwrap_or(SLATE_CACHE_CAP_BYTES),
+			self.meta_cache_bytes.unwrap_or(SLATE_CACHE_CAP_BYTES),
+		)
+	}
+
 	pub fn unflushed_budget_bytes(&self) -> usize {
 		self.unflushed_budget_bytes
-			.map_or(1024 * 1024 * 1024, |bytes| {
-				bytes.min(usize::MAX as u64) as usize
-			})
+			.unwrap_or(UNFLUSHED_BUDGET_CAP_BYTES)
+			.min(usize::MAX as u64) as usize
 	}
 
 	pub fn max_concurrent_compactions(&self) -> usize {
@@ -842,8 +875,9 @@ pub struct FilesystemConfig {
 	/// Maximum application bytes in one filesystem transaction.
 	pub max_transaction_bytes: usize,
 	pub max_transaction_age_ms: u64,
-	/// Bytes all filesystem row caches in one process may retain together.
-	pub max_process_cache_bytes: usize,
+	/// Bytes all filesystem row caches in one process may retain together. Defaults to 1/8 of
+	/// available RAM, up to 1 GiB.
+	pub max_process_cache_bytes: Option<usize>,
 	/// Bytes of checkpoint and head metadata all filesystem rollbacks in one process may hold
 	/// together while they plan. A rollback that would pass it is refused as overloaded before
 	/// it writes anything, and may be sent again shortly.
@@ -877,7 +911,7 @@ impl Default for FilesystemConfig {
 			max_pending_commits: 128,
 			max_transaction_bytes: 128 * 1024 * 1024,
 			max_transaction_age_ms: 300_000,
-			max_process_cache_bytes: 1024 * 1024 * 1024,
+			max_process_cache_bytes: None,
 			max_rollback_bytes: 512 * 1024 * 1024,
 			max_rollback_rows: 1 << 20,
 			note_ttl_ms: 1_000,
@@ -887,6 +921,11 @@ impl Default for FilesystemConfig {
 }
 
 impl FilesystemConfig {
+	pub fn max_process_cache_bytes(&self) -> usize {
+		self.max_process_cache_bytes
+			.unwrap_or(FILESYSTEM_CACHE_CAP_BYTES)
+	}
+
 	pub fn validate(&self) -> Result<()> {
 		if [
 			self.max_memory_bytes,

@@ -1109,28 +1109,57 @@ pub(crate) async fn newest_live_active_envoy_version(
 			return Ok(None);
 		};
 		let candidate = ActiveEnvoyNameVersionKey::unpack(&raw)?;
-		let window = ActiveEnvoyIndexVersionPrefix::new(name.to_owned(), candidate.version).range();
-		let start = active_envoy_window_start(name, candidate.version, oldest_eligible);
-		if !snapshot
-			.scan(
-				(
-					Bound::Included(start.as_slice()),
-					Bound::Excluded(window.end.as_slice()),
-				),
-				Some(1),
-				false,
-			)
-			.await?
-			.is_empty()
-			|| crate::envoy_ring::ring_live_at(snapshot, name, candidate.version, oldest_eligible)
-				.await? || (read_unversioned
-			&& candidate.version == before_versions
-			&& legacy_route_live(snapshot, name, oldest_eligible).await?)
+		if version_live(
+			snapshot,
+			name,
+			candidate.version,
+			oldest_eligible,
+			read_unversioned,
+		)
+		.await?
 		{
 			return Ok(Some(candidate.version));
 		}
 		lower = Bound::Excluded(raw);
 	}
+}
+
+/// Whether `name` has a live route at `version`: in the legacy index's eligibility window, in
+/// the ring, or, with `read_unversioned` and only for [`ENVOY_VERSION_BEFORE_VERSIONS`], in
+/// 3.0.0's unversioned layout. The checks run in that order and stop at the first live route.
+async fn version_live(
+	snapshot: &mut depot_worker::command::Transaction,
+	name: &str,
+	version: DescendingU64,
+	oldest_eligible: i64,
+	read_unversioned: bool,
+) -> Result<bool> {
+	let window = ActiveEnvoyIndexVersionPrefix::new(name.to_owned(), version).range();
+	let start = active_envoy_window_start(name, version, oldest_eligible);
+	let indexed = snapshot
+		.scan(
+			(
+				Bound::Included(start.as_slice()),
+				Bound::Excluded(window.end.as_slice()),
+			),
+			Some(1),
+			false,
+		)
+		.await?;
+	if !indexed.is_empty() {
+		return Ok(true);
+	}
+
+	if crate::envoy_ring::ring_live_at(snapshot, name, version, oldest_eligible).await? {
+		return Ok(true);
+	}
+
+	let before_versions = DescendingU64(u64::from(ENVOY_VERSION_BEFORE_VERSIONS));
+	if read_unversioned && version == before_versions {
+		return legacy_route_live(snapshot, name, oldest_eligible).await;
+	}
+
+	Ok(false)
 }
 
 /// Pool-wide version discovery also uses stable candidates and seeks directly into each live

@@ -29,6 +29,11 @@ pub const FAMILY: VersionFamily = VersionFamily::ENVOY_PROTOCOL;
 /// epoch runs on an older connection has its fire consumed by the running report, as before acks.
 pub const ALARM_ACK_PROTOCOL_VERSION: u16 = 11;
 
+/// The first envoy protocol version whose envoy reports the actors it hosts in its metadata and
+/// pongs. Allocation weighs an envoy on an older connection by the actor handles the connection
+/// holds instead.
+pub const ACTOR_COUNT_PROTOCOL_VERSION: u16 = 12;
+
 /// The kind of engine-internal envoy message being encoded, for the downgrade counter.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum InternalMessage {

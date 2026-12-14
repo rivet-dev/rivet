@@ -106,7 +106,7 @@ pub async fn api_with_headers(
 	let clock = ctx.env().clock();
 	let deadline = rivet_env::deadline_after(clock.as_ref(), V2_API_TIMEOUT)?;
 	let read = async {
-		let response = ctx.external_http().execute(request).await?;
+		let response = ctx.operator_http().execute(request).await?;
 		let (parts, mut body) = response.into_parts();
 		let mut bytes = Vec::new();
 		while let Some(chunk) = body.next().await {

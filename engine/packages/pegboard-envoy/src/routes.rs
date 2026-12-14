@@ -8,7 +8,7 @@ use axum::{
 use rivet_engine_context::EngineContext;
 use rivet_env::capabilities::websocket::{CloseFrame, Message, WebSocketUpgrade};
 use rivet_env::tokio::task::JoinError;
-use rivet_guard_core::auth;
+use rivet_guard_core::{WebSocketRejected, auth};
 use serde::Deserialize;
 use std::sync::Arc;
 
@@ -366,7 +366,8 @@ pub(crate) fn retry_close_reason(error: &anyhow::Error, retry_after_ms: u64) -> 
 
 /// Upgrades `ws` only to close it at once with `code` and `reason`, so the client can read why.
 fn reject(ws: WebSocketUpgrade, protocols: Vec<String>, code: u16, reason: String) -> Response {
-	ws.protocols(protocols)
+	let mut response = ws
+		.protocols(protocols)
 		.on_upgrade(move |mut socket| async move {
 			let close = Message::Close(Some(CloseFrame {
 				code,
@@ -375,7 +376,11 @@ fn reject(ws: WebSocketUpgrade, protocols: Vec<String>, code: u16, reason: Strin
 			if let Err(error) = socket.send(close).await {
 				tracing::debug!(?error, "failed to send envoy connect rejection");
 			}
-		})
+		});
+	response
+		.extensions_mut()
+		.insert(WebSocketRejected { close_code: code });
+	response
 }
 
 pub async fn connect(

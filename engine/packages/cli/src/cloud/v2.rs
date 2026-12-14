@@ -13,6 +13,30 @@ struct ApiError {
 	message: String,
 }
 
+#[derive(Debug)]
+struct HttpError {
+	status: StatusCode,
+	message: String,
+}
+
+impl std::fmt::Display for HttpError {
+	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+		write!(f, "Cloud API error {}: {}", self.status, self.message)
+	}
+}
+
+impl std::error::Error for HttpError {}
+
+/// Whether the same request may work later. It may already have taken effect.
+pub fn is_transient(error: &anyhow::Error) -> bool {
+	if let Some(error) = error.downcast_ref::<HttpError>() {
+		return matches!(error.status.as_u16(), 408 | 429 | 500 | 502 | 503 | 504);
+	}
+	error
+		.downcast_ref::<reqwest::Error>()
+		.is_some_and(|error| error.is_connect() || error.is_timeout())
+}
+
 #[derive(Deserialize)]
 struct List<T> {
 	items: Vec<T>,
@@ -198,10 +222,9 @@ async fn send(
 
 fn decode<T: DeserializeOwned>(path: &str, status: StatusCode, text: &str) -> Result<T> {
 	if !status.is_success() {
-		match serde_json::from_str::<ApiError>(text) {
-			Ok(error) => bail!("{}", error.message),
-			Err(_) => bail!("Cloud API error {status}: {text}"),
-		}
+		let message = serde_json::from_str::<ApiError>(text)
+			.map_or_else(|_| text.to_owned(), |error| error.message);
+		return Err(HttpError { status, message }.into());
 	}
 	serde_json::from_str(text)
 		.with_context(|| format!("Cloud API returned invalid JSON for {path}"))
@@ -285,6 +308,8 @@ pub async fn upload_build(
 		.body(reqwest::Body::from(file))
 		.send()
 		.await
+		// The URL carries its own credentials.
+		.map_err(reqwest::Error::without_url)
 		.context("build upload failed")?;
 	let status = response.status();
 	if !status.is_success() {

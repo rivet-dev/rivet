@@ -117,10 +117,14 @@ async fn report_cpu_and_memory(host: &Host) {
 	match host.cpu().await {
 		Ok(cpu) => {
 			metrics::CPU_LOGICAL.set(i64::from(cpu.logical_cpus));
+			if let Some(limit) = cpu.limit_millicpus {
+				metrics::CPU_LIMIT.set(limit as f64 / 1000.0);
+			}
 			let model = cpu.model.as_deref().unwrap_or("unknown");
 			metrics::INFO.with_label_values(&[model]).set(1);
 			tracing::info!(
 				logical_cpus = cpu.logical_cpus,
+				limit_millicpus = ?cpu.limit_millicpus,
 				cpu_model = model,
 				"host cpu"
 			);

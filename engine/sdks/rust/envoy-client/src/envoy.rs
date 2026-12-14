@@ -361,19 +361,22 @@ impl EnvoyContext {
 					queued_requests: Default::default(),
 				},
 			);
-		self.shared
+		let mut shared = self
+			.shared
 			.actors
 			.lock()
-			.expect("shared actor registry poisoned")
-			.entry(actor_id)
-			.or_insert_with(HashMap::new)
-			.insert(
-				generation,
-				crate::context::SharedActorEntry {
-					handle,
-					active_http_request_count,
-				},
-			);
+			.expect("shared actor registry poisoned");
+		let replaced = shared.entry(actor_id).or_insert_with(HashMap::new).insert(
+			generation,
+			crate::context::SharedActorEntry {
+				handle,
+				active_http_request_count,
+			},
+		);
+		if replaced.is_none() {
+			self.shared.hosted_actors.fetch_add(1, Ordering::AcqRel);
+		}
+		drop(shared);
 
 		self.shared.actors_notify.notify_waiters();
 
@@ -417,11 +420,14 @@ impl EnvoyContext {
 			.lock()
 			.expect("shared actor registry poisoned");
 		if let Some(generations) = shared.get_mut(actor_id) {
-			generations.remove(&generation);
+			if generations.remove(&generation).is_some() {
+				self.shared.hosted_actors.fetch_sub(1, Ordering::AcqRel);
+			}
 			if generations.is_empty() {
 				shared.remove(actor_id);
 			}
 		}
+		drop(shared);
 		self.shared.actors_notify.notify_waiters();
 	}
 
@@ -546,6 +552,7 @@ fn start_envoy_sync_inner(config: EnvoyConfig) -> EnvoyHandle {
 		last_ping_ts: std::sync::atomic::AtomicI64::new(0),
 		contact_before_install_ms: std::sync::atomic::AtomicI64::new(0),
 		last_contact_ms: std::sync::atomic::AtomicI64::new(0),
+		hosted_actors: std::sync::atomic::AtomicU32::new(0),
 		stopped_tx,
 	});
 
@@ -837,11 +844,7 @@ async fn envoy_loop(
 	fail_remote_sqlite_requests_with_shutdown(&mut ctx);
 
 	ctx.actors.clear();
-	ctx.shared
-		.actors
-		.lock()
-		.expect("shared actor registry poisoned")
-		.clear();
+	clear_shared_actors(&ctx.shared);
 
 	tracing::info!("envoy stopped");
 
@@ -1027,6 +1030,16 @@ async fn handle_conn_message(
 /// expires this one like a dead envoy. An idle envoy keeps its key and reconnects, and so does
 /// a draining one: its owner is shutting down, and the reconnect carries the stopped reports
 /// of the actors it tears down.
+/// Empties the shared actor registry and zeroes its hosted count under the same lock.
+fn clear_shared_actors(shared: &SharedContext) {
+	let mut actors = shared
+		.actors
+		.lock()
+		.expect("shared actor registry poisoned");
+	actors.clear();
+	shared.hosted_actors.store(0, Ordering::Release);
+}
+
 fn stop_all_actors_lost(ctx: &mut EnvoyContext) -> usize {
 	for (_id, request) in ctx.kv_requests.drain() {
 		let _ = request
@@ -1051,11 +1064,7 @@ fn stop_all_actors_lost(ctx: &mut EnvoyContext) -> usize {
 			}
 		}
 		ctx.actors.clear();
-		ctx.shared
-			.actors
-			.lock()
-			.expect("shared actor registry poisoned")
-			.clear();
+		clear_shared_actors(&ctx.shared);
 		ctx.shared.actors_notify.notify_waiters();
 	}
 	hosted

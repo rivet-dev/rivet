@@ -2,11 +2,12 @@
 //! of two choices.
 //!
 //! Every connected envoy has one [`PoolEnvoyStateKey`] row holding its route, version, the names
-//! it serves, its latest heartbeat and the number of actors its connection holds. For each name
-//! it also occupies [`RING_VIRTUAL_NODES`] positions on that name's ring, under its version, and
-//! one entry under its version for the pool-wide newest live version. Ring and version entries
-//! are written when a connection joins and deleted when it leaves; a heartbeat only overwrites
-//! the state row, so its key never moves and heartbeats leave no deleted history behind.
+//! it serves, its latest heartbeat and its actor count: the actors the envoy reports hosting, or
+//! the actor handles its connection holds for an envoy too old to report. For each name it also
+//! occupies [`RING_VIRTUAL_NODES`] positions on that name's ring, under its version, and one entry
+//! under its version for the pool-wide newest live version. Ring and version entries are written
+//! when a connection joins and deleted when it leaves; a heartbeat only overwrites the state row,
+//! so its key never moves and heartbeats leave no deleted history behind.
 //!
 //! Each engine worker sends one [`PoolHeartbeats`] command per pool and flush, carrying every
 //! envoy it holds in that pool, so the volume sees one commit per worker per flush rather than
@@ -18,10 +19,12 @@
 //! position walks forward to the first envoy whose heartbeat is inside
 //! [`crate::ENVOY_HEARTBEAT_TIMEOUT_MS`], at the newest version that has one. Each name and
 //! version carries a stamp of its newest heartbeat, so the pick passes over versions with no
-//! live envoy without reading their entries. The caller keeps the candidate holding the fewest
-//! actors. Envoy positions are hashes of the envoy key, so the envoy after a random position is
-//! close to uniform, and comparing two of them by load keeps the most loaded envoy close to the
-//! mean even with counts a heartbeat old.
+//! live envoy without reading their entries. Each candidate carries its heartbeat time, and the
+//! caller keeps the candidate with the lowest estimated load: its indexed count plus the caller's
+//! process's own picks of it from after that heartbeat, which the count does not cover yet.
+//! Envoy positions are hashes of the envoy key, so the envoy after a random position is close to
+//! uniform, and comparing two of them by load keeps the most loaded envoy close to the mean even
+//! with counts a heartbeat old.
 //!
 //! Before every live storage worker reads `pegboard.pool`, envoys stay in the legacy
 //! heartbeat-ordered index of [`crate::index`]. An envoy is in exactly one of the two at a time:
@@ -34,6 +37,7 @@
 //! reads that version's legacy entries in the same snapshot, and an envoy indexed there is still
 //! found. Legacy entries carry no actor count, so they are candidates only when the ring has none
 //! at that version.
+use crate::envoy_lb::{EnvoyLoadBalancer, PickRetirement, PoolEnvoyLoads};
 use crate::index::{
 	active_envoy_window_start, bound_slice, delete_active_envoy_entries,
 	ensure_active_envoy_versions, oldest_eligible_heartbeat, read_active_envoy_state,
@@ -54,7 +58,7 @@ use depot_protocol::command::{Command, CommandTag};
 use depot_worker::command::{CommandRegistry, KvHandle, RangeLockGuard, Transaction};
 use rivet_data::families::VersionFamily;
 use rivet_engine_context::EngineContext;
-use rivet_env::Clock;
+use rivet_env::{Clock, Clocks};
 use rivet_keys::keys::{
 	KeyAddress,
 	codec::{DescendingU64, FormalKey, SubspaceRange, ValueCodec},
@@ -803,6 +807,7 @@ async fn judge(
 			worker_id: state.worker_id,
 			connection_id: state.connection_id,
 			actor_count: state.actor_count,
+			heartbeat_unix_ms: state.heartbeat_unix_ms,
 		}));
 	}
 	judged.insert(envoy_key.to_owned(), false);
@@ -882,7 +887,7 @@ async fn walk_from(
 
 /// Up to one live legacy envoy of `name` at `version` per pivot, each pivot choosing among the
 /// first [`PICK_MAX_SCAN`] entries of the version's eligibility window. Legacy entries have no
-/// actor count, so every candidate reports zero.
+/// actor count or heartbeat time, so every candidate reports zero for both.
 ///
 /// 3.0.0's unversioned route layout is never read here: a pick finds versions through stamps,
 /// which exist only once every storage worker reads `pegboard.pool`, so no 3.0.0 worker is live,
@@ -927,6 +932,7 @@ async fn legacy_candidates(
 			worker_id: entry.worker_id,
 			connection_id: entry.connection_id,
 			actor_count: 0,
+			heartbeat_unix_ms: 0,
 		});
 	}
 	Ok(candidates)
@@ -1029,6 +1035,19 @@ pub(crate) async fn pick_handler(
 			break;
 		}
 	}
+
+	// An empty pick carries the pool's scale-up endpoint, read from the record in this same
+	// volume, so the actor that found no node asks for one without another round trip. A pool
+	// whose configuration is still only in its namespace's catalog has no endpoint, since every
+	// put writes the pool's own record first.
+	let scale_up = if candidates.is_empty() {
+		read_record(&mut snapshot)
+			.await?
+			.flatten()
+			.and_then(|config| config.scale_up)
+	} else {
+		None
+	};
 	drop(snapshot);
 
 	// Envoys past the lost threshold leave the ring, unless they heartbeated since the read.
@@ -1048,7 +1067,10 @@ pub(crate) async fn pick_handler(
 			.inc_by(removed);
 	}
 
-	Ok(pool_wire::PoolPickEnvoyResponse { candidates })
+	Ok(pool_wire::PoolPickEnvoyResponse {
+		candidates,
+		scale_up,
+	})
 }
 
 /// Whether some envoy on the ring of `name` at `version` is live. Bounded like a pick; an
@@ -1215,15 +1237,28 @@ pub async fn send_heartbeats(
 /// Random jitter keeps allocators with similar load estimates from all making the same pick.
 const COUNT_JITTER: u32 = 4;
 
+/// The outcome of [`pick_envoy`].
+#[derive(Clone, Debug, PartialEq)]
+pub enum Pick {
+	/// The envoy the actor goes to.
+	Envoy(crate::wire::ActorAllocation),
+	/// No live ring envoy serves the name. `scale_up` is the pool's scale-up endpoint, if it has
+	/// one.
+	NoEnvoy {
+		scale_up: Option<pool_wire::PoolScaleUp>,
+	},
+}
+
 /// Picks an envoy for an actor of `name` in the pool by power of two choices: the candidate with
 /// the lowest estimated load, after jitter, of [`PICK_SAMPLES`] random ring positions.
-/// Ties are broken at random. `None` when no live ring envoy serves the name.
+/// Ties are broken at random.
 pub async fn pick_envoy(
 	ctx: &EngineContext,
+	envoy_lb: &EnvoyLoadBalancer,
 	namespace: &str,
 	pool_name: &str,
 	name: &str,
-) -> Result<Option<crate::wire::ActorAllocation>> {
+) -> Result<Pick> {
 	let mut rng = ctx.env().rng("pegboard.envoy_pick");
 	let pivots = (0..PICK_SAMPLES)
 		.map(|_| rng.gen_range(0..u128::MAX).to_be_bytes().to_vec().into())
@@ -1242,40 +1277,92 @@ pub async fn pick_envoy(
 		.await;
 	let response = match response {
 		Ok(response) => response,
-		Err(error) if crate::index::is_volume_not_found(&error) => return Ok(None),
+		Err(error) if crate::index::is_volume_not_found(&error) => {
+			return Ok(Pick::NoEnvoy { scale_up: None });
+		}
 		Err(error) => return Err(error),
 	};
+	let scale_up = response.scale_up;
 	if response.candidates.is_empty() {
-		return Ok(None);
+		return Ok(Pick::NoEnvoy { scale_up });
 	}
-	let window =
-		ctx.env().clock().boot_ms()? / ctx.config().pegboard().envoy_index_flush_interval();
-	let chosen = ctx.with_envoy_load_estimates(&volume, window, |estimates| {
-		choose_least_loaded(response.candidates, estimates, |bound| {
-			rng.gen_range(0..bound)
-		})
+	let now = ctx.env().clock().observe()?;
+	let retirement = pick_retirement(ctx);
+	let mut loads = envoy_lb.pool(&volume, now.boot_ms).await;
+	let estimates = LoadEstimates {
+		loads: &mut loads,
+		now,
+		retirement,
+	};
+	let chosen = choose_least_loaded(response.candidates, estimates, |bound| {
+		rng.gen_range(0..bound)
 	});
-	Ok(chosen.map(|candidate| crate::wire::ActorAllocation {
-		envoy_key: candidate.envoy_key,
-		worker_id: candidate.worker_id,
-		connection_id: candidate.connection_id,
-	}))
+	drop(loads);
+	let pick = match chosen {
+		Some(candidate) => Pick::Envoy(crate::wire::ActorAllocation {
+			envoy_key: candidate.envoy_key,
+			worker_id: candidate.worker_id,
+			connection_id: candidate.connection_id,
+		}),
+		None => Pick::NoEnvoy { scale_up },
+	};
+	Ok(pick)
 }
 
-/// Carry placements forward within the window and use the indexed count as a floor.
+/// When this process stops counting a pick of an envoy on top of the envoy's indexed count.
+///
+/// A pick is covered once the candidate's heartbeat is later than it by one flush interval. The
+/// heartbeat is when the envoy's connection received the pong its count came from, and the
+/// count includes every start the envoy handled before it answered the ping. The flush interval
+/// covers the start's way from this pick to the envoy, the ping's round trip and the clock
+/// difference between this process and the envoy's connection.
+///
+/// A pick expires regardless after one ping interval plus two flush intervals: by then the
+/// envoy has answered a ping after the start arrived and the next flush has written it, so a
+/// heartbeat that still does not cover the pick means the candidate carries no heartbeat time or
+/// the envoy stopped heartbeating.
+fn pick_retirement(ctx: &EngineContext) -> PickRetirement {
+	let config = ctx.config().pegboard();
+	let flush_ms = config.envoy_index_flush_interval();
+	PickRetirement {
+		expiry_ms: config
+			.envoy_update_ping_interval()
+			.saturating_add(flush_ms.saturating_mul(2)),
+		covered_after_ms: i64::try_from(flush_ms).unwrap_or(i64::MAX),
+	}
+}
+
+/// One pick's view of this process's uncovered picks for the pool.
+struct LoadEstimates<'a> {
+	loads: &'a mut PoolEnvoyLoads,
+	now: Clocks,
+	retirement: PickRetirement,
+}
+
+/// The candidate with the lowest estimated load after jitter, counting the pick in the
+/// estimates. A candidate's estimate is its indexed count plus this process's picks of it that
+/// its heartbeat does not cover yet; see [`PoolEnvoyLoads`].
 fn choose_least_loaded(
 	candidates: Vec<pool_wire::PoolCandidate>,
-	estimates: &mut BTreeMap<String, u32>,
+	estimates: LoadEstimates<'_>,
 	mut below: impl FnMut(u32) -> u32,
 ) -> Option<pool_wire::PoolCandidate> {
+	let LoadEstimates {
+		loads,
+		now,
+		retirement,
+	} = estimates;
 	let mut scored: Vec<_> = candidates
 		.into_iter()
 		.map(|candidate| {
-			let estimate = estimates
-				.entry(candidate.envoy_key.to_string())
-				.or_default();
-			*estimate = (*estimate).max(candidate.actor_count);
-			let score = u64::from(*estimate) + u64::from(below(COUNT_JITTER));
+			let load = loads.load(
+				&candidate.envoy_key,
+				candidate.actor_count,
+				candidate.heartbeat_unix_ms,
+				now,
+				retirement,
+			);
+			let score = u64::from(load) + u64::from(below(COUNT_JITTER));
 			(score, candidate)
 		})
 		.collect();
@@ -1286,7 +1373,6 @@ fn choose_least_loaded(
 		.unwrap_or(0)
 		.min(scored.len() - 1);
 	let chosen = scored.swap_remove(index).1;
-	let estimate = estimates.entry(chosen.envoy_key.to_string()).or_default();
-	*estimate = estimate.saturating_add(1);
+	loads.record_pick(&chosen.envoy_key, now, retirement);
 	Some(chosen)
 }

@@ -29,6 +29,53 @@ impl Drop for CompletionGuard {
 	}
 }
 
+/// How a response body ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BodyOutcome {
+	/// The body reached its end.
+	Complete,
+	/// The body failed after its response headers went out.
+	Error,
+	/// The body was dropped before its end, usually because the client went away.
+	Dropped,
+}
+
+/// A body that reports how it ended exactly once.
+#[doc(hidden)]
+pub struct OutcomeBody {
+	body: Box<ResponseBody>,
+	report: Option<Box<dyn FnOnce(BodyOutcome) + Send + 'static>>,
+}
+
+impl OutcomeBody {
+	fn report(&mut self, outcome: BodyOutcome) {
+		if let Some(report) = self.report.take() {
+			report(outcome);
+		}
+	}
+}
+
+impl std::fmt::Debug for OutcomeBody {
+	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+		f.debug_struct("OutcomeBody")
+			.field("body", &self.body)
+			.finish_non_exhaustive()
+	}
+}
+
+impl Drop for OutcomeBody {
+	fn drop(&mut self) {
+		// Hyper never polls a body that is already at its end, such as an empty one, so a body
+		// at its end when dropped completed.
+		let outcome = if http_body::Body::is_end_stream(self.body.as_ref()) {
+			BodyOutcome::Complete
+		} else {
+			BodyOutcome::Dropped
+		};
+		self.report(outcome);
+	}
+}
+
 pub struct ConsumptionCallback(std::sync::Arc<dyn Fn(usize) + Send + Sync + 'static>);
 
 impl std::fmt::Debug for ConsumptionCallback {
@@ -80,6 +127,8 @@ pub enum ResponseBody {
 		body: Box<ResponseBody>,
 		completion: CompletionGuard,
 	},
+	/// Body reporting whether it completed, failed or was dropped.
+	WithOutcome(OutcomeBody),
 	/// Body carrying a callback invoked when a data frame is yielded downstream.
 	WithConsumption {
 		body: Box<ResponseBody>,
@@ -114,6 +163,14 @@ impl ResponseBody {
 			body: Box::new(self),
 			completion: CompletionGuard(Some(Box::new(callback))),
 		}
+	}
+
+	/// Runs `report` exactly once with how the body ended.
+	pub fn with_outcome(self, report: impl FnOnce(BodyOutcome) + Send + 'static) -> Self {
+		Self::WithOutcome(OutcomeBody {
+			body: Box::new(self),
+			report: Some(Box::new(report)),
+		})
 	}
 
 	#[doc(hidden)]
@@ -209,6 +266,15 @@ impl http_body::Body for ResponseBody {
 				}
 				result
 			}
+			ResponseBody::WithOutcome(outcome_body) => {
+				let result = std::pin::Pin::new(outcome_body.body.as_mut()).poll_frame(cx);
+				match &result {
+					std::task::Poll::Ready(None) => outcome_body.report(BodyOutcome::Complete),
+					std::task::Poll::Ready(Some(Err(_))) => outcome_body.report(BodyOutcome::Error),
+					std::task::Poll::Ready(Some(Ok(_))) | std::task::Poll::Pending => {}
+				}
+				result
+			}
 			ResponseBody::WithConsumption { body, callback } => {
 				let result = std::pin::Pin::new(body.as_mut()).poll_frame(cx);
 				if let std::task::Poll::Ready(Some(Ok(frame))) = &result
@@ -237,6 +303,7 @@ impl http_body::Body for ResponseBody {
 						.is_none()
 			}
 			ResponseBody::WithCompletion { body, .. } => body.is_end_stream(),
+			ResponseBody::WithOutcome(outcome_body) => outcome_body.body.is_end_stream(),
 			ResponseBody::WithConsumption { body, .. } => body.is_end_stream(),
 		}
 	}
@@ -249,6 +316,7 @@ impl http_body::Body for ResponseBody {
 			ResponseBody::Channel(_) => http_body::SizeHint::default(),
 			ResponseBody::ChannelWithTerminal { .. } => http_body::SizeHint::default(),
 			ResponseBody::WithCompletion { body, .. } => body.size_hint(),
+			ResponseBody::WithOutcome(outcome_body) => outcome_body.body.size_hint(),
 			ResponseBody::WithConsumption { body, .. } => body.size_hint(),
 		}
 	}

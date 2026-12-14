@@ -203,6 +203,10 @@ pub fn config_to_pool(config: wire::NodePoolConfig) -> pool_wire::PoolConfig {
 		actor_eviction_period: config.actor_eviction_period,
 		actor_eviction_rate: config.actor_eviction_rate,
 		metadata: config.metadata.map(|metadata| metadata.to_vec().into()),
+		scale_up: config.scale_up.map(|scale_up| pool_wire::PoolScaleUp {
+			url: scale_up.url,
+			timeout_ms: scale_up.timeout_ms,
+		}),
 	}
 }
 
@@ -214,6 +218,10 @@ pub fn config_from_pool(config: pool_wire::PoolConfig) -> wire::NodePoolConfig {
 		actor_eviction_period: config.actor_eviction_period,
 		actor_eviction_rate: config.actor_eviction_rate,
 		metadata: config.metadata.map(|metadata| metadata.to_vec().into()),
+		scale_up: config.scale_up.map(|scale_up| wire::PoolScaleUp {
+			url: scale_up.url,
+			timeout_ms: scale_up.timeout_ms,
+		}),
 	}
 }
 

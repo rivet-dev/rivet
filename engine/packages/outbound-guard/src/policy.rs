@@ -8,8 +8,6 @@ use url::Url;
 /// Why a destination was rejected.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum BlockReason {
-	#[error("url is not a valid absolute url")]
-	InvalidUrl,
 	#[error("scheme {scheme:?} is not allowed, expected http or https")]
 	UnsupportedScheme { scheme: String },
 	#[error("plaintext http is not allowed, use https")]
@@ -24,10 +22,6 @@ pub enum BlockReason {
 	DeniedAddress { addr: IpAddr },
 	#[error("host {host:?} resolved to no allowed addresses")]
 	NoAllowedAddresses { host: String },
-	#[error("failed to resolve host {host:?}")]
-	ResolutionFailed { host: String },
-	#[error("exceeded the maximum of {max} redirects")]
-	TooManyRedirects { max: usize },
 }
 
 /// The reason an address is not globally routable.
@@ -216,7 +210,6 @@ pub struct Policy {
 	allow_cidrs: Vec<IpNet>,
 	deny_cidrs: Vec<IpNet>,
 	allow_hosts: Vec<String>,
-	max_redirects: usize,
 }
 
 impl Policy {
@@ -234,12 +227,7 @@ impl Policy {
 				.iter()
 				.map(|host| host.trim().to_ascii_lowercase())
 				.collect(),
-			max_redirects: outbound.max_redirects(),
 		})
-	}
-
-	pub fn max_redirects(&self) -> usize {
-		self.max_redirects
 	}
 
 	/// Whether a host is allow-listed by name, which exempts it from every address rule.
@@ -398,4 +386,33 @@ fn parse_cidrs(raw: &[String], label: &str) -> Result<Vec<IpNet>> {
 				.with_context(|| format!("invalid cidr in {label}: {entry:?}"))
 		})
 		.collect()
+}
+
+/// The policy as the screened external HTTP client consumes it. Refusals stay [`BlockReason`]s
+/// in the request error's source chain, where [`block_reason`] finds them.
+impl rivet_env::capabilities::http::DestinationPolicy for Policy {
+	fn check_url(
+		&self,
+		url: &Url,
+	) -> Result<(), rivet_env::capabilities::http::DestinationRefused> {
+		Ok(Policy::check_url(self, url)?)
+	}
+
+	fn filter_addrs(
+		&self,
+		host: &str,
+		addrs: Vec<IpAddr>,
+	) -> Result<Vec<IpAddr>, rivet_env::capabilities::http::DestinationRefused> {
+		Ok(Policy::filter_addrs(self, host, addrs)?)
+	}
+}
+
+/// Recover the [`BlockReason`] that caused a request to fail, if the policy is what stopped it.
+///
+/// The reason is buried in the source chain of the request error, so callers that want to tell
+/// "the destination is not allowed" apart from "the destination is down" have to walk it.
+pub fn block_reason(err: &anyhow::Error) -> Option<BlockReason> {
+	err.chain()
+		.find_map(|err| err.downcast_ref::<BlockReason>())
+		.cloned()
 }

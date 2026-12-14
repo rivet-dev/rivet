@@ -125,6 +125,7 @@
     },
     "runtime": {
       "default": {
+        "clock_suspend_recheck_ms": null,
         "force_shutdown_duration": null,
         "guard_shutdown_duration": null,
         "worker_cpu_max": null,
@@ -410,7 +411,7 @@
       "type": "object",
       "properties": {
         "block_cache_bytes": {
-          "description": "Data block cache bytes for the whole process. Defaults to 512 MiB, or 32 MiB at 1 GiB of RAM with `storage.auto_provision_partitions` enabled, rising to 128 MiB at 2 GiB and above.",
+          "description": "Data block cache bytes for the whole process. Defaults to 1/16 of available RAM, up to 512 MiB.",
           "type": [
             "integer",
             "null"
@@ -485,7 +486,7 @@
           "minimum": 0.0
         },
         "meta_cache_bytes": {
-          "description": "Index, filter and statistics cache bytes for the whole process. Defaults to 512 MiB, or 4 MiB at 1 GiB of RAM and above with `storage.auto_provision_partitions` enabled. Both defaults for auto-provisioned storage scale proportionally below 1 GiB. An index miss loads and decodes the SST's whole index, about 2% of its size.",
+          "description": "Index, filter and statistics cache bytes for the whole process. Defaults to 1/32 of available RAM, up to 512 MiB. An index miss loads and decodes the SST's whole index, about 2% of its size.",
           "type": [
             "integer",
             "null"
@@ -494,7 +495,7 @@
           "minimum": 0.0
         },
         "unflushed_budget_bytes": {
-          "description": "Unflushed memtable bytes for the whole process, split evenly across the partitions this worker maintains (at most 512 MiB and at least 8 MiB per partition). Defaults to 1 GiB.",
+          "description": "Unflushed memtable bytes for the whole process, split evenly across the partitions this worker maintains (at most 512 MiB per partition). Defaults to 1/8 of available RAM, up to 1 GiB.",
           "type": [
             "integer",
             "null"
@@ -708,9 +709,12 @@
           "minimum": 0.0
         },
         "max_process_cache_bytes": {
-          "description": "Bytes all filesystem row caches in one process may retain together.",
-          "default": 1073741824,
-          "type": "integer",
+          "description": "Bytes all filesystem row caches in one process may retain together. Defaults to 1/8 of available RAM, up to 1 GiB.",
+          "default": null,
+          "type": [
+            "integer",
+            "null"
+          ],
           "format": "uint",
           "minimum": 0.0
         },
@@ -1000,6 +1004,33 @@
             "boolean",
             "null"
           ]
+        },
+        "upload_drain_max_bytes": {
+          "description": "Most bytes Guard discards from one unread request body before it drops the body instead. Must be in 1..=1073741824. Defaults to 16 MiB.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0.0
+        },
+        "upload_drain_timeout_ms": {
+          "description": "Longest time Guard keeps reading and discarding a request body that its handler stopped reading, such as an upload the actor answered early. Without this read an HTTP/1.1 client can stall on a full TCP window and have its connection reset, which can discard a response it has not read yet, and an HTTP/2 stream is reset, whose late frames can make h2 close the whole connection. Must be in 1..=60000. Defaults to 10000 ms.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0.0
+        },
+        "upload_drains_capacity": {
+          "description": "Most unread request bodies one Guard process drains at once. A body past this cap is dropped unread as soon as its response ends. Must be in 1..=1048576. Defaults to 4096.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint",
+          "minimum": 0.0
         },
         "websocket_keepalive_interval_ms": {
           "description": "Interval in milliseconds at which Guard sends a ping frame on every client WebSocket. Keeps idle connections alive through proxies that close quiet WebSockets, such as Cloudflare's roughly 100 second idle timeout. Must be greater than 0. Defaults to 30000 ms.",
@@ -1702,8 +1733,15 @@
           "format": "double"
         },
         "endpoint": {
-          "description": "V2's public gateway, where requests for actors this cluster does not hold are proxied.",
+          "description": "V2's gateway, where requests for actors this cluster does not hold are proxied. It does not have to be public.",
           "type": "string"
+        },
+        "forward_host": {
+          "description": "Whether a request proxied to `endpoint` keeps the client's `Host` header, as it would reaching V2 directly, so actor code that reads the host sees the same value. Turn it on when actors check the host. Leave it off when `endpoint` is behind a proxy or load balancer that routes by host name or checks that TLS SNI matches the host; the request then carries `endpoint`'s host. Defaults to false.",
+          "type": [
+            "boolean",
+            "null"
+          ]
         },
         "max_actors_per_sec": {
           "type": [
@@ -1967,7 +2005,8 @@
           }
         },
         "max_redirects": {
-          "description": "Maximum number of redirects to follow. Every hop is re-checked against this policy.",
+          "description": "Deprecated and ignored: the engine follows no redirects on outbound requests.\n\nLegacy: releases up to 3.1 documented this as the number of redirects to follow, but no client ever followed one. It is still accepted, so a config that sets it keeps loading, and setting it only logs a warning at startup.",
+          "deprecated": true,
           "type": [
             "integer",
             "null"
@@ -2882,6 +2921,15 @@
     "Runtime": {
       "type": "object",
       "properties": {
+        "clock_suspend_recheck_ms": {
+          "description": "Longest time (in milliseconds) a pending timer waits before reading the boot clock again. The process's timers pause while the host is suspended, so this bounds how late a timer fires after a resume. Every pending timer wakes once per period, so a short period costs CPU on hosts holding many open connections. Set to 0 to never recheck, which suits hosts that never suspend; a timer then fires late by as long as the host slept. Defaults to 1000.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0.0
+        },
         "force_shutdown_duration": {
           "description": "Time (in seconds) after which the engine process will forcibly exit after receiving SIGTERM. Must be greater than or equal to both worker_shutdown_duration and guard_shutdown_duration. Defaults to nine minutes and 50 seconds, allowing the storage stop wait, singleton handover and teardown reserve.",
           "type": [
@@ -3211,7 +3259,7 @@
             "max_memory_bytes": 67108864,
             "max_operation_bytes": 8388608,
             "max_pending_commits": 128,
-            "max_process_cache_bytes": 1073741824,
+            "max_process_cache_bytes": null,
             "max_rollback_bytes": 536870912,
             "max_rollback_rows": 1048576,
             "max_snapshot_age_ms": 30000,

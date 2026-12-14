@@ -17,6 +17,76 @@ export function shouldSkipReadyWait(
 	return options.skipReadyWait === true;
 }
 
+/**
+ * A request the client has already serialized, such as an action call or a
+ * queue send. The driver sends its bytes as they are. Wrapping them in a
+ * `Request` made the driver read its own body back through a stream, and
+ * building that `Request` and reading it back was about a sixth of an action
+ * call's client CPU. Reading it with `arrayBuffer()` instead would still pay
+ * for building the `Request`, about 40% of that cost.
+ */
+export interface SerializedGatewayRequest {
+	kind: "serialized";
+	/** Absolute URL on the actor, such as `http://actor/action/increment`. */
+	url: string;
+	method: string;
+	headers: Record<string, string>;
+	body?: string | Uint8Array;
+	signal?: AbortSignal;
+}
+
+export type GatewayRequest = Request | SerializedGatewayRequest;
+
+/**
+ * Set on a driver whose `sendRequest` also takes a
+ * `SerializedGatewayRequest`. Only the built-in engine client sets it, so a
+ * driver passed to `createClientWithDriver` keeps getting a `Request`.
+ */
+export const ACCEPTS_SERIALIZED_GATEWAY_REQUEST = Symbol(
+	"rivetkit.acceptsSerializedGatewayRequest",
+);
+
+export interface SerializedGatewayRequestDriver {
+	[ACCEPTS_SERIALIZED_GATEWAY_REQUEST]: true;
+	sendRequest(
+		target: GatewayTarget,
+		actorRequest: GatewayRequest,
+		options?: GatewayRequestOptions,
+	): Promise<Response>;
+}
+
+/**
+ * Sends a serialized call through `driver`: as it is when the driver accepts
+ * it, else as the `Request` the client built before.
+ */
+export function sendSerializedGatewayRequest(
+	driver: EngineControlClient,
+	target: GatewayTarget,
+	request: SerializedGatewayRequest,
+	options?: GatewayRequestOptions,
+): Promise<Response> {
+	if (ACCEPTS_SERIALIZED_GATEWAY_REQUEST in driver) {
+		return (driver as SerializedGatewayRequestDriver).sendRequest(
+			target,
+			request,
+			options,
+		);
+	}
+	return driver.sendRequest(
+		target,
+		new Request(request.url, {
+			method: request.method,
+			headers: request.headers,
+			// The client's encoders never return a view of a SharedArrayBuffer,
+			// the one kind of Uint8Array the DOM's body type rules out.
+			body: request.body as RequestInit["body"],
+			credentials: "include",
+			signal: request.signal,
+		}),
+		options,
+	);
+}
+
 export interface EngineControlClient {
 	issueToken(options: IssueTokenOptions): Promise<IssuedToken>;
 	getForId(input: GetForIdInput): Promise<ActorOutput | undefined>;

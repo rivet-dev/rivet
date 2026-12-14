@@ -3,11 +3,12 @@ use hyper::{Method, Uri, header::HeaderMap, http::request::Parts};
 use rivet_util::Id;
 use std::{
 	net::{IpAddr, SocketAddr},
+	sync::{Arc, OnceLock},
 	time::{Duration, Instant},
 };
 use tokio_util::sync::CancellationToken;
 
-use crate::proxy_state::ProxyState;
+use crate::{marks::Service, proxy_state::ProxyState};
 
 #[derive(Clone)]
 pub struct RequestContext {
@@ -18,6 +19,9 @@ pub struct RequestContext {
 	pub(crate) is_websocket: bool,
 	pub(crate) start_time: Instant,
 	pub(crate) client_disconnect: CancellationToken,
+	/// Shared by every clone, so the router's layer can record it and guard can read it back
+	/// after routing.
+	pub(crate) service: Arc<OnceLock<Service>>,
 }
 
 impl RequestContext {
@@ -41,6 +45,7 @@ impl RequestContext {
 			is_websocket,
 			start_time,
 			client_disconnect,
+			service: Arc::new(OnceLock::new()),
 		}
 	}
 
@@ -71,6 +76,16 @@ impl RequestContext {
 
 	pub fn client_disconnect_token(&self) -> CancellationToken {
 		self.client_disconnect.clone()
+	}
+
+	/// Records the router serving this request. The first router to record one wins.
+	pub fn set_service(&self, service: Service) {
+		let _ = self.service.set(service);
+	}
+
+	/// The router serving this request, or `None` when no router matched it.
+	pub fn service(&self) -> Option<Service> {
+		self.service.get().copied()
 	}
 }
 

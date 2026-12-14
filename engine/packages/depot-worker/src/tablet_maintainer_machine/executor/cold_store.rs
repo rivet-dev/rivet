@@ -118,10 +118,6 @@ impl Default for ColdStoreConfig {
 /// Default process budget for unflushed SlateDB bytes across every maintained tablet.
 pub const DEFAULT_UNFLUSHED_BUDGET_BYTES: usize = 1024 * 1024 * 1024;
 
-/// A database never gets less than this share, so a worker with many tablets still flushes
-/// full-sized L0 SSTs of at least half of it.
-pub const MIN_UNFLUSHED_SHARE_BYTES: usize = 8 * 1024 * 1024;
-
 /// Above this many maintained tablets each database runs one compaction at a time, so the
 /// process does not run two per tablet. SlateDB has no limiter shared across databases.
 pub const SINGLE_COMPACTION_ABOVE_TABLETS: usize = 8;
@@ -129,16 +125,15 @@ pub const SINGLE_COMPACTION_ABOVE_TABLETS: usize = 8;
 impl ColdStoreConfig {
 	/// Limits for one database on a worker that maintains `maintained` tablets.
 	///
-	/// The unflushed budget is split evenly, bounded by `max_unflushed_bytes` above and
-	/// `MIN_UNFLUSHED_SHARE_BYTES` below. SlateDB requires its unflushed limit to exceed the L0
-	/// SST size, so the L0 SST size drops to half the share when the share is smaller than twice
-	/// the configured size. A database keeps the limits it opened with; after the maintained
-	/// count grows, older databases keep their larger share until they reopen.
+	/// The unflushed budget is split evenly, up to `max_unflushed_bytes`. The share is at least
+	/// two bytes so SlateDB can have a positive L0 SST size below its unflushed limit. The SST
+	/// size is capped at half the share. When the maintained count grows, older databases keep
+	/// their larger share until they reopen.
 	pub fn for_maintained_tablets(&self, maintained: usize) -> Self {
 		let tablets = maintained.max(1);
 		let share = (self.unflushed_budget_bytes / tablets)
 			.min(self.max_unflushed_bytes)
-			.max(MIN_UNFLUSHED_SHARE_BYTES);
+			.max(2);
 		let mut config = self.clone();
 		config.max_unflushed_bytes = share;
 		config.l0_sst_size_bytes = self.l0_sst_size_bytes.min(share / 2);

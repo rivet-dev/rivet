@@ -5,6 +5,7 @@ use crate::key_ring_machine::{
 use crate::store::SigningKeyRingKey;
 use crate::*;
 use anyhow::{Context, Result, ensure};
+use arc_swap::ArcSwapOption;
 use object_store::{GetOptions, ObjectStore};
 use rivet_config::Config;
 use rivet_env::Env;
@@ -89,136 +90,205 @@ pub async fn run(
 	result
 }
 
+/// A successful read of the key ring. Immutable once published; a refresh publishes a new one.
 struct Snapshot {
-	ring: SigningKeyRing,
+	ring: Arc<SigningKeyRing>,
 	etag: String,
 	read_boot_ms: u64,
 	refresh_boot_ms: u64,
 }
+
+/// Bookkeeping for object-store reads, only touched by the caller holding the refresh lock.
 #[derive(Default)]
-struct CacheState {
-	snapshot: Option<Snapshot>,
+struct RefreshState {
 	last_attempt_boot_ms: Option<u64>,
 	last_unknown_boot_ms: Option<u64>,
 }
+
 /// Shared by EngineContext clones. Construction performs no I/O or task spawning.
-/// Concurrent misses coalesce under this mutex; successful verification needs only memory.
+///
+/// Verification reads the published snapshot without locking. Object-store reads run under the
+/// refresh lock so concurrent misses coalesce. A refresh that comes due while the snapshot is
+/// still within its lease is done by the one caller that wins the lock, and every other caller
+/// keeps verifying against the current snapshot meanwhile. Only a cold or expired snapshot, or a
+/// token naming an unknown kid, makes a caller wait for the read.
 pub struct Cache {
 	env: Arc<dyn Env>,
 	store: Arc<dyn ObjectStore>,
 	config: Config,
-	state: Mutex<CacheState>,
+	snapshot: ArcSwapOption<Snapshot>,
+	refresh: Mutex<RefreshState>,
 }
+
 impl Cache {
 	pub fn new(env: Arc<dyn Env>, store: Arc<dyn ObjectStore>, config: Config) -> Self {
 		Self {
 			env,
 			store,
 			config,
-			state: Mutex::new(CacheState::default()),
+			snapshot: ArcSwapOption::empty(),
+			refresh: Mutex::new(RefreshState::default()),
 		}
 	}
-	async fn ring(&self, signing: bool, kid: Option<KeyId>) -> Result<SigningKeyRing> {
+
+	/// The key ring to sign with (`signing`) or to verify a token naming `kid` with. Fails closed
+	/// when no successful read lies within the lease.
+	async fn ring(&self, signing: bool, kid: Option<KeyId>) -> Result<Arc<SigningKeyRing>> {
 		let jwt = &self.config.auth_required()?.jwt;
 		ensure!(jwt.enabled(), "JWT authentication disabled");
-		let mut state = self.state.lock().await;
+		let max_age = lease_ms(&self.config, signing)?;
+
+		// Fast path: a snapshot within its lease that knows the kid needs no lock.
 		let now = self.env.clock().observe()?;
-		let max_age = if signing {
-			SIGNING_CACHE_LEASE.as_millis() as u64
-		} else {
-			jwt.verifier_max_stale().as_millis().min(300_000) as u64
-		};
+		let current = self.snapshot.load_full();
+		let usable = current
+			.as_ref()
+			.filter(|snapshot| now.boot_ms.saturating_sub(snapshot.read_boot_ms) < max_age);
+		if let Some(snapshot) = usable {
+			let kid_known = kid.is_none_or(|kid| has_kid(&snapshot.ring, kid));
+			if kid_known {
+				let refresh_due = !signing && now.boot_ms >= snapshot.refresh_boot_ms;
+				if refresh_due {
+					// Another caller already refreshing means this one serves the current ring.
+					if let Ok(mut state) = self.refresh.try_lock() {
+						self.refresh_locked(&mut state, signing, kid).await?;
+					}
+				}
+				return self.leased_ring(max_age);
+			}
+		}
+
+		// Cold, expired, or an unknown kid: wait for a read, coalesced with any in flight.
+		let mut state = self.refresh.lock().await;
+		self.refresh_locked(&mut state, signing, kid).await?;
+		drop(state);
+		self.leased_ring(max_age)
+	}
+
+	/// Reads the ring from the object store if the latest snapshot calls for it, and publishes
+	/// the result. Callers hold the refresh lock, so the snapshot only changes here.
+	///
+	/// A failed read is an error only when signing or when there is no snapshot at all;
+	/// otherwise the old snapshot keeps serving until its lease ends. Neither a failed read nor
+	/// an unknown-kid read renews the lease.
+	async fn refresh_locked(
+		&self,
+		state: &mut RefreshState,
+		signing: bool,
+		kid: Option<KeyId>,
+	) -> Result<()> {
+		let jwt = &self.config.auth_required()?.jwt;
+		let max_age = lease_ms(&self.config, signing)?;
 		let cooldown = jwt.unknown_kid_refresh_cooldown().as_millis() as u64;
+		let now = self.env.clock().observe()?;
+		let current = self.snapshot.load_full();
+
+		// Re-check under the lock: a caller ahead of this one may have refreshed already.
 		let unknown = kid.is_some_and(|kid| {
-			state
-				.snapshot
+			current
 				.as_ref()
-				.is_some_and(|s| !s.ring.all_public_keys().any(|key| key.kid == kid))
+				.is_some_and(|snapshot| !has_kid(&snapshot.ring, kid))
 		});
 		let unknown_due = unknown
 			&& state
 				.last_unknown_boot_ms
 				.is_none_or(|last| now.boot_ms.saturating_sub(last) >= cooldown);
-		let expired = state
-			.snapshot
+		let expired = current
 			.as_ref()
-			.is_none_or(|s| now.boot_ms.saturating_sub(s.read_boot_ms) >= max_age);
+			.is_none_or(|snapshot| now.boot_ms.saturating_sub(snapshot.read_boot_ms) >= max_age);
 		let refresh_due = !signing
-			&& state
-				.snapshot
+			&& current
 				.as_ref()
-				.is_some_and(|s| now.boot_ms >= s.refresh_boot_ms);
-		// Coalesce failed reads too. A cold/expired cache fails closed throughout this backoff.
+				.is_some_and(|snapshot| now.boot_ms >= snapshot.refresh_boot_ms);
+		// Coalesce failed reads too. A cold or expired cache fails closed throughout this backoff.
 		let retry_due = state
 			.last_attempt_boot_ms
 			.is_none_or(|last| now.boot_ms.saturating_sub(last) >= 1_000);
-		if (expired || refresh_due || unknown_due) && retry_due {
-			state.last_attempt_boot_ms = Some(now.boot_ms);
-			if unknown_due {
-				state.last_unknown_boot_ms = Some(now.boot_ms);
-			}
-			let etag = state.snapshot.as_ref().map(|s| s.etag.clone());
-			let fetched = self
-				.store
-				.get_opts(
-					&SigningKeyRingKey::new().pack(),
-					GetOptions {
-						if_none_match: etag,
-						..Default::default()
-					},
-				)
-				.await;
-			let result = match fetched {
-				Err(object_store::Error::NotModified { .. }) => {
-					let snapshot = state.snapshot.as_mut().context("missing cached JWT ring")?;
-					snapshot.read_boot_ms = now.boot_ms;
-					snapshot.refresh_boot_ms = refresh_deadline(&snapshot.ring, &self.config, now)?;
-					Ok(())
-				}
-				Ok(result) => match crate::store::decode_result(result).await {
-					Ok(stored) => {
-						let ring = decode_signing_key_ring(&stored.bytes)?;
-						ensure!(
-							ring.issuer_state.active.issuer
-								== rivet_config::config::auth::derive_issuer(&self.config)?
-								&& ring.audience == jwt.audience(),
-							"JWT ring does not belong to this cluster"
-						);
-						if let Some(previous) = &state.snapshot {
-							ensure!(
-								ring.generation >= previous.ring.generation,
-								"JWT ring generation regressed"
-							);
-							ensure!(
-								ring.generation != previous.ring.generation
-									|| ring == previous.ring,
-								"JWT ring changed without advancing its generation"
-							);
-						}
-						let refresh_boot_ms = refresh_deadline(&ring, &self.config, now)?;
-						state.snapshot = Some(Snapshot {
-							ring,
-							etag: stored.etag,
-							read_boot_ms: now.boot_ms,
-							refresh_boot_ms,
-						});
-						Ok(())
-					}
-					Err(error) => Err(error),
-				},
-				Err(error) => Err(error.into()),
-			};
-			if result.is_ok() {
+		if !((expired || refresh_due || unknown_due) && retry_due) {
+			return Ok(());
+		}
+
+		state.last_attempt_boot_ms = Some(now.boot_ms);
+		if unknown_due {
+			state.last_unknown_boot_ms = Some(now.boot_ms);
+		}
+		let result = self.read(current.as_deref(), now).await;
+		match result {
+			Ok(snapshot) => {
 				state.last_attempt_boot_ms = None;
+				self.snapshot.store(Some(Arc::new(snapshot)));
+				Ok(())
 			}
-			if let Err(error) = result {
-				// Neither an error nor an unknown-kid request renews the successful-read lease.
-				if signing || state.snapshot.is_none() {
-					return Err(error);
-				}
+			Err(error) if signing || current.is_none() => Err(error),
+			Err(error) => {
+				tracing::warn!(
+					?error,
+					"failed to refresh JWT key ring, object store may be unavailable"
+				);
+				Ok(())
 			}
 		}
-		let snapshot = state.snapshot.as_ref().context("JWT ring unavailable")?;
+	}
+
+	/// Reads the ring conditionally on `current`'s etag and returns the snapshot to publish.
+	async fn read(&self, current: Option<&Snapshot>, now: rivet_env::Clocks) -> Result<Snapshot> {
+		let jwt = &self.config.auth_required()?.jwt;
+		let etag = current.map(|snapshot| snapshot.etag.clone());
+		let fetched = self
+			.store
+			.get_opts(
+				&SigningKeyRingKey::new().pack(),
+				GetOptions {
+					if_none_match: etag,
+					..Default::default()
+				},
+			)
+			.await;
+
+		let fetched = match fetched {
+			Err(object_store::Error::NotModified { .. }) => {
+				let current = current.context("missing cached JWT ring")?;
+				return Ok(Snapshot {
+					ring: current.ring.clone(),
+					etag: current.etag.clone(),
+					read_boot_ms: now.boot_ms,
+					refresh_boot_ms: refresh_deadline(&current.ring, &self.config, now)?,
+				});
+			}
+			Err(error) => return Err(error.into()),
+			Ok(fetched) => fetched,
+		};
+
+		let stored = crate::store::decode_result(fetched).await?;
+		let ring = decode_signing_key_ring(&stored.bytes)?;
+		ensure!(
+			ring.issuer_state.active.issuer
+				== rivet_config::config::auth::derive_issuer(&self.config)?
+				&& ring.audience == jwt.audience(),
+			"JWT ring does not belong to this cluster"
+		);
+		if let Some(previous) = current {
+			ensure!(
+				ring.generation >= previous.ring.generation,
+				"JWT ring generation regressed"
+			);
+			ensure!(
+				ring.generation != previous.ring.generation || ring == *previous.ring,
+				"JWT ring changed without advancing its generation"
+			);
+		}
+		let refresh_boot_ms = refresh_deadline(&ring, &self.config, now)?;
+		Ok(Snapshot {
+			ring: Arc::new(ring),
+			etag: stored.etag,
+			read_boot_ms: now.boot_ms,
+			refresh_boot_ms,
+		})
+	}
+
+	/// The published ring, if its successful read lies within `max_age`.
+	fn leased_ring(&self, max_age: u64) -> Result<Arc<SigningKeyRing>> {
+		let snapshot = self.snapshot.load_full().context("JWT ring unavailable")?;
 		let age = self
 			.env
 			.clock()
@@ -227,6 +297,7 @@ impl Cache {
 		ensure!(age < max_age, "JWT cache lease expired");
 		Ok(snapshot.ring.clone())
 	}
+
 	pub async fn verify(&self, token: &str) -> Result<VerifiedJwt> {
 		if !self.config.auth_required()?.jwt.enabled() {
 			return Err(TokenError::InvalidClaims.into());
@@ -302,8 +373,8 @@ impl Cache {
 		rivet_env::backends::production::secure_random(&mut jti)?;
 		let claims = Claims {
 			rivet_ver: CLAIMS_VERSION,
-			iss: ring.issuer_state.active.issuer,
-			aud: ring.audience,
+			iss: ring.issuer_state.active.issuer.clone(),
+			aud: ring.audience.clone(),
 			sub: subject,
 			iat,
 			exp,
@@ -318,16 +389,33 @@ impl Cache {
 		))
 	}
 }
-/// A successful read leases the verifier for at most five minutes. Known lifecycle deadlines
-/// bring a refresh forward, with a small margin for the singleton's conditional publication.
+/// How long a successful read may be served: the signing lease, or the verifier's max staleness
+/// capped at five minutes. Past it the cache fails closed.
+fn lease_ms(config: &Config, signing: bool) -> Result<u64> {
+	if signing {
+		return Ok(SIGNING_CACHE_LEASE.as_millis() as u64);
+	}
+	let jwt = &config.auth_required()?.jwt;
+	Ok(jwt.verifier_max_stale().as_millis().min(300_000) as u64)
+}
+
+fn has_kid(ring: &SigningKeyRing, kid: KeyId) -> bool {
+	ring.all_public_keys().any(|key| key.kid == kid)
+}
+
+/// When a verifier should next read the ring: after the configured TTL, but no later than 80% of
+/// its lease, so the read runs while the old snapshot still serves instead of after it expires
+/// and every verifier waits on it. Known lifecycle deadlines bring a refresh forward, with a
+/// small margin for the singleton's conditional publication.
 fn refresh_deadline(ring: &SigningKeyRing, config: &Config, now: rivet_env::Clocks) -> Result<u64> {
 	let jwt = &config.auth_required()?.jwt;
-	let lease = jwt.verifier_cache_ttl().as_millis().min(300_000) as u64;
+	let lease = lease_ms(config, false)?;
+	let ttl = (jwt.verifier_cache_ttl().as_millis() as u64).min(lease - lease / 5);
 	let lifecycle = next_wake_ts(ring, policy(config)?)?.saturating_add(1_000);
 	let delay = if lifecycle > now.unix_ms {
-		lease.min((lifecycle - now.unix_ms) as u64)
+		ttl.min((lifecycle - now.unix_ms) as u64)
 	} else {
-		lease
+		ttl
 	};
 	Ok(now.boot_ms.saturating_add(delay))
 }

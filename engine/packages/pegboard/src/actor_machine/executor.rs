@@ -1,12 +1,13 @@
 use crate::actor_machine::{
-	ActorStateMachine, CreatePlacement, ENVOY_GONE_MARGIN_MS, Effect, Event, KeyCheck, Preparation,
-	State, WriteEffect, reset_view,
+	ActorStateMachine, CreatePlacement, ENVOY_GONE_MARGIN_MS, Effect, Event, KeyCheck, NoNode,
+	Preparation, Selection, State, WriteEffect, reset_view,
 };
 use crate::commands::EnvoyRead;
 use crate::envoy_check::{
 	EnvoyCheck, Route, envoy_check, no_responders, repair_route, report_reallocate,
 	retryable_ups_error, unreachable_worker,
 };
+use crate::envoy_lb::EnvoyLoadBalancer;
 use crate::index;
 use crate::keys::{self, ups::ActorStartNoticeSubject};
 use crate::migrate_from_v2;
@@ -31,25 +32,10 @@ use rivet_util::Id;
 use rivetkit_shared_types::actor_key;
 use std::future::Future;
 use std::pin::Pin;
+use std::sync::Arc;
 use std::time::Duration;
 use vbare::Versioned;
 use xxhash_rust::xxh3::Xxh3;
-
-/// The namespace an actor's unprefixed index bucket names: the record's legacy namespace for an
-/// unprefixed volume, and empty for a grouped one, whose bucket key carries no namespace.
-fn legacy_index_namespace(
-	group: Option<rivet_keys::keys::codec::GroupId>,
-	data: &wire::ActorData,
-) -> Result<String> {
-	match group {
-		Some(_) => Ok(String::new()),
-		None => data
-			.legacy_namespace
-			.as_ref()
-			.map(ToString::to_string)
-			.context("an unprefixed actor's record has no legacy namespace"),
-	}
-}
 
 /// The acknowledgement an envoy connection sends after queueing routed commands on its socket.
 pub const COMMANDS_ACK: &[u8] = b"ok";
@@ -70,6 +56,58 @@ const PROVE_TAIL_MIN_PROTOCOL_VERSION: u16 = 9;
 /// `resume_fork` request together, for the step's answer to reach the state machine.
 const PROVE_TAIL_STEP_MARGIN_MS: u64 = 2_500;
 
+/// The smallest share of the proof budget that leaves a source read and a holder's quorum
+/// append a realistic chance.
+pub(super) const PROVE_TAIL_MIN_BUDGET_MS: u64 = 1_000;
+
+/// The wait before an effect's first retry.
+const EFFECT_BACKOFF_BASE_MS: u64 = 250;
+/// The longest wait between two attempts of one effect.
+const EFFECT_BACKOFF_MAX_MS: u64 = 30_000;
+/// How many refusals in a row of one report or effect pass before the first warning, and how
+/// many pass between warnings after it. A refusal is load shedding the state machine recovers
+/// from on its own, so only a long run of them is worth a warning.
+const REFUSALS_WARN_AFTER: u32 = 3;
+const REFUSALS_WARN_EVERY: u32 = 10;
+/// The longest one refusal's hint holds back a report's redelivery, so a large hint never
+/// spends the report's whole deadline on one wait.
+const REPORT_REFUSAL_HINT_MAX_MS: u64 = 1_000;
+
+/// How long envoy selection may take before the event fails. Every event of the actor waits
+/// behind it, so it is short; the caller retries.
+const SELECT_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// How many refusals in a row of one fork step pass before they are logged as a warning.
+const FORK_REFUSALS_WARN_AFTER: u32 = 16;
+
+/// After the first warning, how many more refusals in a row pass between two warnings. At the
+/// refusal backoff's cap this is about one warning every ten minutes per stuck fork.
+const FORK_REFUSALS_WARN_EVERY: u32 = 64;
+
+/// How many attempts of a fork whose body is from a newer schema version pass between two
+/// error logs. At the attempt backoff's cap this is about one log every twelve minutes.
+const FORK_UNDECODABLE_LOG_EVERY: u32 = 16;
+
+/// How many times [`redeliver_refused`] sends a refused result again before it leaves the
+/// effect to its own deadline timer.
+pub(super) const REPORT_REFUSAL_RESENDS: u32 = 2;
+
+/// The namespace an actor's unprefixed index bucket names: the record's legacy namespace for an
+/// unprefixed volume, and empty for a grouped one, whose bucket key carries no namespace.
+fn legacy_index_namespace(
+	group: Option<rivet_keys::keys::codec::GroupId>,
+	data: &wire::ActorData,
+) -> Result<String> {
+	match group {
+		Some(_) => Ok(String::new()),
+		None => data
+			.legacy_namespace
+			.as_ref()
+			.map(ToString::to_string)
+			.context("an unprefixed actor's record has no legacy namespace"),
+	}
+}
+
 /// The budget of proving a running fork source's tail before the `Prepared` step resends the
 /// fork: the read of the source and the request to its holder share one deadline. It is what
 /// the step's attempt timer leaves after the resend's `resume_fork`, which a depot volume
@@ -81,10 +119,6 @@ pub(super) fn prove_tail_budget_ms(resume_timeout_ms: u64) -> u64 {
 		.saturating_sub(resume_timeout_ms)
 		.saturating_sub(PROVE_TAIL_STEP_MARGIN_MS)
 }
-
-/// The smallest share of the proof budget that leaves a source read and a holder's quorum
-/// append a realistic chance.
-pub(super) const PROVE_TAIL_MIN_BUDGET_MS: u64 = 1_000;
 
 /// Whether the `refusals`-th `TailUnproven` refusal in a row of one fork step warns that the
 /// proof budget `budget_ms` can never prove a source's tail: it is below a source read
@@ -116,24 +150,6 @@ pub(super) fn prove_tail_max_volume_request_timeout_ms() -> u64 {
 		/ 2
 }
 
-/// The wait before an effect's first retry.
-const EFFECT_BACKOFF_BASE_MS: u64 = 250;
-/// The longest wait between two attempts of one effect.
-const EFFECT_BACKOFF_MAX_MS: u64 = 30_000;
-/// How many refusals in a row of one report or effect pass before the first warning, and how
-/// many pass between warnings after it. A refusal is load shedding the state machine recovers
-/// from on its own, so only a long run of them is worth a warning.
-const REFUSALS_WARN_AFTER: u32 = 3;
-const REFUSALS_WARN_EVERY: u32 = 10;
-/// The longest one refusal's hint holds back a report's redelivery, so a large hint never
-/// spends the report's whole deadline on one wait.
-const REPORT_REFUSAL_HINT_MAX_MS: u64 = 1_000;
-
-/// How long envoy selection may take before the event fails. Every event of the actor waits
-/// behind it, so it is short; the caller retries.
-const SELECT_TIMEOUT: Duration = Duration::from_secs(5);
-/// How far past its lost threshold a disconnected envoy must be before it is judged gone. It
-
 /// A forked start was not sent, because topology's view knows the envoy's host worker reads an
 /// envoy protocol version without forks.
 #[derive(Debug)]
@@ -153,54 +169,32 @@ impl std::fmt::Display for HostWithoutForks {
 
 impl std::error::Error for HostWithoutForks {}
 
-/// The start command the current opening of an actor's state volume last dispatched, as its
-/// epoch and command index, shared by every command of that opening. A wake of a starting actor
-/// reads it to skip a resend this opening already sent. A new opening, as after a revocation,
-/// starts empty, so the resend that covers a dispatch the revoked opening lost still goes out.
-#[derive(Default)]
-pub struct DispatchedStarts {
-	last: parking_lot::Mutex<Option<(u32, i64)>>,
-}
-
-impl DispatchedStarts {
-	/// Records the start of `epoch` and `command_index` as dispatched. Called from the sync
-	/// effect dispatch, so the lock is a short `parking_lot` section with no await.
-	fn record(&self, epoch: u32, command_index: i64) {
-		*self.last.lock() = Some((epoch, command_index));
-	}
-
-	/// Whether this opening dispatched the start of `epoch` and `command_index`.
-	fn dispatched(&self, epoch: u32, command_index: i64) -> bool {
-		*self.last.lock() == Some((epoch, command_index))
-	}
-}
-
 #[derive(Clone)]
 pub struct Executor {
 	ctx: EngineContext,
+	/// This process's envoy picks, shared by every actor's allocations.
+	envoy_lb: Arc<EnvoyLoadBalancer>,
 	db: KvHandle,
 	actor_id: Id,
 	/// The volume group of the actor's namespace, from the state volume's key: every volume
 	/// the effects address is in it.
 	group: Option<rivet_keys::keys::codec::GroupId>,
-	/// The opening's dispatched starts, loaded by `prepare`, which runs before every
-	/// transition this executor dispatches effects for.
-	starts: std::sync::OnceLock<std::sync::Arc<DispatchedStarts>>,
 }
 
 impl Executor {
 	pub fn new(
 		ctx: &EngineContext,
+		envoy_lb: Arc<EnvoyLoadBalancer>,
 		db: KvHandle,
 		group: Option<rivet_keys::keys::codec::GroupId>,
 		actor_id: Id,
 	) -> Self {
 		Executor {
 			ctx: ctx.clone(),
+			envoy_lb,
 			db,
 			actor_id,
 			group,
-			starts: std::sync::OnceLock::new(),
 		}
 	}
 
@@ -229,6 +223,111 @@ impl Executor {
 }
 
 impl Executor {
+	/// Asks the pool's scale-up endpoint at `url` for a node and waits up to `timeout_ms` for
+	/// any answer. The outcome is only measured: whatever it is, the actor then looks for a node
+	/// again. Only the URL's host is logged, since the URL may carry the pool's token.
+	async fn scale_up(&self, url: &str, timeout_ms: u32) {
+		let host = url::Url::parse(url)
+			.ok()
+			.and_then(|url| url.host_str().map(str::to_owned))
+			.unwrap_or_default();
+		let clock = self.ctx.env().clock();
+		#[allow(
+			clippy::disallowed_methods,
+			reason = "telemetry-only scale-up duration"
+		)]
+		let started = std::time::Instant::now();
+
+		let outcome = async {
+			let data = self.read_data().await?;
+			let namespace = self
+				.envoy_namespace(data.legacy_namespace.map(|namespace| namespace.to_string()))
+				.await?;
+			let body = serde_json::to_vec(&serde_json::json!({
+				"namespace": namespace,
+				"pool": data.pool_name.to_string(),
+				"actor_name": data.name.to_string(),
+				"actor_id": self.actor_id.to_string(),
+			}))?;
+			let request = http::Request::builder()
+				.method(http::Method::POST)
+				.uri(url)
+				.header(http::header::CONTENT_TYPE, "application/json")
+				.body(futures_util::StreamExt::boxed(futures_util::stream::iter(
+					[Ok(bytes::Bytes::from(body))],
+				)))?;
+			let deadline = rivet_env::deadline_after(
+				clock.as_ref(),
+				Duration::from_millis(timeout_ms.into()),
+			)?;
+			let response = rivet_env::timeout_at(
+				clock.as_ref(),
+				deadline,
+				self.ctx.external_http().execute(request),
+			)
+			.await;
+			anyhow::Ok((namespace, response))
+		}
+		.await;
+
+		let (namespace, result) = match outcome {
+			Ok((namespace, Ok(Ok(response)))) => {
+				let status = response.status();
+				if status.is_success() {
+					(namespace, "ok")
+				} else {
+					tracing::debug!(
+						actor_id = %self.actor_id,
+						%namespace,
+						%host,
+						%status,
+						"node pool scale-up endpoint answered with an error status; the actor looks for a node again"
+					);
+					(namespace, "status")
+				}
+			}
+			Ok((namespace, Ok(Err(error)))) => {
+				let result = if rivet_outbound_guard::block_reason(&error).is_some() {
+					"refused"
+				} else {
+					"failed"
+				};
+				tracing::debug!(
+					actor_id = %self.actor_id,
+					%namespace,
+					%host,
+					?error,
+					"node pool scale-up request failed; the actor looks for a node again"
+				);
+				(namespace, result)
+			}
+			Ok((namespace, Err(error))) => {
+				tracing::debug!(
+					actor_id = %self.actor_id,
+					%namespace,
+					%host,
+					?error,
+					"node pool scale-up endpoint did not answer before its timeout; the actor looks for a node again"
+				);
+				(namespace, "timeout")
+			}
+			Err(error) => {
+				tracing::warn!(
+					actor_id = %self.actor_id,
+					?error,
+					"could not send the node pool scale-up request; the actor looks for a node again"
+				);
+				return;
+			}
+		};
+		crate::metrics::ACTOR_SCALE_UP_REQUESTS
+			.with_label_values(&[namespace.as_str(), result])
+			.inc();
+		crate::metrics::ACTOR_SCALE_UP_DURATION
+			.with_label_values(&[namespace.as_str(), result])
+			.observe(started.elapsed().as_secs_f64());
+	}
+
 	/// The actor's data record, present once its first data write succeeded.
 	async fn read_data(&self) -> Result<wire::ActorData> {
 		let data_key = keys::kv::ActorDataKey::new();
@@ -463,16 +562,17 @@ fn allocation_deadline(
 	}
 }
 
-fn allocation_result(
-	selection: std::result::Result<Result<Option<wire::ActorAllocation>>, rivet_env::TimeoutError>,
+/// The selection's answer, or `NoAnswer` when a durable retry's selection ended without one.
+fn selection_or_no_answer(
+	selection: std::result::Result<Result<Selection>, rivet_env::TimeoutError>,
 	durable_retry: bool,
-) -> Result<Option<wire::ActorAllocation>> {
-	match selection {
-		Ok(Ok(allocation)) => Ok(allocation),
-		Err(rivet_env::TimeoutError::Elapsed) if durable_retry => Ok(None),
-		Ok(Err(error)) if durable_retry && retryable_allocation_error(&error) => Ok(None),
-		Err(error) => Err(error).context("envoy selection failed"),
-		Ok(Err(error)) => Err(error),
+) -> Result<Selection> {
+	match (selection, durable_retry) {
+		(Ok(Ok(selection)), _) => Ok(selection),
+		(Err(rivet_env::TimeoutError::Elapsed), true) => Ok(Selection::NoAnswer),
+		(Ok(Err(error)), true) if retryable_allocation_error(&error) => Ok(Selection::NoAnswer),
+		(Err(error), _) => Err(error).context("envoy selection failed"),
+		(Ok(Err(error)), _) => Err(error),
 	}
 }
 
@@ -594,17 +694,6 @@ pub(super) fn reopens_source(error: &depot_client::forks::Error) -> bool {
 		| depot_client::forks::Error::Preparation(_) => false,
 	}
 }
-
-/// How many refusals in a row of one fork step pass before they are logged as a warning.
-const FORK_REFUSALS_WARN_AFTER: u32 = 16;
-
-/// After the first warning, how many more refusals in a row pass between two warnings. At the
-/// refusal backoff's cap this is about one warning every ten minutes per stuck fork.
-const FORK_REFUSALS_WARN_EVERY: u32 = 64;
-
-/// How many attempts of a fork whose body is from a newer schema version pass between two
-/// error logs. At the attempt backoff's cap this is about one log every twelve minutes.
-const FORK_UNDECODABLE_LOG_EVERY: u32 = 16;
 
 /// Whether the `attempt`-th send of a body from a newer schema version logs an error rather
 /// than at debug level: the first send of a body prepared on the first try, then every
@@ -781,7 +870,10 @@ pub(super) enum SourceTailProof {
 /// The way to prove the tail of the fork source pegboard read as `read`.
 pub(super) fn source_tail_proof(read: &wire::ActorReadResponse) -> SourceTailProof {
 	match &read.phase {
-		Some(wire::ActorPhase::Sleeping(_)) => SourceTailProof::OpenSleeping,
+		// An actor waiting on a scale-up is asleep: no runner holds its database.
+		Some(wire::ActorPhase::Sleeping(_) | wire::ActorPhase::PendingScaleUp(_)) => {
+			SourceTailProof::OpenSleeping
+		}
 		Some(wire::ActorPhase::Running(running)) => SourceTailProof::AskHolder {
 			allocation: running.allocation.clone(),
 			epoch: read.epoch,
@@ -1291,15 +1383,6 @@ impl rivet_state_machine_durable::Executor<ActorStateMachine> for Executor {
 				None => &state.0,
 			};
 
-			let starts = match self.starts.get() {
-				Some(starts) => starts.clone(),
-				None => {
-					let starts = self.db.opening_state::<DispatchedStarts>().await?;
-					self.starts.get_or_init(|| starts).clone()
-				}
-			};
-			let start_dispatched = matches!(decided.phase, wire::ActorPhase::Starting(_))
-				&& starts.dispatched(decided.epoch, decided.command_index);
 			// A create that leaves or puts the key with V2 starts nothing, so it selects no
 			// envoy.
 			let starts_nothing = match decided.phase {
@@ -1310,6 +1393,7 @@ impl rivet_state_machine_durable::Executor<ActorStateMachine> for Executor {
 				| wire::ActorPhase::Running(_)
 				| wire::ActorPhase::Stopping(_)
 				| wire::ActorPhase::Sleeping(_)
+				| wire::ActorPhase::PendingScaleUp(_)
 				| wire::ActorPhase::Destroying(_)
 				| wire::ActorPhase::MigratingFromV2(_) => false,
 			};
@@ -1317,7 +1401,7 @@ impl rivet_state_machine_durable::Executor<ActorStateMachine> for Executor {
 				|| !crate::actor_machine::needs_allocation_at_version(decided, event, write_version)
 			{
 				return Ok(Preparation {
-					allocation: None,
+					selection: Selection::NoAnswer,
 					start_threshold_ms,
 					stop_threshold_ms,
 					lost_threshold_ms,
@@ -1327,17 +1411,19 @@ impl rivet_state_machine_durable::Executor<ActorStateMachine> for Executor {
 					write_version,
 					create_placement,
 					fork_reset,
-					start_dispatched,
 				});
 			}
 
+			// A scale-up's end is durable too: a look that fails only ends the search without
+			// telling the waiters anything, and the next wake looks again.
 			let durable_retry = matches!(
 				event,
 				RuntimeEvent::Timer(
 					wire::ActorTimer::AllocationRetry(_)
 						| wire::ActorTimer::AlarmTimeout(_)
 						| wire::ActorTimer::FailureRetry
-				)
+						| wire::ActorTimer::ScaleUpTimeout(_)
+				) | RuntimeEvent::Input(Event(wire::ActorEvent::ScaleUpResponse(_)))
 			);
 			let clock = self.ctx.env().clock();
 			let now = clock.observe()?.boot_ms;
@@ -1364,13 +1450,21 @@ impl rivet_state_machine_durable::Executor<ActorStateMachine> for Executor {
 					.envoy_namespace(legacy_namespace.map(|namespace| namespace.to_string()))
 					.await?;
 
-				select_allocation(&self.ctx, &actor_id, &namespace, &pool_name, &name).await
+				select_allocation(
+					&self.ctx,
+					&self.envoy_lb,
+					&actor_id,
+					&namespace,
+					&pool_name,
+					&name,
+				)
+				.await
 			})
 			.await;
-			let allocation = allocation_result(selection, durable_retry)?;
+			let selection = selection_or_no_answer(selection, durable_retry)?;
 
 			Ok(Preparation {
-				allocation,
+				selection,
 				start_threshold_ms,
 				stop_threshold_ms,
 				lost_threshold_ms,
@@ -1380,7 +1474,6 @@ impl rivet_state_machine_durable::Executor<ActorStateMachine> for Executor {
 				write_version,
 				create_placement,
 				fork_reset,
-				start_dispatched,
 			})
 		})
 	}
@@ -1726,9 +1819,6 @@ impl rivet_state_machine_durable::Executor<ActorStateMachine> for Executor {
 				allocation,
 				new_storage,
 			} => {
-				if let Some(starts) = self.starts.get() {
-					starts.record(epoch, command_index);
-				}
 				let self2 = self.clone();
 				ctx.spawn(Box::pin(async move {
 					let preloaded_kv = if new_storage {
@@ -1828,6 +1918,30 @@ impl rivet_state_machine_durable::Executor<ActorStateMachine> for Executor {
 						tracing::warn!(
 							?err,
 							"could not report a failed start; the start timer covers it"
+						);
+					}
+				}));
+			}
+			Effect::ScaleUpRequest {
+				url,
+				timeout_ms,
+				started_unix_ms,
+			} => {
+				let self2 = self.clone();
+				ctx.spawn(Box::pin(async move {
+					self2.scale_up(&url, timeout_ms).await;
+					let reported = self2
+						.report(
+							"scale_up_response",
+							wire::ActorEvent::ScaleUpResponse(wire::ScaleUpResponse {
+								started_unix_ms,
+							}),
+						)
+						.await;
+					if let Err(error) = reported {
+						tracing::warn!(
+							?error,
+							"could not report the scale-up's end; its timeout looks for a node again"
 						);
 					}
 				}));
@@ -2306,36 +2420,41 @@ async fn mark_disconnected(
 
 /// Chooses the envoy to run `actor_id` among the pool's active envoys serving `name`: the
 /// actor's allocation. Once every storage worker reads the ring index, the less loaded of two
-/// sampled ring envoys (`envoy_ring::pick_envoy`); before that, or when the ring has no live
-/// envoy for the name because envoys are still moving onto it, rendezvous hashing over the
-/// full listing. `None` when no active envoy serves the name.
+/// sampled ring envoys (`envoy_ring::pick_envoy`), whose empty answer carries the pool's
+/// scale-up endpoint; before that, rendezvous hashing over the full listing, whose empty answer
+/// carries none. The listing only serves a fleet older than the node search's version, which
+/// never scales up.
 pub(crate) async fn select_allocation(
 	ctx: &EngineContext,
+	envoy_lb: &EnvoyLoadBalancer,
 	actor_id: &[u8],
 	namespace: &str,
 	pool_name: &str,
 	name: &str,
-) -> Result<Option<wire::ActorAllocation>> {
+) -> Result<Selection> {
 	// The ring pick also reads the legacy index, so once the ring is open it is the only read.
 	if crate::envoy_ring::ring_open(ctx) {
-		let allocation = crate::envoy_ring::pick_envoy(ctx, namespace, pool_name, name).await?;
-		let source = if allocation.is_some() { "ring" } else { "none" };
+		let pick = crate::envoy_ring::pick_envoy(ctx, envoy_lb, namespace, pool_name, name).await?;
+		let (source, selection) = match pick {
+			crate::envoy_ring::Pick::Envoy(allocation) => ("ring", Selection::Node(allocation)),
+			crate::envoy_ring::Pick::NoEnvoy { scale_up } => {
+				("none", Selection::NoNode(NoNode { scale_up }))
+			}
+		};
 		crate::metrics::ENVOY_ALLOCATIONS
 			.with_label_values(&[namespace, source])
 			.inc();
-		return Ok(allocation);
+		return Ok(selection);
 	}
 	let envoys = index::list_active_envoys(ctx, namespace, pool_name, name).await?;
-	let allocation = choose_envoy(actor_id, envoys);
-	let source = if allocation.is_some() {
-		"listing"
-	} else {
-		"none"
+	let (source, selection) = match choose_envoy(actor_id, envoys) {
+		Some(allocation) => ("listing", Selection::Node(allocation)),
+		None => ("none", Selection::NoNode(NoNode { scale_up: None })),
 	};
 	crate::metrics::ENVOY_ALLOCATIONS
 		.with_label_values(&[namespace, source])
 		.inc();
-	Ok(allocation)
+	Ok(selection)
 }
 
 /// Rendezvous hashing of `actor_id` over the candidate allocations: the envoy whose key hashes
@@ -2461,10 +2580,6 @@ where
 		clock.sleep_until(retry_at_boot_ms).await?;
 	}
 }
-
-/// How many times [`redeliver_refused`] sends a refused result again before it leaves the
-/// effect to its own deadline timer.
-pub(super) const REPORT_REFUSAL_RESENDS: u32 = 2;
 
 /// The wait before resending a result refused `refusals` times in a row with hint
 /// `retry_after_ms`: the hint, capped at [`REPORT_REFUSAL_HINT_MAX_MS`] and doubled per earlier

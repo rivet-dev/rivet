@@ -49,6 +49,9 @@ pub enum Notice {
 	/// The forked actor's database fork finished. The actor kept its waiters, so its start
 	/// notices follow once it has a node; a fork create answers on this one.
 	Forked,
+	/// The actor's pool has no node to run it on, and no scale-up is in flight. The actor took
+	/// its waiters, so a request that keeps waiting wakes it again on its next poll.
+	NoNodes,
 }
 
 impl Notice {
@@ -71,6 +74,7 @@ impl Notice {
 			wire::ActorStartNoticeKind::ActorStartNoticeMigratingFromV2 => Notice::MigratingFromV2,
 			wire::ActorStartNoticeKind::ActorStartNoticeDelegatedToV2 => Notice::DelegatedToV2,
 			wire::ActorStartNoticeKind::ActorStartNoticeForked => Notice::Forked,
+			wire::ActorStartNoticeKind::ActorStartNoticeNoNodes => Notice::NoNodes,
 		})
 	}
 }

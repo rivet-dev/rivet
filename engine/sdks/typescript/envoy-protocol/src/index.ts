@@ -3220,18 +3220,26 @@ function write30(bc: bare.ByteCursor, x: Json | null): void {
 export type ToRivetMetadata = {
     readonly prepopulateActorNames: ReadonlyMap<string, ActorName> | null
     readonly metadata: Json | null
+    /**
+     * Actor generations the envoy hosts when it sends this: started and not yet stopped. The
+     * engine weighs allocation by it from the connection's first index write, so an envoy that
+     * reconnects with running actors is not mistaken for an empty one.
+     */
+    readonly actorCount: u32
 }
 
 export function readToRivetMetadata(bc: bare.ByteCursor): ToRivetMetadata {
     return {
         prepopulateActorNames: read29(bc),
         metadata: read30(bc),
+        actorCount: bare.readU32(bc),
     }
 }
 
 export function writeToRivetMetadata(bc: bare.ByteCursor, x: ToRivetMetadata): void {
     write29(bc, x.prepopulateActorNames)
     write30(bc, x.metadata)
+    bare.writeU32(bc, x.actorCount)
 }
 
 export type ToRivetEvents = readonly EventWrapper[]
@@ -3292,16 +3300,22 @@ export type ToRivetStopping = null
 
 export type ToRivetPong = {
     readonly ts: i64
+    /**
+     * Actor generations the envoy hosts when it answers the ping, as in `ToRivetMetadata`.
+     */
+    readonly actorCount: u32
 }
 
 export function readToRivetPong(bc: bare.ByteCursor): ToRivetPong {
     return {
         ts: bare.readI64(bc),
+        actorCount: bare.readU32(bc),
     }
 }
 
 export function writeToRivetPong(bc: bare.ByteCursor, x: ToRivetPong): void {
     bare.writeI64(bc, x.ts)
+    bare.writeU32(bc, x.actorCount)
 }
 
 export type ToRivetKvRequest = {
@@ -4328,4 +4342,4 @@ function assert(condition: boolean, message?: string): asserts condition {
     if (!condition) throw new Error(message ?? "Assertion failed")
 }
 
-export const VERSION = 11;
+export const VERSION = 12;

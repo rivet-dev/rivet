@@ -15,6 +15,7 @@ import {
 	HttpQueueSendResponseSchema,
 } from "@/common/client-protocol-zod";
 import type { Encoding, JsonCompatValue } from "@/common/encoding";
+import type { SerializedGatewayRequest } from "@/engine-client/driver";
 import { decodeCborCompat, encodeCborCompat } from "@/serde";
 import { bufferToArrayBuffer } from "@/utils";
 import { sendHttpRequest } from "./utils";
@@ -58,7 +59,7 @@ interface QueueSenderOptions {
 	params: unknown;
 	/** Ray ID and trace context headers, read per send. */
 	telemetryHeaders: () => Record<string, string>;
-	customFetch: (request: Request) => Promise<Response>;
+	customFetch: (request: SerializedGatewayRequest) => Promise<Response>;
 }
 
 export function createQueueSender(

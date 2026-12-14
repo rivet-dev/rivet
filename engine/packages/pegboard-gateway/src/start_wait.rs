@@ -90,6 +90,10 @@ pub(crate) fn next_after_notice(notice: Notice) -> Next {
 		Notice::DelegatedToV2 => Next::DelegatedToV2,
 		// The actor's fork finished and its start follows; the read finds where it stands.
 		Notice::Forked => Next::Read,
+		// A node may still connect before the deadline, so the request keeps waiting and its
+		// next poll wakes the actor again. Failing at once would turn every brief gap, such as
+		// a deploy that replaces the pool's nodes, into an error.
+		Notice::NoNodes => Next::Wait,
 	}
 }
 
@@ -105,6 +109,9 @@ pub(crate) struct StartWait {
 	schedule: Option<PollSchedule>,
 	/// Why the request last looked again, if it waited at all.
 	last_wake: Option<Wake>,
+	/// Whether the actor last reported its pool had no node for it, so a request that runs out
+	/// of time reports that instead of a plain timeout. Cleared by any other report.
+	no_nodes: bool,
 }
 
 impl StartWait {
@@ -121,6 +128,7 @@ impl StartWait {
 			guard: None,
 			schedule: None,
 			last_wake: None,
+			no_nodes: false,
 		}
 	}
 
@@ -135,6 +143,11 @@ impl StartWait {
 	/// Why the request last looked at the actor again, if it waited.
 	pub(crate) fn last_wake(&self) -> Option<Wake> {
 		self.last_wake
+	}
+
+	/// Whether the actor's last report said its pool has no node for it.
+	pub(crate) fn no_nodes(&self) -> bool {
+		self.no_nodes
 	}
 
 	/// Joins the process's wait once and starts the poll schedule.
@@ -247,7 +260,9 @@ impl StartWait {
 			}
 			wire::TryStartOutcome::TryStartMigratingFromV2 => Notice::MigratingFromV2,
 			wire::TryStartOutcome::TryStartDelegatedToV2 => Notice::DelegatedToV2,
+			wire::TryStartOutcome::TryStartNoNodes => Notice::NoNodes,
 		};
+		self.no_nodes = notice == Notice::NoNodes;
 		if let Some(waiter) = waiter {
 			self.waits
 				.complete(self.key(), waiter.wait_id, notice.clone())
@@ -286,6 +301,9 @@ impl StartWait {
 			schedule.rearm(now);
 		}
 		self.last_wake = Some(wake.0);
+		if let (Wake::Notice, Some(notice)) = &wake {
+			self.no_nodes = *notice == Notice::NoNodes;
+		}
 		match wake {
 			(Wake::Notice, Some(notice)) => Ok(next_after_notice(notice)),
 			(Wake::Notice, None) | (Wake::Poll, _) => Ok(Next::Read),

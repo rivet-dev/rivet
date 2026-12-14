@@ -67,7 +67,7 @@ async fn main() -> Result<()> {
 	init_tracing();
 
 	let cli = Cli::parse();
-	match cli.command {
+	let result = match cli.command {
 		Commands::Login(opts) => opts.execute().await,
 		Commands::Logout(opts) => opts.execute().await,
 		Commands::Whoami(opts) => opts.execute().await,
@@ -83,7 +83,15 @@ async fn main() -> Result<()> {
 		Commands::Pool(opts) => opts.execute().await,
 		Commands::SetupCi(opts) => opts.execute().await,
 		Commands::Token(opts) => opts.execute().await,
+	};
+	if let Err(error) = &result
+		&& error.is::<commands::deploy::cluster::TemporaryFailure>()
+	{
+		eprintln!("Error: {error:?}");
+		// `EX_TEMPFAIL` in `sysexits.h`.
+		std::process::exit(75);
 	}
+	result
 }
 
 fn init_tracing() {

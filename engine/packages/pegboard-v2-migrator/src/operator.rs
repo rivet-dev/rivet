@@ -1,7 +1,7 @@
 //! Operator commands of the migration from V2, behind `rivet-engine migrate-from-v2`. They read
 //! and act through the cluster like any client, so they work from any process that joins it.
 
-use std::time::Duration;
+use std::{collections::BTreeSet, time::Duration};
 
 use anyhow::{Context, Result, bail};
 use pegboard::{keys::partition::V2MigratorVolume, migrate_from_v2::MigrateFromV2StateRead};
@@ -139,6 +139,25 @@ pub async fn in_flight_phase(ctx: &EngineContext, v2_actor_id: Id) -> Result<Opt
 	Ok(None)
 }
 
+/// The V2 ids of every actor in flight. Reads the state without claiming it.
+pub async fn in_flight_ids(ctx: &EngineContext) -> Result<BTreeSet<Id>> {
+	let response = ctx
+		.depot()
+		.command::<MigrateFromV2StateRead>(&V2MigratorVolume::new().volume_key(), ())
+		.await?;
+	let loaded = match response {
+		wire::MigrateFromV2StateLoadResponse::MigrateFromV2StateLoaded(loaded) => loaded,
+		wire::MigrateFromV2StateLoadResponse::MigrateFromV2StateFenced(_) => {
+			bail!("a state read is never fenced")
+		}
+	};
+	loaded
+		.in_flight
+		.iter()
+		.map(|entry| Id::from_slice(&entry.candidate.v2_actor_id).context("in-flight actor id"))
+		.collect()
+}
+
 /// Whether V2 parked `v2_actor_id`, which it does only when a migration confirmed it, so V3 now
 /// holds the actor. `None` when V2 holds no such actor.
 pub async fn parked_in_v2(ctx: &EngineContext, v2_actor_id: Id) -> Result<Option<bool>> {
@@ -148,7 +167,7 @@ pub async fn parked_in_v2(ctx: &EngineContext, v2_actor_id: Id) -> Result<Option
 		.migrate_from_v2()
 		.cloned()
 		.context("migrate_from_v2 is not configured")?;
-	let v2 = V2Client::new(ctx.external_http(), &migration)?;
+	let v2 = V2Client::new(ctx.operator_http(), &migration)?;
 	Ok(v2
 		.candidate(v2_actor_id)
 		.await?

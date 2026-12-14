@@ -207,6 +207,11 @@ impl Root {
 				"storage.log_directory requires durable object_storage.primary; the default in_memory backend loses cluster metadata and cold data on restart even when log shards persist. Configure object_storage.primary.file_system.path for a single process, or use s3, azure, or gcs for shared storage."
 			);
 		}
+		if self.outbound().legacy_sets_max_redirects() {
+			tracing::warn!(
+				"outbound.max_redirects is deprecated and ignored because the engine follows no redirects; remove it from the config"
+			);
+		}
 		self.guard().validate()?;
 		self.pegboard().validate()?;
 		self.epoxy().validate()?;

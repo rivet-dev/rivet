@@ -121,6 +121,97 @@ macro_rules! impl_versioned_v2 {
 	};
 }
 
+/// Implements [`vbare::Versioned`] for a three-version envelope `enum $name { V1, V2, V3 }` whose
+/// latest is `$v3`. Each version upgrades through `From` and downgrades through [`Downgrade`],
+/// which refuses a value the older version cannot carry.
+macro_rules! impl_versioned_v3 {
+	($name:ident, $family:ident, $v1:ty, $v2:ty, $v3:ty) => {
+		impl_versioned_family!($name, $family);
+
+		impl $name {
+			fn upgrade_v1(self) -> ::anyhow::Result<Self> {
+				match self {
+					Self::V1(value) => Ok(Self::V2(value.into())),
+					Self::V2(_) | Self::V3(_) => ::anyhow::bail!("expected a version 1 value"),
+				}
+			}
+
+			fn upgrade_v2(self) -> ::anyhow::Result<Self> {
+				match self {
+					Self::V2(value) => Ok(Self::V3(value.into())),
+					Self::V1(_) | Self::V3(_) => ::anyhow::bail!("expected a version 2 value"),
+				}
+			}
+
+			fn downgrade_v3(self) -> ::anyhow::Result<Self> {
+				match self {
+					Self::V3(value) => {
+						Ok(Self::V2($crate::versioned::Downgrade::downgrade(value)?))
+					}
+					Self::V1(_) | Self::V2(_) => ::anyhow::bail!("expected a version 3 value"),
+				}
+			}
+
+			fn downgrade_v2(self) -> ::anyhow::Result<Self> {
+				match self {
+					Self::V2(value) => {
+						Ok(Self::V1($crate::versioned::Downgrade::downgrade(value)?))
+					}
+					Self::V1(_) | Self::V3(_) => ::anyhow::bail!("expected a version 2 value"),
+				}
+			}
+		}
+
+		impl ::vbare::Versioned for $name {
+			type Latest = $v3;
+
+			const LATEST: u16 = 3;
+
+			const UPGRADES: &'static [::vbare::Converter<Self>] =
+				&[Self::upgrade_v1, Self::upgrade_v2];
+
+			const DOWNGRADES: &'static [::vbare::Converter<Self>] =
+				&[Self::downgrade_v3, Self::downgrade_v2];
+
+			fn wrap_latest(latest: Self::Latest) -> Self {
+				Self::V3(latest)
+			}
+
+			fn unwrap_latest(self) -> ::anyhow::Result<Self::Latest> {
+				match self {
+					Self::V3(latest) => Ok(latest),
+					Self::V1(_) | Self::V2(_) => ::anyhow::bail!("expected the latest version"),
+				}
+			}
+
+			fn decode_version(
+				version: u16,
+				body: ::vbare::Bytes,
+			) -> ::std::result::Result<Self, ::vbare::DecodeError> {
+				match version {
+					1 => Ok(Self::V1(<$v1 as ::vbare::Body>::from_body(body)?)),
+					2 => Ok(Self::V2(<$v2 as ::vbare::Body>::from_body(body)?)),
+					_ => Err($crate::versioned::unsupported_version(version, 3)),
+				}
+			}
+
+			fn encode_version<S: ::vbare::Sink>(
+				&self,
+				version: u16,
+				out: &mut S,
+			) -> ::std::result::Result<(), ::vbare::EncodeError> {
+				match (self, version) {
+					(Self::V1(value), 1) => ::vbare::Body::put_body(value, out),
+					(Self::V2(value), 2) => ::vbare::Body::put_body(value, out),
+					(Self::V3(value), 3) => ::vbare::Body::put_body(value, out),
+					_ => return Err(::vbare::EncodeError::UnsupportedVersion(version)),
+				}
+				Ok(())
+			}
+		}
+	};
+}
+
 /// Implements [`vbare::Versioned`] for a two-version envelope `enum $name { V1($v1), V2($v2) }`
 /// whose versions convert through the scaffolded converters `$up` and `$down`. `$down` refuses
 /// a value version 1 cannot carry.

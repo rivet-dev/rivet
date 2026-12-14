@@ -68,7 +68,8 @@ pub async fn begin(
 		| pb::ActorPhase::Starting(_)
 		| pb::ActorPhase::Running(_)
 		| pb::ActorPhase::Stopping(_)
-		| pb::ActorPhase::Sleeping(_) => Begun::NativeActor,
+		| pb::ActorPhase::Sleeping(_)
+		| pb::ActorPhase::PendingScaleUp(_) => Begun::NativeActor,
 	})
 }
 
@@ -264,7 +265,8 @@ pub fn activation_settled(
 		| pb::ActorPhase::Starting(_)
 		| pb::ActorPhase::Running(_)
 		| pb::ActorPhase::Stopping(_)
-		| pb::ActorPhase::Sleeping(_) => true,
+		| pb::ActorPhase::Sleeping(_)
+		| pb::ActorPhase::PendingScaleUp(_) => true,
 	};
 
 	let index_written = matches!(

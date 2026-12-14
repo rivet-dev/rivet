@@ -21,6 +21,7 @@ import type {
 	CreateInput,
 	EngineControlClient,
 	ForkInput,
+	GatewayRequest,
 	GatewayRequestOptions,
 	GatewayTarget,
 	GetForIdInput,
@@ -29,7 +30,11 @@ import type {
 	ListActorsInput,
 	RuntimeDisplayInformation,
 } from "@/engine-client/driver";
-import { shouldSkipReadyWait } from "@/engine-client/driver";
+import {
+	ACCEPTS_SERIALIZED_GATEWAY_REQUEST,
+	type SerializedGatewayRequestDriver,
+	shouldSkipReadyWait,
+} from "@/engine-client/driver";
 import type { Encoding, UniversalWebSocket } from "@/mod";
 import { encodeCborCompat, uint8ArrayToBase64 } from "@/serde";
 import { combineUrlPath, type GetUpgradeWebSocket } from "@/utils";
@@ -56,7 +61,10 @@ import { logger } from "./log";
 import { lookupMetadataCached } from "./metadata";
 import { createWebSocketProxy } from "./ws-proxy";
 
-export class RemoteEngineControlClient implements EngineControlClient {
+export class RemoteEngineControlClient
+	implements EngineControlClient, SerializedGatewayRequestDriver
+{
+	readonly [ACCEPTS_SERIALIZED_GATEWAY_REQUEST] = true as const;
 	#config: ClientConfig;
 	#metadataPromise: Promise<void> | undefined;
 	#tokenProvider?: TokenProvider;
@@ -389,7 +397,7 @@ export class RemoteEngineControlClient implements EngineControlClient {
 
 	async sendRequest(
 		target: GatewayTarget,
-		actorRequest: Request,
+		actorRequest: GatewayRequest,
 		options: GatewayRequestOptions = {},
 	): Promise<Response> {
 		await this.#metadataPromise;
@@ -668,7 +676,7 @@ function directActorIdFromTarget(target: GatewayTarget): string | undefined {
 	return undefined;
 }
 
-function requestPath(req: Request): string {
+function requestPath(req: GatewayRequest): string {
 	const url = new URL(req.url);
 	return `${url.pathname}${url.search}`;
 }

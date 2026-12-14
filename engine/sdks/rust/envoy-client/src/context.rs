@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::Mutex as StdMutex;
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64};
 
 use crate::async_counter::AsyncCounter;
 use rivet_envoy_protocol as protocol;
@@ -38,6 +38,9 @@ pub struct SharedContext {
 	pub envoy_key: String,
 	pub envoy_tx: mpsc::UnboundedSender<ToEnvoyMessage>,
 	pub actors: Arc<StdMutex<HashMap<String, HashMap<u32, SharedActorEntry>>>>,
+	/// Generations in `actors`, changed under its lock with every insert, removal and clear.
+	/// Reported to the engine on connect and with every pong, which weighs allocation by it.
+	pub hosted_actors: AtomicU32,
 	pub actors_notify: Arc<Notify>,
 	pub live_tunnel_requests: Arc<StdMutex<HashMap<[u8; 8], String>>>,
 	pub pending_hibernation_restores:

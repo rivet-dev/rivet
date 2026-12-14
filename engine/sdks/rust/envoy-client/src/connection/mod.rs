@@ -397,6 +397,7 @@ async fn send_initial_metadata(shared: &SharedContext) {
 					.collect(),
 			),
 			metadata: metadata_json.map(Into::into),
+			actor_count: shared.hosted_actors.load(Ordering::Acquire),
 		}),
 	)
 	.await;
@@ -430,7 +431,10 @@ async fn forward_to_envoy(shared: &SharedContext, session: u64, message: protoco
 			shared.last_contact_ms.store(now, Ordering::Release);
 			ws_send(
 				shared,
-				protocol::ToRivet::ToRivetPong(protocol::ToRivetPong { ts: ping.ts }),
+				protocol::ToRivet::ToRivetPong(protocol::ToRivetPong {
+					ts: ping.ts,
+					actor_count: shared.hosted_actors.load(Ordering::Acquire),
+				}),
 			)
 			.await;
 		}
@@ -457,7 +461,10 @@ fn encode_pong(shared: &SharedContext, ping: protocol::ToEnvoyPing) -> Option<Ve
 	let now = crate::time::now_millis();
 	shared.last_ping_ts.store(now, Ordering::Release);
 	shared.last_contact_ms.store(now, Ordering::Release);
-	let pong = protocol::ToRivet::ToRivetPong(protocol::ToRivetPong { ts: ping.ts });
+	let pong = protocol::ToRivet::ToRivetPong(protocol::ToRivetPong {
+		ts: ping.ts,
+		actor_count: shared.hosted_actors.load(Ordering::Acquire),
+	});
 	match crate::protocol::versioned::ToRivet::serialize(&pong, protocol::PROTOCOL_VERSION) {
 		Ok(encoded) => Some(encoded),
 		Err(error) => {

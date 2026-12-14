@@ -278,7 +278,10 @@ pub fn stringify_to_rivet(message: &protocol::ToRivet) -> String {
 		}
 		protocol::ToRivet::ToRivetStopping => "ToRivetStopping".to_string(),
 		protocol::ToRivet::ToRivetPong(val) => {
-			format!("ToRivetPong{{ts: {}}}", val.ts)
+			format!(
+				"ToRivetPong{{ts: {}, actorCount: {}}}",
+				val.ts, val.actor_count
+			)
 		}
 		protocol::ToRivet::ToRivetKvRequest(val) => {
 			format!(

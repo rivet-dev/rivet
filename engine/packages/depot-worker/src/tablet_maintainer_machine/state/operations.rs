@@ -457,8 +457,12 @@ impl OperationIndex {
 				count(&mut counts.split, add)
 			}
 			Operation::List { .. } => count(&mut counts.list, add),
-			Operation::Load { key, .. } => {
-				count(&mut counts.load, add);
+			Operation::Load { key, step, .. } => {
+				if matches!(step, super::lifecycle::ReplicaOpenStep::UnloadClaim(_)) {
+					count(&mut counts.forget_volume, add);
+				} else {
+					count(&mut counts.load, add);
+				}
 				mark(&mut self.loads, key.clone(), id, add);
 			}
 			Operation::Alarm(attempt) => {

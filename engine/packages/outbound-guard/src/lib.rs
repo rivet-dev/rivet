@@ -1,14 +1,10 @@
 //! Destination policy for outbound HTTP requests to user-configured URLs.
 //!
-//! Serverless runner URLs are supplied by whoever can write a runner config, and the engine dials
-//! them from inside its own trusted network. This crate is the trust boundary for those requests:
-//! it decides which destinations are reachable, and supplies the resolver and redirect policy that
-//! enforce that decision at connect time.
-//!
-//! Clients are built in `rivet_engine_context::reqwest`, which owns every `reqwest::Client` in the process.
+//! URLs such as a node pool's scale-up endpoint are supplied by users, and the engine dials them
+//! from inside its own trusted network. This crate is the trust boundary for those requests: it
+//! decides which destinations are reachable. It does no I/O; the screened client in `rivet-env`'s
+//! production backend enforces the decision on every URL and every address it resolves.
 
-mod client;
 mod policy;
 
-pub use client::{GuardedResolver, block_reason, redirect_policy};
-pub use policy::{AddressClass, BlockReason, Policy};
+pub use policy::{AddressClass, BlockReason, Policy, block_reason};

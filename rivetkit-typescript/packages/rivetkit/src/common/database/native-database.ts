@@ -559,13 +559,12 @@ function wrapTransaction(
 			}
 		},
 		async rollback() {
-			const release = gate.enter();
+			// Skips the close gate, or a transaction that shutdown interrupts
+			// stays open until its timeout.
 			try {
 				await transaction.rollback();
 			} catch (error) {
 				enrichNativeDatabaseError(database, error);
-			} finally {
-				release();
 			}
 		},
 	};

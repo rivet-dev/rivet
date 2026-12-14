@@ -36,8 +36,14 @@ pub struct Outbound {
 	/// Anything served at a listed host becomes reachable by every node config, so list
 	/// individual hosts rather than a shared entry point.
 	pub allow_hosts: Option<Vec<String>>,
-	/// Maximum number of redirects to follow. Every hop is re-checked against this policy.
-	pub max_redirects: Option<usize>,
+	/// Deprecated and ignored: the engine follows no redirects on outbound requests.
+	///
+	/// Legacy: releases up to 3.1 documented this as the number of redirects to follow, but no
+	/// client ever followed one. It is still accepted, so a config that sets it keeps loading, and
+	/// setting it only logs a warning at startup.
+	#[serde(rename = "max_redirects", skip_serializing_if = "Option::is_none")]
+	#[deprecated(note = "the engine follows no redirects; remove outbound.max_redirects")]
+	pub legacy_max_redirects: Option<usize>,
 }
 
 impl Outbound {
@@ -65,7 +71,13 @@ impl Outbound {
 		self.allow_hosts.as_deref().unwrap_or(&[])
 	}
 
-	pub fn max_redirects(&self) -> usize {
-		self.max_redirects.unwrap_or(4)
+	/// Legacy: whether the config sets the deprecated `outbound.max_redirects`, which the engine
+	/// ignores.
+	#[allow(
+		deprecated,
+		reason = "reading the deprecated field is how its warning is raised"
+	)]
+	pub fn legacy_sets_max_redirects(&self) -> bool {
+		self.legacy_max_redirects.is_some()
 	}
 }

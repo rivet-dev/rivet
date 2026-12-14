@@ -1,5 +1,5 @@
 use crate::envoy_protocol::ALARM_ACK_PROTOCOL_VERSION;
-use crate::wire;
+use crate::{pool_wire, wire};
 use anyhow::Result;
 use rivet_data::families::VersionFamily;
 use rivet_env::Clocks;
@@ -65,6 +65,9 @@ const ALARM_ACK_VERSION: u16 = 8;
 /// stopping epoch's command was acknowledged. pegboard-envoy delivers acks only once every storage
 /// worker reads it.
 pub const COMMAND_ACK_VERSION: u16 = 8;
+/// The first `pegboard.actor` version that carries the scale-up phase, timer, event and notice.
+/// Below it, a look that finds no node sleeps as before.
+const SCALE_UP_VERSION: u16 = 9;
 /// The first wait before a wake is retried after a counted start failure. It doubles with each
 /// failure in the streak.
 const FAILURE_RETRY_BASE_MS: u64 = 1000;
@@ -114,7 +117,7 @@ impl DurableStateMachine for ActorStateMachine {
 	) {
 		let State(state) = state;
 		let Preparation {
-			allocation: prepared_allocation,
+			selection,
 			start_threshold_ms,
 			stop_threshold_ms,
 			lost_threshold_ms,
@@ -124,7 +127,6 @@ impl DurableStateMachine for ActorStateMachine {
 			write_version,
 			create_placement,
 			fork_reset,
-			start_dispatched,
 		} = preparation;
 		let now_unix_ms = raw_event.now.unix_ms;
 		let stop_deadline = StopDeadline {
@@ -165,7 +167,7 @@ impl DurableStateMachine for ActorStateMachine {
 					state,
 					input,
 					effects,
-					prepared_allocation.clone(),
+					&selection,
 					start_threshold_ms,
 					entropy.clone(),
 					now_unix_ms,
@@ -180,7 +182,7 @@ impl DurableStateMachine for ActorStateMachine {
 						state,
 						effects,
 						timeout.mover,
-						prepared_allocation,
+						&selection,
 						start_threshold_ms,
 						entropy,
 						now_unix_ms,
@@ -199,10 +201,10 @@ impl DurableStateMachine for ActorStateMachine {
 						state,
 						effects,
 						event.waiter,
-						prepared_allocation,
+						&selection,
 						start_threshold_ms,
-						start_dispatched,
 						start_waiters_capacity,
+						write_version,
 						now_unix_ms,
 					);
 				}
@@ -211,33 +213,25 @@ impl DurableStateMachine for ActorStateMachine {
 						state,
 						effects,
 						event.waiter,
-						prepared_allocation,
+						&selection,
 						start_threshold_ms,
-						start_dispatched,
 						start_waiters_capacity,
+						write_version,
 						now_unix_ms,
 					);
 				}
 				RuntimeEvent::Timer(wire::ActorTimer::AlarmTimeout(alarm)) => {
-					alarm_fired(
+					handle_alarm_fired(
 						state,
 						effects,
 						alarm.alarm_unix_ms,
-						prepared_allocation,
+						&selection,
 						start_threshold_ms,
-						start_dispatched,
 						now_unix_ms,
 					);
 				}
 				RuntimeEvent::Timer(wire::ActorTimer::FailureRetry) => {
-					wake(
-						state,
-						effects,
-						prepared_allocation,
-						start_threshold_ms,
-						start_dispatched,
-						now_unix_ms,
-					);
+					wake(state, effects, &selection, start_threshold_ms, now_unix_ms);
 				}
 				RuntimeEvent::Input(wire::ActorEvent::ReserveEpoxyState(effect_state)) => {
 					let key_check = create_key_check(init.legacy_move.is_some());
@@ -249,15 +243,12 @@ impl DurableStateMachine for ActorStateMachine {
 						Some(effect_state),
 						None,
 					);
-					let reservation = init.reserve_epoxy.state.phase.clone();
-					let allocation = init.allocation.clone();
-					try_complete_initialization(
+					advance_initialization(
 						state,
 						effects,
-						reservation,
-						allocation,
-						Dispatch::Nondurable,
+						&selection,
 						start_threshold_ms,
+						write_version,
 						now_unix_ms,
 					);
 				}
@@ -275,21 +266,18 @@ impl DurableStateMachine for ActorStateMachine {
 						}),
 						None,
 					);
-					let reservation = init.reserve_epoxy.state.phase.clone();
-					let allocation = init.allocation.clone();
-					try_complete_initialization(
+					advance_initialization(
 						state,
 						effects,
-						reservation,
-						allocation,
-						Dispatch::Nondurable,
+						&selection,
 						start_threshold_ms,
+						write_version,
 						now_unix_ms,
 					);
 				}
 				RuntimeEvent::Input(wire::ActorEvent::ForkDatabaseState(result)) => {
 					let forked = match &mut init.fork_database {
-						Some(fork) => fork_database_result(
+						Some(fork) => handle_fork_database_result(
 							fork,
 							state.create_unix_ms,
 							effects,
@@ -298,25 +286,22 @@ impl DurableStateMachine for ActorStateMachine {
 						),
 						None => false,
 					};
-					let reservation = init.reserve_epoxy.state.phase.clone();
-					let allocation = init.allocation.clone();
 					if forked {
-						notify_forked(state, effects, now_unix_ms);
+						notify_waiters_forked(state, effects, now_unix_ms);
 					}
-					try_complete_initialization(
+					advance_initialization(
 						state,
 						effects,
-						reservation,
-						allocation,
-						Dispatch::Nondurable,
+						&selection,
 						start_threshold_ms,
+						write_version,
 						now_unix_ms,
 					);
 				}
 				RuntimeEvent::Input(wire::ActorEvent::ForkDatabaseRefused(refused)) => {
 					if let Some(fork) = &mut init.fork_database {
 						let mut rng = entropy.rng();
-						fork_database_refused(
+						handle_fork_database_refused(
 							fork,
 							state.create_unix_ms,
 							effects,
@@ -327,23 +312,20 @@ impl DurableStateMachine for ActorStateMachine {
 				}
 				RuntimeEvent::Timer(wire::ActorTimer::ForkDatabaseTimeout(timeout)) => {
 					if let Some(fork) = &mut init.fork_database {
-						fork_database_timeout(fork, state.create_unix_ms, effects, timeout);
+						handle_fork_database_timeout(fork, state.create_unix_ms, effects, timeout);
 					}
-					let reservation = init.reserve_epoxy.state.phase.clone();
-					let allocation = init.allocation.clone();
-					try_complete_initialization(
+					advance_initialization(
 						state,
 						effects,
-						reservation,
-						allocation,
-						Dispatch::Nondurable,
+						&selection,
 						start_threshold_ms,
+						write_version,
 						now_unix_ms,
 					);
 				}
 				RuntimeEvent::Timer(wire::ActorTimer::ForkDatabaseRetry(retry)) => {
 					if let Some(fork) = &mut init.fork_database {
-						fork_database_retry(fork, state.create_unix_ms, effects, retry);
+						handle_fork_database_retry(fork, state.create_unix_ms, effects, retry);
 					}
 				}
 				RuntimeEvent::Input(wire::ActorEvent::Sleep) => {
@@ -412,7 +394,7 @@ impl DurableStateMachine for ActorStateMachine {
 						state,
 						effects,
 						confirm,
-						prepared_allocation,
+						&selection,
 						start_threshold_ms,
 						now_unix_ms,
 					);
@@ -426,10 +408,10 @@ impl DurableStateMachine for ActorStateMachine {
 						state,
 						effects,
 						event.waiter,
-						prepared_allocation,
+						&selection,
 						start_threshold_ms,
-						start_dispatched,
 						start_waiters_capacity,
+						write_version,
 						now_unix_ms,
 					);
 				}
@@ -438,33 +420,25 @@ impl DurableStateMachine for ActorStateMachine {
 						state,
 						effects,
 						event.waiter,
-						prepared_allocation,
+						&selection,
 						start_threshold_ms,
-						start_dispatched,
 						start_waiters_capacity,
+						write_version,
 						now_unix_ms,
 					);
 				}
 				RuntimeEvent::Timer(wire::ActorTimer::AlarmTimeout(alarm)) => {
-					alarm_fired(
+					handle_alarm_fired(
 						state,
 						effects,
 						alarm.alarm_unix_ms,
-						prepared_allocation,
+						&selection,
 						start_threshold_ms,
-						start_dispatched,
 						now_unix_ms,
 					);
 				}
 				RuntimeEvent::Timer(wire::ActorTimer::FailureRetry) => {
-					wake(
-						state,
-						effects,
-						prepared_allocation,
-						start_threshold_ms,
-						start_dispatched,
-						now_unix_ms,
-					);
+					wake(state, effects, &selection, start_threshold_ms, now_unix_ms);
 				}
 				// The start command did not reach the envoy, or the envoy never reported
 				// running. Either way the envoy may hold the epoch, so it is only stopped, like
@@ -550,7 +524,7 @@ impl DurableStateMachine for ActorStateMachine {
 								handle_stopped(
 									state,
 									effects,
-									prepared_allocation,
+									&selection,
 									start_threshold_ms,
 									match stopped.ok {
 										true => EpochEndReason::StoppedClean,
@@ -672,10 +646,10 @@ impl DurableStateMachine for ActorStateMachine {
 						state,
 						effects,
 						event.waiter,
-						prepared_allocation,
+						&selection,
 						start_threshold_ms,
-						start_dispatched,
 						start_waiters_capacity,
+						write_version,
 						now_unix_ms,
 					);
 				}
@@ -684,10 +658,10 @@ impl DurableStateMachine for ActorStateMachine {
 						state,
 						effects,
 						event.waiter,
-						prepared_allocation,
+						&selection,
 						start_threshold_ms,
-						start_dispatched,
 						start_waiters_capacity,
+						write_version,
 						now_unix_ms,
 					);
 				}
@@ -761,7 +735,7 @@ impl DurableStateMachine for ActorStateMachine {
 								handle_stopped(
 									state,
 									effects,
-									prepared_allocation,
+									&selection,
 									start_threshold_ms,
 									match stopped.ok {
 										true => EpochEndReason::StoppedClean,
@@ -870,10 +844,10 @@ impl DurableStateMachine for ActorStateMachine {
 						state,
 						effects,
 						event.waiter,
-						prepared_allocation,
+						&selection,
 						start_threshold_ms,
-						start_dispatched,
 						start_waiters_capacity,
+						write_version,
 						now_unix_ms,
 					);
 				}
@@ -882,33 +856,25 @@ impl DurableStateMachine for ActorStateMachine {
 						state,
 						effects,
 						event.waiter,
-						prepared_allocation,
+						&selection,
 						start_threshold_ms,
-						start_dispatched,
 						start_waiters_capacity,
+						write_version,
 						now_unix_ms,
 					);
 				}
 				RuntimeEvent::Timer(wire::ActorTimer::AlarmTimeout(alarm)) => {
-					alarm_fired(
+					handle_alarm_fired(
 						state,
 						effects,
 						alarm.alarm_unix_ms,
-						prepared_allocation,
+						&selection,
 						start_threshold_ms,
-						start_dispatched,
 						now_unix_ms,
 					);
 				}
 				RuntimeEvent::Timer(wire::ActorTimer::FailureRetry) => {
-					wake(
-						state,
-						effects,
-						prepared_allocation,
-						start_threshold_ms,
-						start_dispatched,
-						now_unix_ms,
-					);
+					wake(state, effects, &selection, start_threshold_ms, now_unix_ms);
 				}
 				// The stop is still unanswered. It may have been lost with a connection the
 				// envoy has since replaced while it keeps the epoch running, so short silence
@@ -950,7 +916,7 @@ impl DurableStateMachine for ActorStateMachine {
 						handle_stopped(
 							state,
 							effects,
-							prepared_allocation,
+							&selection,
 							start_threshold_ms,
 							EpochEndReason::Gone,
 							failure,
@@ -965,7 +931,7 @@ impl DurableStateMachine for ActorStateMachine {
 						handle_stopped(
 							state,
 							effects,
-							prepared_allocation,
+							&selection,
 							start_threshold_ms,
 							EpochEndReason::Gone,
 							failure,
@@ -980,7 +946,7 @@ impl DurableStateMachine for ActorStateMachine {
 								handle_stopped(
 									state,
 									effects,
-									prepared_allocation,
+									&selection,
 									start_threshold_ms,
 									match stopped.ok {
 										true => EpochEndReason::StoppedClean,
@@ -1097,10 +1063,10 @@ impl DurableStateMachine for ActorStateMachine {
 						state,
 						effects,
 						event.waiter,
-						prepared_allocation,
+						&selection,
 						start_threshold_ms,
-						start_dispatched,
 						start_waiters_capacity,
+						write_version,
 						now_unix_ms,
 					);
 				}
@@ -1109,66 +1075,84 @@ impl DurableStateMachine for ActorStateMachine {
 						state,
 						effects,
 						event.waiter,
-						prepared_allocation,
+						&selection,
 						start_threshold_ms,
-						start_dispatched,
 						start_waiters_capacity,
+						write_version,
 						now_unix_ms,
 					);
 				}
 				// With no envoy to start on, as right after the engine starts and before its
 				// envoys reconnect, the alarm is armed again so the wake is not lost. Legacy: an
-				// actor the backfill is moving selects no envoy, and `alarm_fired` keeps the
+				// actor the backfill is moving selects no envoy, and `handle_alarm_fired` keeps the
 				// alarm in its mark for the move to carry instead.
 				RuntimeEvent::Timer(wire::ActorTimer::AlarmTimeout(alarm)) => {
-					if prepared_allocation.is_some() || legacy_moving(state) {
-						alarm_fired(
+					let retry = wire::ActorTimer::AlarmTimeout(wire::AlarmTimeout {
+						alarm_unix_ms: alarm.alarm_unix_ms,
+					});
+					match (&selection, legacy_moving(state)) {
+						(Selection::Node(_), _)
+						| (Selection::NoNode(_) | Selection::NoAnswer, true) => handle_alarm_fired(
 							state,
 							effects,
 							alarm.alarm_unix_ms,
-							prepared_allocation,
+							&selection,
 							start_threshold_ms,
-							start_dispatched,
 							now_unix_ms,
-						);
-					} else {
-						arm_retry_for_no_envoys(
-							state,
-							effects,
-							wire::ActorTimer::AlarmTimeout(wire::AlarmTimeout {
+						),
+						// The alarm waits on a scale-up if one starts now, which fires it once it
+						// ends; otherwise it waits the no-envoy backoff.
+						(Selection::NoNode(_) | Selection::NoAnswer, false) => {
+							let intent = ScaleUpIntent::Alarm {
 								alarm_unix_ms: alarm.alarm_unix_ms,
-							}),
-							entropy,
-						);
+							};
+							let outcome = handle_no_node_found(
+								state,
+								effects,
+								&selection,
+								intent,
+								write_version,
+								now_unix_ms,
+							);
+							if outcome != NoNodeOutcome::ScaleUpStarted {
+								arm_retry_for_no_envoys(state, effects, retry, entropy);
+							}
+						}
 					}
 				}
 				// A wake retry with no envoy to start on waits the no-envoy backoff under its own
 				// identity, so it never replaces the user's alarm.
-				RuntimeEvent::Timer(wire::ActorTimer::FailureRetry) => {
-					if prepared_allocation.is_some() {
-						wake(
+				RuntimeEvent::Timer(wire::ActorTimer::FailureRetry) => match &selection {
+					Selection::Node(_) => {
+						wake(state, effects, &selection, start_threshold_ms, now_unix_ms)
+					}
+					// The retry waits on a scale-up if one starts now; otherwise it waits the
+					// no-envoy backoff.
+					Selection::NoNode(_) | Selection::NoAnswer => {
+						let outcome = handle_no_node_found(
 							state,
 							effects,
-							prepared_allocation,
-							start_threshold_ms,
-							start_dispatched,
+							&selection,
+							ScaleUpIntent::FailureRetry,
+							write_version,
 							now_unix_ms,
 						);
-					} else {
-						arm_retry_for_no_envoys(
-							state,
-							effects,
-							wire::ActorTimer::FailureRetry,
-							entropy,
-						);
+						if outcome != NoNodeOutcome::ScaleUpStarted {
+							arm_retry_for_no_envoys(
+								state,
+								effects,
+								wire::ActorTimer::FailureRetry,
+								entropy,
+							);
+						}
 					}
-				}
+				},
 				RuntimeEvent::Input(wire::ActorEvent::Reallocate(event)) => {
 					if event.epoch == state.epoch {
 						allocate_actor(
 							state,
 							effects,
-							prepared_allocation,
+							selection.allocation(),
 							Dispatch::Durable,
 							start_threshold_ms,
 							now_unix_ms,
@@ -1177,6 +1161,15 @@ impl DurableStateMachine for ActorStateMachine {
 							state,
 							event.waiter,
 							start_waiters_capacity,
+							now_unix_ms,
+						);
+						// The waiter is stored first, so a pool found without nodes tells it.
+						handle_no_node_found(
+							state,
+							effects,
+							&selection,
+							ScaleUpIntent::Wake,
+							write_version,
 							now_unix_ms,
 						);
 					}
@@ -1189,17 +1182,41 @@ impl DurableStateMachine for ActorStateMachine {
 						// arms nothing and the mark keeps the reallocation as a due alarm, which
 						// the move carries or the mark's end fires. This also covers a mark an
 						// older binary applied without the deferral.
-						if prepared_allocation.is_some() {
-							allocate_actor(
+						match &selection {
+							Selection::Node(allocation) => allocate_actor(
 								state,
 								effects,
-								prepared_allocation,
+								Some(allocation.clone()),
 								Dispatch::Durable,
 								start_threshold_ms,
 								now_unix_ms,
-							);
-						} else if !legacy_defer_alarm(state, now_unix_ms) {
-							arm_allocation_retry(state, effects, retry.attempt, entropy);
+							),
+							// The retry waits on a scale-up if one starts now; otherwise it
+							// waits its backoff. Legacy: `legacy_defer_alarm` keeps the
+							// reallocation in a moving actor's mark as it answers.
+							Selection::NoNode(_) | Selection::NoAnswer => {
+								if !legacy_defer_alarm(state, now_unix_ms) {
+									let intent = ScaleUpIntent::AllocationRetry {
+										attempt: retry.attempt,
+									};
+									let outcome = handle_no_node_found(
+										state,
+										effects,
+										&selection,
+										intent,
+										write_version,
+										now_unix_ms,
+									);
+									if outcome != NoNodeOutcome::ScaleUpStarted {
+										arm_allocation_retry(
+											state,
+											effects,
+											retry.attempt,
+											entropy,
+										);
+									}
+								}
+							}
 						}
 					}
 				}
@@ -1208,6 +1225,106 @@ impl DurableStateMachine for ActorStateMachine {
 						state.pending_action = wire::PendingAction::PendingNone;
 						cancel_allocation_retry(state, effects);
 					}
+				}
+				RuntimeEvent::Input(wire::ActorEvent::WriteIndexState(effect_state)) => {
+					walk_write_index(
+						&mut state.write_index,
+						state.index_bucket_count,
+						state.create_unix_ms,
+						effects,
+						Some(effect_state),
+					);
+				}
+				RuntimeEvent::Timer(wire::ActorTimer::WriteIndexTimeout(timeout)) => {
+					walk_write_index(
+						&mut state.write_index,
+						state.index_bucket_count,
+						state.create_unix_ms,
+						effects,
+						Some(wire::WriteIndexState {
+							phase: wire::WriteIndexPhase::WriteIndexPhasePending,
+							attempt: timeout.attempt,
+							create_unix_ms: timeout.create_unix_ms,
+						}),
+					);
+				}
+				RuntimeEvent::Input(wire::ActorEvent::Destroy) => {
+					destroy_actor(state, effects, None, now_unix_ms);
+				}
+				RuntimeEvent::Input(wire::ActorEvent::MigrateFromV2(
+					wire::MigrateFromV2::MigrateFromV2Recall(recall),
+				)) => {
+					recall_to_v2(state, recall.migration_id, effects, now_unix_ms);
+				}
+				_ => {}
+			},
+			// The pool's scale-up endpoint was sent a request; waiting for its response or
+			// `ScaleUpTimeout`. Nothing here looks for a node.
+			wire::ActorPhase::PendingScaleUp(ref mut scale_up) => match event {
+				// A request records that it wants the actor started and waits on the scale-up,
+				// which tells its waiter what it found.
+				RuntimeEvent::Input(wire::ActorEvent::TryStart(wire::TryStart { waiter }))
+				| RuntimeEvent::Input(wire::ActorEvent::Create(wire::Create { waiter, .. })) => {
+					scale_up.wake = true;
+					clear_lost(state, effects);
+					store_start_waiter(state, waiter, start_waiters_capacity, now_unix_ms);
+				}
+				RuntimeEvent::Input(wire::ActorEvent::Reallocate(event)) => {
+					if event.epoch == state.epoch {
+						scale_up.wake = true;
+						store_start_waiter(
+							state,
+							event.waiter,
+							start_waiters_capacity,
+							now_unix_ms,
+						);
+					}
+				}
+				RuntimeEvent::Timer(wire::ActorTimer::AlarmTimeout(alarm)) => {
+					scale_up.alarm = Some(wire::PendingScaleUpAlarm {
+						alarm_unix_ms: alarm.alarm_unix_ms,
+					});
+				}
+				RuntimeEvent::Timer(wire::ActorTimer::FailureRetry) => {
+					scale_up.failure_retry = true;
+				}
+				RuntimeEvent::Timer(wire::ActorTimer::AllocationRetry(retry)) => {
+					if retry.epoch == state.epoch
+						&& state.pending_action == wire::PendingAction::PendingReallocate
+					{
+						scale_up.allocation_retry_attempt = Some(retry.attempt);
+					}
+				}
+				RuntimeEvent::Input(wire::ActorEvent::Sleep) => {
+					handle_sleep_during_scale_up(state, effects, now_unix_ms);
+				}
+				RuntimeEvent::Input(wire::ActorEvent::ScaleUpResponse(response)) => {
+					handle_scale_up_ended(
+						state,
+						effects,
+						response.started_unix_ms,
+						true,
+						&selection,
+						ScaleUpEndInputs {
+							start_threshold_ms,
+							entropy,
+							now_unix_ms,
+						},
+					);
+				}
+				RuntimeEvent::Timer(wire::ActorTimer::ScaleUpTimeout(timeout)) => {
+					handle_scale_up_ended(
+						state,
+						effects,
+						timeout.started_unix_ms,
+						false,
+						&selection,
+						ScaleUpEndInputs {
+							start_threshold_ms,
+							entropy,
+							now_unix_ms,
+						},
+					);
 				}
 				RuntimeEvent::Input(wire::ActorEvent::WriteIndexState(effect_state)) => {
 					walk_write_index(
@@ -1302,9 +1419,10 @@ impl DurableStateMachine for ActorStateMachine {
 						state,
 						create.init,
 						create.waiter,
-						prepared_allocation,
+						&selection,
 						effects,
 						start_threshold_ms,
+						write_version,
 						now_unix_ms,
 					);
 				}
@@ -1454,9 +1572,10 @@ impl DurableStateMachine for ActorStateMachine {
 						state,
 						create.init,
 						create.waiter,
-						prepared_allocation,
+						&selection,
 						effects,
 						start_threshold_ms,
+						write_version,
 						now_unix_ms,
 					);
 				}
@@ -1517,9 +1636,8 @@ impl DurableStateMachine for ActorStateMachine {
 /// config itself.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Preparation {
-	/// The envoy a start this event causes goes to. `None` when the event starts nothing or
-	/// the pool has no envoy, in which case the actor sleeps.
-	pub allocation: Option<wire::ActorAllocation>,
+	/// What `prepare` found when it looked for a node for a start this event may cause.
+	pub selection: Selection,
 	/// How long a start waits for the envoy's ack before the epoch is stopped;
 	/// `pegboard.actor_start_threshold`.
 	pub start_threshold_ms: u64,
@@ -1547,17 +1665,43 @@ pub struct Preparation {
 	/// Set when the state volume was made by a group fork and the state was never reset for
 	/// its incarnation: the transition resets the inherited state before the event.
 	pub fork_reset: Option<[u8; 16]>,
-	/// This opening of the state volume already dispatched the start command of the state's
-	/// epoch and command index, so a wake of the starting actor does not send it again: the
-	/// resend covers only a start whose dispatch a revoked earlier opening may have lost.
-	pub start_dispatched: bool,
+}
+
+/// What a look for a node for the actor found: the pool's answer, or none.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Selection {
+	/// The envoy a start goes to.
+	Node(wire::ActorAllocation),
+	/// The pool answered that no active envoy serves the actor's name.
+	NoNode(NoNode),
+	/// Nothing answered: the event starts nothing so nothing looked, or the look ended without
+	/// an answer, such as a selection past its deadline. Says nothing about the pool.
+	NoAnswer,
+}
+
+impl Selection {
+	/// The envoy found, for the start functions, which take a plain allocation because they
+	/// also start on one an earlier transition committed.
+	fn allocation(&self) -> Option<wire::ActorAllocation> {
+		match self {
+			Selection::Node(allocation) => Some(allocation.clone()),
+			Selection::NoNode(_) | Selection::NoAnswer => None,
+		}
+	}
+}
+
+/// The pool's answer when it has no node for the actor.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NoNode {
+	/// The pool's scale-up endpoint, if it has one.
+	pub scale_up: Option<pool_wire::PoolScaleUp>,
 }
 
 impl Default for Preparation {
 	fn default() -> Self {
 		let defaults = rivet_config::config::pegboard::Pegboard::default();
 		Self {
-			allocation: None,
+			selection: Selection::NoAnswer,
 			start_threshold_ms: defaults.actor_start_threshold(),
 			stop_threshold_ms: defaults.actor_stop_threshold(),
 			lost_threshold_ms: defaults.actor_lost_threshold(),
@@ -1567,7 +1711,6 @@ impl Default for Preparation {
 			write_version: rivet_data::generated::PEGBOARD_ACTOR_VERSION,
 			create_placement: CreatePlacement::Standard,
 			fork_reset: None,
-			start_dispatched: false,
 		}
 	}
 }
@@ -1751,9 +1894,10 @@ fn initialize(
 	state: &mut wire::ActorState,
 	init: wire::ActorCreateData,
 	waiter: Option<wire::StartWaiter>,
-	allocation: Option<wire::ActorAllocation>,
+	selection: &Selection,
 	effects: &mut Effects<Effect, wire::ActorTimer, WriteEffect>,
 	start_threshold_ms: u64,
+	write_version: u16,
 	now_unix_ms: i64,
 ) {
 	// Legacy: a backfill move keeps the old incarnation's creation time, so the actor lists and
@@ -1814,7 +1958,7 @@ fn initialize(
 				create_unix_ms,
 			},
 		},
-		allocation,
+		allocation: selection.allocation(),
 		fork_database,
 		legacy_move: init
 			.legacy_move
@@ -1870,6 +2014,18 @@ fn initialize(
 		start_threshold_ms,
 		now_unix_ms,
 	);
+
+	// An unkeyed create already slept without a node, so a pool without nodes is asked to scale
+	// up now; the create's waiter is stored by then. A keyed create looks again once its key is
+	// reserved.
+	handle_no_node_found(
+		state,
+		effects,
+		&selection,
+		ScaleUpIntent::Wake,
+		write_version,
+		now_unix_ms,
+	);
 }
 
 /// The fork chain of `source` as a fork of it carries it: every individual actor fork behind
@@ -1916,7 +2072,7 @@ fn legacy_confirm_move(
 	state: &mut wire::ActorState,
 	effects: &mut Effects<Effect, wire::ActorTimer, WriteEffect>,
 	confirm: wire::LegacyMoveConfirm,
-	allocation: Option<wire::ActorAllocation>,
+	selection: &Selection,
 	start_threshold_ms: u64,
 	now_unix_ms: i64,
 ) {
@@ -1950,8 +2106,8 @@ fn legacy_confirm_move(
 	let Some(hold) = init.legacy_move.take() else {
 		return;
 	};
-	if allocation.is_some() {
-		init.allocation = allocation;
+	if let Selection::Node(allocation) = selection {
+		init.allocation = Some(allocation.clone());
 	}
 	let reservation = init.reserve_epoxy.state.phase.clone();
 	let allocation = init.allocation.clone();
@@ -2081,7 +2237,7 @@ fn walk_reserve_epoxy(
 /// other than the current one, or a step the fork is no longer at changes nothing. Every
 /// accepted result ends the run of refusals. Returns whether this result settled the fork as
 /// `Forked`.
-fn fork_database_result(
+fn handle_fork_database_result(
 	fork: &mut wire::ForkDatabaseEffectData,
 	create_unix_ms: i64,
 	effects: &mut Effects<Effect, wire::ActorTimer, WriteEffect>,
@@ -2182,7 +2338,7 @@ fn fork_database_result(
 /// commits, so a fork create answers as soon as the copy finished instead of waiting for a
 /// start that needs a node. The waiters stay stored for the start notices that follow. A failed
 /// fork needs no notice of its own: the destroy that follows it notifies them.
-fn notify_forked(
+fn notify_waiters_forked(
 	state: &mut wire::ActorState,
 	effects: &mut Effects<Effect, wire::ActorTimer, WriteEffect>,
 	now_unix_ms: i64,
@@ -2210,7 +2366,7 @@ fn notify_forked(
 /// refusal ends that run. From the first one, the resent step carries the count, and the
 /// executor opens the source first if the source actor sleeps, which proves the tail. No
 /// refusal fails the fork or destroys the actor, since the job may still publish.
-fn fork_database_refused(
+fn handle_fork_database_refused(
 	fork: &mut wire::ForkDatabaseEffectData,
 	create_unix_ms: i64,
 	effects: &mut Effects<Effect, wire::ActorTimer, WriteEffect>,
@@ -2269,7 +2425,7 @@ fn fork_refusal_delay_ms(
 
 /// The refusal's backoff passed: the current step is sent again under the same attempt, with the
 /// attempt's timeout armed anew.
-fn fork_database_retry(
+fn handle_fork_database_retry(
 	fork: &mut wire::ForkDatabaseEffectData,
 	create_unix_ms: i64,
 	effects: &mut Effects<Effect, wire::ActorTimer, WriteEffect>,
@@ -2298,7 +2454,7 @@ fn fork_database_retry(
 /// sent to the destination. A prepared body is resent unchanged with no cap, because its job
 /// may run and publish later: the fork waits for the job's definite outcome, published or a
 /// permanent failure, and never gives up into a destroy that would leave its volume behind.
-fn fork_database_timeout(
+fn handle_fork_database_timeout(
 	fork: &mut wire::ForkDatabaseEffectData,
 	create_unix_ms: i64,
 	effects: &mut Effects<Effect, wire::ActorTimer, WriteEffect>,
@@ -2783,19 +2939,18 @@ fn check_envoy(
 }
 
 /// Brings the actor back up for a wake request: the alarm firing, or a try start or create.
-/// A sleeping actor allocates. An actor stopping for a sleep is reallocated instead, and one on
+/// A sleeping actor allocates, and one waiting on a scale-up records the wake for the scale-up's
+/// end. An actor stopping for a sleep is reallocated instead, and one on
 /// its way up drops a pending sleep so it is not stopped on arrival; a pending destroy is kept
-/// either way. A starting actor resends its committed command in case its previous host lost
-/// the dispatch, unless `start_dispatched` says this opening of its state volume already sent
-/// it: a second wake during the same start, such as a gateway's read finding it starting, then
-/// sends nothing. A running actor needs nothing from a try start, and a destroyed one is not
-/// revived here.
+/// either way. A starting actor sends nothing: its start command went out with the transition
+/// that committed `Starting`, and the start timer armed there stops the attempt if that command
+/// is lost. A running actor needs nothing from a try start, and a destroyed one is not revived
+/// here.
 fn wake(
 	state: &mut wire::ActorState,
 	effects: &mut Effects<Effect, wire::ActorTimer, WriteEffect>,
-	hint: Option<wire::ActorAllocation>,
+	selection: &Selection,
 	start_threshold_ms: u64,
-	start_dispatched: bool,
 	now_unix_ms: i64,
 ) {
 	// Legacy: an actor the backfill is moving is not woken; the backfill's sleep stays pending.
@@ -2808,7 +2963,7 @@ fn wake(
 			allocate_actor(
 				state,
 				effects,
-				hint,
+				selection.allocation(),
 				Dispatch::Durable,
 				start_threshold_ms,
 				now_unix_ms,
@@ -2833,26 +2988,32 @@ fn wake(
 			// its move's confirm before it starts.
 			if let wire::ActorPhase::Initializing(init) = &mut state.phase
 				&& init.allocation.is_none()
-				&& hint.is_some()
+				&& let Selection::Node(allocation) = selection
 			{
-				init.allocation = hint;
-				return;
-			}
-
-			if let wire::ActorPhase::Starting(phase) = &state.phase
-				&& !start_dispatched
-			{
-				// Revocation can cancel the old host after Starting commits but before Start
-				// is dispatched. Replay the same committed allocation and command identity;
-				// keep the original timer so repeated wakes cannot extend the start attempt.
-				effects.nondurable_execute(Effect::Start {
-					epoch: state.epoch,
-					command_index: state.command_index,
-					allocation: phase.allocation.clone(),
-					new_storage: is_new_storage(state),
-				});
+				init.allocation = Some(allocation.clone());
 			}
 		}
+		// Waiting on a scale-up, a wake is recorded for its end, which looks for a node; a wake
+		// that already has one, such as a legacy mark's end, starts on it.
+		wire::ActorPhase::PendingScaleUp(scale_up) => match selection {
+			Selection::Node(allocation) => {
+				cancel_scale_up(&state.phase, effects);
+				return_to_sleep(state, now_unix_ms);
+				allocate_actor(
+					state,
+					effects,
+					Some(allocation.clone()),
+					Dispatch::Durable,
+					start_threshold_ms,
+					now_unix_ms,
+				);
+			}
+			Selection::NoNode(_) | Selection::NoAnswer => {
+				let mut scale_up = scale_up.clone();
+				scale_up.wake = true;
+				state.phase = wire::ActorPhase::PendingScaleUp(scale_up);
+			}
+		},
 		wire::ActorPhase::Running(_)
 		| wire::ActorPhase::Destroying(_)
 		| wire::ActorPhase::Destroyed
@@ -2868,27 +3029,19 @@ fn wake(
 /// hosting envoy's protocol known. Legacy: an actor the backfill is moving keeps the alarm in
 /// its mark instead, so the move carries it to the moved copy and the old actor never wakes for
 /// it, and it fires when the mark ends without a destroy.
-fn alarm_fired(
+fn handle_alarm_fired(
 	state: &mut wire::ActorState,
 	effects: &mut Effects<Effect, wire::ActorTimer, WriteEffect>,
 	alarm_unix_ms: Option<i64>,
-	hint: Option<wire::ActorAllocation>,
+	selection: &Selection,
 	start_threshold_ms: u64,
-	start_dispatched: bool,
 	now_unix_ms: i64,
 ) {
 	if legacy_defer_alarm(state, now_unix_ms) {
 		return;
 	}
 	state.pending_ack = Some(alarm_unix_ms.unwrap_or(now_unix_ms));
-	wake(
-		state,
-		effects,
-		hint,
-		start_threshold_ms,
-		start_dispatched,
-		now_unix_ms,
-	);
+	wake(state, effects, selection, start_threshold_ms, now_unix_ms);
 }
 
 /// Legacy: keeps a due alarm in the actor's moving mark at `now_unix_ms`, unless the mark already
@@ -2915,7 +3068,7 @@ fn legacy_defer_alarm(state: &mut wire::ActorState, now_unix_ms: i64) -> bool {
 
 /// Legacy: the alarm the backfill carries into the moved copy of an actor in `state` whose
 /// timer row arms `armed_unix_ms`: the earlier of that and an alarm that came due while the
-/// actor was marked moving, which `alarm_fired` keeps in the mark instead of arming.
+/// actor was marked moving, which `handle_alarm_fired` keeps in the mark instead of arming.
 pub(crate) fn legacy_carried_alarm(
 	state: &wire::ActorState,
 	armed_unix_ms: Option<i64>,
@@ -2951,6 +3104,7 @@ fn legacy_held(state: &wire::ActorState) -> Option<&wire::LegacyMoveHold> {
 		| wire::ActorPhase::Running(_)
 		| wire::ActorPhase::Stopping(_)
 		| wire::ActorPhase::Sleeping(_)
+		| wire::ActorPhase::PendingScaleUp(_)
 		| wire::ActorPhase::Destroying(_)
 		| wire::ActorPhase::Destroyed
 		| wire::ActorPhase::MigratingFromV2(_)
@@ -2971,7 +3125,7 @@ fn legacy_move_input(
 	state: &mut wire::ActorState,
 	input: wire::ActorEvent,
 	effects: &mut Effects<Effect, wire::ActorTimer, WriteEffect>,
-	allocation: Option<wire::ActorAllocation>,
+	selection: &Selection,
 	start_threshold_ms: u64,
 	entropy: Entropy,
 	now_unix_ms: i64,
@@ -3032,6 +3186,15 @@ fn legacy_move_input(
 					deferred_alarm_unix_ms,
 				},
 			));
+			// A moving actor never starts, so it stops waiting on a scale-up and sleeps. An
+			// alarm that waited on it is kept as a due alarm the move carries, like one that
+			// fires during the mark.
+			cancel_scale_up(&state.phase, effects);
+			if let Some(scale_up) = return_to_sleep(state, now_unix_ms)
+				&& scale_up.alarm.is_some()
+			{
+				legacy_defer_alarm(state, now_unix_ms);
+			}
 			// A reallocation pending when the mark lands, from a lost envoy or an alarm during
 			// a sleep stop, would start nothing under the mark, so the mark keeps it as a due
 			// alarm the move carries.
@@ -3058,7 +3221,7 @@ fn legacy_move_input(
 					state,
 					effects,
 					clear.mover,
-					allocation,
+					selection,
 					start_threshold_ms,
 					entropy,
 					now_unix_ms,
@@ -3117,7 +3280,8 @@ fn legacy_move_input(
 		| wire::ActorEvent::ForkDatabaseState(_)
 		| wire::ActorEvent::ForkDatabaseRefused(_)
 		| wire::ActorEvent::LegacyMoveConfirm(_)
-		| wire::ActorEvent::MigrateFromV2(_) => Some(input),
+		| wire::ActorEvent::MigrateFromV2(_)
+		| wire::ActorEvent::ScaleUpResponse(_) => Some(input),
 	}
 }
 
@@ -3161,7 +3325,7 @@ fn legacy_end_mark(
 	state: &mut wire::ActorState,
 	effects: &mut Effects<Effect, wire::ActorTimer, WriteEffect>,
 	by_mover: u64,
-	allocation: Option<wire::ActorAllocation>,
+	selection: &Selection,
 	start_threshold_ms: u64,
 	entropy: Entropy,
 	now_unix_ms: i64,
@@ -3181,7 +3345,8 @@ fn legacy_end_mark(
 	));
 	if moving.deferred_alarm_unix_ms.is_some() {
 		let sleeping = matches!(state.phase, wire::ActorPhase::Sleeping(_));
-		if allocation.is_none() && sleeping {
+		let found_node = matches!(selection, Selection::Node(_));
+		if !found_node && sleeping {
 			arm_retry_for_no_envoys(
 				state,
 				effects,
@@ -3191,13 +3356,12 @@ fn legacy_end_mark(
 				entropy,
 			);
 		} else {
-			alarm_fired(
+			handle_alarm_fired(
 				state,
 				effects,
 				None,
-				allocation,
+				selection,
 				start_threshold_ms,
-				false,
 				now_unix_ms,
 			);
 		}
@@ -3225,7 +3389,7 @@ fn legacy_end_mark_starts(state: &wire::ActorState, mover: u64) -> bool {
 /// Resets a state inherited through a group fork for the child volume's `incarnation`: a
 /// sleeping actor that keeps its identity, data, epoch, command index and scheduled alarm,
 /// and drops the parent's allocation, start waiters, pending action, pending alarm ack, failure
-/// streak, lost mark and in-flight effect timers. The parent's envoy never hears of the child. A destroy in flight continues in the
+/// streak, lost mark, scale-up and in-flight effect timers. The parent's envoy never hears of the child. A destroy in flight continues in the
 /// child, and an index write that had not succeeded is re-driven, which lands in the child's
 /// bucket. An actor whose database fork had not finished is destroyed instead, since its create
 /// never completed. The reset emits no start or stop, since no allocation is left to address. A
@@ -3263,6 +3427,8 @@ pub fn reset_for_fork(
 		epoch: state.epoch,
 	}));
 	effects.cancel_timer(wire::ActorTimer::FailureRetry);
+	// The parent's scale-up reports to the parent's volume, so the child keeps no deadline for it.
+	cancel_scale_up(&inherited, effects);
 	// The parent's fired alarm, failure streak and lost mark are the parent's: the child's
 	// index holds no entry for it, so the mark is dropped without a delete.
 	state.pending_ack = None;
@@ -3339,6 +3505,18 @@ pub fn reset_for_fork(
 			));
 		}
 		wire::ActorPhase::Running(_) | wire::ActorPhase::Sleeping(_) => {}
+		// The child keeps an alarm that waited on the parent's scale-up. It was already due, so
+		// it is armed to fire at once.
+		wire::ActorPhase::PendingScaleUp(scale_up) => {
+			if let Some(alarm) = scale_up.alarm {
+				effects.arm_timer_after(
+					wire::ActorTimer::AlarmTimeout(wire::AlarmTimeout {
+						alarm_unix_ms: alarm.alarm_unix_ms,
+					}),
+					0,
+				);
+			}
+		}
 		wire::ActorPhase::Destroying(mut destroying) => {
 			// The key owner the parent's reservation found answers for the parent's namespace.
 			// The child lives in another namespace, whose key V2 never held and whose owner
@@ -3401,6 +3579,7 @@ fn phase_label(phase: &wire::ActorPhase) -> &'static str {
 		wire::ActorPhase::Destroyed => "destroyed",
 		wire::ActorPhase::MigratingFromV2(_) => "migrating_from_v2",
 		wire::ActorPhase::DelegatedToV2 => "delegated_to_v2",
+		wire::ActorPhase::PendingScaleUp(_) => "pending_scale_up",
 	}
 }
 
@@ -3443,6 +3622,15 @@ pub(crate) fn needs_allocation_at_version(
 		&state.phase,
 		wire::ActorPhase::Initializing(init) if init.allocation.is_none()
 	);
+	// An initialization result may end the initialization, which then starts on a node found
+	// now. It is not predicted exactly which result ends it: a result that does not only costs
+	// a look, and only for an actor that had no node when it was created.
+	let may_end_initialization = initializing_without_allocation
+		&& legacy_held(state).is_none()
+		&& matches!(
+			state.pending_action,
+			wire::PendingAction::PendingNone | wire::PendingAction::PendingReallocate
+		);
 	match event {
 		RuntimeEvent::Input(Event(input)) => match input {
 			wire::ActorEvent::TryStart(_) => sleeping || initializing_without_allocation,
@@ -3466,7 +3654,8 @@ pub(crate) fn needs_allocation_at_version(
 					| wire::ActorPhase::Destroying(_)
 					| wire::ActorPhase::Destroyed
 					| wire::ActorPhase::MigratingFromV2(_)
-					| wire::ActorPhase::DelegatedToV2 => false,
+					| wire::ActorPhase::DelegatedToV2
+					| wire::ActorPhase::PendingScaleUp(_) => false,
 				}
 			}
 			wire::ActorEvent::ToEnvoyEvent(event) if event.epoch == state.epoch => {
@@ -3487,22 +3676,27 @@ pub(crate) fn needs_allocation_at_version(
 					&& reallocation_pending
 					&& matches!(state.phase, wire::ActorPhase::Stopping(_))
 			}
+			wire::ActorEvent::ReserveEpoxyState(_) | wire::ActorEvent::ForkDatabaseState(_) => {
+				may_end_initialization
+			}
 			wire::ActorEvent::Reallocate(_)
 			| wire::ActorEvent::ToEnvoyEvent(_)
 			| wire::ActorEvent::EnvoyGone(_)
 			| wire::ActorEvent::StartFailed(_)
-			| wire::ActorEvent::ReserveEpoxyState(_)
 			| wire::ActorEvent::WriteIndexState(_)
 			| wire::ActorEvent::DestroyState(_)
 			| wire::ActorEvent::Sleep
 			| wire::ActorEvent::UpdateRoute(_)
 			| wire::ActorEvent::Destroy
 			| wire::ActorEvent::MigrateFromV2(_)
-			| wire::ActorEvent::ForkDatabaseState(_)
 			| wire::ActorEvent::ForkDatabaseRefused(_)
 			| wire::ActorEvent::LegacyMarkMoving(_)
 			| wire::ActorEvent::LegacyMoveDestroy(_)
 			| wire::ActorEvent::LegacyMoveAbandon(_) => false,
+			// The end of the current scale-up looks for a node again.
+			wire::ActorEvent::ScaleUpResponse(response) => {
+				scale_up_started_unix_ms(&state.phase) == Some(response.started_unix_ms)
+			}
 			// Legacy: decided above, since it ends the mark.
 			wire::ActorEvent::LegacyClearMoving(_) => false,
 			// Legacy: a confirmed move starts only when a request stored an envoy during the
@@ -3513,7 +3707,9 @@ pub(crate) fn needs_allocation_at_version(
 			),
 		},
 		RuntimeEvent::Timer(timer) => match timer {
-			wire::ActorTimer::AlarmTimeout(_) | wire::ActorTimer::FailureRetry => sleeping,
+			// An alarm that fires during a scale-up waits on it, so it does not look.
+			wire::ActorTimer::AlarmTimeout(_) => sleeping,
+			wire::ActorTimer::FailureRetry => sleeping,
 			wire::ActorTimer::AllocationRetry(retry) => {
 				sleeping && reallocation_pending && retry.epoch == state.epoch
 			}
@@ -3527,11 +3723,15 @@ pub(crate) fn needs_allocation_at_version(
 			| wire::ActorTimer::StopResendTimeout(_)
 			| wire::ActorTimer::EnvoyCheckTimeout(_)
 			| wire::ActorTimer::AlarmAckTimeout(_)
-			| wire::ActorTimer::ReserveEpoxyTimeout(_)
 			| wire::ActorTimer::WriteIndexTimeout(_)
 			| wire::ActorTimer::DestroyTimeout(_)
-			| wire::ActorTimer::ForkDatabaseTimeout(_)
 			| wire::ActorTimer::ForkDatabaseRetry(_) => false,
+			wire::ActorTimer::ReserveEpoxyTimeout(_) | wire::ActorTimer::ForkDatabaseTimeout(_) => {
+				may_end_initialization
+			}
+			wire::ActorTimer::ScaleUpTimeout(timeout) => {
+				scale_up_started_unix_ms(&state.phase) == Some(timeout.started_unix_ms)
+			}
 			// Legacy: decided above, since it ends the mark.
 			wire::ActorTimer::LegacyMovingTimeout(_) => false,
 		},
@@ -3625,14 +3825,347 @@ fn cancel_allocation_retry(
 }
 
 /// Puts the actor to sleep at `now_unix_ms`. An actor already asleep keeps its alarm's retry
-/// count and the time it went to sleep, so a request that found no envoy neither restarts the
-/// backoff nor reports a later sleep.
-fn enter_sleeping(state: &mut wire::ActorState, now_unix_ms: i64) {
-	if !matches!(state.phase, wire::ActorPhase::Sleeping(_)) {
-		state.phase = wire::ActorPhase::Sleeping(wire::Sleeping {
+/// count, the time it went to sleep and whether the pool had no nodes, so a request that found no
+/// envoy neither restarts the backoff nor reports a later sleep. An actor waiting on a scale-up
+/// sleeps with the fields it carried from `Sleeping`; its caller ends the scale-up's deadline.
+fn set_sleeping(state: &mut wire::ActorState, now_unix_ms: i64) {
+	let sleeping = match &state.phase {
+		wire::ActorPhase::Sleeping(_) => return,
+		wire::ActorPhase::PendingScaleUp(scale_up) => wire::Sleeping {
+			wake_retries: scale_up.wake_retries,
+			sleep_unix_ms: scale_up.sleep_unix_ms,
+		},
+		wire::ActorPhase::Initializing(_)
+		| wire::ActorPhase::Starting(_)
+		| wire::ActorPhase::Running(_)
+		| wire::ActorPhase::Stopping(_)
+		| wire::ActorPhase::Destroying(_)
+		| wire::ActorPhase::Destroyed
+		| wire::ActorPhase::MigratingFromV2(_)
+		| wire::ActorPhase::DelegatedToV2 => wire::Sleeping {
 			wake_retries: 0,
 			sleep_unix_ms: Some(now_unix_ms),
+		},
+	};
+	state.phase = wire::ActorPhase::Sleeping(sleeping);
+}
+
+/// When the scale-up `phase` waits on started, if it is `PendingScaleUp`.
+fn scale_up_started_unix_ms(phase: &wire::ActorPhase) -> Option<i64> {
+	match phase {
+		wire::ActorPhase::PendingScaleUp(scale_up) => Some(scale_up.started_unix_ms),
+		wire::ActorPhase::Initializing(_)
+		| wire::ActorPhase::Starting(_)
+		| wire::ActorPhase::Running(_)
+		| wire::ActorPhase::Stopping(_)
+		| wire::ActorPhase::Sleeping(_)
+		| wire::ActorPhase::Destroying(_)
+		| wire::ActorPhase::Destroyed
+		| wire::ActorPhase::MigratingFromV2(_)
+		| wire::ActorPhase::DelegatedToV2 => None,
+	}
+}
+
+/// Cancels the deadline of the scale-up `phase` waits on, which the actor is leaving. Only
+/// `PendingScaleUp` has the timer, so leaving any other phase writes nothing.
+fn cancel_scale_up(
+	phase: &wire::ActorPhase,
+	effects: &mut Effects<Effect, wire::ActorTimer, WriteEffect>,
+) {
+	if let Some(started_unix_ms) = scale_up_started_unix_ms(phase) {
+		effects.cancel_timer(wire::ActorTimer::ScaleUpTimeout(wire::ScaleUpTimeout {
+			started_unix_ms,
+		}));
+	}
+}
+
+/// Returns an actor waiting on a scale-up to `Sleeping` through `set_sleeping`, and answers what
+/// it waited with; any other phase is left alone. The scale-up restores the sleep time it carried,
+/// so `now_unix_ms` is not recorded. Its caller decides the scale-up deadline's fate: a response
+/// cancels it, and the timeout's own firing needs no cancel.
+fn return_to_sleep(state: &mut wire::ActorState, now_unix_ms: i64) -> Option<wire::PendingScaleUp> {
+	let wire::ActorPhase::PendingScaleUp(scale_up) = &state.phase else {
+		return None;
+	};
+	let scale_up = scale_up.clone();
+	set_sleeping(state, now_unix_ms);
+	Some(scale_up)
+}
+
+/// Whether a stored waiter's request is still waiting at `now_unix_ms`.
+fn has_live_waiter(state: &wire::ActorState, now_unix_ms: i64) -> bool {
+	state
+		.start_waiters
+		.iter()
+		.any(|waiter| waiter.expires_unix_ms > now_unix_ms)
+}
+
+/// A sleep of an actor waiting on a scale-up drops what the requests asked for: their wish to
+/// start it and a pending reallocation with its retry. A waiting alarm and a failed-start retry
+/// are kept, since a sleep never cancels either. The scale-up keeps running while anything still
+/// wants the actor or a waiter's request is still waiting, which would only start another one on
+/// its next poll; otherwise the actor sleeps again and the scale-up's response is ignored.
+fn handle_sleep_during_scale_up(
+	state: &mut wire::ActorState,
+	effects: &mut Effects<Effect, wire::ActorTimer, WriteEffect>,
+	now_unix_ms: i64,
+) {
+	let reallocation_pending = state.pending_action == wire::PendingAction::PendingReallocate;
+	if reallocation_pending {
+		state.pending_action = wire::PendingAction::PendingNone;
+		cancel_allocation_retry(state, effects);
+	}
+	let live_waiter = has_live_waiter(state, now_unix_ms);
+	let wire::ActorPhase::PendingScaleUp(scale_up) = &mut state.phase else {
+		return;
+	};
+	scale_up.wake = false;
+	scale_up.allocation_retry_attempt = None;
+	if scale_up.alarm.is_some() || scale_up.failure_retry || live_waiter {
+		return;
+	}
+	cancel_scale_up(&state.phase, effects);
+	return_to_sleep(state, now_unix_ms);
+}
+
+/// What wants a sleeping actor started when its look for a node found none.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ScaleUpIntent {
+	/// A create, try start or reallocation.
+	Wake,
+	/// The actor's alarm came due, with its `AlarmTimeout` deadline.
+	Alarm { alarm_unix_ms: Option<i64> },
+	/// The failed-start retry fired.
+	FailureRetry,
+	/// The reallocation retry fired with this attempt.
+	AllocationRetry { attempt: u32 },
+}
+
+/// What [`handle_no_node_found`] did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum NoNodeOutcome {
+	/// The actor entered `PendingScaleUp`; the scale-up's end resumes `intent`.
+	ScaleUpStarted,
+	/// The pool has no scale-up endpoint, so the waiters were told it has no nodes.
+	NoNodes,
+	/// Nothing changed: the selection found a node or has no answer, the actor is not asleep,
+	/// the backfill is moving it, or the fleet cannot yet read the scale-up phase.
+	Unchanged,
+}
+
+/// Handles a look for a node that found none for a sleeping actor; a selection that found a node,
+/// or that has no answer, changes nothing. With a scale-up endpoint, the
+/// actor enters `PendingScaleUp` carrying its `Sleeping` fields and `intent`, arms
+/// `ScaleUpTimeout` for the endpoint's `timeout_ms` and sends `ScaleUpRequest`. Without one,
+/// the pool has no nodes, which the waiters learn now. Whatever `intent` retries arms its own
+/// backoff unless a scale-up started.
+fn handle_no_node_found(
+	state: &mut wire::ActorState,
+	effects: &mut Effects<Effect, wire::ActorTimer, WriteEffect>,
+	selection: &Selection,
+	intent: ScaleUpIntent,
+	write_version: u16,
+	now_unix_ms: i64,
+) -> NoNodeOutcome {
+	let no_node = match selection {
+		Selection::NoNode(no_node) => no_node,
+		Selection::Node(_) | Selection::NoAnswer => return NoNodeOutcome::Unchanged,
+	};
+	if write_version < SCALE_UP_VERSION || legacy_moving(state) {
+		return NoNodeOutcome::Unchanged;
+	}
+	let wire::ActorPhase::Sleeping(sleeping) = &state.phase else {
+		return NoNodeOutcome::Unchanged;
+	};
+	let Some(endpoint) = &no_node.scale_up else {
+		notify_waiters_no_nodes(state, effects, now_unix_ms);
+		return NoNodeOutcome::NoNodes;
+	};
+
+	let mut scale_up = wire::PendingScaleUp {
+		started_unix_ms: now_unix_ms,
+		sleep_unix_ms: sleeping.sleep_unix_ms,
+		wake_retries: sleeping.wake_retries,
+		wake: false,
+		alarm: None,
+		failure_retry: false,
+		allocation_retry_attempt: None,
+	};
+	match intent {
+		ScaleUpIntent::Wake => scale_up.wake = true,
+		ScaleUpIntent::Alarm { alarm_unix_ms } => {
+			scale_up.alarm = Some(wire::PendingScaleUpAlarm { alarm_unix_ms });
+		}
+		ScaleUpIntent::FailureRetry => scale_up.failure_retry = true,
+		ScaleUpIntent::AllocationRetry { attempt } => {
+			scale_up.allocation_retry_attempt = Some(attempt);
+		}
+	}
+	state.phase = wire::ActorPhase::PendingScaleUp(scale_up);
+	effects.arm_timer_after(
+		wire::ActorTimer::ScaleUpTimeout(wire::ScaleUpTimeout {
+			started_unix_ms: now_unix_ms,
+		}),
+		u64::from(endpoint.timeout_ms),
+	);
+	effects.execute(Effect::ScaleUpRequest {
+		url: endpoint.url.to_string(),
+		timeout_ms: endpoint.timeout_ms,
+		started_unix_ms: now_unix_ms,
+	});
+	NoNodeOutcome::ScaleUpStarted
+}
+
+/// Tells every unexpired stored waiter of the sleeping actor that its pool has no nodes, and
+/// drops them: no start is coming to notify them.
+fn notify_waiters_no_nodes(
+	state: &mut wire::ActorState,
+	effects: &mut Effects<Effect, wire::ActorTimer, WriteEffect>,
+	now_unix_ms: i64,
+) {
+	state
+		.start_waiters
+		.retain(|waiter| waiter.expires_unix_ms > now_unix_ms);
+	if !state.start_waiters.is_empty() {
+		effects.execute(Effect::NotifyStartWaiters {
+			waiters: std::mem::take(&mut state.start_waiters),
+			kind: wire::ActorStartNoticeKind::ActorStartNoticeNoNodes,
 		});
+	}
+}
+
+/// The preparation inputs [`handle_scale_up_ended`] starts the actor or arms its retries with.
+struct ScaleUpEndInputs {
+	start_threshold_ms: u64,
+	entropy: Entropy,
+	now_unix_ms: i64,
+}
+
+/// Ends the scale-up that started at `started_unix_ms`, on its `ScaleUpResponse` (`responded`)
+/// or its `ScaleUpTimeout`. Whichever comes second, like any report of an earlier scale-up,
+/// finds no matching scale-up and changes nothing. `selection` is what `prepare` found when it
+/// looked for a node once more. With a node, the actor starts if anything wants it: a waiting
+/// alarm fires and sets its pending ack, and requests, retries, a pending reallocation or a live
+/// waiter wake it. Without one, the actor sleeps again, the waiters learn the pool has no nodes,
+/// and every retry that waited is armed again with its backoff; a look that ended without an
+/// answer from the pool tells the waiters nothing.
+fn handle_scale_up_ended(
+	state: &mut wire::ActorState,
+	effects: &mut Effects<Effect, wire::ActorTimer, WriteEffect>,
+	started_unix_ms: i64,
+	responded: bool,
+	selection: &Selection,
+	inputs: ScaleUpEndInputs,
+) {
+	if scale_up_started_unix_ms(&state.phase) != Some(started_unix_ms) {
+		return;
+	}
+	if responded {
+		cancel_scale_up(&state.phase, effects);
+	}
+	let Some(scale_up) = return_to_sleep(state, inputs.now_unix_ms) else {
+		return;
+	};
+	let reallocation_pending = state.pending_action == wire::PendingAction::PendingReallocate;
+
+	match selection {
+		Selection::Node(_) => {
+			let wanted = scale_up.wake
+				|| scale_up.failure_retry
+				|| reallocation_pending
+				|| has_live_waiter(state, inputs.now_unix_ms);
+			match (scale_up.alarm, wanted) {
+				(Some(alarm), _) => handle_alarm_fired(
+					state,
+					effects,
+					alarm.alarm_unix_ms,
+					selection,
+					inputs.start_threshold_ms,
+					inputs.now_unix_ms,
+				),
+				(None, true) => wake(
+					state,
+					effects,
+					selection,
+					inputs.start_threshold_ms,
+					inputs.now_unix_ms,
+				),
+				(None, false) => {}
+			}
+		}
+		Selection::NoNode(_) | Selection::NoAnswer => {
+			// A look that ended without an answer says nothing about the pool, so only a pool
+			// that answered it has no node is reported to the waiters.
+			if let Selection::NoNode(_) = selection {
+				notify_waiters_no_nodes(state, effects, inputs.now_unix_ms);
+			}
+			if let Some(alarm) = scale_up.alarm {
+				arm_retry_for_no_envoys(
+					state,
+					effects,
+					wire::ActorTimer::AlarmTimeout(wire::AlarmTimeout {
+						alarm_unix_ms: alarm.alarm_unix_ms,
+					}),
+					inputs.entropy.clone(),
+				);
+			}
+			if scale_up.failure_retry {
+				arm_retry_for_no_envoys(
+					state,
+					effects,
+					wire::ActorTimer::FailureRetry,
+					inputs.entropy.clone(),
+				);
+			}
+			if let Some(attempt) = scale_up.allocation_retry_attempt {
+				arm_allocation_retry(state, effects, attempt, inputs.entropy);
+			}
+		}
+	}
+}
+
+/// Takes the step an initialization result allows, once the reservation or fork it waited on
+/// may have ended it. A node the create chose was committed by an earlier transition, so its
+/// start can go out before this commit. Without one, `prepare` looked for a node for this
+/// event: a node found is committed here, so its start waits for the commit, and a pool found
+/// without nodes is asked to scale up or tells the waiters, once the actor sleeps. A pending
+/// sleep ends the initialization asleep without looking.
+fn advance_initialization(
+	state: &mut wire::ActorState,
+	effects: &mut Effects<Effect, wire::ActorTimer, WriteEffect>,
+	selection: &Selection,
+	start_threshold_ms: u64,
+	write_version: u16,
+	now_unix_ms: i64,
+) {
+	let wire::ActorPhase::Initializing(init) = &state.phase else {
+		return;
+	};
+	let reservation = init.reserve_epoxy.state.phase.clone();
+	let (allocation, dispatch) = match (&init.allocation, &selection) {
+		(Some(allocation), _) => (Some(allocation.clone()), Dispatch::Nondurable),
+		(None, Selection::Node(allocation)) => (Some(allocation.clone()), Dispatch::Durable),
+		(None, Selection::NoNode(_) | Selection::NoAnswer) => (None, Dispatch::Nondurable),
+	};
+	let sleep_pending = state.pending_action == wire::PendingAction::PendingSleep;
+	try_complete_initialization(
+		state,
+		effects,
+		reservation,
+		allocation,
+		dispatch,
+		start_threshold_ms,
+		now_unix_ms,
+	);
+	if !sleep_pending {
+		handle_no_node_found(
+			state,
+			effects,
+			&selection,
+			ScaleUpIntent::Wake,
+			write_version,
+			now_unix_ms,
+		);
 	}
 }
 
@@ -3684,7 +4217,7 @@ impl StopVerdict {
 
 /// Ends the current epoch: its timers are cancelled, the epoch moves on, and the pending action
 /// together with the epoch's verdict decides whether the actor sleeps, starts again, is retried
-/// or is destroyed. `hint` is the envoy a command pre-selected for a start this stop leads to.
+/// or is destroyed. `allocation` is the envoy a command pre-selected for a start this stop leads to.
 ///
 /// A destroy always wins. A reallocation the engine asked for, as a drain does, moves the actor
 /// at once when the envoy stopped it cleanly, even with an alarm unacked: the engine interrupted
@@ -3694,7 +4227,7 @@ impl StopVerdict {
 fn handle_stopped(
 	state: &mut wire::ActorState,
 	effects: &mut Effects<Effect, wire::ActorTimer, WriteEffect>,
-	hint: Option<wire::ActorAllocation>,
+	selection: &Selection,
 	start_threshold_ms: u64,
 	reason: EpochEndReason,
 	failure: FailureInputs,
@@ -3722,7 +4255,7 @@ fn handle_stopped(
 			wire::PendingAction::PendingReallocate,
 			StopVerdict::Clean | StopVerdict::UnackedAlarm { reported_ok: true },
 		) => {
-			reallocate_after_stop(state, effects, hint, start_threshold_ms, failure);
+			reallocate_after_stop(state, effects, selection, start_threshold_ms, failure);
 		}
 		(_, StopVerdict::FailedStart) => {
 			fail_and_retry_after_stop(state, effects, "start_error", failure);
@@ -3737,34 +4270,34 @@ fn handle_stopped(
 			wire::PendingAction::PendingNone | wire::PendingAction::PendingSleep,
 			StopVerdict::Clean,
 		) => {
-			enter_sleeping(state, now_unix_ms);
+			set_sleeping(state, now_unix_ms);
 			set_pending_action(&mut state.pending_action, wire::PendingAction::PendingNone);
 		}
 	}
 }
 
 /// Starts the actor again after its epoch ended with a reallocation pending: it sleeps and the
-/// replacement is selected on the allocation retry, or at once on `hint` until every live
+/// replacement is selected on the allocation retry, or at once on `allocation` until every live
 /// storage worker reads the version that carries the retry. Legacy: an actor the backfill is
 /// moving starts nothing, so its reallocation is kept in the mark as a due alarm, which the
 /// move carries, before the retry is armed or the allocation sleeps.
 fn reallocate_after_stop(
 	state: &mut wire::ActorState,
 	effects: &mut Effects<Effect, wire::ActorTimer, WriteEffect>,
-	hint: Option<wire::ActorAllocation>,
+	selection: &Selection,
 	start_threshold_ms: u64,
 	failure: FailureInputs,
 ) {
 	let now_unix_ms = failure.now_unix_ms;
 	legacy_defer_alarm(state, now_unix_ms);
 	if failure.write_version >= ALLOCATION_RETRY_VERSION {
-		enter_sleeping(state, now_unix_ms);
+		set_sleeping(state, now_unix_ms);
 		arm_allocation_retry(state, effects, 0, failure.entropy);
 	} else {
 		allocate_actor(
 			state,
 			effects,
-			hint,
+			selection.allocation(),
 			Dispatch::Durable,
 			start_threshold_ms,
 			now_unix_ms,
@@ -3782,7 +4315,7 @@ fn fail_and_retry_after_stop(
 ) {
 	set_pending_action(&mut state.pending_action, wire::PendingAction::PendingNone);
 	cancel_allocation_retry(state, effects);
-	enter_sleeping(state, failure.now_unix_ms);
+	set_sleeping(state, failure.now_unix_ms);
 	count_failure(state, effects, reason, failure);
 }
 
@@ -3809,7 +4342,7 @@ fn allocate_actor(
 	match &state.pending_action {
 		wire::PendingAction::PendingNone | wire::PendingAction::PendingReallocate => {}
 		wire::PendingAction::PendingSleep => {
-			enter_sleeping(state, now_unix_ms);
+			set_sleeping(state, now_unix_ms);
 			set_pending_action(&mut state.pending_action, wire::PendingAction::PendingNone);
 			return;
 		}
@@ -3822,14 +4355,14 @@ fn allocate_actor(
 		&& state.pending_action == wire::PendingAction::PendingReallocate
 		&& matches!(state.phase, wire::ActorPhase::Sleeping(_))
 	{
-		enter_sleeping(state, now_unix_ms);
+		set_sleeping(state, now_unix_ms);
 		return;
 	}
 	set_pending_action(&mut state.pending_action, wire::PendingAction::PendingNone);
 
 	// Legacy: an actor the backfill is moving never starts; it sleeps until its destroy.
 	if legacy_moving(state) {
-		enter_sleeping(state, now_unix_ms);
+		set_sleeping(state, now_unix_ms);
 		return;
 	}
 	match allocation {
@@ -3841,7 +4374,7 @@ fn allocate_actor(
 			start_threshold_ms,
 			now_unix_ms,
 		),
-		None => enter_sleeping(state, now_unix_ms),
+		None => set_sleeping(state, now_unix_ms),
 	}
 }
 
@@ -3860,6 +4393,7 @@ fn start_actor(
 	cancel_allocation_retry(state, effects);
 	clear_lost(state, effects);
 	effects.cancel_timer(wire::ActorTimer::FailureRetry);
+	cancel_scale_up(&state.phase, effects);
 
 	state.command_index += 1;
 
@@ -4073,14 +4607,16 @@ fn stop_command_action(state: &wire::ActorState) -> wire::PendingAction {
 
 /// A try start, or a create of an actor that exists: the waiter is stored against the phase
 /// the actor is in, then the actor is woken.
+/// A request's wake: stores its waiter, wakes the actor on the node `selection` found, and
+/// when the pool has none, starts a scale-up or tells the waiters, this one included.
 fn try_start(
 	state: &mut wire::ActorState,
 	effects: &mut Effects<Effect, wire::ActorTimer, WriteEffect>,
 	waiter: Option<wire::StartWaiter>,
-	hint: Option<wire::ActorAllocation>,
+	selection: &Selection,
 	start_threshold_ms: u64,
-	start_dispatched: bool,
 	start_waiters_capacity: u32,
+	write_version: u16,
 	now_unix_ms: i64,
 ) {
 	// Legacy: a wake of an actor the backfill is moving stores no waiter, since nothing will
@@ -4088,12 +4624,14 @@ fn try_start(
 	if !legacy_moving(state) {
 		store_start_waiter(state, waiter, start_waiters_capacity, now_unix_ms);
 	}
-	wake(
+	wake(state, effects, &selection, start_threshold_ms, now_unix_ms);
+	// An initializing actor looks again when its initialization ends.
+	handle_no_node_found(
 		state,
 		effects,
-		hint,
-		start_threshold_ms,
-		start_dispatched,
+		&selection,
+		ScaleUpIntent::Wake,
+		write_version,
 		now_unix_ms,
 	);
 }
@@ -4121,7 +4659,8 @@ fn store_start_waiter(
 		wire::ActorPhase::Initializing(_)
 		| wire::ActorPhase::Starting(_)
 		| wire::ActorPhase::Stopping(_)
-		| wire::ActorPhase::Sleeping(_) => {}
+		| wire::ActorPhase::Sleeping(_)
+		| wire::ActorPhase::PendingScaleUp(_) => {}
 	}
 
 	state
@@ -4173,6 +4712,7 @@ fn destroy_actor(
 	}
 
 	cancel_allocation_retry(state, effects);
+	cancel_scale_up(&state.phase, effects);
 	// The alarm belongs to this incarnation and must never wake the next one, nor may a pending
 	// ack, a wake retry or a lost mark outlive it.
 	effects.cancel_timer(wire::ActorTimer::AlarmTimeout(wire::AlarmTimeout {
@@ -4300,7 +4840,7 @@ fn activate_from_v2(
 		return;
 	}
 
-	enter_sleeping(state, now_unix_ms);
+	set_sleeping(state, now_unix_ms);
 	match alarm_unix_ms {
 		Some(alarm_unix_ms) => set_alarm(effects, Some(alarm_unix_ms), now_unix_ms),
 		None => {
@@ -4347,10 +4887,24 @@ fn recall_to_v2(
 		});
 	}
 
+	// An alarm waiting on a scale-up came due, so the hold keeps it as one that fired.
+	cancel_scale_up(&state.phase, effects);
+	let alarm_due = match &state.phase {
+		wire::ActorPhase::PendingScaleUp(scale_up) => scale_up.alarm.is_some(),
+		wire::ActorPhase::Initializing(_)
+		| wire::ActorPhase::Starting(_)
+		| wire::ActorPhase::Running(_)
+		| wire::ActorPhase::Stopping(_)
+		| wire::ActorPhase::Sleeping(_)
+		| wire::ActorPhase::Destroying(_)
+		| wire::ActorPhase::Destroyed
+		| wire::ActorPhase::MigratingFromV2(_)
+		| wire::ActorPhase::DelegatedToV2 => false,
+	};
 	state.phase = wire::ActorPhase::MigratingFromV2(wire::MigratingFromV2 {
 		migration_id,
 		reserve_epoxy: None,
-		alarm_due: false,
+		alarm_due,
 	});
 }
 
@@ -4520,6 +5074,25 @@ pub enum Effect {
 		/// Set only for `Forked`.
 		elapsed_ms: Option<i64>,
 	},
+	/// **When**
+	///
+	/// A wake of the sleeping or initializing actor found no node in its pool, the pool has a
+	/// scale-up endpoint, and no scale-up of the actor is in flight. The transition that sends it
+	/// also arms `ScaleUpTimeout` for the same `started_unix_ms`.
+	///
+	/// **Executor**
+	///
+	/// The actor executor POSTs the actor's namespace, pool, name and id as JSON to `url`
+	/// through the outbound-policy client, bounded by `timeout_ms`, and returns
+	/// `ScaleUpResponse` with `started_unix_ms` whatever the outcome: any status, a refused
+	/// destination, a failed connection or the deadline. Only the URL's host is logged, since
+	/// the URL may carry the pool's token. A response that cannot be reported is left to the
+	/// timer.
+	ScaleUpRequest {
+		url: String,
+		timeout_ms: u32,
+		started_unix_ms: i64,
+	},
 }
 
 /// The kind of fork step the state machine accepted, the `result` label of its metric.
@@ -4556,6 +5129,7 @@ impl rivet_state_machine::Effect for Effect {
 			Effect::WriteLostIndex { .. } => "write_lost_index",
 			Effect::DeleteLostIndex { .. } => "delete_lost_index",
 			Effect::ObserveForkStep { .. } => "observe_fork_step",
+			Effect::ScaleUpRequest { .. } => "scale_up_request",
 		}
 	}
 }
@@ -4607,6 +5181,7 @@ impl rivet_state_machine::EventBody for Event {
 			wire::ActorEvent::LegacyClearMoving(_) => "legacy_clear_moving",
 			wire::ActorEvent::LegacyMoveDestroy(_) => "legacy_move_destroy",
 			wire::ActorEvent::LegacyMoveAbandon(_) => "legacy_move_abandon",
+			wire::ActorEvent::ScaleUpResponse(_) => "scale_up_response",
 		}
 	}
 }
@@ -4634,6 +5209,7 @@ enum TimerId {
 	AllocationRetry = 9,
 	AlarmAckTimeout = 10,
 	FailureRetry = 11,
+	ScaleUpTimeout = 12,
 	ForkDatabaseTimeout = 100,
 	ForkDatabaseRetry = 101,
 	LegacyMovingTimeout = 102,
@@ -4653,6 +5229,7 @@ impl TimerId {
 			wire::ActorTimer::AllocationRetry(_) => Self::AllocationRetry,
 			wire::ActorTimer::AlarmAckTimeout(_) => Self::AlarmAckTimeout,
 			wire::ActorTimer::FailureRetry => Self::FailureRetry,
+			wire::ActorTimer::ScaleUpTimeout(_) => Self::ScaleUpTimeout,
 			wire::ActorTimer::ForkDatabaseTimeout(_) => Self::ForkDatabaseTimeout,
 			wire::ActorTimer::ForkDatabaseRetry(_) => Self::ForkDatabaseRetry,
 			wire::ActorTimer::LegacyMovingTimeout(_) => Self::LegacyMovingTimeout,

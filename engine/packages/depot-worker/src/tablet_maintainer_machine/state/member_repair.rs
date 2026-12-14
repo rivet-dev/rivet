@@ -77,7 +77,7 @@ fn may_repair(state: &MaintainerState, key: &VolumeLogKey, worker: &WorkerId) ->
 			.as_ref()
 			.is_some_and(|creation| !creation.acknowledged)
 		|| state.pending.contains_key(&key.0.volume_key)
-		|| state.unloading.contains_key(key)
+		|| super::unload::blocks_replica_repair(state, key)
 		// A forget of this member still in flight, such as one of a cancelled close, could
 		// remove the replica this load creates. Its answer reports the member again.
 		|| state

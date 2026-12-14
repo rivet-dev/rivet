@@ -23,6 +23,7 @@ uuid.workspace = true
 serde.workspace = true
 serde_json = { workspace = true, optional = true }
 anyhow.workspace = true
+url.workspace = true
 chrono = { workspace = true, optional = true }
 async-trait = { workspace = true, optional = true }
 bytes = { workspace = true, features = ["serde"] }
@@ -39,6 +40,8 @@ tracing.workspace = true
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 object_store = { workspace = true, features = ["aws", "azure", "gcp"] }
 axum = { workspace = true, features = ["ws"] }
+http-body-util.workspace = true
+hyper = { workspace = true, features = ["client", "http2"] }
 hyper-util.workspace = true
 libc.workspace = true
 reqwest = { workspace = true, features = ["stream", "http2"] }

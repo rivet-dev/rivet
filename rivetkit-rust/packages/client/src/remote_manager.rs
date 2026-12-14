@@ -527,6 +527,13 @@ impl RemoteManager {
 			}
 			headers.entry(name).or_insert(value);
 		}
+		// The client's own token wins over one in the caller's or the configured headers.
+		if let Some(token) = &config.token {
+			headers.insert(
+				HEADER_RIVET_TOKEN,
+				HeaderValue::from_str(token).context("invalid client token")?,
+			);
+		}
 		req = req.headers(headers);
 
 		if let Some(body_data) = body {
@@ -580,17 +587,23 @@ impl RemoteManager {
 		}
 	}
 
+	/// The URL of a request the client sends itself. The token travels in a header or subprotocol
+	/// instead, because reqwest prints a request's URL in its errors.
 	fn build_gateway_url(
 		&self,
 		config: &ResolvedClientConfig,
 		target: &GatewayTarget,
 		path: &str,
 	) -> Result<String> {
+		let config = ResolvedClientConfig {
+			token: None,
+			..config.clone()
+		};
 		match target {
 			GatewayTarget::Direct { actor_id } => {
-				Ok(self.build_actor_gateway_url_with(config, actor_id, path))
+				Ok(self.build_actor_gateway_url_with(&config, actor_id, path))
 			}
-			GatewayTarget::Query { query } => self.build_query_gateway_url(config, query, path),
+			GatewayTarget::Query { query } => self.build_query_gateway_url(&config, query, path),
 		}
 	}
 
@@ -764,10 +777,7 @@ impl RemoteManager {
 		}
 
 		let mut request = ws_url.into_client_request()?;
-		request
-			.headers_mut()
-			.insert("Sec-WebSocket-Protocol", protocols.join(", ").parse()?);
-		self.apply_websocket_headers(request.headers_mut())?;
+		self.apply_websocket_headers(request.headers_mut(), protocols)?;
 
 		let connector = Connector::Rustls(self.websocket_tls.clone());
 		let (ws_stream, _) =
@@ -808,10 +818,7 @@ impl RemoteManager {
 		}
 
 		let mut request = ws_url.into_client_request()?;
-		request
-			.headers_mut()
-			.insert("Sec-WebSocket-Protocol", all_protocols.join(", ").parse()?);
-		self.apply_websocket_headers(request.headers_mut())?;
+		self.apply_websocket_headers(request.headers_mut(), all_protocols)?;
 
 		let connector = Connector::Rustls(self.websocket_tls.clone());
 		let (ws_stream, _) =
@@ -829,12 +836,18 @@ impl RemoteManager {
 		}
 	}
 
+	/// Configured subprotocols follow `protocols`, which carry the token.
 	fn apply_websocket_headers(
 		&self,
 		headers: &mut tokio_tungstenite::tungstenite::http::HeaderMap,
+		mut protocols: Vec<String>,
 	) -> Result<()> {
 		for (key, value) in &self.headers {
 			if is_trace_context_header(key) {
+				continue;
+			}
+			if key.eq_ignore_ascii_case("Sec-WebSocket-Protocol") {
+				protocols.push(value.clone());
 				continue;
 			}
 			headers.insert(
@@ -844,6 +857,7 @@ impl RemoteManager {
 					.with_context(|| format!("invalid configured header value for `{key}`"))?,
 			);
 		}
+		headers.insert("Sec-WebSocket-Protocol", protocols.join(", ").parse()?);
 		Ok(())
 	}
 }

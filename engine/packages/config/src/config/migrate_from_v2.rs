@@ -29,8 +29,15 @@ const MAX_PAGE_LIMIT: u32 = 500;
 #[derive(Clone, Serialize, Deserialize, PartialEq, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct MigrateFromV2 {
-	/// V2's public gateway, where requests for actors this cluster does not hold are proxied.
+	/// V2's gateway, where requests for actors this cluster does not hold are proxied. It does not
+	/// have to be public.
 	pub endpoint: String,
+	/// Whether a request proxied to `endpoint` keeps the client's `Host` header, as it would
+	/// reaching V2 directly, so actor code that reads the host sees the same value. Turn it on when
+	/// actors check the host. Leave it off when `endpoint` is behind a proxy or load balancer that
+	/// routes by host name or checks that TLS SNI matches the host; the request then carries
+	/// `endpoint`'s host. Defaults to false.
+	pub forward_host: Option<bool>,
 	/// V2's public API per datacenter label, which the migrator lists and moves actors through.
 	#[serde(default)]
 	pub api_urls: HashMap<String, String>,
@@ -96,6 +103,7 @@ impl std::fmt::Debug for MigrateFromV2 {
 	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
 		f.debug_struct("MigrateFromV2")
 			.field("endpoint", &self.endpoint)
+			.field("forward_host", &self.forward_host)
 			.field("api_urls", &self.api_urls)
 			.field("token", &self.token.as_ref().map(|_| "<redacted>"))
 			.field("namespace", &self.namespace)
@@ -134,6 +142,12 @@ pub struct MigrateFromV2Overrides {
 		skip_serializing_if = "Option::is_none"
 	)]
 	pub endpoint: Option<Option<String>>,
+	#[serde(
+		default,
+		deserialize_with = "crate::dynamic::double_option",
+		skip_serializing_if = "Option::is_none"
+	)]
+	pub forward_host: Option<Option<bool>>,
 	#[serde(
 		default,
 		deserialize_with = "crate::dynamic::double_option",
@@ -243,6 +257,7 @@ impl std::fmt::Debug for MigrateFromV2Overrides {
 	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
 		f.debug_struct("MigrateFromV2Overrides")
 			.field("endpoint", &self.endpoint)
+			.field("forward_host", &self.forward_host)
 			.field("api_urls", &self.api_urls)
 			.field("token", &self.token.as_ref().map(|_| "<redacted>"))
 			.field("namespace", &self.namespace)
@@ -274,6 +289,7 @@ impl MigrateFromV2Overrides {
 				endpoint: self.endpoint.clone().flatten().context(
 					"migrate_from_v2 is not configured at startup, so an override must set endpoint",
 				)?,
+				forward_host: None,
 				api_urls: HashMap::new(),
 				token: None,
 				namespace: self.namespace.clone().flatten().context(
@@ -300,6 +316,9 @@ impl MigrateFromV2Overrides {
 
 		if let Some(Some(endpoint)) = &self.endpoint {
 			section.endpoint = endpoint.clone();
+		}
+		if let Some(Some(forward_host)) = self.forward_host {
+			section.forward_host = Some(forward_host);
 		}
 		if let Some(Some(api_urls)) = &self.api_urls {
 			section.api_urls = api_urls.clone();
@@ -359,6 +378,10 @@ impl MigrateFromV2Overrides {
 impl MigrateFromV2 {
 	pub fn target_namespace(&self) -> &str {
 		self.target_namespace.as_deref().unwrap_or(&self.namespace)
+	}
+
+	pub fn forward_host(&self) -> bool {
+		self.forward_host.unwrap_or(false)
 	}
 
 	pub fn max_in_flight(&self) -> u32 {

@@ -212,7 +212,7 @@ fn lifecycle_eligible(state: &MaintainerState, key: &VolumeLogKey) -> bool {
 		&& state.tablet.replica_set.phase != TabletPhase::Stable
 		&& state.loaded_volumes.contains_key(key)
 		&& !state.pending.contains_key(&key.0.volume_key)
-		&& !state.unloading.contains_key(key)
+		&& !super::unload::blocks_replica_repair(state, key)
 		&& !super::deletion::holds_key(state, &key.0.volume_key)
 		&& !super::forks::holds_key(state, &key.0.volume_key)
 		&& !super::repair::holds_key(state, &key.0.volume_key)

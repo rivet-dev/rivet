@@ -118,19 +118,37 @@ impl Config {
 		Self::from_root_with_build_meta(config, BuildMeta::default(), RuntimeProtocols::default())
 	}
 
+	/// Resolve the process-local Depot defaults before constructing services.
+	pub fn with_depot_memory_defaults(self, detected_memory_bytes: Option<u64>) -> Self {
+		let mut config = self.0.config.clone();
+		config
+			.depot
+			.get_or_insert_with(Default::default)
+			.set_memory_defaults(detected_memory_bytes);
+		Self::from_root_parts(config, self.build_meta(), self.protocols())
+	}
+
 	pub fn from_root_with_build_meta(
 		config: config::Root,
 		build_meta: BuildMeta,
 		protocols: RuntimeProtocols,
 	) -> Self {
+		Self::from_root_parts(config, Arc::new(build_meta), Arc::new(protocols))
+	}
+
+	fn from_root_parts(
+		config: config::Root,
+		build_meta: Arc<BuildMeta>,
+		protocols: Arc<RuntimeProtocols>,
+	) -> Self {
 		let shared = Arc::new(config.clone());
 		let (dynamic_tx, _) = tokio::sync::watch::channel(shared.clone());
-		let (protocols_tx, _) = tokio::sync::watch::channel(Arc::new(protocols));
+		let (protocols_tx, _) = tokio::sync::watch::channel(protocols);
 		Self(Arc::new(ConfigData {
 			dynamic: ArcSwap::new(shared),
 			dynamic_update: Mutex::new(()),
 			dynamic_tx,
-			build_meta: Arc::new(build_meta),
+			build_meta,
 			protocols_tx,
 			config,
 		}))

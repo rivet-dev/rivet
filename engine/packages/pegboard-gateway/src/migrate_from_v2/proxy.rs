@@ -31,8 +31,10 @@ const X_RIVET_ERROR: &str = "x-rivet-error";
 /// prefix of a WebSocket close reason (`actor.not_found#<ray id>`).
 const V2_ACTOR_NOT_FOUND: &str = "actor.not_found";
 
-/// Connection-scoped headers a proxy must not forward, plus `host`, which names this gateway.
-const HOP_BY_HOP_HEADERS: [&str; 9] = [
+/// Connection-scoped headers a proxy must not forward. `host` is not one of them: a gateway
+/// request keeps the client's host when `migrate_from_v2.forward_host` is on, because V2 hands
+/// it to actor code, which may check it (see [`forward_headers`]).
+const HOP_BY_HOP_HEADERS: [&str; 8] = [
 	"connection",
 	"keep-alive",
 	"proxy-authenticate",
@@ -41,7 +43,6 @@ const HOP_BY_HOP_HEADERS: [&str; 9] = [
 	"trailer",
 	"transfer-encoding",
 	"upgrade",
-	"host",
 ];
 
 /// The prefix of a gateway path whose first segment selects the actor.
@@ -182,14 +183,25 @@ impl V2Credentials<'_> {
 /// and strips both before actor code sees the request, so the token goes there. An
 /// `Authorization` bearer is removed only when it is the client's token, so an actor-level bearer
 /// still reaches the actor.
+///
+/// With `keep_host` the client's `Host` goes to V2 while the connection still goes to the
+/// endpoint, so actor code sees the host it would see reaching V2 directly; V2's gateway routes by
+/// path, never by host. Without it the host is removed and the HTTP client sends the endpoint's,
+/// which a host-routed proxy in front of V2 needs. Sending the endpoint's host is the default so
+/// such a proxy keeps working; actors that check the host refuse every proxied request until
+/// `forward_host` is turned on.
 pub fn forward_headers(
 	headers: &HeaderMap,
 	credentials: &V2Credentials<'_>,
 	websocket: bool,
+	keep_host: bool,
 ) -> Result<HeaderMap> {
 	let mut forwarded = headers.clone();
 	for name in HOP_BY_HOP_HEADERS {
 		forwarded.remove(name);
+	}
+	if !keep_host {
+		forwarded.remove(header::HOST);
 	}
 	let (client_token, v2_token) = match credentials {
 		V2Credentials::Migration {
@@ -275,6 +287,7 @@ pub async fn http(
 	method: Method,
 	headers: &HeaderMap,
 	credentials: &V2Credentials<'_>,
+	keep_host: bool,
 	body: Body,
 ) -> Result<HttpOutcome> {
 	// A streamed body has no known length, so a request without one says so explicitly.
@@ -285,7 +298,7 @@ pub async fn http(
 			.map(|chunk| chunk.map_err(anyhow::Error::from))
 			.boxed(),
 	)?;
-	*request.headers_mut() = forward_headers(headers, credentials, false)?;
+	*request.headers_mut() = forward_headers(headers, credentials, false, keep_host)?;
 	if empty {
 		request
 			.headers_mut()
@@ -299,7 +312,7 @@ pub async fn http(
 	let response = rivet_env::timeout_at(
 		clock.as_ref(),
 		deadline,
-		ctx.external_http().execute(request),
+		ctx.operator_http().execute(request),
 	)
 	.await
 	.context("V2 gateway did not answer before the deadline")??;
@@ -327,9 +340,10 @@ pub async fn websocket_connect(
 	uri: Uri,
 	headers: &HeaderMap,
 	credentials: &V2Credentials<'_>,
+	keep_host: bool,
 ) -> Result<ClientWebSocket> {
 	let mut request = Request::builder().uri(uri).body(())?;
-	*request.headers_mut() = forward_headers(headers, credentials, true)?;
+	*request.headers_mut() = forward_headers(headers, credentials, true, keep_host)?;
 
 	#[allow(clippy::disallowed_methods, reason = "metrics use real time")]
 	let started = std::time::Instant::now();
@@ -338,7 +352,7 @@ pub async fn websocket_connect(
 	let socket = rivet_env::timeout_at(
 		clock.as_ref(),
 		deadline,
-		ctx.external_http().connect_websocket(request),
+		ctx.operator_http().connect_websocket(request),
 	)
 	.await
 	.context("V2 gateway did not accept the WebSocket before the deadline")??;
@@ -467,8 +481,33 @@ where
 	}
 }
 
+/// Logs a server error V2 answered a proxied request with. The response reaches the client
+/// unchanged, so without this nothing here records it: V2's gateway relays an actor's own 5xx
+/// without logging it either.
+pub fn warn_v2_server_error(
+	route: &str,
+	status: StatusCode,
+	headers: &HeaderMap,
+	ray_id: Option<String>,
+) {
+	if !status.is_server_error() {
+		return;
+	}
+	let v2_error = headers
+		.get(X_RIVET_ERROR)
+		.and_then(|value| value.to_str().ok());
+	tracing::warn!(
+		route,
+		status = status.as_u16(),
+		v2_error,
+		ray_id = ray_id.as_deref(),
+		"V2 answered a proxied request with a server error"
+	);
+}
+
 /// A V2 public API response as the client should see it.
 pub fn api_response(response: pegboard::migrate_from_v2::ApiResponse) -> axum::response::Response {
+	warn_v2_server_error("api", response.status, &response.headers, None);
 	let mut out = axum::response::Response::new(Body::from(response.body));
 	*out.status_mut() = response.status;
 	let headers = out.headers_mut();

@@ -30,18 +30,12 @@ pub async fn storage_adapters(
 		tracing::debug!("crypto provider already installed in this process");
 	}
 	let http = reqwest::peer_client_with(&config.pubsub().peer_transport)?;
-	// Validate configured destination policy at bootstrap; guarded clients are built by their owners.
-	reqwest::outbound_policy(config).await?;
+	// The destination policy is validated here, at bootstrap, before any user URL is reached.
+	let outbound_policy = reqwest::outbound_policy(config).await?;
 	let fs = env.fs();
 	// One bounded cache serves every cold-store database this process opens.
-	let depot = config.depot();
-	let cold_store = &depot.cold_store;
-	let available_bytes = env.host().memory().await.ok().map(|memory| {
-		memory
-			.total_bytes
-			.min(memory.limit_bytes.unwrap_or(u64::MAX))
-	});
-	let (block_bytes, meta_bytes) = depot.cold_store_memory_cache_bytes(available_bytes);
+	let cold_store = &config.depot().cold_store;
+	let (block_bytes, meta_bytes) = cold_store.memory_cache_bytes();
 	let cache =
 		rivet_env::backends::production::slatedb::SharedSlateDbCache::new(block_bytes, meta_bytes)?;
 	let mut factory = rivet_env::backends::production::slatedb::ProductionSlateDbFactory::new(
@@ -66,7 +60,8 @@ pub async fn storage_adapters(
 		fs,
 		object_stores,
 		http,
-		external_http: reqwest::external_client()?,
+		operator_http: reqwest::operator_client()?,
+		external_http: reqwest::external_client(outbound_policy)?,
 		http_server: Arc::new(
 			rivet_env::backends::production::http::AxumServer::with_connection_capacity(
 				config

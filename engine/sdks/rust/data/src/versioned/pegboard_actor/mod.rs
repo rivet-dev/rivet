@@ -8,7 +8,9 @@
 //! forks and the backfill that moves ungrouped actors into their namespace's group. v7 records
 //! when an actor became connectable and when it went to sleep. v8 tracks alarm acks and start
 //! failure streaks on the state, with the timers and envoy events that drive them, and adds the
-//! namespace's lost actor index.
+//! namespace's lost actor index. v9 records the actor's search for a node and the pool scale-up
+//! it waits on, with the timer, event, outcome and notice that drive it, and the pool's scale-up
+//! endpoint in its configuration.
 
 pub mod legacy_v3;
 mod pegboard_actor_v1_to_pegboard_actor_v2;
@@ -25,12 +27,14 @@ mod pegboard_actor_v6_to_pegboard_actor_v7;
 mod pegboard_actor_v7_to_pegboard_actor_v6;
 mod pegboard_actor_v7_to_pegboard_actor_v8;
 mod pegboard_actor_v8_to_pegboard_actor_v7;
+mod pegboard_actor_v8_to_pegboard_actor_v9;
+mod pegboard_actor_v9_to_pegboard_actor_v8;
 
 use super::unchanged;
 use crate::generated::{
 	pegboard_actor_v1 as v1, pegboard_actor_v2 as v2, pegboard_actor_v3 as v3,
 	pegboard_actor_v4 as v4, pegboard_actor_v5 as v5, pegboard_actor_v6 as v6,
-	pegboard_actor_v7 as v7, pegboard_actor_v8 as v8,
+	pegboard_actor_v7 as v7, pegboard_actor_v8 as v8, pegboard_actor_v9 as v9,
 };
 use legacy_v3::{LegacyV3Layout, legacy_decode_v3_header, legacy_seal};
 use pegboard_actor_v1_to_pegboard_actor_v2 as up;
@@ -77,6 +81,18 @@ fn downgrade_v8_v7<V8: super::Downgrade>(value: V8) -> anyhow::Result<V8::Older>
 	value.downgrade()
 }
 
+/// Upgrades a version 8 value through its `From` into version 9: generated for a type that is the
+/// same at both versions, written in `pegboard_actor_v8_to_pegboard_actor_v9` for one that is not.
+fn upgrade_v8_v9<V8, V9: From<V8>>(value: V8) -> anyhow::Result<V9> {
+	Ok(value.into())
+}
+
+/// Downgrades a version 9 value through its [`super::Downgrade`], which refuses a scale-up timer,
+/// event or notice version 8 cannot carry.
+fn downgrade_v9_v8<V9: super::Downgrade>(value: V9) -> anyhow::Result<V9::Older> {
+	value.downgrade()
+}
+
 /// The envoy version read back from records written at a version that does not carry one.
 /// Clients default to version 1 when none is configured, so such an envoy ranks with those.
 pub const ENVOY_VERSION_BEFORE_VERSIONS: u32 = 1;
@@ -89,9 +105,9 @@ pub const ENVOY_VERSION_ACTOR_VERSION: u16 = 2;
 /// or found in V2, and an actor delegated to V2.
 pub const V2_DELEGATION_ACTOR_VERSION: u16 = 4;
 
-/// Eight versions of an actor envelope. The header 3 decode branch, the v4 passthrough in the
+/// Nine versions of an actor envelope. The header 3 decode branch, the v4 passthrough in the
 /// v3 upgrade and the `seal` override exist only for [`legacy_v3`] and go with it.
-macro_rules! impl_versioned_v1_to_v8 {
+macro_rules! impl_versioned_v1_to_v9 {
 	(
 		$name:ident,
 		$family:ident,
@@ -103,6 +119,7 @@ macro_rules! impl_versioned_v1_to_v8 {
 		$v6:ty,
 		$v7:ty,
 		$v8:ty,
+		$v9:ty,
 		$up12:path,
 		$down21:path,
 		$up23:path,
@@ -116,7 +133,9 @@ macro_rules! impl_versioned_v1_to_v8 {
 		$up67:path,
 		$down76:path,
 		$up78:path,
-		$down87:path
+		$down87:path,
+		$up89:path,
+		$down98:path
 	) => {
 		impl_versioned_family!($name, $family);
 
@@ -129,11 +148,12 @@ macro_rules! impl_versioned_v1_to_v8 {
 			V6($v6),
 			V7($v7),
 			V8($v8),
+			V9($v9),
 		}
 
 		impl ::vbare::Versioned for $name {
-			type Latest = $v8;
-			const LATEST: u16 = 8;
+			type Latest = $v9;
+			const LATEST: u16 = 9;
 			const UPGRADES: &'static [::vbare::Converter<Self>] = &[
 				|value| match value {
 					Self::V1(v) => Ok(Self::V2($up12(v)?)),
@@ -165,8 +185,16 @@ macro_rules! impl_versioned_v1_to_v8 {
 					Self::V7(v) => Ok(Self::V8($up78(v)?)),
 					_ => ::anyhow::bail!("expected version 7"),
 				},
+				|value| match value {
+					Self::V8(v) => Ok(Self::V9($up89(v)?)),
+					_ => ::anyhow::bail!("expected version 8"),
+				},
 			];
 			const DOWNGRADES: &'static [::vbare::Converter<Self>] = &[
+				|value| match value {
+					Self::V9(v) => Ok(Self::V8($down98(v)?)),
+					_ => ::anyhow::bail!("expected version 9"),
+				},
 				|value| match value {
 					Self::V8(v) => Ok(Self::V7($down87(v)?)),
 					_ => ::anyhow::bail!("expected version 8"),
@@ -197,11 +225,11 @@ macro_rules! impl_versioned_v1_to_v8 {
 				},
 			];
 			fn wrap_latest(value: Self::Latest) -> Self {
-				Self::V8(value)
+				Self::V9(value)
 			}
 			fn unwrap_latest(self) -> ::anyhow::Result<Self::Latest> {
 				match self {
-					Self::V8(value) => Ok(value),
+					Self::V9(value) => Ok(value),
 					_ => ::anyhow::bail!("expected latest version"),
 				}
 			}
@@ -223,7 +251,8 @@ macro_rules! impl_versioned_v1_to_v8 {
 					5 => Ok(Self::V5(<$v5 as ::vbare::Body>::from_body(body)?)),
 					6 => Ok(Self::V6(<$v6 as ::vbare::Body>::from_body(body)?)),
 					7 => Ok(Self::V7(<$v7 as ::vbare::Body>::from_body(body)?)),
-					_ => Err($crate::versioned::unsupported_version(version, 8)),
+					8 => Ok(Self::V8(<$v8 as ::vbare::Body>::from_body(body)?)),
+					_ => Err($crate::versioned::unsupported_version(version, 9)),
 				}
 			}
 			fn encode_version<S: ::vbare::Sink>(
@@ -240,6 +269,7 @@ macro_rules! impl_versioned_v1_to_v8 {
 					(Self::V6(v), 6) => ::vbare::Body::put_body(v, out),
 					(Self::V7(v), 7) => ::vbare::Body::put_body(v, out),
 					(Self::V8(v), 8) => ::vbare::Body::put_body(v, out),
+					(Self::V9(v), 9) => ::vbare::Body::put_body(v, out),
 					_ => return Err(::vbare::EncodeError::UnsupportedVersion(version)),
 				}
 				Ok(())
@@ -256,9 +286,9 @@ macro_rules! impl_versioned_v1_to_v8 {
 	};
 }
 
-/// [`impl_versioned_v1_to_v8`] for an envelope version 2 introduced. Version 1 neither decodes
+/// [`impl_versioned_v1_to_v9`] for an envelope version 2 introduced. Version 1 neither decodes
 /// nor encodes it, so its upgrade slot refuses.
-macro_rules! impl_versioned_v2_to_v8 {
+macro_rules! impl_versioned_v2_to_v9 {
 	(
 		$name:ident,
 		$family:ident,
@@ -269,6 +299,7 @@ macro_rules! impl_versioned_v2_to_v8 {
 		$v6:ty,
 		$v7:ty,
 		$v8:ty,
+		$v9:ty,
 		$up23:path,
 		$down32:path,
 		$up34:path,
@@ -280,7 +311,9 @@ macro_rules! impl_versioned_v2_to_v8 {
 		$up67:path,
 		$down76:path,
 		$up78:path,
-		$down87:path
+		$down87:path,
+		$up89:path,
+		$down98:path
 	) => {
 		impl_versioned_family!($name, $family);
 
@@ -292,11 +325,12 @@ macro_rules! impl_versioned_v2_to_v8 {
 			V6($v6),
 			V7($v7),
 			V8($v8),
+			V9($v9),
 		}
 
 		impl ::vbare::Versioned for $name {
-			type Latest = $v8;
-			const LATEST: u16 = 8;
+			type Latest = $v9;
+			const LATEST: u16 = 9;
 			const UPGRADES: &'static [::vbare::Converter<Self>] = &[
 				|_| ::anyhow::bail!("version 1 has no {}", stringify!($name)),
 				|value| match value {
@@ -325,8 +359,16 @@ macro_rules! impl_versioned_v2_to_v8 {
 					Self::V7(v) => Ok(Self::V8($up78(v)?)),
 					_ => ::anyhow::bail!("expected version 7"),
 				},
+				|value| match value {
+					Self::V8(v) => Ok(Self::V9($up89(v)?)),
+					_ => ::anyhow::bail!("expected version 8"),
+				},
 			];
 			const DOWNGRADES: &'static [::vbare::Converter<Self>] = &[
+				|value| match value {
+					Self::V9(v) => Ok(Self::V8($down98(v)?)),
+					_ => ::anyhow::bail!("expected version 9"),
+				},
 				|value| match value {
 					Self::V8(v) => Ok(Self::V7($down87(v)?)),
 					_ => ::anyhow::bail!("expected version 8"),
@@ -354,11 +396,11 @@ macro_rules! impl_versioned_v2_to_v8 {
 				|_| ::anyhow::bail!("version 1 has no {}", stringify!($name)),
 			];
 			fn wrap_latest(value: Self::Latest) -> Self {
-				Self::V8(value)
+				Self::V9(value)
 			}
 			fn unwrap_latest(self) -> ::anyhow::Result<Self::Latest> {
 				match self {
-					Self::V8(value) => Ok(value),
+					Self::V9(value) => Ok(value),
 					_ => ::anyhow::bail!("expected latest version"),
 				}
 			}
@@ -379,7 +421,8 @@ macro_rules! impl_versioned_v2_to_v8 {
 					5 => Ok(Self::V5(<$v5 as ::vbare::Body>::from_body(body)?)),
 					6 => Ok(Self::V6(<$v6 as ::vbare::Body>::from_body(body)?)),
 					7 => Ok(Self::V7(<$v7 as ::vbare::Body>::from_body(body)?)),
-					_ => Err($crate::versioned::unsupported_version(version, 8)),
+					8 => Ok(Self::V8(<$v8 as ::vbare::Body>::from_body(body)?)),
+					_ => Err($crate::versioned::unsupported_version(version, 9)),
 				}
 			}
 			fn encode_version<S: ::vbare::Sink>(
@@ -395,6 +438,7 @@ macro_rules! impl_versioned_v2_to_v8 {
 					(Self::V6(v), 6) => ::vbare::Body::put_body(v, out),
 					(Self::V7(v), 7) => ::vbare::Body::put_body(v, out),
 					(Self::V8(v), 8) => ::vbare::Body::put_body(v, out),
+					(Self::V9(v), 9) => ::vbare::Body::put_body(v, out),
 					_ => return Err(::vbare::EncodeError::UnsupportedVersion(version)),
 				}
 				Ok(())
@@ -413,21 +457,22 @@ macro_rules! impl_versioned_v2_to_v8 {
 
 /// A type that version 6 introduced. Versions 1 to 5 neither decode nor encode it, so their
 /// converter slots refuse.
-macro_rules! impl_versioned_v6_to_v8 {
-	($(#[$meta:meta])* $name:ident, $v6:ty, $v7:ty, $v8:ty) => {
+macro_rules! impl_versioned_v6_to_v9 {
+	($(#[$meta:meta])* $name:ident, $v6:ty, $v7:ty, $v8:ty, $v9:ty) => {
 		$(#[$meta])*
 		pub enum $name {
 			V6($v6),
 			V7($v7),
 			V8($v8),
+			V9($v9),
 		}
 
 		impl_versioned_family!($name, PEGBOARD_ACTOR);
 
 		impl ::vbare::Versioned for $name {
-			type Latest = $v8;
+			type Latest = $v9;
 
-			const LATEST: u16 = 8;
+			const LATEST: u16 = 9;
 
 			const UPGRADES: &'static [::vbare::Converter<Self>] = &[
 				|_| Err($crate::versioned::Inexpressible::lacks(1, stringify!($name))),
@@ -443,9 +488,17 @@ macro_rules! impl_versioned_v6_to_v8 {
 					Self::V7(v) => Ok(Self::V8(upgrade_v7_v8(v)?)),
 					_ => ::anyhow::bail!("expected version 7"),
 				},
+				|value| match value {
+					Self::V8(v) => Ok(Self::V9(upgrade_v8_v9(v)?)),
+					_ => ::anyhow::bail!("expected version 8"),
+				},
 			];
 
 			const DOWNGRADES: &'static [::vbare::Converter<Self>] = &[
+				|value| match value {
+					Self::V9(v) => Ok(Self::V8(downgrade_v9_v8(v)?)),
+					_ => ::anyhow::bail!("expected version 9"),
+				},
 				|value| match value {
 					Self::V8(v) => Ok(Self::V7(downgrade_v8_v7(v)?)),
 					_ => ::anyhow::bail!("expected version 8"),
@@ -462,13 +515,13 @@ macro_rules! impl_versioned_v6_to_v8 {
 			];
 
 			fn wrap_latest(value: Self::Latest) -> Self {
-				Self::V8(value)
+				Self::V9(value)
 			}
 
 			fn unwrap_latest(self) -> ::anyhow::Result<Self::Latest> {
 				match self {
-					Self::V8(value) => Ok(value),
-					Self::V6(_) | Self::V7(_) => ::anyhow::bail!("expected latest version"),
+					Self::V9(value) => Ok(value),
+					Self::V6(_) | Self::V7(_) | Self::V8(_) => ::anyhow::bail!("expected latest version"),
 				}
 			}
 
@@ -479,7 +532,8 @@ macro_rules! impl_versioned_v6_to_v8 {
 				match version {
 					6 => Ok(Self::V6(<$v6 as ::vbare::Body>::from_body(body)?)),
 					7 => Ok(Self::V7(<$v7 as ::vbare::Body>::from_body(body)?)),
-					_ => Err($crate::versioned::unsupported_version(version, 8)),
+					8 => Ok(Self::V8(<$v8 as ::vbare::Body>::from_body(body)?)),
+					_ => Err($crate::versioned::unsupported_version(version, 9)),
 				}
 			}
 
@@ -492,6 +546,7 @@ macro_rules! impl_versioned_v6_to_v8 {
 					(Self::V6(v), 6) => ::vbare::Body::put_body(v, out),
 					(Self::V7(v), 7) => ::vbare::Body::put_body(v, out),
 					(Self::V8(v), 8) => ::vbare::Body::put_body(v, out),
+					(Self::V9(v), 9) => ::vbare::Body::put_body(v, out),
 					_ => return Err(::vbare::EncodeError::UnsupportedVersion(version)),
 				}
 				Ok(())
@@ -500,21 +555,22 @@ macro_rules! impl_versioned_v6_to_v8 {
 	};
 }
 
-/// A type that version 8 introduced. Versions 1 to 7 neither decode nor encode it, so every
-/// converter slot refuses.
-macro_rules! impl_versioned_v8_only {
-	($(#[$meta:meta])* $name:ident, $v8:ty) => {
+/// A type that version 8 introduced. Versions 1 to 7 neither decode nor encode it, so their
+/// converter slots refuse.
+macro_rules! impl_versioned_v8_to_v9 {
+	($(#[$meta:meta])* $name:ident, $v8:ty, $v9:ty) => {
 		$(#[$meta])*
 		pub enum $name {
 			V8($v8),
+			V9($v9),
 		}
 
 		impl_versioned_family!($name, PEGBOARD_ACTOR);
 
 		impl ::vbare::Versioned for $name {
-			type Latest = $v8;
+			type Latest = $v9;
 
-			const LATEST: u16 = 8;
+			const LATEST: u16 = 9;
 
 			const UPGRADES: &'static [::vbare::Converter<Self>] = &[
 				|_| Err($crate::versioned::Inexpressible::lacks(1, stringify!($name))),
@@ -524,9 +580,17 @@ macro_rules! impl_versioned_v8_only {
 				|_| Err($crate::versioned::Inexpressible::lacks(5, stringify!($name))),
 				|_| Err($crate::versioned::Inexpressible::lacks(6, stringify!($name))),
 				|_| Err($crate::versioned::Inexpressible::lacks(7, stringify!($name))),
+				|value| match value {
+					Self::V8(v) => Ok(Self::V9(upgrade_v8_v9(v)?)),
+					Self::V9(_) => ::anyhow::bail!("expected version 8"),
+				},
 			];
 
 			const DOWNGRADES: &'static [::vbare::Converter<Self>] = &[
+				|value| match value {
+					Self::V9(v) => Ok(Self::V8(downgrade_v9_v8(v)?)),
+					Self::V8(_) => ::anyhow::bail!("expected version 9"),
+				},
 				|_| Err($crate::versioned::Inexpressible::lacks(7, stringify!($name))),
 				|_| Err($crate::versioned::Inexpressible::lacks(6, stringify!($name))),
 				|_| Err($crate::versioned::Inexpressible::lacks(5, stringify!($name))),
@@ -537,20 +601,24 @@ macro_rules! impl_versioned_v8_only {
 			];
 
 			fn wrap_latest(value: Self::Latest) -> Self {
-				Self::V8(value)
+				Self::V9(value)
 			}
 
 			fn unwrap_latest(self) -> ::anyhow::Result<Self::Latest> {
 				match self {
-					Self::V8(value) => Ok(value),
+					Self::V9(value) => Ok(value),
+					Self::V8(_) => ::anyhow::bail!("expected latest version"),
 				}
 			}
 
 			fn decode_version(
 				version: u16,
-				_body: ::vbare::Bytes,
+				body: ::vbare::Bytes,
 			) -> ::std::result::Result<Self, ::vbare::DecodeError> {
-				Err($crate::versioned::unsupported_version(version, 8))
+				match version {
+					8 => Ok(Self::V8(<$v8 as ::vbare::Body>::from_body(body)?)),
+					_ => Err($crate::versioned::unsupported_version(version, 9)),
+				}
 			}
 
 			fn encode_version<S: ::vbare::Sink>(
@@ -560,6 +628,7 @@ macro_rules! impl_versioned_v8_only {
 			) -> ::std::result::Result<(), ::vbare::EncodeError> {
 				match (self, version) {
 					(Self::V8(v), 8) => ::vbare::Body::put_body(v, out),
+					(Self::V9(v), 9) => ::vbare::Body::put_body(v, out),
 					_ => return Err(::vbare::EncodeError::UnsupportedVersion(version)),
 				}
 				Ok(())
@@ -568,7 +637,7 @@ macro_rules! impl_versioned_v8_only {
 	};
 }
 
-impl_versioned_v1_to_v8!(
+impl_versioned_v1_to_v9!(
 	ActorData,
 	PEGBOARD_ACTOR,
 	v1::ActorData,
@@ -579,6 +648,7 @@ impl_versioned_v1_to_v8!(
 	v6::ActorData,
 	v7::ActorData,
 	v8::ActorData,
+	v9::ActorData,
 	up::convert_actor_data_pegboard_actor_v1_to_pegboard_actor_v2,
 	down::convert_actor_data_pegboard_actor_v2_to_pegboard_actor_v1,
 	up23::convert_actor_data_pegboard_actor_v2_to_pegboard_actor_v3,
@@ -592,10 +662,12 @@ impl_versioned_v1_to_v8!(
 	upgrade_v6_v7,
 	downgrade_v7_v6,
 	upgrade_v7_v8,
-	downgrade_v8_v7
+	downgrade_v8_v7,
+	upgrade_v8_v9,
+	downgrade_v9_v8
 );
 
-impl_versioned_v1_to_v8!(
+impl_versioned_v1_to_v9!(
 	ActorState,
 	PEGBOARD_ACTOR,
 	v1::ActorState,
@@ -606,6 +678,7 @@ impl_versioned_v1_to_v8!(
 	v6::ActorState,
 	v7::ActorState,
 	v8::ActorState,
+	v9::ActorState,
 	up::convert_actor_state_pegboard_actor_v1_to_pegboard_actor_v2,
 	down::convert_actor_state_pegboard_actor_v2_to_pegboard_actor_v1,
 	up23::convert_actor_state_pegboard_actor_v2_to_pegboard_actor_v3,
@@ -619,10 +692,12 @@ impl_versioned_v1_to_v8!(
 	upgrade_v6_v7,
 	downgrade_v7_v6,
 	upgrade_v7_v8,
-	downgrade_v8_v7
+	downgrade_v8_v7,
+	upgrade_v8_v9,
+	downgrade_v9_v8
 );
 
-impl_versioned_v1_to_v8!(
+impl_versioned_v1_to_v9!(
 	ActorTimer,
 	PEGBOARD_ACTOR,
 	v1::ActorTimer,
@@ -633,6 +708,7 @@ impl_versioned_v1_to_v8!(
 	v6::ActorTimer,
 	v7::ActorTimer,
 	v8::ActorTimer,
+	v9::ActorTimer,
 	up::convert_actor_timer_pegboard_actor_v1_to_pegboard_actor_v2,
 	down::convert_actor_timer_pegboard_actor_v2_to_pegboard_actor_v1,
 	up23::convert_actor_timer_pegboard_actor_v2_to_pegboard_actor_v3,
@@ -646,10 +722,12 @@ impl_versioned_v1_to_v8!(
 	upgrade_v6_v7,
 	downgrade_v7_v6,
 	upgrade_v7_v8,
-	downgrade_v8_v7
+	downgrade_v8_v7,
+	upgrade_v8_v9,
+	downgrade_v9_v8
 );
 
-impl_versioned_v1_to_v8!(
+impl_versioned_v1_to_v9!(
 	ActorCreateRequest,
 	PEGBOARD_ACTOR,
 	v1::ActorCreateRequest,
@@ -660,6 +738,7 @@ impl_versioned_v1_to_v8!(
 	v6::ActorCreateRequest,
 	v7::ActorCreateRequest,
 	v8::ActorCreateRequest,
+	v9::ActorCreateRequest,
 	up::convert_actor_create_request_pegboard_actor_v1_to_pegboard_actor_v2,
 	down::convert_actor_create_request_pegboard_actor_v2_to_pegboard_actor_v1,
 	up23::convert_actor_create_request_pegboard_actor_v2_to_pegboard_actor_v3,
@@ -673,10 +752,12 @@ impl_versioned_v1_to_v8!(
 	upgrade_v6_v7,
 	downgrade_v7_v6,
 	upgrade_v7_v8,
-	downgrade_v8_v7
+	downgrade_v8_v7,
+	upgrade_v8_v9,
+	downgrade_v9_v8
 );
 
-impl_versioned_v1_to_v8!(
+impl_versioned_v1_to_v9!(
 	ActorCreateResponse,
 	PEGBOARD_ACTOR,
 	v1::ActorCreateResponse,
@@ -687,6 +768,7 @@ impl_versioned_v1_to_v8!(
 	v6::ActorCreateResponse,
 	v7::ActorCreateResponse,
 	v8::ActorCreateResponse,
+	v9::ActorCreateResponse,
 	up::convert_actor_create_response_pegboard_actor_v1_to_pegboard_actor_v2,
 	down::convert_actor_create_response_pegboard_actor_v2_to_pegboard_actor_v1,
 	up23::convert_actor_create_response_pegboard_actor_v2_to_pegboard_actor_v3,
@@ -700,10 +782,12 @@ impl_versioned_v1_to_v8!(
 	upgrade_v6_v7,
 	downgrade_v7_v6,
 	upgrade_v7_v8,
-	downgrade_v8_v7
+	downgrade_v8_v7,
+	upgrade_v8_v9,
+	downgrade_v9_v8
 );
 
-impl_versioned_v1_to_v8!(
+impl_versioned_v1_to_v9!(
 	ActorReadRequest,
 	PEGBOARD_ACTOR,
 	v1::ActorReadRequest,
@@ -714,6 +798,9 @@ impl_versioned_v1_to_v8!(
 	v6::ActorReadRequest,
 	v7::ActorReadRequest,
 	v8::ActorReadRequest,
+	v9::ActorReadRequest,
+	unchanged,
+	unchanged,
 	unchanged,
 	unchanged,
 	unchanged,
@@ -730,7 +817,7 @@ impl_versioned_v1_to_v8!(
 	unchanged
 );
 
-impl_versioned_v1_to_v8!(
+impl_versioned_v1_to_v9!(
 	ActorReadResponse,
 	PEGBOARD_ACTOR,
 	v1::ActorReadResponse,
@@ -741,6 +828,7 @@ impl_versioned_v1_to_v8!(
 	v6::ActorReadResponse,
 	v7::ActorReadResponse,
 	v8::ActorReadResponse,
+	v9::ActorReadResponse,
 	up::convert_actor_read_response_pegboard_actor_v1_to_pegboard_actor_v2,
 	down::convert_actor_read_response_pegboard_actor_v2_to_pegboard_actor_v1,
 	up23::convert_actor_read_response_pegboard_actor_v2_to_pegboard_actor_v3,
@@ -754,10 +842,12 @@ impl_versioned_v1_to_v8!(
 	upgrade_v6_v7,
 	downgrade_v7_v6,
 	upgrade_v7_v8,
-	downgrade_v8_v7
+	downgrade_v8_v7,
+	upgrade_v8_v9,
+	downgrade_v9_v8
 );
 
-impl_versioned_v1_to_v8!(
+impl_versioned_v1_to_v9!(
 	ActorStartNotice,
 	PEGBOARD_ACTOR,
 	v1::ActorStartNotice,
@@ -768,6 +858,7 @@ impl_versioned_v1_to_v8!(
 	v6::ActorStartNotice,
 	v7::ActorStartNotice,
 	v8::ActorStartNotice,
+	v9::ActorStartNotice,
 	up::convert_actor_start_notice_pegboard_actor_v1_to_pegboard_actor_v2,
 	down::convert_actor_start_notice_pegboard_actor_v2_to_pegboard_actor_v1,
 	up23::convert_actor_start_notice_pegboard_actor_v2_to_pegboard_actor_v3,
@@ -781,10 +872,12 @@ impl_versioned_v1_to_v8!(
 	upgrade_v6_v7,
 	downgrade_v7_v6,
 	upgrade_v7_v8,
-	downgrade_v8_v7
+	downgrade_v8_v7,
+	upgrade_v8_v9,
+	downgrade_v9_v8
 );
 
-impl_versioned_v1_to_v8!(
+impl_versioned_v1_to_v9!(
 	ActorEvent,
 	PEGBOARD_ACTOR,
 	v1::ActorEvent,
@@ -795,6 +888,7 @@ impl_versioned_v1_to_v8!(
 	v6::ActorEvent,
 	v7::ActorEvent,
 	v8::ActorEvent,
+	v9::ActorEvent,
 	up::convert_actor_event_pegboard_actor_v1_to_pegboard_actor_v2,
 	down::convert_actor_event_pegboard_actor_v2_to_pegboard_actor_v1,
 	up23::convert_actor_event_pegboard_actor_v2_to_pegboard_actor_v3,
@@ -808,10 +902,12 @@ impl_versioned_v1_to_v8!(
 	upgrade_v6_v7,
 	downgrade_v7_v6,
 	upgrade_v7_v8,
-	downgrade_v8_v7
+	downgrade_v8_v7,
+	upgrade_v8_v9,
+	downgrade_v9_v8
 );
 
-impl_versioned_v1_to_v8!(
+impl_versioned_v1_to_v9!(
 	ActorEventResponse,
 	PEGBOARD_ACTOR,
 	v1::ActorEventResponse,
@@ -822,6 +918,7 @@ impl_versioned_v1_to_v8!(
 	v6::ActorEventResponse,
 	v7::ActorEventResponse,
 	v8::ActorEventResponse,
+	v9::ActorEventResponse,
 	up::convert_actor_event_response_pegboard_actor_v1_to_pegboard_actor_v2,
 	down::convert_actor_event_response_pegboard_actor_v2_to_pegboard_actor_v1,
 	up23::convert_actor_event_response_pegboard_actor_v2_to_pegboard_actor_v3,
@@ -835,10 +932,12 @@ impl_versioned_v1_to_v8!(
 	upgrade_v6_v7,
 	downgrade_v7_v6,
 	upgrade_v7_v8,
-	downgrade_v8_v7
+	downgrade_v8_v7,
+	upgrade_v8_v9,
+	downgrade_v9_v8
 );
 
-impl_versioned_v1_to_v8!(
+impl_versioned_v1_to_v9!(
 	IndexInsertActorRequest,
 	PEGBOARD_ACTOR,
 	v1::IndexInsertActorRequest,
@@ -849,6 +948,7 @@ impl_versioned_v1_to_v8!(
 	v6::IndexInsertActorRequest,
 	v7::IndexInsertActorRequest,
 	v8::IndexInsertActorRequest,
+	v9::IndexInsertActorRequest,
 	up::convert_index_insert_actor_request_pegboard_actor_v1_to_pegboard_actor_v2,
 	down::convert_index_insert_actor_request_pegboard_actor_v2_to_pegboard_actor_v1,
 	up23::convert_index_insert_actor_request_pegboard_actor_v2_to_pegboard_actor_v3,
@@ -862,10 +962,12 @@ impl_versioned_v1_to_v8!(
 	upgrade_v6_v7,
 	downgrade_v7_v6,
 	upgrade_v7_v8,
-	downgrade_v8_v7
+	downgrade_v8_v7,
+	upgrade_v8_v9,
+	downgrade_v9_v8
 );
 
-impl_versioned_v1_to_v8!(
+impl_versioned_v1_to_v9!(
 	IndexInsertActorResponse,
 	PEGBOARD_ACTOR,
 	v1::IndexInsertActorResponse,
@@ -876,6 +978,9 @@ impl_versioned_v1_to_v8!(
 	v6::IndexInsertActorResponse,
 	v7::IndexInsertActorResponse,
 	v8::IndexInsertActorResponse,
+	v9::IndexInsertActorResponse,
+	unchanged,
+	unchanged,
 	unchanged,
 	unchanged,
 	unchanged,
@@ -892,7 +997,7 @@ impl_versioned_v1_to_v8!(
 	unchanged
 );
 
-impl_versioned_v1_to_v8!(
+impl_versioned_v1_to_v9!(
 	IndexDeleteActorRequest,
 	PEGBOARD_ACTOR,
 	v1::IndexDeleteActorRequest,
@@ -903,6 +1008,7 @@ impl_versioned_v1_to_v8!(
 	v6::IndexDeleteActorRequest,
 	v7::IndexDeleteActorRequest,
 	v8::IndexDeleteActorRequest,
+	v9::IndexDeleteActorRequest,
 	up::convert_index_delete_actor_request_pegboard_actor_v1_to_pegboard_actor_v2,
 	down::convert_index_delete_actor_request_pegboard_actor_v2_to_pegboard_actor_v1,
 	up23::convert_index_delete_actor_request_pegboard_actor_v2_to_pegboard_actor_v3,
@@ -916,10 +1022,12 @@ impl_versioned_v1_to_v8!(
 	upgrade_v6_v7,
 	downgrade_v7_v6,
 	upgrade_v7_v8,
-	downgrade_v8_v7
+	downgrade_v8_v7,
+	upgrade_v8_v9,
+	downgrade_v9_v8
 );
 
-impl_versioned_v1_to_v8!(
+impl_versioned_v1_to_v9!(
 	IndexDeleteActorResponse,
 	PEGBOARD_ACTOR,
 	v1::IndexDeleteActorResponse,
@@ -930,6 +1038,9 @@ impl_versioned_v1_to_v8!(
 	v6::IndexDeleteActorResponse,
 	v7::IndexDeleteActorResponse,
 	v8::IndexDeleteActorResponse,
+	v9::IndexDeleteActorResponse,
+	unchanged,
+	unchanged,
 	unchanged,
 	unchanged,
 	unchanged,
@@ -946,7 +1057,7 @@ impl_versioned_v1_to_v8!(
 	unchanged
 );
 
-impl_versioned_v1_to_v8!(
+impl_versioned_v1_to_v9!(
 	IndexListActorsRequest,
 	PEGBOARD_ACTOR,
 	v1::IndexListActorsRequest,
@@ -957,6 +1068,7 @@ impl_versioned_v1_to_v8!(
 	v6::IndexListActorsRequest,
 	v7::IndexListActorsRequest,
 	v8::IndexListActorsRequest,
+	v9::IndexListActorsRequest,
 	up::convert_index_list_actors_request_pegboard_actor_v1_to_pegboard_actor_v2,
 	down::convert_index_list_actors_request_pegboard_actor_v2_to_pegboard_actor_v1,
 	up23::convert_index_list_actors_request_pegboard_actor_v2_to_pegboard_actor_v3,
@@ -970,10 +1082,12 @@ impl_versioned_v1_to_v8!(
 	upgrade_v6_v7,
 	downgrade_v7_v6,
 	upgrade_v7_v8,
-	downgrade_v8_v7
+	downgrade_v8_v7,
+	upgrade_v8_v9,
+	downgrade_v9_v8
 );
 
-impl_versioned_v1_to_v8!(
+impl_versioned_v1_to_v9!(
 	IndexListActorsResponse,
 	PEGBOARD_ACTOR,
 	v1::IndexListActorsResponse,
@@ -984,6 +1098,7 @@ impl_versioned_v1_to_v8!(
 	v6::IndexListActorsResponse,
 	v7::IndexListActorsResponse,
 	v8::IndexListActorsResponse,
+	v9::IndexListActorsResponse,
 	up::convert_index_list_actors_response_pegboard_actor_v1_to_pegboard_actor_v2,
 	down::convert_index_list_actors_response_pegboard_actor_v2_to_pegboard_actor_v1,
 	up23::convert_index_list_actors_response_pegboard_actor_v2_to_pegboard_actor_v3,
@@ -997,10 +1112,12 @@ impl_versioned_v1_to_v8!(
 	upgrade_v6_v7,
 	downgrade_v7_v6,
 	upgrade_v7_v8,
-	downgrade_v8_v7
+	downgrade_v8_v7,
+	upgrade_v8_v9,
+	downgrade_v9_v8
 );
 
-impl_versioned_v1_to_v8!(
+impl_versioned_v1_to_v9!(
 	DestroyedActorIndexEntry,
 	PEGBOARD_ACTOR,
 	v1::DestroyedActorIndexEntry,
@@ -1011,6 +1128,7 @@ impl_versioned_v1_to_v8!(
 	v6::DestroyedActorIndexEntry,
 	v7::DestroyedActorIndexEntry,
 	v8::DestroyedActorIndexEntry,
+	v9::DestroyedActorIndexEntry,
 	up::convert_destroyed_actor_index_entry_pegboard_actor_v1_to_pegboard_actor_v2,
 	down::convert_destroyed_actor_index_entry_pegboard_actor_v2_to_pegboard_actor_v1,
 	up23::convert_destroyed_actor_index_entry_pegboard_actor_v2_to_pegboard_actor_v3,
@@ -1024,10 +1142,12 @@ impl_versioned_v1_to_v8!(
 	upgrade_v6_v7,
 	downgrade_v7_v6,
 	upgrade_v7_v8,
-	downgrade_v8_v7
+	downgrade_v8_v7,
+	upgrade_v8_v9,
+	downgrade_v9_v8
 );
 
-impl_versioned_v1_to_v8!(
+impl_versioned_v1_to_v9!(
 	IndexReadDestroyedActorRequest,
 	PEGBOARD_ACTOR,
 	v1::IndexReadDestroyedActorRequest,
@@ -1038,6 +1158,7 @@ impl_versioned_v1_to_v8!(
 	v6::IndexReadDestroyedActorRequest,
 	v7::IndexReadDestroyedActorRequest,
 	v8::IndexReadDestroyedActorRequest,
+	v9::IndexReadDestroyedActorRequest,
 	up::convert_index_read_destroyed_actor_request_pegboard_actor_v1_to_pegboard_actor_v2,
 	down::convert_index_read_destroyed_actor_request_pegboard_actor_v2_to_pegboard_actor_v1,
 	up23::convert_index_read_destroyed_actor_request_pegboard_actor_v2_to_pegboard_actor_v3,
@@ -1051,10 +1172,12 @@ impl_versioned_v1_to_v8!(
 	upgrade_v6_v7,
 	downgrade_v7_v6,
 	upgrade_v7_v8,
-	downgrade_v8_v7
+	downgrade_v8_v7,
+	upgrade_v8_v9,
+	downgrade_v9_v8
 );
 
-impl_versioned_v1_to_v8!(
+impl_versioned_v1_to_v9!(
 	IndexReadDestroyedActorResponse,
 	PEGBOARD_ACTOR,
 	v1::IndexReadDestroyedActorResponse,
@@ -1065,6 +1188,7 @@ impl_versioned_v1_to_v8!(
 	v6::IndexReadDestroyedActorResponse,
 	v7::IndexReadDestroyedActorResponse,
 	v8::IndexReadDestroyedActorResponse,
+	v9::IndexReadDestroyedActorResponse,
 	up::convert_index_read_destroyed_actor_response_pegboard_actor_v1_to_pegboard_actor_v2,
 	down::convert_index_read_destroyed_actor_response_pegboard_actor_v2_to_pegboard_actor_v1,
 	up23::convert_index_read_destroyed_actor_response_pegboard_actor_v2_to_pegboard_actor_v3,
@@ -1078,10 +1202,12 @@ impl_versioned_v1_to_v8!(
 	upgrade_v6_v7,
 	downgrade_v7_v6,
 	upgrade_v7_v8,
-	downgrade_v8_v7
+	downgrade_v8_v7,
+	upgrade_v8_v9,
+	downgrade_v9_v8
 );
 
-impl_versioned_v1_to_v8!(
+impl_versioned_v1_to_v9!(
 	IndexListEnvoysRequest,
 	PEGBOARD_ACTOR,
 	v1::IndexListEnvoysRequest,
@@ -1092,6 +1218,7 @@ impl_versioned_v1_to_v8!(
 	v6::IndexListEnvoysRequest,
 	v7::IndexListEnvoysRequest,
 	v8::IndexListEnvoysRequest,
+	v9::IndexListEnvoysRequest,
 	up::convert_index_list_envoys_request_pegboard_actor_v1_to_pegboard_actor_v2,
 	down::convert_index_list_envoys_request_pegboard_actor_v2_to_pegboard_actor_v1,
 	up23::convert_index_list_envoys_request_pegboard_actor_v2_to_pegboard_actor_v3,
@@ -1105,10 +1232,12 @@ impl_versioned_v1_to_v8!(
 	upgrade_v6_v7,
 	downgrade_v7_v6,
 	upgrade_v7_v8,
-	downgrade_v8_v7
+	downgrade_v8_v7,
+	upgrade_v8_v9,
+	downgrade_v9_v8
 );
 
-impl_versioned_v1_to_v8!(
+impl_versioned_v1_to_v9!(
 	IndexListEnvoysResponse,
 	PEGBOARD_ACTOR,
 	v1::IndexListEnvoysResponse,
@@ -1119,6 +1248,7 @@ impl_versioned_v1_to_v8!(
 	v6::IndexListEnvoysResponse,
 	v7::IndexListEnvoysResponse,
 	v8::IndexListEnvoysResponse,
+	v9::IndexListEnvoysResponse,
 	up::convert_index_list_envoys_response_pegboard_actor_v1_to_pegboard_actor_v2,
 	down::convert_index_list_envoys_response_pegboard_actor_v2_to_pegboard_actor_v1,
 	up23::convert_index_list_envoys_response_pegboard_actor_v2_to_pegboard_actor_v3,
@@ -1132,10 +1262,12 @@ impl_versioned_v1_to_v8!(
 	upgrade_v6_v7,
 	downgrade_v7_v6,
 	upgrade_v7_v8,
-	downgrade_v8_v7
+	downgrade_v8_v7,
+	upgrade_v8_v9,
+	downgrade_v9_v8
 );
 
-impl_versioned_v1_to_v8!(
+impl_versioned_v1_to_v9!(
 	EpoxyActorByKeyEntry,
 	PEGBOARD_ACTOR,
 	v1::EpoxyActorByKeyEntry,
@@ -1146,6 +1278,7 @@ impl_versioned_v1_to_v8!(
 	v6::EpoxyActorByKeyEntry,
 	v7::EpoxyActorByKeyEntry,
 	v8::EpoxyActorByKeyEntry,
+	v9::EpoxyActorByKeyEntry,
 	up::convert_epoxy_actor_by_key_entry_pegboard_actor_v1_to_pegboard_actor_v2,
 	down::convert_epoxy_actor_by_key_entry_pegboard_actor_v2_to_pegboard_actor_v1,
 	up23::convert_epoxy_actor_by_key_entry_pegboard_actor_v2_to_pegboard_actor_v3,
@@ -1159,10 +1292,12 @@ impl_versioned_v1_to_v8!(
 	upgrade_v6_v7,
 	downgrade_v7_v6,
 	upgrade_v7_v8,
-	downgrade_v8_v7
+	downgrade_v8_v7,
+	upgrade_v8_v9,
+	downgrade_v9_v8
 );
 
-impl_versioned_v1_to_v8!(
+impl_versioned_v1_to_v9!(
 	KvValue,
 	PEGBOARD_ACTOR,
 	v1::KvValue,
@@ -1173,6 +1308,7 @@ impl_versioned_v1_to_v8!(
 	v6::KvValue,
 	v7::KvValue,
 	v8::KvValue,
+	v9::KvValue,
 	up::convert_kv_value_pegboard_actor_v1_to_pegboard_actor_v2,
 	down::convert_kv_value_pegboard_actor_v2_to_pegboard_actor_v1,
 	up23::convert_kv_value_pegboard_actor_v2_to_pegboard_actor_v3,
@@ -1186,10 +1322,12 @@ impl_versioned_v1_to_v8!(
 	upgrade_v6_v7,
 	downgrade_v7_v6,
 	upgrade_v7_v8,
-	downgrade_v8_v7
+	downgrade_v8_v7,
+	upgrade_v8_v9,
+	downgrade_v9_v8
 );
 
-impl_versioned_v1_to_v8!(
+impl_versioned_v1_to_v9!(
 	EnvoyData,
 	PEGBOARD_ACTOR,
 	v1::EnvoyData,
@@ -1200,6 +1338,7 @@ impl_versioned_v1_to_v8!(
 	v6::EnvoyData,
 	v7::EnvoyData,
 	v8::EnvoyData,
+	v9::EnvoyData,
 	up::convert_envoy_data_pegboard_actor_v1_to_pegboard_actor_v2,
 	down::convert_envoy_data_pegboard_actor_v2_to_pegboard_actor_v1,
 	up23::convert_envoy_data_pegboard_actor_v2_to_pegboard_actor_v3,
@@ -1213,10 +1352,12 @@ impl_versioned_v1_to_v8!(
 	upgrade_v6_v7,
 	downgrade_v7_v6,
 	upgrade_v7_v8,
-	downgrade_v8_v7
+	downgrade_v8_v7,
+	upgrade_v8_v9,
+	downgrade_v9_v8
 );
 
-impl_versioned_v1_to_v8!(
+impl_versioned_v1_to_v9!(
 	EnvoyUpsertRequest,
 	PEGBOARD_ACTOR,
 	v1::EnvoyUpsertRequest,
@@ -1227,6 +1368,7 @@ impl_versioned_v1_to_v8!(
 	v6::EnvoyUpsertRequest,
 	v7::EnvoyUpsertRequest,
 	v8::EnvoyUpsertRequest,
+	v9::EnvoyUpsertRequest,
 	up::convert_envoy_upsert_request_pegboard_actor_v1_to_pegboard_actor_v2,
 	down::convert_envoy_upsert_request_pegboard_actor_v2_to_pegboard_actor_v1,
 	up23::convert_envoy_upsert_request_pegboard_actor_v2_to_pegboard_actor_v3,
@@ -1240,10 +1382,12 @@ impl_versioned_v1_to_v8!(
 	upgrade_v6_v7,
 	downgrade_v7_v6,
 	upgrade_v7_v8,
-	downgrade_v8_v7
+	downgrade_v8_v7,
+	upgrade_v8_v9,
+	downgrade_v9_v8
 );
 
-impl_versioned_v1_to_v8!(
+impl_versioned_v1_to_v9!(
 	EnvoyUpsertResponse,
 	PEGBOARD_ACTOR,
 	v1::EnvoyUpsertResponse,
@@ -1254,6 +1398,7 @@ impl_versioned_v1_to_v8!(
 	v6::EnvoyUpsertResponse,
 	v7::EnvoyUpsertResponse,
 	v8::EnvoyUpsertResponse,
+	v9::EnvoyUpsertResponse,
 	up::convert_envoy_upsert_response_pegboard_actor_v1_to_pegboard_actor_v2,
 	down::convert_envoy_upsert_response_pegboard_actor_v2_to_pegboard_actor_v1,
 	up23::convert_envoy_upsert_response_pegboard_actor_v2_to_pegboard_actor_v3,
@@ -1267,10 +1412,12 @@ impl_versioned_v1_to_v8!(
 	upgrade_v6_v7,
 	downgrade_v7_v6,
 	upgrade_v7_v8,
-	downgrade_v8_v7
+	downgrade_v8_v7,
+	upgrade_v8_v9,
+	downgrade_v9_v8
 );
 
-impl_versioned_v1_to_v8!(
+impl_versioned_v1_to_v9!(
 	EnvoyReadRequest,
 	PEGBOARD_ACTOR,
 	v1::EnvoyReadRequest,
@@ -1281,6 +1428,9 @@ impl_versioned_v1_to_v8!(
 	v6::EnvoyReadRequest,
 	v7::EnvoyReadRequest,
 	v8::EnvoyReadRequest,
+	v9::EnvoyReadRequest,
+	unchanged,
+	unchanged,
 	unchanged,
 	unchanged,
 	unchanged,
@@ -1297,7 +1447,7 @@ impl_versioned_v1_to_v8!(
 	unchanged
 );
 
-impl_versioned_v1_to_v8!(
+impl_versioned_v1_to_v9!(
 	EnvoyReadResponse,
 	PEGBOARD_ACTOR,
 	v1::EnvoyReadResponse,
@@ -1308,6 +1458,7 @@ impl_versioned_v1_to_v8!(
 	v6::EnvoyReadResponse,
 	v7::EnvoyReadResponse,
 	v8::EnvoyReadResponse,
+	v9::EnvoyReadResponse,
 	up::convert_envoy_read_response_pegboard_actor_v1_to_pegboard_actor_v2,
 	down::convert_envoy_read_response_pegboard_actor_v2_to_pegboard_actor_v1,
 	up23::convert_envoy_read_response_pegboard_actor_v2_to_pegboard_actor_v3,
@@ -1321,10 +1472,12 @@ impl_versioned_v1_to_v8!(
 	upgrade_v6_v7,
 	downgrade_v7_v6,
 	upgrade_v7_v8,
-	downgrade_v8_v7
+	downgrade_v8_v7,
+	upgrade_v8_v9,
+	downgrade_v9_v8
 );
 
-impl_versioned_v1_to_v8!(
+impl_versioned_v1_to_v9!(
 	IndexInsertEnvoyRequest,
 	PEGBOARD_ACTOR,
 	v1::IndexInsertEnvoyRequest,
@@ -1335,6 +1488,7 @@ impl_versioned_v1_to_v8!(
 	v6::IndexInsertEnvoyRequest,
 	v7::IndexInsertEnvoyRequest,
 	v8::IndexInsertEnvoyRequest,
+	v9::IndexInsertEnvoyRequest,
 	up::convert_index_insert_envoy_request_pegboard_actor_v1_to_pegboard_actor_v2,
 	down::convert_index_insert_envoy_request_pegboard_actor_v2_to_pegboard_actor_v1,
 	up23::convert_index_insert_envoy_request_pegboard_actor_v2_to_pegboard_actor_v3,
@@ -1348,10 +1502,12 @@ impl_versioned_v1_to_v8!(
 	upgrade_v6_v7,
 	downgrade_v7_v6,
 	upgrade_v7_v8,
-	downgrade_v8_v7
+	downgrade_v8_v7,
+	upgrade_v8_v9,
+	downgrade_v9_v8
 );
 
-impl_versioned_v1_to_v8!(
+impl_versioned_v1_to_v9!(
 	IndexInsertEnvoyResponse,
 	PEGBOARD_ACTOR,
 	v1::IndexInsertEnvoyResponse,
@@ -1362,6 +1518,9 @@ impl_versioned_v1_to_v8!(
 	v6::IndexInsertEnvoyResponse,
 	v7::IndexInsertEnvoyResponse,
 	v8::IndexInsertEnvoyResponse,
+	v9::IndexInsertEnvoyResponse,
+	unchanged,
+	unchanged,
 	unchanged,
 	unchanged,
 	unchanged,
@@ -1378,7 +1537,7 @@ impl_versioned_v1_to_v8!(
 	unchanged
 );
 
-impl_versioned_v1_to_v8!(
+impl_versioned_v1_to_v9!(
 	IndexUpsertActiveEnvoyRequest,
 	PEGBOARD_ACTOR,
 	v1::IndexUpsertActiveEnvoyRequest,
@@ -1389,6 +1548,7 @@ impl_versioned_v1_to_v8!(
 	v6::IndexUpsertActiveEnvoyRequest,
 	v7::IndexUpsertActiveEnvoyRequest,
 	v8::IndexUpsertActiveEnvoyRequest,
+	v9::IndexUpsertActiveEnvoyRequest,
 	up::convert_index_upsert_active_envoy_request_pegboard_actor_v1_to_pegboard_actor_v2,
 	down::convert_index_upsert_active_envoy_request_pegboard_actor_v2_to_pegboard_actor_v1,
 	up23::convert_index_upsert_active_envoy_request_pegboard_actor_v2_to_pegboard_actor_v3,
@@ -1402,10 +1562,12 @@ impl_versioned_v1_to_v8!(
 	upgrade_v6_v7,
 	downgrade_v7_v6,
 	upgrade_v7_v8,
-	downgrade_v8_v7
+	downgrade_v8_v7,
+	upgrade_v8_v9,
+	downgrade_v9_v8
 );
 
-impl_versioned_v1_to_v8!(
+impl_versioned_v1_to_v9!(
 	IndexUpsertActiveEnvoyResponse,
 	PEGBOARD_ACTOR,
 	v1::IndexUpsertActiveEnvoyResponse,
@@ -1416,6 +1578,7 @@ impl_versioned_v1_to_v8!(
 	v6::IndexUpsertActiveEnvoyResponse,
 	v7::IndexUpsertActiveEnvoyResponse,
 	v8::IndexUpsertActiveEnvoyResponse,
+	v9::IndexUpsertActiveEnvoyResponse,
 	up::convert_index_upsert_active_envoy_response_pegboard_actor_v1_to_pegboard_actor_v2,
 	down::convert_index_upsert_active_envoy_response_pegboard_actor_v2_to_pegboard_actor_v1,
 	up23::convert_index_upsert_active_envoy_response_pegboard_actor_v2_to_pegboard_actor_v3,
@@ -1429,10 +1592,12 @@ impl_versioned_v1_to_v8!(
 	upgrade_v6_v7,
 	downgrade_v7_v6,
 	upgrade_v7_v8,
-	downgrade_v8_v7
+	downgrade_v8_v7,
+	upgrade_v8_v9,
+	downgrade_v9_v8
 );
 
-impl_versioned_v1_to_v8!(
+impl_versioned_v1_to_v9!(
 	IndexDeleteActiveEnvoyRequest,
 	PEGBOARD_ACTOR,
 	v1::IndexDeleteActiveEnvoyRequest,
@@ -1443,6 +1608,7 @@ impl_versioned_v1_to_v8!(
 	v6::IndexDeleteActiveEnvoyRequest,
 	v7::IndexDeleteActiveEnvoyRequest,
 	v8::IndexDeleteActiveEnvoyRequest,
+	v9::IndexDeleteActiveEnvoyRequest,
 	up::convert_index_delete_active_envoy_request_pegboard_actor_v1_to_pegboard_actor_v2,
 	down::convert_index_delete_active_envoy_request_pegboard_actor_v2_to_pegboard_actor_v1,
 	up23::convert_index_delete_active_envoy_request_pegboard_actor_v2_to_pegboard_actor_v3,
@@ -1456,10 +1622,12 @@ impl_versioned_v1_to_v8!(
 	upgrade_v6_v7,
 	downgrade_v7_v6,
 	upgrade_v7_v8,
-	downgrade_v8_v7
+	downgrade_v8_v7,
+	upgrade_v8_v9,
+	downgrade_v9_v8
 );
 
-impl_versioned_v1_to_v8!(
+impl_versioned_v1_to_v9!(
 	IndexDeleteActiveEnvoyResponse,
 	PEGBOARD_ACTOR,
 	v1::IndexDeleteActiveEnvoyResponse,
@@ -1470,6 +1638,9 @@ impl_versioned_v1_to_v8!(
 	v6::IndexDeleteActiveEnvoyResponse,
 	v7::IndexDeleteActiveEnvoyResponse,
 	v8::IndexDeleteActiveEnvoyResponse,
+	v9::IndexDeleteActiveEnvoyResponse,
+	unchanged,
+	unchanged,
 	unchanged,
 	unchanged,
 	unchanged,
@@ -1486,7 +1657,7 @@ impl_versioned_v1_to_v8!(
 	unchanged
 );
 
-impl_versioned_v1_to_v8!(
+impl_versioned_v1_to_v9!(
 	IndexPutEnvoyPoolRequest,
 	PEGBOARD_ACTOR,
 	v1::IndexPutEnvoyPoolRequest,
@@ -1497,6 +1668,7 @@ impl_versioned_v1_to_v8!(
 	v6::IndexPutEnvoyPoolRequest,
 	v7::IndexPutEnvoyPoolRequest,
 	v8::IndexPutEnvoyPoolRequest,
+	v9::IndexPutEnvoyPoolRequest,
 	up::convert_index_put_envoy_pool_request_pegboard_actor_v1_to_pegboard_actor_v2,
 	down::convert_index_put_envoy_pool_request_pegboard_actor_v2_to_pegboard_actor_v1,
 	up23::convert_index_put_envoy_pool_request_pegboard_actor_v2_to_pegboard_actor_v3,
@@ -1510,10 +1682,12 @@ impl_versioned_v1_to_v8!(
 	upgrade_v6_v7,
 	downgrade_v7_v6,
 	upgrade_v7_v8,
-	downgrade_v8_v7
+	downgrade_v8_v7,
+	upgrade_v8_v9,
+	downgrade_v9_v8
 );
 
-impl_versioned_v1_to_v8!(
+impl_versioned_v1_to_v9!(
 	IndexPutEnvoyPoolResponse,
 	PEGBOARD_ACTOR,
 	v1::IndexPutEnvoyPoolResponse,
@@ -1524,6 +1698,9 @@ impl_versioned_v1_to_v8!(
 	v6::IndexPutEnvoyPoolResponse,
 	v7::IndexPutEnvoyPoolResponse,
 	v8::IndexPutEnvoyPoolResponse,
+	v9::IndexPutEnvoyPoolResponse,
+	unchanged,
+	unchanged,
 	unchanged,
 	unchanged,
 	unchanged,
@@ -1540,7 +1717,7 @@ impl_versioned_v1_to_v8!(
 	unchanged
 );
 
-impl_versioned_v1_to_v8!(
+impl_versioned_v1_to_v9!(
 	IndexListEnvoyPoolsRequest,
 	PEGBOARD_ACTOR,
 	v1::IndexListEnvoyPoolsRequest,
@@ -1551,6 +1728,9 @@ impl_versioned_v1_to_v8!(
 	v6::IndexListEnvoyPoolsRequest,
 	v7::IndexListEnvoyPoolsRequest,
 	v8::IndexListEnvoyPoolsRequest,
+	v9::IndexListEnvoyPoolsRequest,
+	unchanged,
+	unchanged,
 	unchanged,
 	unchanged,
 	unchanged,
@@ -1567,7 +1747,7 @@ impl_versioned_v1_to_v8!(
 	unchanged
 );
 
-impl_versioned_v1_to_v8!(
+impl_versioned_v1_to_v9!(
 	IndexListEnvoyPoolsResponse,
 	PEGBOARD_ACTOR,
 	v1::IndexListEnvoyPoolsResponse,
@@ -1578,6 +1758,7 @@ impl_versioned_v1_to_v8!(
 	v6::IndexListEnvoyPoolsResponse,
 	v7::IndexListEnvoyPoolsResponse,
 	v8::IndexListEnvoyPoolsResponse,
+	v9::IndexListEnvoyPoolsResponse,
 	up::convert_index_list_envoy_pools_response_pegboard_actor_v1_to_pegboard_actor_v2,
 	down::convert_index_list_envoy_pools_response_pegboard_actor_v2_to_pegboard_actor_v1,
 	up23::convert_index_list_envoy_pools_response_pegboard_actor_v2_to_pegboard_actor_v3,
@@ -1591,10 +1772,12 @@ impl_versioned_v1_to_v8!(
 	upgrade_v6_v7,
 	downgrade_v7_v6,
 	upgrade_v7_v8,
-	downgrade_v8_v7
+	downgrade_v8_v7,
+	upgrade_v8_v9,
+	downgrade_v9_v8
 );
 
-impl_versioned_v1_to_v8!(
+impl_versioned_v1_to_v9!(
 	IndexListActiveEnvoysRequest,
 	PEGBOARD_ACTOR,
 	v1::IndexListActiveEnvoysRequest,
@@ -1605,6 +1788,7 @@ impl_versioned_v1_to_v8!(
 	v6::IndexListActiveEnvoysRequest,
 	v7::IndexListActiveEnvoysRequest,
 	v8::IndexListActiveEnvoysRequest,
+	v9::IndexListActiveEnvoysRequest,
 	up::convert_index_list_active_envoys_request_pegboard_actor_v1_to_pegboard_actor_v2,
 	down::convert_index_list_active_envoys_request_pegboard_actor_v2_to_pegboard_actor_v1,
 	up23::convert_index_list_active_envoys_request_pegboard_actor_v2_to_pegboard_actor_v3,
@@ -1618,10 +1802,12 @@ impl_versioned_v1_to_v8!(
 	upgrade_v6_v7,
 	downgrade_v7_v6,
 	upgrade_v7_v8,
-	downgrade_v8_v7
+	downgrade_v8_v7,
+	upgrade_v8_v9,
+	downgrade_v9_v8
 );
 
-impl_versioned_v1_to_v8!(
+impl_versioned_v1_to_v9!(
 	IndexListActiveEnvoysResponse,
 	PEGBOARD_ACTOR,
 	v1::IndexListActiveEnvoysResponse,
@@ -1632,6 +1818,7 @@ impl_versioned_v1_to_v8!(
 	v6::IndexListActiveEnvoysResponse,
 	v7::IndexListActiveEnvoysResponse,
 	v8::IndexListActiveEnvoysResponse,
+	v9::IndexListActiveEnvoysResponse,
 	up::convert_index_list_active_envoys_response_pegboard_actor_v1_to_pegboard_actor_v2,
 	down::convert_index_list_active_envoys_response_pegboard_actor_v2_to_pegboard_actor_v1,
 	up23::convert_index_list_active_envoys_response_pegboard_actor_v2_to_pegboard_actor_v3,
@@ -1645,10 +1832,12 @@ impl_versioned_v1_to_v8!(
 	upgrade_v6_v7,
 	downgrade_v7_v6,
 	upgrade_v7_v8,
-	downgrade_v8_v7
+	downgrade_v8_v7,
+	upgrade_v8_v9,
+	downgrade_v9_v8
 );
 
-impl_versioned_v1_to_v8!(
+impl_versioned_v1_to_v9!(
 	IndexListActiveEnvoyStatesRequest,
 	PEGBOARD_ACTOR,
 	v1::IndexListActiveEnvoyStatesRequest,
@@ -1659,6 +1848,7 @@ impl_versioned_v1_to_v8!(
 	v6::IndexListActiveEnvoyStatesRequest,
 	v7::IndexListActiveEnvoyStatesRequest,
 	v8::IndexListActiveEnvoyStatesRequest,
+	v9::IndexListActiveEnvoyStatesRequest,
 	up::convert_index_list_active_envoy_states_request_pegboard_actor_v1_to_pegboard_actor_v2,
 	down::convert_index_list_active_envoy_states_request_pegboard_actor_v2_to_pegboard_actor_v1,
 	up23::convert_index_list_active_envoy_states_request_pegboard_actor_v2_to_pegboard_actor_v3,
@@ -1672,10 +1862,12 @@ impl_versioned_v1_to_v8!(
 	upgrade_v6_v7,
 	downgrade_v7_v6,
 	upgrade_v7_v8,
-	downgrade_v8_v7
+	downgrade_v8_v7,
+	upgrade_v8_v9,
+	downgrade_v9_v8
 );
 
-impl_versioned_v1_to_v8!(
+impl_versioned_v1_to_v9!(
 	IndexListActiveEnvoyStatesResponse,
 	PEGBOARD_ACTOR,
 	v1::IndexListActiveEnvoyStatesResponse,
@@ -1686,6 +1878,7 @@ impl_versioned_v1_to_v8!(
 	v6::IndexListActiveEnvoyStatesResponse,
 	v7::IndexListActiveEnvoyStatesResponse,
 	v8::IndexListActiveEnvoyStatesResponse,
+	v9::IndexListActiveEnvoyStatesResponse,
 	up::convert_index_list_active_envoy_states_response_pegboard_actor_v1_to_pegboard_actor_v2,
 	down::convert_index_list_active_envoy_states_response_pegboard_actor_v2_to_pegboard_actor_v1,
 	up23::convert_index_list_active_envoy_states_response_pegboard_actor_v2_to_pegboard_actor_v3,
@@ -1699,10 +1892,12 @@ impl_versioned_v1_to_v8!(
 	upgrade_v6_v7,
 	downgrade_v7_v6,
 	upgrade_v7_v8,
-	downgrade_v8_v7
+	downgrade_v8_v7,
+	upgrade_v8_v9,
+	downgrade_v9_v8
 );
 
-impl_versioned_v1_to_v8!(
+impl_versioned_v1_to_v9!(
 	ActiveEnvoyIndexEntry,
 	PEGBOARD_ACTOR,
 	v1::ActiveEnvoyIndexEntry,
@@ -1713,6 +1908,7 @@ impl_versioned_v1_to_v8!(
 	v6::ActiveEnvoyIndexEntry,
 	v7::ActiveEnvoyIndexEntry,
 	v8::ActiveEnvoyIndexEntry,
+	v9::ActiveEnvoyIndexEntry,
 	up::convert_active_envoy_index_entry_pegboard_actor_v1_to_pegboard_actor_v2,
 	down::convert_active_envoy_index_entry_pegboard_actor_v2_to_pegboard_actor_v1,
 	up23::convert_active_envoy_index_entry_pegboard_actor_v2_to_pegboard_actor_v3,
@@ -1726,10 +1922,12 @@ impl_versioned_v1_to_v8!(
 	upgrade_v6_v7,
 	downgrade_v7_v6,
 	upgrade_v7_v8,
-	downgrade_v8_v7
+	downgrade_v8_v7,
+	upgrade_v8_v9,
+	downgrade_v9_v8
 );
 
-impl_versioned_v1_to_v8!(
+impl_versioned_v1_to_v9!(
 	ActiveEnvoyState,
 	PEGBOARD_ACTOR,
 	v1::ActiveEnvoyState,
@@ -1740,6 +1938,7 @@ impl_versioned_v1_to_v8!(
 	v6::ActiveEnvoyState,
 	v7::ActiveEnvoyState,
 	v8::ActiveEnvoyState,
+	v9::ActiveEnvoyState,
 	up::convert_active_envoy_state_pegboard_actor_v1_to_pegboard_actor_v2,
 	down::convert_active_envoy_state_pegboard_actor_v2_to_pegboard_actor_v1,
 	up23::convert_active_envoy_state_pegboard_actor_v2_to_pegboard_actor_v3,
@@ -1753,13 +1952,15 @@ impl_versioned_v1_to_v8!(
 	upgrade_v6_v7,
 	downgrade_v7_v6,
 	upgrade_v7_v8,
-	downgrade_v8_v7
+	downgrade_v8_v7,
+	upgrade_v8_v9,
+	downgrade_v9_v8
 );
 
 // Legacy: a namespace record row in the shared catalog volume. Namespaces now live in their own
 // namespace volumes (`pegboard.namespace`). Read only for a namespace written before namespace
 // volumes, or created while the fleet cannot read them yet, until it is moved.
-impl_versioned_v1_to_v8!(
+impl_versioned_v1_to_v9!(
 	LegacyNamespaceRecord,
 	PEGBOARD_ACTOR,
 	v1::NamespaceRecord,
@@ -1770,6 +1971,7 @@ impl_versioned_v1_to_v8!(
 	v6::NamespaceRecord,
 	v7::NamespaceRecord,
 	v8::NamespaceRecord,
+	v9::NamespaceRecord,
 	up::convert_namespace_record_pegboard_actor_v1_to_pegboard_actor_v2,
 	down::convert_namespace_record_pegboard_actor_v2_to_pegboard_actor_v1,
 	up23::convert_namespace_record_pegboard_actor_v2_to_pegboard_actor_v3,
@@ -1783,12 +1985,14 @@ impl_versioned_v1_to_v8!(
 	upgrade_v6_v7,
 	downgrade_v7_v6,
 	upgrade_v7_v8,
-	downgrade_v8_v7
+	downgrade_v8_v7,
+	upgrade_v8_v9,
+	downgrade_v9_v8
 );
 
 // Legacy: creates a record row in the shared catalog. New binaries send it only while the
 // fleet cannot read namespace volumes; old binaries send it at any time.
-impl_versioned_v1_to_v8!(
+impl_versioned_v1_to_v9!(
 	LegacyNamespaceCreateRequest,
 	PEGBOARD_ACTOR,
 	v1::NamespaceCreateRequest,
@@ -1799,6 +2003,7 @@ impl_versioned_v1_to_v8!(
 	v6::NamespaceCreateRequest,
 	v7::NamespaceCreateRequest,
 	v8::NamespaceCreateRequest,
+	v9::NamespaceCreateRequest,
 	up::convert_namespace_create_request_pegboard_actor_v1_to_pegboard_actor_v2,
 	down::convert_namespace_create_request_pegboard_actor_v2_to_pegboard_actor_v1,
 	up23::convert_namespace_create_request_pegboard_actor_v2_to_pegboard_actor_v3,
@@ -1812,11 +2017,13 @@ impl_versioned_v1_to_v8!(
 	upgrade_v6_v7,
 	downgrade_v7_v6,
 	upgrade_v7_v8,
-	downgrade_v8_v7
+	downgrade_v8_v7,
+	upgrade_v8_v9,
+	downgrade_v9_v8
 );
 
 // Legacy: the answer to [`LegacyNamespaceCreateRequest`].
-impl_versioned_v1_to_v8!(
+impl_versioned_v1_to_v9!(
 	LegacyNamespaceCreateResponse,
 	PEGBOARD_ACTOR,
 	v1::NamespaceCreateResponse,
@@ -1827,6 +2034,7 @@ impl_versioned_v1_to_v8!(
 	v6::NamespaceCreateResponse,
 	v7::NamespaceCreateResponse,
 	v8::NamespaceCreateResponse,
+	v9::NamespaceCreateResponse,
 	up::convert_namespace_create_response_pegboard_actor_v1_to_pegboard_actor_v2,
 	down::convert_namespace_create_response_pegboard_actor_v2_to_pegboard_actor_v1,
 	up23::convert_namespace_create_response_pegboard_actor_v2_to_pegboard_actor_v3,
@@ -1840,12 +2048,14 @@ impl_versioned_v1_to_v8!(
 	upgrade_v6_v7,
 	downgrade_v7_v6,
 	upgrade_v7_v8,
-	downgrade_v8_v7
+	downgrade_v8_v7,
+	upgrade_v8_v9,
+	downgrade_v9_v8
 );
 
 // Legacy: reads one record row of the shared catalog. Sent for a name whose namespace volume
 // holds no state yet, and by old binaries.
-impl_versioned_v1_to_v8!(
+impl_versioned_v1_to_v9!(
 	LegacyNamespaceReadRequest,
 	PEGBOARD_ACTOR,
 	v1::NamespaceReadRequest,
@@ -1856,6 +2066,7 @@ impl_versioned_v1_to_v8!(
 	v6::NamespaceReadRequest,
 	v7::NamespaceReadRequest,
 	v8::NamespaceReadRequest,
+	v9::NamespaceReadRequest,
 	up::convert_namespace_read_request_pegboard_actor_v1_to_pegboard_actor_v2,
 	down::convert_namespace_read_request_pegboard_actor_v2_to_pegboard_actor_v1,
 	up23::convert_namespace_read_request_pegboard_actor_v2_to_pegboard_actor_v3,
@@ -1869,11 +2080,13 @@ impl_versioned_v1_to_v8!(
 	upgrade_v6_v7,
 	downgrade_v7_v6,
 	upgrade_v7_v8,
-	downgrade_v8_v7
+	downgrade_v8_v7,
+	upgrade_v8_v9,
+	downgrade_v9_v8
 );
 
 // Legacy: the answer to [`LegacyNamespaceReadRequest`].
-impl_versioned_v1_to_v8!(
+impl_versioned_v1_to_v9!(
 	LegacyNamespaceReadResponse,
 	PEGBOARD_ACTOR,
 	v1::NamespaceReadResponse,
@@ -1884,6 +2097,7 @@ impl_versioned_v1_to_v8!(
 	v6::NamespaceReadResponse,
 	v7::NamespaceReadResponse,
 	v8::NamespaceReadResponse,
+	v9::NamespaceReadResponse,
 	up::convert_namespace_read_response_pegboard_actor_v1_to_pegboard_actor_v2,
 	down::convert_namespace_read_response_pegboard_actor_v2_to_pegboard_actor_v1,
 	up23::convert_namespace_read_response_pegboard_actor_v2_to_pegboard_actor_v3,
@@ -1897,12 +2111,14 @@ impl_versioned_v1_to_v8!(
 	upgrade_v6_v7,
 	downgrade_v7_v6,
 	upgrade_v7_v8,
-	downgrade_v8_v7
+	downgrade_v8_v7,
+	upgrade_v8_v9,
+	downgrade_v9_v8
 );
 
 // Legacy: pages the shared catalog's record rows. Old binaries list namespaces with it; new
 // binaries page the listing index, which merges these rows until none are left.
-impl_versioned_v1_to_v8!(
+impl_versioned_v1_to_v9!(
 	LegacyNamespaceListRequest,
 	PEGBOARD_ACTOR,
 	v1::NamespaceListRequest,
@@ -1913,6 +2129,7 @@ impl_versioned_v1_to_v8!(
 	v6::NamespaceListRequest,
 	v7::NamespaceListRequest,
 	v8::NamespaceListRequest,
+	v9::NamespaceListRequest,
 	up::convert_namespace_list_request_pegboard_actor_v1_to_pegboard_actor_v2,
 	down::convert_namespace_list_request_pegboard_actor_v2_to_pegboard_actor_v1,
 	up23::convert_namespace_list_request_pegboard_actor_v2_to_pegboard_actor_v3,
@@ -1926,11 +2143,13 @@ impl_versioned_v1_to_v8!(
 	upgrade_v6_v7,
 	downgrade_v7_v6,
 	upgrade_v7_v8,
-	downgrade_v8_v7
+	downgrade_v8_v7,
+	upgrade_v8_v9,
+	downgrade_v9_v8
 );
 
 // Legacy: the answer to [`LegacyNamespaceListRequest`].
-impl_versioned_v1_to_v8!(
+impl_versioned_v1_to_v9!(
 	LegacyNamespaceListResponse,
 	PEGBOARD_ACTOR,
 	v1::NamespaceListResponse,
@@ -1941,6 +2160,7 @@ impl_versioned_v1_to_v8!(
 	v6::NamespaceListResponse,
 	v7::NamespaceListResponse,
 	v8::NamespaceListResponse,
+	v9::NamespaceListResponse,
 	up::convert_namespace_list_response_pegboard_actor_v1_to_pegboard_actor_v2,
 	down::convert_namespace_list_response_pegboard_actor_v2_to_pegboard_actor_v1,
 	up23::convert_namespace_list_response_pegboard_actor_v2_to_pegboard_actor_v3,
@@ -1954,10 +2174,12 @@ impl_versioned_v1_to_v8!(
 	upgrade_v6_v7,
 	downgrade_v7_v6,
 	upgrade_v7_v8,
-	downgrade_v8_v7
+	downgrade_v8_v7,
+	upgrade_v8_v9,
+	downgrade_v9_v8
 );
 
-impl_versioned_v1_to_v8!(
+impl_versioned_v1_to_v9!(
 	NodePoolConfig,
 	PEGBOARD_ACTOR,
 	v1::NodePoolConfig,
@@ -1968,6 +2190,7 @@ impl_versioned_v1_to_v8!(
 	v6::NodePoolConfig,
 	v7::NodePoolConfig,
 	v8::NodePoolConfig,
+	v9::NodePoolConfig,
 	up::convert_node_pool_config_pegboard_actor_v1_to_pegboard_actor_v2,
 	down::convert_node_pool_config_pegboard_actor_v2_to_pegboard_actor_v1,
 	up23::convert_node_pool_config_pegboard_actor_v2_to_pegboard_actor_v3,
@@ -1981,10 +2204,12 @@ impl_versioned_v1_to_v8!(
 	upgrade_v6_v7,
 	downgrade_v7_v6,
 	upgrade_v7_v8,
-	downgrade_v8_v7
+	downgrade_v8_v7,
+	upgrade_v8_v9,
+	downgrade_v9_v8
 );
 
-impl_versioned_v1_to_v8!(
+impl_versioned_v1_to_v9!(
 	PoolRequest,
 	PEGBOARD_ACTOR,
 	v1::PoolRequest,
@@ -1995,6 +2220,7 @@ impl_versioned_v1_to_v8!(
 	v6::PoolRequest,
 	v7::PoolRequest,
 	v8::PoolRequest,
+	v9::PoolRequest,
 	up::convert_pool_request_pegboard_actor_v1_to_pegboard_actor_v2,
 	down::convert_pool_request_pegboard_actor_v2_to_pegboard_actor_v1,
 	up23::convert_pool_request_pegboard_actor_v2_to_pegboard_actor_v3,
@@ -2008,10 +2234,12 @@ impl_versioned_v1_to_v8!(
 	upgrade_v6_v7,
 	downgrade_v7_v6,
 	upgrade_v7_v8,
-	downgrade_v8_v7
+	downgrade_v8_v7,
+	upgrade_v8_v9,
+	downgrade_v9_v8
 );
 
-impl_versioned_v1_to_v8!(
+impl_versioned_v1_to_v9!(
 	PoolResponse,
 	PEGBOARD_ACTOR,
 	v1::PoolResponse,
@@ -2022,6 +2250,7 @@ impl_versioned_v1_to_v8!(
 	v6::PoolResponse,
 	v7::PoolResponse,
 	v8::PoolResponse,
+	v9::PoolResponse,
 	up::convert_pool_response_pegboard_actor_v1_to_pegboard_actor_v2,
 	down::convert_pool_response_pegboard_actor_v2_to_pegboard_actor_v1,
 	up23::convert_pool_response_pegboard_actor_v2_to_pegboard_actor_v3,
@@ -2035,10 +2264,12 @@ impl_versioned_v1_to_v8!(
 	upgrade_v6_v7,
 	downgrade_v7_v6,
 	upgrade_v7_v8,
-	downgrade_v8_v7
+	downgrade_v8_v7,
+	upgrade_v8_v9,
+	downgrade_v9_v8
 );
 
-impl_versioned_v1_to_v8!(
+impl_versioned_v1_to_v9!(
 	PoolLease,
 	PEGBOARD_ACTOR,
 	v1::PoolLease,
@@ -2049,6 +2280,7 @@ impl_versioned_v1_to_v8!(
 	v6::PoolLease,
 	v7::PoolLease,
 	v8::PoolLease,
+	v9::PoolLease,
 	up::convert_pool_lease_pegboard_actor_v1_to_pegboard_actor_v2,
 	down::convert_pool_lease_pegboard_actor_v2_to_pegboard_actor_v1,
 	up23::convert_pool_lease_pegboard_actor_v2_to_pegboard_actor_v3,
@@ -2062,10 +2294,12 @@ impl_versioned_v1_to_v8!(
 	upgrade_v6_v7,
 	downgrade_v7_v6,
 	upgrade_v7_v8,
-	downgrade_v8_v7
+	downgrade_v8_v7,
+	upgrade_v8_v9,
+	downgrade_v9_v8
 );
 
-impl_versioned_v1_to_v8!(
+impl_versioned_v1_to_v9!(
 	PoolListRequest,
 	PEGBOARD_ACTOR,
 	v1::PoolListRequest,
@@ -2076,6 +2310,7 @@ impl_versioned_v1_to_v8!(
 	v6::PoolListRequest,
 	v7::PoolListRequest,
 	v8::PoolListRequest,
+	v9::PoolListRequest,
 	up::convert_pool_list_request_pegboard_actor_v1_to_pegboard_actor_v2,
 	down::convert_pool_list_request_pegboard_actor_v2_to_pegboard_actor_v1,
 	up23::convert_pool_list_request_pegboard_actor_v2_to_pegboard_actor_v3,
@@ -2089,10 +2324,12 @@ impl_versioned_v1_to_v8!(
 	upgrade_v6_v7,
 	downgrade_v7_v6,
 	upgrade_v7_v8,
-	downgrade_v8_v7
+	downgrade_v8_v7,
+	upgrade_v8_v9,
+	downgrade_v9_v8
 );
 
-impl_versioned_v1_to_v8!(
+impl_versioned_v1_to_v9!(
 	PoolListResponse,
 	PEGBOARD_ACTOR,
 	v1::PoolListResponse,
@@ -2103,6 +2340,7 @@ impl_versioned_v1_to_v8!(
 	v6::PoolListResponse,
 	v7::PoolListResponse,
 	v8::PoolListResponse,
+	v9::PoolListResponse,
 	up::convert_pool_list_response_pegboard_actor_v1_to_pegboard_actor_v2,
 	down::convert_pool_list_response_pegboard_actor_v2_to_pegboard_actor_v1,
 	up23::convert_pool_list_response_pegboard_actor_v2_to_pegboard_actor_v3,
@@ -2116,10 +2354,12 @@ impl_versioned_v1_to_v8!(
 	upgrade_v6_v7,
 	downgrade_v7_v6,
 	upgrade_v7_v8,
-	downgrade_v8_v7
+	downgrade_v8_v7,
+	upgrade_v8_v9,
+	downgrade_v9_v8
 );
 
-impl_versioned_v2_to_v8!(
+impl_versioned_v2_to_v9!(
 	MigrateFromV2Begin,
 	PEGBOARD_ACTOR,
 	v2::MigrateFromV2Begin,
@@ -2129,6 +2369,7 @@ impl_versioned_v2_to_v8!(
 	v6::MigrateFromV2Begin,
 	v7::MigrateFromV2Begin,
 	v8::MigrateFromV2Begin,
+	v9::MigrateFromV2Begin,
 	up23::convert_migrate_from_v2_begin_pegboard_actor_v2_to_pegboard_actor_v3,
 	down32::convert_migrate_from_v2_begin_pegboard_actor_v3_to_pegboard_actor_v2,
 	up34::convert_migrate_from_v2_begin_pegboard_actor_v3_to_pegboard_actor_v4,
@@ -2140,10 +2381,12 @@ impl_versioned_v2_to_v8!(
 	upgrade_v6_v7,
 	downgrade_v7_v6,
 	upgrade_v7_v8,
-	downgrade_v8_v7
+	downgrade_v8_v7,
+	upgrade_v8_v9,
+	downgrade_v9_v8
 );
 
-impl_versioned_v2_to_v8!(
+impl_versioned_v2_to_v9!(
 	ActorMigrateFromV2BeginResponse,
 	PEGBOARD_ACTOR,
 	v2::ActorMigrateFromV2BeginResponse,
@@ -2153,6 +2396,7 @@ impl_versioned_v2_to_v8!(
 	v6::ActorMigrateFromV2BeginResponse,
 	v7::ActorMigrateFromV2BeginResponse,
 	v8::ActorMigrateFromV2BeginResponse,
+	v9::ActorMigrateFromV2BeginResponse,
 	up23::convert_actor_migrate_from_v2_begin_response_pegboard_actor_v2_to_pegboard_actor_v3,
 	down32::convert_actor_migrate_from_v2_begin_response_pegboard_actor_v3_to_pegboard_actor_v2,
 	up34::convert_actor_migrate_from_v2_begin_response_pegboard_actor_v3_to_pegboard_actor_v4,
@@ -2164,46 +2408,68 @@ impl_versioned_v2_to_v8!(
 	upgrade_v6_v7,
 	downgrade_v7_v6,
 	upgrade_v7_v8,
-	downgrade_v8_v7
+	downgrade_v8_v7,
+	upgrade_v8_v9,
+	downgrade_v9_v8
 );
 
-impl_versioned_v6_to_v8!(
+impl_versioned_v6_to_v9!(
 	/// Legacy: the backfill's read of an actor's scheduled alarm, which versions 1 to 5 never
 	/// had.
 	LegacyActorAlarmReadRequest,
 	v6::LegacyActorAlarmReadRequest,
 	v7::LegacyActorAlarmReadRequest,
-	v8::LegacyActorAlarmReadRequest
+	v8::LegacyActorAlarmReadRequest,
+	v9::LegacyActorAlarmReadRequest
 );
 
-impl_versioned_v6_to_v8!(
+impl_versioned_v6_to_v9!(
 	/// Legacy: see [`LegacyActorAlarmReadRequest`].
 	LegacyActorAlarmReadResponse,
 	v6::LegacyActorAlarmReadResponse,
 	v7::LegacyActorAlarmReadResponse,
-	v8::LegacyActorAlarmReadResponse
+	v8::LegacyActorAlarmReadResponse,
+	v9::LegacyActorAlarmReadResponse
 );
 
-impl_versioned_v8_only!(
+impl_versioned_v8_to_v9!(
 	/// One entry of a namespace's lost actor index, which versions 1 to 7 never had.
 	IndexLostActorCursor,
-	v8::IndexLostActorCursor
+	v8::IndexLostActorCursor, v9::IndexLostActorCursor
 );
 
-impl_versioned_v8_only!(IndexInsertLostActorRequest, v8::IndexInsertLostActorRequest);
+impl_versioned_v8_to_v9!(
+	IndexInsertLostActorRequest,
+	v8::IndexInsertLostActorRequest,
+	v9::IndexInsertLostActorRequest
+);
 
-impl_versioned_v8_only!(
+impl_versioned_v8_to_v9!(
 	IndexInsertLostActorResponse,
-	v8::IndexInsertLostActorResponse
+	v8::IndexInsertLostActorResponse,
+	v9::IndexInsertLostActorResponse
 );
 
-impl_versioned_v8_only!(IndexDeleteLostActorRequest, v8::IndexDeleteLostActorRequest);
+impl_versioned_v8_to_v9!(
+	IndexDeleteLostActorRequest,
+	v8::IndexDeleteLostActorRequest,
+	v9::IndexDeleteLostActorRequest
+);
 
-impl_versioned_v8_only!(
+impl_versioned_v8_to_v9!(
 	IndexDeleteLostActorResponse,
-	v8::IndexDeleteLostActorResponse
+	v8::IndexDeleteLostActorResponse,
+	v9::IndexDeleteLostActorResponse
 );
 
-impl_versioned_v8_only!(IndexListLostActorsRequest, v8::IndexListLostActorsRequest);
+impl_versioned_v8_to_v9!(
+	IndexListLostActorsRequest,
+	v8::IndexListLostActorsRequest,
+	v9::IndexListLostActorsRequest
+);
 
-impl_versioned_v8_only!(IndexListLostActorsResponse, v8::IndexListLostActorsResponse);
+impl_versioned_v8_to_v9!(
+	IndexListLostActorsResponse,
+	v8::IndexListLostActorsResponse,
+	v9::IndexListLostActorsResponse
+);

@@ -22,7 +22,10 @@ import {
 } from "@/common/encoding";
 import { assertUnreachable, stringifyError } from "@/common/utils";
 import type { UniversalWebSocket } from "@/common/websocket-interface";
-import type { EngineControlClient } from "@/engine-client/driver";
+import {
+	type EngineControlClient,
+	sendSerializedGatewayRequest,
+} from "@/engine-client/driver";
 import type { CurrentActorInvocation } from "@/registry/runtime";
 import {
 	decodeCborCompat,
@@ -259,8 +262,9 @@ export class ActorConnRaw {
 			params: this.#params,
 			telemetryHeaders: () =>
 				outboundTelemetryHeaders(this.#currentActorInvocation?.()),
-			customFetch: async (request: Request) => {
-				return await this.#driver.sendRequest(
+			customFetch: async (request) => {
+				return await sendSerializedGatewayRequest(
+					this.#driver,
 					getGatewayTarget(this.#actorResolutionState),
 					request,
 					this.#gatewayOptions,
@@ -1113,6 +1117,19 @@ export class ActorConnRaw {
 						: new Error(message);
 			}
 
+			// These errors stop the connection, because a reconnect would fail the
+			// same way or create a destroyed actor again. Set the error before any
+			// caller code runs, so an action started from `onError` fails too.
+			if (
+				error instanceof errors.ActorError &&
+				(errors.isActorDestroyed(error.group, error.code) ||
+					(error.group === "auth" && error.code === "forbidden") ||
+					(isInvalidToken(error.group, error.code) &&
+						!this.#authRetryAvailable))
+			) {
+				this.#connectionOpenError = error;
+			}
+
 			this.#rejectPendingPromises(error, false);
 
 			// Dispatch to error handler if it's an ActorError
@@ -1120,25 +1137,7 @@ export class ActorConnRaw {
 				this.#dispatchActorError(error);
 			}
 
-			// A destroyed actor is gone. Reconnecting through `getOrCreate` would
-			// create it again, so the connection stops and later calls fail with
-			// the same error.
-			if (
-				error instanceof errors.ActorError &&
-				errors.isActorDestroyed(error.group, error.code)
-			) {
-				this.#connectionOpenError = error;
-				this.#setConnStatus("idle");
-				return;
-			}
-
-			// A refused token that could not be refreshed would be refused again on reconnect.
-			if (
-				error instanceof errors.ActorError &&
-				isInvalidToken(error.group, error.code) &&
-				!this.#authRetryAvailable
-			) {
-				this.#connectionOpenError = error;
+			if (this.#connectionOpenError) {
 				this.#setConnStatus("idle");
 				return;
 			}

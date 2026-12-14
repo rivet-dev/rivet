@@ -238,6 +238,18 @@
 					"statuses": []
 				},
 				{
+					"code": "no_nodes",
+					"message": "No node in the actor's pool was available to run it before the request's deadline.",
+					"statuses": [
+						{
+							"status": 503,
+							"surfaces": [
+								"gateway"
+							]
+						}
+					]
+				},
+				{
 					"code": "not_configured",
 					"message": "Actor capability is not configured.",
 					"statuses": []

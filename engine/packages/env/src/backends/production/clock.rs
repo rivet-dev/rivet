@@ -23,6 +23,9 @@ struct Source {
 	last: LastReading,
 	failure: OnceLock<ClockError>,
 	read: BootSource,
+	/// The longest one Tokio sleep lasts before the boot clock is read again, or `None` to
+	/// sleep until the deadline on Tokio's timer alone.
+	suspend_recheck_ms: Option<u64>,
 }
 
 /// The newest published boot reading, on its own cache line. Every observer loads it, and
@@ -36,16 +39,34 @@ struct LastReading(AtomicU64);
 pub struct TokioClock(Arc<Source>);
 
 impl TokioClock {
+	/// A clock whose sleeps wait on Tokio's timer alone, so a sleep across a host suspend ends
+	/// late by however long the host slept. See [`Self::with_suspend_recheck_ms`].
 	pub fn new() -> Result<Self, ClockError> {
-		Self::from_source(Box::new(boot_source_ms))
+		Self::from_source(Box::new(boot_source_ms), None)
 	}
 
-	fn from_source(read: BootSource) -> Result<Self, ClockError> {
+	/// A clock whose sleeps read the boot clock again at least every `suspend_recheck_ms`.
+	///
+	/// Tokio's timers run on a clock that stops while the host is suspended, so a sleep that
+	/// trusted them alone would end late by however long the host slept. Each recheck bounds that
+	/// lateness, but it also wakes the sleeping task, so every pending deadline in the process
+	/// costs one wake per period. `0` never rechecks, like [`Self::new`]. No deadline depends on a
+	/// prompt wake for correctness, since leases read the clock again at admission.
+	pub fn with_suspend_recheck_ms(suspend_recheck_ms: u64) -> Result<Self, ClockError> {
+		let suspend_recheck_ms = match suspend_recheck_ms {
+			0 => None,
+			period => Some(period),
+		};
+		Self::from_source(Box::new(boot_source_ms), suspend_recheck_ms)
+	}
+
+	fn from_source(read: BootSource, suspend_recheck_ms: Option<u64>) -> Result<Self, ClockError> {
 		let first = read()?;
 		Ok(Self(Arc::new(Source {
 			last: LastReading(AtomicU64::new(first)),
 			failure: OnceLock::new(),
 			read,
+			suspend_recheck_ms,
 		})))
 	}
 }
@@ -150,9 +171,12 @@ impl Clock for TokioClock {
 			loop {
 				match clock.0.boot_ms() {
 					Ok(now) if now < deadline => {
-						// Recheck BOOTTIME regularly: Tokio's timers may exclude suspend.
-						::tokio::time::sleep(Duration::from_millis((deadline - now).min(100)))
-							.await;
+						let remaining_ms = deadline - now;
+						let wait_ms = match clock.0.suspend_recheck_ms {
+							Some(period) => remaining_ms.min(period),
+							None => remaining_ms,
+						};
+						::tokio::time::sleep(Duration::from_millis(wait_ms)).await;
 					}
 					Ok(_) => return Ok(()),
 					Err(error) => return Err(error),

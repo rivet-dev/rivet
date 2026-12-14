@@ -12,6 +12,7 @@ export const Actor: core.serialization.ObjectSchema<serializers.Actor.Raw, Rivet
     createTs: core.serialization.property("create_ts", core.serialization.number()),
     startTs: core.serialization.property("start_ts", core.serialization.number() .nullable()),
     pendingAllocationTs: core.serialization.property("pending_allocation_ts", core.serialization.number() .nullable()),
+    pendingScaleUpTs: core.serialization.property("pending_scale_up_ts", core.serialization.number() .nullable().optional()),
     connectableTs: core.serialization.property("connectable_ts", core.serialization.number() .nullable()),
     sleepTs: core.serialization.property("sleep_ts", core.serialization.number() .nullable()),
     rescheduleTs: core.serialization.property("reschedule_ts", core.serialization.number() .nullable()),
@@ -30,6 +31,7 @@ export declare namespace Actor {
         create_ts: number;
         start_ts: number | null;
         pending_allocation_ts: number | null;
+        pending_scale_up_ts?: number | null;
         connectable_ts: number | null;
         sleep_ts: number | null;
         reschedule_ts: number | null;

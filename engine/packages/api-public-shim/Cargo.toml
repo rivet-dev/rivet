@@ -26,6 +26,7 @@ pegboard-gateway.workspace = true
 rand.workspace = true
 rivet-config.workspace = true
 rivet-engine-context.workspace = true
+rivet-outbound-guard.workspace = true
 rivet-env.workspace = true
 rivet-envoy-protocol.workspace = true
 rivet-error.workspace = true

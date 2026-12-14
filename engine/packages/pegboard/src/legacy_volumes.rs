@@ -302,6 +302,7 @@ pub fn legacy_abandoned_copy_state(
 		| wire::ActorPhase::Running(_)
 		| wire::ActorPhase::Stopping(_)
 		| wire::ActorPhase::Sleeping(_)
+		| wire::ActorPhase::PendingScaleUp(_)
 		| wire::ActorPhase::MigratingFromV2(_) => false,
 	};
 	ending && !legacy_destroyed_by_request(legacy_move)
@@ -333,6 +334,7 @@ pub fn legacy_copy_refuses_envoy_event_state(state: &wire::ActorState, event_epo
 		| wire::ActorPhase::Running(_)
 		| wire::ActorPhase::Stopping(_)
 		| wire::ActorPhase::Sleeping(_)
+		| wire::ActorPhase::PendingScaleUp(_)
 		| wire::ActorPhase::MigratingFromV2(_)
 		| wire::ActorPhase::DelegatedToV2
 		| wire::ActorPhase::Destroying(_)

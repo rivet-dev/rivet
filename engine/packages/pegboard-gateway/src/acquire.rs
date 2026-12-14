@@ -286,6 +286,10 @@ pub(crate) async fn acquire(
 			group: acquire.target.group,
 		}),
 		Ok(Err(error)) => Err(error),
+		Err(rivet_env::TimeoutError::Elapsed) if acquire.wait.no_nodes() => {
+			tracing::debug!(actor_id = %acquire.target.actor_id, "actor's pool had no node to run it before the gateway deadline; check the pool's nodes or its scale-up endpoint");
+			Err(crate::NoNodes.build())
+		}
 		Err(rivet_env::TimeoutError::Elapsed) => {
 			tracing::warn!(actor_id = %acquire.target.actor_id, last_phase = acquire.last_phase, "actor did not become ready before the gateway deadline");
 			Err(crate::RequestTimeout.build())
@@ -358,6 +362,7 @@ fn classify_read(response: wire::ActorReadResponse) -> Read {
 				| wire::ActorPhase::Running(_)
 				| wire::ActorPhase::Stopping(_)
 				| wire::ActorPhase::Sleeping(_)
+				| wire::ActorPhase::PendingScaleUp(_)
 				| wire::ActorPhase::Destroying(_)
 				| wire::ActorPhase::Destroyed,
 			),
@@ -519,7 +524,9 @@ impl Acquire<'_> {
 			self.last_phase = phase_name(&phase);
 
 			match phase {
-				wire::ActorPhase::Initializing(_) | wire::ActorPhase::Sleeping(_) => {
+				wire::ActorPhase::Initializing(_)
+				| wire::ActorPhase::Sleeping(_)
+				| wire::ActorPhase::PendingScaleUp(_) => {
 					next = self.not_running().await?;
 				}
 				// The state machine's start and stop timers end these phases eventually, but a
@@ -829,6 +836,7 @@ fn phase_name(phase: &wire::ActorPhase) -> &'static str {
 		wire::ActorPhase::Running(_) => "running",
 		wire::ActorPhase::Stopping(_) => "stopping",
 		wire::ActorPhase::Sleeping(_) => "sleeping",
+		wire::ActorPhase::PendingScaleUp(_) => "pending_scale_up",
 		wire::ActorPhase::Destroying(_) => "destroying",
 		wire::ActorPhase::Destroyed => "destroyed",
 		wire::ActorPhase::MigratingFromV2(_) => "migrating_from_v2",

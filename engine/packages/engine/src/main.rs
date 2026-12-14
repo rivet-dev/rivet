@@ -121,7 +121,9 @@ async fn main_inner(
 		tracing::info!(config=?*config, "loaded config");
 	}
 
-	let env = Arc::new(rivet_env::ProductionEnv::new()?);
+	let clock =
+		rivet_env::TokioClock::with_suspend_recheck_ms(config.runtime.clock_suspend_recheck_ms())?;
+	let env = Arc::new(rivet_env::ProductionEnv::with_clock(Arc::new(clock)));
 	#[cfg(target_os = "linux")]
 	allocator::register_metrics()?;
 	#[cfg(all(target_os = "linux", feature = "heap-profile"))]
@@ -153,6 +155,12 @@ async fn main_inner(
 				.await;
 			}
 
+			let memory_bytes = env.host().memory().await.ok().map(|memory| {
+				memory
+					.total_bytes
+					.min(memory.limit_bytes.unwrap_or(u64::MAX))
+			});
+			let config = config.with_depot_memory_defaults(memory_bytes);
 			let command = match cli.command {
 				Some(SubCommand::Debug(command)) => {
 					let output =

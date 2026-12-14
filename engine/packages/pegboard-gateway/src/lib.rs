@@ -92,6 +92,16 @@ pub(crate) struct ActorNotFound;
 )]
 pub(crate) struct RequestTimeout;
 
+/// The actor's pool had no node to run it on when this request's deadline passed, after the
+/// actor last reported that it found none.
+#[derive(Debug, rivet_error::RivetError)]
+#[error(
+	"actor",
+	"no_nodes",
+	"No node in the actor's pool was available to run it before the request's deadline."
+)]
+pub(crate) struct NoNodes;
+
 /// The gateway's query parameters are malformed or ask for something it does not support.
 #[derive(Debug, rivet_error::RivetError, serde::Serialize)]
 #[error(

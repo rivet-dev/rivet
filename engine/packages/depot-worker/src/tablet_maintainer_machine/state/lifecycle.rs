@@ -28,6 +28,8 @@ pub(crate) enum ReplicaOpenStep {
 	MissingMember,
 	/// An exact-cold match owned by `member_repair`. It holds the same barriers as a load.
 	ColdMatch,
+	/// An unload's claim barrier. It holds the same lifecycle barriers as a load.
+	UnloadClaim(super::unload::FenceAttempt),
 }
 
 pub(crate) fn reject(request_id: RequestId, reason: VolumeRejectResponse, effects: &mut Effects) {
@@ -1659,8 +1661,10 @@ pub(crate) fn loaded(
 					StorageWorkerRequest::LoadVolumeRequest(load)
 				}
 				// `next` above is only ever an open's own step.
-				ReplicaOpenStep::MissingMember | ReplicaOpenStep::ColdMatch => {
-					unreachable!("an open never advances to a member repair")
+				ReplicaOpenStep::MissingMember
+				| ReplicaOpenStep::ColdMatch
+				| ReplicaOpenStep::UnloadClaim(_) => {
+					unreachable!("an open advances only its own load")
 				}
 			};
 			let next_id = state.begin(

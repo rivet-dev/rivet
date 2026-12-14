@@ -430,7 +430,7 @@ async fn write(
 	})
 }
 
-fn candidate_facts(candidate: proto::Candidate) -> Result<CandidateFacts> {
+pub(crate) fn candidate_facts(candidate: proto::Candidate) -> Result<CandidateFacts> {
 	Ok(CandidateFacts {
 		actor_id: Id::from_slice(&candidate.actor_id).context("candidate actor id")?,
 		name: candidate.name.to_string(),

@@ -67,6 +67,7 @@ pub fn status(group: &str, code: &str) -> StatusCode {
 		("actor", "creation_rate_limit") => StatusCode::TOO_MANY_REQUESTS,
 		("actor", "not_found") => StatusCode::NOT_FOUND,
 		("actor", "migrating_from_v2") => StatusCode::SERVICE_UNAVAILABLE,
+		("actor", "no_nodes") => StatusCode::SERVICE_UNAVAILABLE,
 		// Refused at admission while the namespace's group create settles; no release answered
 		// it, and released clients retry a 5xx but treat a 400 as final.
 		("namespace", "creating") => StatusCode::SERVICE_UNAVAILABLE,

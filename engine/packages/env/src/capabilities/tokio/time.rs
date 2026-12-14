@@ -2,7 +2,7 @@
 //! and millisecond deadlines. Interval ticks skip missed periods.
 
 use crate::{Clock, ClockError};
-use std::{future::Future, sync::Arc, time::Duration};
+use std::{future::Future, pin::Pin, sync::Arc, time::Duration};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum TimeoutError {
@@ -35,10 +35,17 @@ pub async fn timeout_at<F: Future>(
 	)
 }
 
+/// The sleep a `Clock` returns for one deadline.
+type ClockSleep = Pin<Box<dyn Future<Output = Result<(), ClockError>> + Send>>;
+
 pub struct Interval {
 	clock: Arc<dyn Clock>,
 	period: u64,
 	next: Result<u64, ClockError>,
+	/// The sleep toward `next`, kept when a `tick` future is dropped before it completes. A
+	/// select loop drops its tick whenever another branch wins, and the next tick resumes this
+	/// sleep instead of registering a new timer.
+	sleep: Option<ClockSleep>,
 }
 
 pub fn interval(clock: Arc<dyn Clock>, period_ms: u64) -> Interval {
@@ -48,14 +55,21 @@ pub fn interval(clock: Arc<dyn Clock>, period_ms: u64) -> Interval {
 		clock,
 		period: period_ms,
 		next,
+		sleep: None,
 	}
 }
 
 impl Interval {
-	/// Skips missed ticks. Faults are explicit rather than becoming a busy loop.
+	/// Skips missed ticks. Faults are explicit rather than becoming a busy loop. Cancel safe:
+	/// dropping the returned future keeps the pending sleep for the next call.
 	pub async fn tick(&mut self) -> Result<u64, ClockError> {
 		let next = self.next.clone()?;
-		self.clock.sleep_until(next).await?;
+		let clock = &self.clock;
+		let sleep = self.sleep.get_or_insert_with(|| clock.sleep_until(next));
+		let slept = sleep.as_mut().await;
+		self.sleep = None;
+		slept?;
+
 		let now = self.clock.observe()?.boot_ms;
 		let periods = now.saturating_sub(next) / self.period;
 		self.next = periods

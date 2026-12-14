@@ -42,6 +42,7 @@ impl HostBackend for ProductionHost {
 			Ok(CpuInfo {
 				logical_cpus,
 				model,
+				limit_millicpus: cgroup_cpu_limit(),
 			})
 		}))
 	}
@@ -149,6 +150,33 @@ fn cgroup_memory_limit_under(root: &Path, membership: &str) -> Option<u64> {
 	})
 }
 
+/// Reads the tightest CPU quota in the process's cgroup hierarchy.
+fn cgroup_cpu_limit() -> Option<u64> {
+	let membership = std::fs::read_to_string("/proc/self/cgroup").unwrap_or_default();
+	cgroup_cpu_limit_under(Path::new("/sys/fs/cgroup"), &membership)
+}
+
+fn cgroup_cpu_limit_under(root: &Path, membership: &str) -> Option<u64> {
+	let v2 = visible_cgroup_path(membership, "");
+	let v2_limit = v2
+		.ancestors()
+		.filter_map(|path| std::fs::read_to_string(root.join(path).join("cpu.max")).ok())
+		.filter_map(|text| parse_cpu_max(&text))
+		.min();
+	v2_limit.or_else(|| {
+		let root = root.join("cpu");
+		let v1 = visible_cgroup_path(membership, "cpu");
+		v1.ancestors()
+			.filter_map(|path| {
+				let directory = root.join(path);
+				let quota = std::fs::read_to_string(directory.join("cpu.cfs_quota_us")).ok()?;
+				let period = std::fs::read_to_string(directory.join("cpu.cfs_period_us")).ok()?;
+				parse_cfs_quota(&quota, &period)
+			})
+			.min()
+	})
+}
+
 fn visible_cgroup_path<'a>(membership: &'a str, controller: &str) -> &'a Path {
 	let relative = parse_cgroup_path(membership, controller).unwrap_or_default();
 	let path = Path::new(relative.trim_start_matches('/'));
@@ -214,6 +242,32 @@ pub(crate) fn parse_cgroup_limit(text: &str) -> Option<u64> {
 		.parse::<u64>()
 		.ok()
 		.filter(|limit| *limit < CGROUP_V1_UNLIMITED)
+}
+
+/// Parses cgroup v2 `cpu.max`, `<quota> <period>` in microseconds, into thousandths of a CPU.
+/// A quota of `max` is no limit.
+pub(crate) fn parse_cpu_max(text: &str) -> Option<u64> {
+	let mut fields = text.split_whitespace();
+	let quota = fields.next()?;
+	let period = fields.next().unwrap_or("100000");
+	if quota == "max" {
+		return None;
+	}
+	quota_millicpus(quota.parse().ok()?, period.parse().ok()?)
+}
+
+/// Parses cgroup v1 `cpu.cfs_quota_us` and `cpu.cfs_period_us` into thousandths of a CPU. A
+/// negative quota is no limit.
+pub(crate) fn parse_cfs_quota(quota: &str, period: &str) -> Option<u64> {
+	let quota = u64::try_from(quota.trim().parse::<i64>().ok()?).ok()?;
+	quota_millicpus(quota, period.trim().parse().ok()?)
+}
+
+fn quota_millicpus(quota_us: u64, period_us: u64) -> Option<u64> {
+	if period_us == 0 {
+		return None;
+	}
+	quota_us.checked_mul(1000).map(|scaled| scaled / period_us)
 }
 
 pub(crate) fn parse_uevent_devname(uevent: &str) -> Option<String> {

@@ -10,7 +10,11 @@ import {
 	HEADER_TRACESTATE,
 } from "@/common/actor-router-consts";
 import { readRequestBody } from "@/common/fetch-like";
-import { type GatewayRequestOptions, shouldSkipReadyWait } from "./driver";
+import {
+	type GatewayRequest,
+	type GatewayRequestOptions,
+	shouldSkipReadyWait,
+} from "./driver";
 
 export interface HttpGatewayRequestOptions extends GatewayRequestOptions {
 	directActorId?: string;
@@ -19,11 +23,32 @@ export interface HttpGatewayRequestOptions extends GatewayRequestOptions {
 export async function sendHttpRequestToGateway(
 	runConfig: ClientConfig,
 	gatewayUrl: string,
-	actorRequest: Request,
+	actorRequest: GatewayRequest,
 	options: HttpGatewayRequestOptions = {},
 ): Promise<Response> {
+	const fetchImpl = runConfig.fetch ?? fetch;
+	if ("kind" in actorRequest) {
+		// Already bytes: send them as they are. `credentials` matches the
+		// `Request` the client used to build for these calls.
+		return fetchImpl(gatewayUrl, {
+			method: actorRequest.method,
+			headers: buildGuardHeaders(
+				runConfig,
+				actorRequest.headers,
+				options,
+			),
+			body: actorRequest.body,
+			signal: actorRequest.signal,
+			credentials: "include",
+		});
+	}
+
 	let bodyToSend: ArrayBuffer | null = null;
-	const guardHeaders = buildGuardHeaders(runConfig, actorRequest, options);
+	const guardHeaders = buildGuardHeaders(
+		runConfig,
+		actorRequest.headers,
+		options,
+	);
 
 	if (actorRequest.method !== "GET" && actorRequest.method !== "HEAD") {
 		if (actorRequest.bodyUsed) {
@@ -39,7 +64,6 @@ export async function sendHttpRequestToGateway(
 		}
 	}
 
-	const fetchImpl = runConfig.fetch ?? fetch;
 	return fetchImpl(gatewayUrl, {
 		method: actorRequest.method,
 		headers: guardHeaders,
@@ -57,27 +81,24 @@ export async function sendHttpRequestToGateway(
 
 function buildGuardHeaders(
 	runConfig: ClientConfig,
-	actorRequest: Request,
+	requestHeaders: Headers | Record<string, string>,
 	options: HttpGatewayRequestOptions,
 ): Headers {
-	const headers = new Headers();
 	// Copy all headers from the original request
-	actorRequest.headers.forEach((value, key) => {
-		headers.set(key, value);
-	});
+	const headers = new Headers(requestHeaders);
+	// The request's own trace context and ray ID win over configured headers.
+	const traceparent = headers.get(HEADER_TRACEPARENT);
+	const tracestate = headers.get(HEADER_TRACESTATE);
+	const requestRayId = headers.get(HEADER_RIVET_RAY_ID);
 	// Add extra headers from config
 	for (const [key, value] of Object.entries(runConfig.headers)) {
 		headers.set(key, value as string);
 	}
 	// Configured trace context is never sent: it would pin every call to one span.
-	for (const name of [HEADER_TRACEPARENT, HEADER_TRACESTATE]) {
-		headers.delete(name);
-		const value = actorRequest.headers.get(name);
-		if (value !== null) {
-			headers.set(name, value);
-		}
-	}
-	const requestRayId = actorRequest.headers.get(HEADER_RIVET_RAY_ID);
+	headers.delete(HEADER_TRACEPARENT);
+	headers.delete(HEADER_TRACESTATE);
+	if (traceparent !== null) headers.set(HEADER_TRACEPARENT, traceparent);
+	if (tracestate !== null) headers.set(HEADER_TRACESTATE, tracestate);
 	if (requestRayId !== null) {
 		headers.set(HEADER_RIVET_RAY_ID, requestRayId);
 	}

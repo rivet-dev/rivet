@@ -72,7 +72,7 @@ pub async fn delete_parked(
 		.migrate_from_v2()
 		.cloned()
 		.context("migrate_from_v2 is not configured")?;
-	let v2 = V2Client::new(ctx.external_http(), &migration)?;
+	let v2 = V2Client::new(ctx.operator_http(), &migration)?;
 	let datacenter_labels = match options.datacenter_labels {
 		Some(labels) => labels,
 		None => v2.datacenter_labels(),
@@ -298,6 +298,7 @@ async fn v3_refusal(ctx: &EngineContext, v3_actor_id: Id) -> Result<Option<Strin
 			| pb::ActorPhase::Running(_)
 			| pb::ActorPhase::Stopping(_)
 			| pb::ActorPhase::Sleeping(_)
+			| pb::ActorPhase::PendingScaleUp(_)
 			| pb::ActorPhase::Destroying(_)
 			| pb::ActorPhase::Destroyed,
 		) => None,

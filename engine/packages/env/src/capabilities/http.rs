@@ -64,6 +64,8 @@ impl std::fmt::Display for ResponseTooLarge {
 
 impl std::error::Error for ResponseTooLarge {}
 
+/// The HTTP/2 client engine workers reach each other with. Only for worker destinations found
+/// through topology; servers outside the cluster use [`ExternalHttpClient`].
 pub trait HttpClient: Send + Sync {
 	/// Full-duplex HTTP/2. Returns after response headers without collecting either
 	/// body. Callers own frame limits, deadlines, and application retry policy.
@@ -101,8 +103,9 @@ pub struct ClientWebSocket {
 	pub stream: WebSocketStream,
 }
 
-/// HTTP and WebSocket clients for servers outside the cluster, such as the V2 deployment a
-/// migration from V2 proxies to. Unlike [`HttpClient`], it speaks HTTP/1.1, or HTTP/2 when TLS
+/// HTTP and WebSocket clients for servers outside the cluster. Engine context holds two: one for
+/// URLs from operator config and one, screened by a destination policy, for URLs users supply.
+/// Unlike [`HttpClient`], which reaches only engine workers, it speaks HTTP/1.1, or HTTP/2 when TLS
 /// negotiates it, and it keeps the status, headers and body of every response. It follows no
 /// redirects and has no ambient deadline, so callers bound each call through Env.
 #[cfg(not(target_arch = "wasm32"))]
@@ -113,8 +116,32 @@ pub trait ExternalHttpClient: Send + Sync {
 
 	/// Opens a WebSocket to the `ws`, `wss`, `http` or `https` URI. The adapter writes the
 	/// handshake headers, and the request's other headers, such as `sec-websocket-protocol`,
-	/// are sent as given. A handshake the server refuses is an error.
+	/// are sent as given. A request's `host` replaces the one written from the URI, which the
+	/// connection still goes to. A handshake the server refuses is an error.
 	fn connect_websocket(&self, request: Request<()>) -> HttpFuture<'_, ClientWebSocket>;
+}
+
+/// The error a [`DestinationPolicy`] refuses with. The screened client keeps it in the request
+/// error's source chain, so a caller can tell a refusal from a failure by downcasting.
+#[cfg(not(target_arch = "wasm32"))]
+pub type DestinationRefused = Box<dyn std::error::Error + Send + Sync>;
+
+/// Which destinations the screened [`ExternalHttpClient`] may reach. The adapter checks each URL
+/// before it connects, resolves host names itself and connects only to the addresses
+/// [`DestinationPolicy::filter_addrs`] keeps, so a name cannot point at a refused address between
+/// the check and the connection.
+#[cfg(not(target_arch = "wasm32"))]
+pub trait DestinationPolicy: Send + Sync {
+	/// Refuses a URL on what it shows before any lookup: its scheme, embedded credentials, or an
+	/// address literal, which is never resolved.
+	fn check_url(&self, url: &url::Url) -> std::result::Result<(), DestinationRefused>;
+
+	/// The addresses `host` resolved to that may be reached. An error refuses the host.
+	fn filter_addrs(
+		&self,
+		host: &str,
+		addrs: Vec<std::net::IpAddr>,
+	) -> std::result::Result<Vec<std::net::IpAddr>, DestinationRefused>;
 }
 
 #[cfg(not(target_arch = "wasm32"))]

@@ -57,7 +57,8 @@ Matching actors and a cursor for the next page. `pagination.cursor` is `null` on
 | `actors[].pool` | `string` | Name of the node pool the actor runs in. |
 | `actors[].create_ts` | `integer` | When the actor was created, in Unix milliseconds. |
 | `actors[].start_ts` | `integer \| null` | When the actor first started. Not recorded, so always `null`. Deprecated. |
-| `actors[].pending_allocation_ts` | `integer \| null` | When the actor started waiting for a node. Not recorded, so always `null`. An actor with no node to start on sleeps and retries instead of waiting. Deprecated. |
+| `actors[].pending_allocation_ts` | `integer \| null` | When the actor started waiting for a node. Not recorded, so always `null`. An actor waiting on its pool's scale-up endpoint reports it in `pending_scale_up_ts`. Deprecated. |
+| `actors[].pending_scale_up_ts` | `integer \| null` | Experimental, and may change in any release. When the actor began waiting on its pool's scale-up endpoint, in Unix milliseconds: nothing could start the actor because no node was connected, so the control plane called the pool's `scale_up_experimental` endpoint and waits for its answer or timeout. `null` otherwise. See [Scale up on demand](/docs/nodes#scale-up-on-demand). |
 | `actors[].connectable_ts` | `integer \| null` | When a running actor became connectable, in Unix milliseconds. `null` while the actor is not running, and for an actor that has not started since the engine began recording it. |
 | `actors[].sleep_ts` | `integer \| null` | When a sleeping actor went to sleep, in Unix milliseconds. `null` while the actor is not asleep, and for an actor that has not slept since the engine began recording it. |
 | `actors[].reschedule_ts` | `integer \| null` | When the actor will next try to allocate. Not recorded, so always `null`. Deprecated. |
@@ -77,6 +78,7 @@ Matching actors and a cursor for the next page. `pagination.cursor` is `null` on
       "namespace": "my-namespace",
       "pool": "default",
       "create_ts": 1700000000000,
+      "pending_scale_up_ts": null,
       "connectable_ts": null,
       "sleep_ts": null,
       "destroy_ts": null,

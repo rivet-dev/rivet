@@ -116,7 +116,8 @@ impl ActorHandleBudget {
 		}
 	}
 
-	/// Actor handles the connection holds now, as the load allocation compares envoys by.
+	/// Actor handles the connection holds now. Allocation weighs an envoy whose protocol
+	/// predates the reported actor count by this.
 	pub(crate) fn in_use(&self) -> usize {
 		self.capacity
 			.saturating_sub(self.permits.available_permits())

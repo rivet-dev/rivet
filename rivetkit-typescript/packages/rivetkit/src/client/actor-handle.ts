@@ -24,7 +24,10 @@ import {
 import { AsyncMutex } from "@/common/database/shared";
 import type { Encoding, JsonCompatValue } from "@/common/encoding";
 import { deconstructError } from "@/common/utils";
-import type { EngineControlClient } from "@/engine-client/driver";
+import {
+	type EngineControlClient,
+	sendSerializedGatewayRequest,
+} from "@/engine-client/driver";
 import type {
 	ActorIssueTokenOptions,
 	ActorTokenPermissions,
@@ -193,8 +196,9 @@ export class ActorHandleRaw {
 							outboundTelemetryHeaders(
 								this.#currentActorInvocation?.(),
 							),
-						customFetch: async (request: Request) => {
-							return await this.#driver.sendRequest(
+						customFetch: async (request) => {
+							return await sendSerializedGatewayRequest(
+								this.#driver,
 								target,
 								request,
 								gatewayOptions,
@@ -415,7 +419,8 @@ export class ActorHandleRaw {
 					body: opts.args,
 					encoding: this.#encoding,
 					customFetch: async (request) =>
-						await this.#driver.sendRequest(
+						await sendSerializedGatewayRequest(
+							this.#driver,
 							target,
 							request,
 							gatewayOptions,

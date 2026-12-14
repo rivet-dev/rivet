@@ -3,11 +3,12 @@
 //!
 //! Connections register with their pool's writer once the fleet reads the ring index. A pool's
 //! flush task runs only while it has registered connections. Each flush pulls every connection's
-//! latest pong and actor count and sends those that changed since the last acknowledged write, so a
-//! window with many pongs or actor starts costs one write per envoy. The written heartbeat is also
-//! the node's pool admission, and an acknowledged write renews it. Every heartbeat carries the
-//! envoy's whole state, so a lost or refused flush is repaired by the next one. A connect flushes
-//! its pool before it returns, so a new envoy is allocatable without waiting for the interval.
+//! latest pong and actor count ([`Connection::allocation_load`]) and sends those that changed
+//! since the last acknowledged write, so a window with many pongs or actor starts costs one write
+//! per envoy. The written heartbeat is also the node's pool admission, and an acknowledged write
+//! renews it. Every heartbeat carries the envoy's whole state, so a lost or refused flush is
+//! repaired by the next one. A connect flushes its pool before it returns, so a new envoy is
+//! allocatable without waiting for the interval.
 //!
 //! A connection leaves its writer before its disconnect removes its rows, and leaving waits for
 //! a flush in flight, so no flush can write a connection back after its removal.
@@ -241,7 +242,7 @@ impl Connection {
 		if live_pool_heartbeat(heartbeat_unix_ms, ctx.env().clock().observe()?.unix_ms).is_none() {
 			return Ok(None);
 		}
-		let actor_count = u32::try_from(self.actor_handle_budget.in_use()).unwrap_or(u32::MAX);
+		let actor_count = self.allocation_load();
 		if heartbeat_unix_ms <= self.last_heartbeat_unix_ms.load(Ordering::Acquire)
 			&& actor_count == self.ring.written_count.load(Ordering::Acquire)
 		{

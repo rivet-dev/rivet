@@ -1289,6 +1289,11 @@ fn replica_response(
 				step @ (state::lifecycle::ReplicaOpenStep::MissingMember
 				| state::lifecycle::ReplicaOpenStep::ColdMatch),
 		} => state::member_repair::loaded(state, id, key, worker, step, result, effects),
+		Operation::Load {
+			worker,
+			key,
+			step: state::lifecycle::ReplicaOpenStep::UnloadClaim(attempt),
+		} => state::unload::claimed(state, key, worker, attempt, result, effects),
 		Operation::Load { worker, key, step } => {
 			state::lifecycle::loaded(
 				state,

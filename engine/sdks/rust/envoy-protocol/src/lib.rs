@@ -4,7 +4,7 @@ pub mod util;
 pub mod versioned;
 
 // Re-export latest
-pub use generated::v11::*;
+pub use generated::v12::*;
 
 pub use generated::PROTOCOL_VERSION;
 

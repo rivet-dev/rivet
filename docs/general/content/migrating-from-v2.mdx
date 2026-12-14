@@ -163,6 +163,7 @@ The first create of a key settles where it lives, and every later create of that
 | Setting | Default | What it does |
 |---|---|---|
 | `endpoint` | required | Address of the Rivet 2 gateway that requests are forwarded to. Any address Rivet 3 can reach, such as an internal one that bypasses a proxy or load balancer in front of Rivet 2. |
+| `forward_host` | `false` | Set it to `true` so forwarded requests keep the client's `Host` header and actors see the same host as when clients reach Rivet 2 directly. Turn it on when your actors check the host. Leave it off when `endpoint` is a proxy or load balancer that routes by host name; requests then carry `endpoint`'s host. |
 | `api_urls` | none | Address of the Rivet 2 API per datacenter label, used to list, export, and hand over actors. Like `endpoint`, it only has to be reachable from Rivet 3. |
 | `namespace` | required | The Rivet 2 namespace being moved. |
 | `target_namespace` | same as `namespace` | The Rivet 3 namespace the actors land in. |

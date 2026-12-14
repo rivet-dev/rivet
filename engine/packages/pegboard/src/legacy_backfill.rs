@@ -1047,6 +1047,7 @@ pub(crate) fn probe_entry(read: Option<&wire::ActorReadResponse>, namespace: &st
 			| wire::ActorPhase::Running(_)
 			| wire::ActorPhase::Stopping(_)
 			| wire::ActorPhase::Sleeping(_)
+			| wire::ActorPhase::PendingScaleUp(_)
 			// A held actor is not moved; its bucket waits until the V2 migrator activates or
 			// discards it.
 			| wire::ActorPhase::MigratingFromV2(_),
@@ -1302,6 +1303,7 @@ fn ended(phase: Option<&wire::ActorPhase>) -> bool {
 			| wire::ActorPhase::Running(_)
 			| wire::ActorPhase::Stopping(_)
 			| wire::ActorPhase::Sleeping(_)
+			| wire::ActorPhase::PendingScaleUp(_)
 			| wire::ActorPhase::MigratingFromV2(_),
 		) => false,
 	}
@@ -1366,6 +1368,7 @@ fn hold(read: &wire::ActorReadResponse) -> Option<&wire::LegacyMoveHold> {
 			| wire::ActorPhase::Running(_)
 			| wire::ActorPhase::Stopping(_)
 			| wire::ActorPhase::Sleeping(_)
+			| wire::ActorPhase::PendingScaleUp(_)
 			| wire::ActorPhase::Destroying(_)
 			| wire::ActorPhase::Destroyed
 			| wire::ActorPhase::MigratingFromV2(_)
@@ -1710,6 +1713,7 @@ fn claims_before_plan(
 			| wire::ActorPhase::Running(_)
 			| wire::ActorPhase::Stopping(_)
 			| wire::ActorPhase::Sleeping(_)
+			| wire::ActorPhase::PendingScaleUp(_)
 			| wire::ActorPhase::MigratingFromV2(_)
 			| wire::ActorPhase::DelegatedToV2
 			| wire::ActorPhase::Destroying(_)
@@ -2194,6 +2198,7 @@ async fn sleep_old(
 			Some(
 				wire::ActorPhase::Initializing(_)
 				| wire::ActorPhase::Sleeping(_)
+				| wire::ActorPhase::PendingScaleUp(_)
 				| wire::ActorPhase::Destroying(_)
 				| wire::ActorPhase::Destroyed
 				| wire::ActorPhase::MigratingFromV2(_)
@@ -2231,6 +2236,7 @@ pub(crate) fn has_time_to_stop(
 		Some(
 			wire::ActorPhase::Initializing(_)
 			| wire::ActorPhase::Sleeping(_)
+			| wire::ActorPhase::PendingScaleUp(_)
 			| wire::ActorPhase::Destroying(_)
 			| wire::ActorPhase::Destroyed
 			| wire::ActorPhase::MigratingFromV2(_)
@@ -2380,6 +2386,7 @@ fn abandon_progress(
 			| wire::ActorPhase::Running(_)
 			| wire::ActorPhase::Stopping(_)
 			| wire::ActorPhase::Sleeping(_)
+			| wire::ActorPhase::PendingScaleUp(_)
 			| wire::ActorPhase::MigratingFromV2(_),
 		) => AbandonProgress::Refused,
 	}
@@ -2464,6 +2471,7 @@ async fn claim_database(
 				wire::ActorPhase::Initializing(_)
 				| wire::ActorPhase::Stopping(_)
 				| wire::ActorPhase::Sleeping(_)
+				| wire::ActorPhase::PendingScaleUp(_)
 				| wire::ActorPhase::Destroying(_)
 				| wire::ActorPhase::Destroyed
 				| wire::ActorPhase::MigratingFromV2(_)

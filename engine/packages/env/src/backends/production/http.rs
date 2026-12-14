@@ -1,4 +1,4 @@
-//! Production reqwest HTTP execution and Tokio/Axum socket listeners.
+//! Production peer HTTP execution over hyper and reqwest, and Tokio/Axum socket listeners.
 
 #![allow(
 	clippy::disallowed_types,
@@ -11,9 +11,19 @@ use crate::capabilities::http::{
 };
 use anyhow::Result;
 use bytes::Bytes;
-use futures_util::StreamExt;
+use futures_util::{StreamExt, future::BoxFuture};
+use http_body_util::{BodyDataStream, BodyExt, StreamBody, combinators::UnsyncBoxBody};
+use hyper::body::Frame;
+use hyper_util::{
+	client::legacy::{Client, connect::HttpConnector},
+	rt::{TokioExecutor, TokioTimer},
+};
 use rivet_metrics::GaugeGuardExt;
-use std::{net::SocketAddr, time::Duration};
+use std::{
+	net::SocketAddr,
+	task::{Context, Poll},
+	time::Duration,
+};
 
 lazy_static::lazy_static! {
 	static ref SERVER_CONNECTIONS: rivet_metrics::prometheus::IntGauge =
@@ -53,8 +63,8 @@ lazy_static::lazy_static! {
 		).unwrap();
 }
 
-/// Peer connection sets. Each reqwest client keeps one HTTP/2 connection per peer, so a set
-/// of N clients gives N connections to every peer with no custom pool.
+/// Peer connection sets. Each peer client keeps one HTTP/2 connection per peer, so a set of N
+/// clients gives N connections to every peer with no custom pool.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PeerTransport {
 	pub request_connections: usize,
@@ -78,15 +88,19 @@ impl Default for PeerTransport {
 	}
 }
 
-pub struct ReqwestClient {
+/// A peer HTTP/2 client: one connection to each peer, shared by every stream to it.
+type PeerClient = Client<PeerConnector, UnsyncBoxBody<Bytes, anyhow::Error>>;
+
+pub struct PeerHttpClient {
 	buffered: reqwest::Client,
+	user_agent: http::HeaderValue,
 	/// Connections for unary requests, chosen by the route key.
-	requests: Vec<reqwest::Client>,
+	requests: Vec<PeerClient>,
 	/// Connections for long-lived streams, chosen by the route key.
-	streams: Vec<reqwest::Client>,
+	streams: Vec<PeerClient>,
 }
 
-impl ReqwestClient {
+impl PeerHttpClient {
 	/// Trusted peer HTTP with no redirects or ambient request/read deadline.
 	/// Build here rather than accepting preconfigured clients whose hidden timeouts
 	/// can race the caller's injected clock. The caller must bound execute through Env.
@@ -94,7 +108,7 @@ impl ReqwestClient {
 		Self::for_peers_with(user_agent, &PeerTransport::default())
 	}
 
-	/// [`ReqwestClient::for_peers`] with explicit connection sets.
+	/// [`PeerHttpClient::for_peers`] with explicit connection sets.
 	pub fn for_peers_with(user_agent: &str, transport: &PeerTransport) -> Result<Self> {
 		anyhow::ensure!(
 			transport.request_connections > 0 && transport.stream_connections > 0,
@@ -103,28 +117,27 @@ impl ReqwestClient {
 		let requests = (0..transport.request_connections)
 			.map(|_| {
 				peer_client(
-					user_agent,
 					PeerLane::Request,
 					transport.request_connection_window_bytes,
 					transport.request_stream_window_bytes,
 				)
 			})
-			.collect::<Result<Vec<_>>>()?;
+			.collect::<Vec<_>>();
 		let streams = (0..transport.stream_connections)
 			.map(|_| {
 				peer_client(
-					user_agent,
 					PeerLane::Stream,
 					transport.stream_connection_window_bytes,
 					transport.stream_stream_window_bytes,
 				)
 			})
-			.collect::<Result<Vec<_>>>()?;
+			.collect::<Vec<_>>();
 		Ok(Self {
 			buffered: reqwest::Client::builder()
 				.user_agent(user_agent)
 				.redirect(reqwest::redirect::Policy::none())
 				.build()?,
+			user_agent: http::HeaderValue::from_str(user_agent)?,
 			requests,
 			streams,
 		})
@@ -132,7 +145,7 @@ impl ReqwestClient {
 
 	/// The client a streaming request uses. A request without a route takes the first
 	/// stream connection.
-	fn streaming(&self, route: Option<&PeerRoute>) -> &reqwest::Client {
+	fn streaming(&self, route: Option<&PeerRoute>) -> &PeerClient {
 		let (clients, key) = match route {
 			Some(PeerRoute {
 				lane: PeerLane::Request,
@@ -151,40 +164,88 @@ impl ReqwestClient {
 /// How long a peer client waits for a TCP connection to a peer.
 const PEER_CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
+/// Locally reset streams a peer client remembers, so DATA a peer sent before it saw the reset is
+/// ignored.
+///
+/// A caller that drops a stream while the peer is still sending makes h2 reset it, and the
+/// frames already in flight arrive afterwards. h2 ignores them while it remembers the stream,
+/// which is for a few seconds and only for this many of the latest resets. Past that, each late
+/// frame makes h2 send a STREAM_CLOSED reset of its own, counted toward
+/// [`PEER_MAX_LOCAL_ERROR_RESET_STREAMS`] for the connection's whole life. One connection
+/// carries every stream between two workers, so if a burst of cancellations, as when clients
+/// abandon gateway tunnels, outran this memory, those late frames would keep counting toward
+/// the limit until h2 closed the connection with GOAWAY and failed every stream on it. Set
+/// explicitly because h2's default depends on its version and the connection's settings.
+const PEER_MAX_CONCURRENT_RESET_STREAMS: usize = 8_192;
+
 /// One peer HTTP/2 client, which keeps a single connection to each peer.
 fn peer_client(
-	user_agent: &str,
 	lane: PeerLane,
 	connection_window_bytes: u32,
 	stream_window_bytes: u32,
-) -> Result<reqwest::Client> {
-	Ok(reqwest::Client::builder()
-		.user_agent(user_agent)
-		.redirect(reqwest::redirect::Policy::none())
-		.http2_prior_knowledge()
-		// A blackholed peer would otherwise hold a connection attempt for the kernel's SYN
-		// retry budget, about two minutes.
-		.connect_timeout(PEER_CONNECT_TIMEOUT)
-		.http2_keep_alive_interval(std::time::Duration::from_secs(30))
-		.http2_keep_alive_timeout(std::time::Duration::from_secs(10))
+) -> PeerClient {
+	let mut http = HttpConnector::new();
+	// A blackholed peer would otherwise hold a connection attempt for the kernel's SYN retry
+	// budget, about two minutes.
+	http.set_connect_timeout(Some(PEER_CONNECT_TIMEOUT));
+	// Peer streams carry small packets, which Nagle's algorithm would hold for an ACK.
+	http.set_nodelay(true);
+
+	Client::builder(TokioExecutor::new())
+		.timer(TokioTimer::new())
+		.pool_timer(TokioTimer::new())
+		.http2_only(true)
+		.http2_keep_alive_interval(Duration::from_secs(30))
+		.http2_keep_alive_timeout(Duration::from_secs(10))
 		.http2_initial_connection_window_size(connection_window_bytes)
 		.http2_initial_stream_window_size(stream_window_bytes)
-		.connector_layer(tower::util::MapResponseLayer::new(move |connection| {
+		.http2_max_concurrent_reset_streams(PEER_MAX_CONCURRENT_RESET_STREAMS)
+		.http2_max_local_error_reset_streams(PEER_MAX_LOCAL_ERROR_RESET_STREAMS)
+		.build(PeerConnector { http, lane })
+}
+
+/// Opens peer TCP connections and counts each in `http_peer_connections_opened_total`.
+#[derive(Clone)]
+struct PeerConnector {
+	http: HttpConnector,
+	lane: PeerLane,
+}
+
+impl tower::Service<http::Uri> for PeerConnector {
+	type Response = <HttpConnector as tower::Service<http::Uri>>::Response;
+	type Error = <HttpConnector as tower::Service<http::Uri>>::Error;
+	type Future = BoxFuture<'static, Result<Self::Response, Self::Error>>;
+
+	fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+		self.http.poll_ready(cx)
+	}
+
+	fn call(&mut self, uri: http::Uri) -> Self::Future {
+		let lane = self.lane;
+		let connecting = self.http.call(uri);
+		Box::pin(async move {
+			let connection = connecting.await?;
 			PEER_CONNECTIONS_OPENED
 				.with_label_values(&[lane.as_str()])
 				.inc();
-			connection
-		}))
-		.build()?)
+			Ok(connection)
+		})
+	}
 }
 
-impl HttpClient for ReqwestClient {
+impl HttpClient for PeerHttpClient {
 	fn execute_stream(&self, request: Request<HttpBody>) -> HttpFuture<'_, Response<HttpBody>> {
 		Box::pin(async move {
 			let client = self.streaming(request.extensions().get::<PeerRoute>());
-			let mut request = reqwest::Request::try_from(request.map(reqwest::Body::wrap_stream))?;
-			*request.timeout_mut() = None;
-			let response = client.execute(request).await.map_err(|error| {
+			let mut request = request.map(|body| {
+				StreamBody::new(body.map(|chunk| chunk.map(Frame::data))).boxed_unsync()
+			});
+			request
+				.headers_mut()
+				.entry(http::header::USER_AGENT)
+				.or_insert_with(|| self.user_agent.clone());
+
+			let response = client.request(request).await.map_err(|error| {
 				if error.is_connect() {
 					anyhow::Error::from(error).context(RequestNotSent)
 				} else {
@@ -196,16 +257,12 @@ impl HttpClient for ReqwestClient {
 				"streaming requires HTTP/2"
 			);
 
-			let mut builder = Response::builder()
-				.status(response.status())
-				.version(response.version());
-			*builder.headers_mut().expect("valid HTTP response builder") =
-				response.headers().clone();
-			let body = response
-				.bytes_stream()
-				.map(|result| result.map_err(anyhow::Error::from))
-				.boxed();
-			Ok(builder.body(body)?)
+			let response = response.map(|body| {
+				BodyDataStream::new(body)
+					.map(|chunk| chunk.map_err(anyhow::Error::from))
+					.boxed()
+			});
+			Ok(response)
 		})
 	}
 
@@ -331,7 +388,8 @@ impl HttpListener for Listener {
 /// streams one connection carries during a burst of actor starts.
 const PEER_MAX_PENDING_ACCEPT_RESET_STREAMS: usize = 65_536;
 
-/// Stream resets the peer server may send for peer errors on one connection.
+/// Stream resets a peer client or server may send for peer errors on one connection, counted
+/// for the connection's whole life.
 ///
 /// When this limit is reached, h2 also closes the connection with ENHANCE_YOUR_CALM. It
 /// uses the same value as the pending accept limit, for the same reason.

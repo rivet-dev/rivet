@@ -216,9 +216,13 @@ async fn sample_runtime_metrics(handle: tokio::runtime::Handle) {
 	let mut interval = tokio::time::interval(RUNTIME_METRICS_INTERVAL);
 	interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
-	// Tokio reports a cumulative busy duration per worker while a prometheus
-	// counter only advances by a delta.
-	let mut last_busy_nanos = vec![0u64; handle.metrics().num_workers()];
+	// Tokio reports cumulative totals while a prometheus counter only advances
+	// by a delta, so each total keeps its last reading.
+	let workers = handle.metrics().num_workers();
+	let mut last_busy_nanos = vec![0u64; workers];
+	let mut last_worker_totals = vec![WorkerTotals::default(); workers];
+	let mut last_runtime_totals = RuntimeTotals::default();
+	metrics::TOKIO_WORKER_COUNT.set(workers as i64);
 
 	loop {
 		interval.tick().await;
@@ -231,6 +235,21 @@ async fn sample_runtime_metrics(handle: tokio::runtime::Handle) {
 		metrics::TOKIO_BLOCKING_THREAD_COUNT.set(metrics.num_blocking_threads() as i64);
 		metrics::TOKIO_IDLE_BLOCKING_THREAD_COUNT.set(metrics.num_idle_blocking_threads() as i64);
 
+		let runtime_totals = RuntimeTotals::read(&metrics);
+		metrics::TOKIO_REMOTE_SCHEDULES_TOTAL.inc_by(counter_delta(
+			last_runtime_totals.remote_schedules,
+			runtime_totals.remote_schedules,
+		));
+		metrics::TOKIO_BUDGET_FORCED_YIELDS_TOTAL.inc_by(counter_delta(
+			last_runtime_totals.budget_forced_yields,
+			runtime_totals.budget_forced_yields,
+		));
+		metrics::TOKIO_IO_DRIVER_READY_EVENTS_TOTAL.inc_by(counter_delta(
+			last_runtime_totals.io_driver_ready_events,
+			runtime_totals.io_driver_ready_events,
+		));
+		last_runtime_totals = runtime_totals;
+
 		for worker in 0..metrics.num_workers() {
 			let label = worker.to_string();
 			let labels = [label.as_str()];
@@ -241,6 +260,23 @@ async fn sample_runtime_metrics(handle: tokio::runtime::Handle) {
 			metrics::TOKIO_WORKER_LOCAL_QUEUE_DEPTH
 				.with_label_values(&labels)
 				.set(metrics.worker_local_queue_depth(worker) as i64);
+
+			if let Some(last) = last_worker_totals.get_mut(worker) {
+				let current = WorkerTotals::read(&metrics, worker);
+				metrics::TOKIO_WORKER_POLLS_TOTAL
+					.with_label_values(&labels)
+					.inc_by(counter_delta(last.polls, current.polls));
+				metrics::TOKIO_WORKER_PARKS_TOTAL
+					.with_label_values(&labels)
+					.inc_by(counter_delta(last.parks, current.parks));
+				metrics::TOKIO_WORKER_NOOPS_TOTAL
+					.with_label_values(&labels)
+					.inc_by(counter_delta(last.noops, current.noops));
+				metrics::TOKIO_WORKER_STOLEN_TASKS_TOTAL
+					.with_label_values(&labels)
+					.inc_by(counter_delta(last.stolen_tasks, current.stolen_tasks));
+				*last = current;
+			}
 
 			let Some(last_busy_nanos) = last_busy_nanos.get_mut(worker) else {
 				continue;
@@ -253,6 +289,49 @@ async fn sample_runtime_metrics(handle: tokio::runtime::Handle) {
 				.inc_by(delta_nanos as f64 / 1_000_000_000.0);
 		}
 	}
+}
+
+/// The last reading of one worker's cumulative Tokio counters.
+#[derive(Clone, Copy, Default)]
+struct WorkerTotals {
+	polls: u64,
+	parks: u64,
+	noops: u64,
+	stolen_tasks: u64,
+}
+
+impl WorkerTotals {
+	fn read(metrics: &tokio::runtime::RuntimeMetrics, worker: usize) -> Self {
+		Self {
+			polls: metrics.worker_poll_count(worker),
+			parks: metrics.worker_park_count(worker),
+			noops: metrics.worker_noop_count(worker),
+			stolen_tasks: metrics.worker_steal_count(worker),
+		}
+	}
+}
+
+/// The last reading of the runtime-wide cumulative Tokio counters.
+#[derive(Clone, Copy, Default)]
+struct RuntimeTotals {
+	remote_schedules: u64,
+	budget_forced_yields: u64,
+	io_driver_ready_events: u64,
+}
+
+impl RuntimeTotals {
+	fn read(metrics: &tokio::runtime::RuntimeMetrics) -> Self {
+		Self {
+			remote_schedules: metrics.remote_schedule_count(),
+			budget_forced_yields: metrics.budget_forced_yield_count(),
+			io_driver_ready_events: metrics.io_driver_ready_count(),
+		}
+	}
+}
+
+/// The amount a cumulative Tokio counter advanced since its last reading.
+fn counter_delta(last: u64, current: u64) -> u64 {
+	current.saturating_sub(last)
 }
 
 fn poll_count_state(workers: usize, buckets: usize) -> Vec<Vec<AtomicU64>> {

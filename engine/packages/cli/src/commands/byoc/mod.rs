@@ -21,6 +21,7 @@ use crate::terminal::is_interactive;
 
 mod api;
 mod approval;
+mod break_glass;
 mod bucket;
 mod cluster;
 mod docker;
@@ -70,6 +71,9 @@ enum Commands {
 	/// Enterprise edition: review and approve the commands Rivet sends to your operator
 	#[command(subcommand)]
 	Ee(EeCommands),
+	/// Turn the operator's break glass on or off, or show it. Off by default: the standard
+	/// operator then refuses scripts; the enterprise operator waits for your approval
+	BreakGlass(break_glass::BreakGlassOpts),
 	/// Build and deploy your RivetKit app as Actor nodes to your cluster. Alias for `rivet byoc
 	/// nodes deploy`
 	Deploy(DeployOpts),
@@ -280,6 +284,7 @@ impl Opts {
 			Commands::Destroy(opts) => opts.execute().await,
 			Commands::Ee(EeCommands::Commands(opts)) => opts.execute().await,
 			Commands::Ee(EeCommands::Approve(opts)) => opts.execute().await,
+			Commands::BreakGlass(opts) => opts.execute().await,
 			Commands::Deploy(opts) => opts.execute().await,
 			Commands::Doctor(opts) => opts.execute().await,
 			Commands::Secret(opts) => opts.execute().await,
@@ -436,6 +441,49 @@ pub fn values_differ(
 	Ok(wanted != installed)
 }
 
+/// Whether the operator's break glass is on now, from the ConfigMap `rivet byoc break-glass`
+/// patches. No ConfigMap (a chart from before break glass) is off.
+async fn current_break_glass(kube: &Kube, namespace: &str) -> Result<bool> {
+	let output = tool_output(
+		"kubectl",
+		&kube.kubectl(&[
+			"get",
+			"configmap",
+			break_glass::CONFIG_MAP,
+			"--namespace",
+			namespace,
+			"--ignore-not-found",
+			"-o",
+			"json",
+		]),
+		None,
+	)
+	.await
+	.context("read the operator's break glass ConfigMap")?;
+	Ok(break_glass::parse_state(&output)?.unwrap_or(false))
+}
+
+/// `helm get values -o json` without `breakGlass`, which an upgrade carries from the cluster rather
+/// than from the values file.
+pub fn without_break_glass(installed_json: &str) -> Result<String> {
+	let mut installed: serde_json::Value =
+		serde_json::from_str(installed_json).context("helm get values printed no JSON")?;
+	if let Some(values) = installed.as_object_mut() {
+		values.remove("breakGlass");
+	}
+	Ok(installed.to_string())
+}
+
+/// The values file without `breakGlass`, for the same comparison as [`without_break_glass`].
+pub fn without_break_glass_yaml(values_yaml: &str) -> Result<String> {
+	let mut values: serde_json::Value =
+		serde_yaml::from_str(values_yaml).context("the values file is not YAML")?;
+	if let Some(values) = values.as_object_mut() {
+		values.remove("breakGlass");
+	}
+	serde_yaml::to_string(&values).context("write the values file back")
+}
+
 /// After an apply, `helm upgrade`s the installed Engine and operator charts, every time, so a
 /// template change reaches the cluster even when the kit's chart version was not bumped. An
 /// upgrade that changes nothing restarts nothing. It says what changed only for a newer chart or
@@ -486,12 +534,28 @@ async fn upgrade_charts(root: &Path, found: &cluster::Cluster, rerun: &str) -> R
 		} else {
 			Vec::new()
 		};
+		// Break glass lives in the ConfigMap `rivet byoc break-glass` patches. The values file only
+		// holds the tfvars' setting at install, so the upgrade carries the cluster's current setting
+		// instead of resetting it, and it never counts as a changed setting.
+		let break_glass = if release == "rivet-operator" {
+			Some(format!(
+				"breakGlass.enabled={}",
+				current_break_glass(&kube, namespace).await?
+			))
+		} else {
+			None
+		};
+		let installed_values = without_break_glass(&installed_values)?;
+		let values_yaml = without_break_glass_yaml(&values_yaml)?;
 		if release == "rivet-operator" {
 			adopt_deploy_info(&kube, &found.actor_node_namespace, namespace).await?;
 		}
 		let newer = chart_is_newer(&wanted, &installed);
 		let settings_changed = values_differ(&values_yaml, &installed_values, &set)?;
-		let args: Vec<&str> = upgrade.iter().map(String::as_str).collect();
+		let mut args: Vec<&str> = upgrade.iter().map(String::as_str).collect();
+		if let Some(break_glass) = &break_glass {
+			args.extend(["--set", break_glass.as_str()]);
+		}
 		// Helm's output (its summary, the chart's notes for people running Helm themselves, and
 		// cluster warnings) is shown only when the upgrade fails, followed by the refusal in
 		// plain words.

@@ -284,6 +284,7 @@ export class Pools {
                 actor_eviction_period: request.actorEvictionPeriod,
                 actor_eviction_rate: request.actorEvictionRate,
                 metadata: request.metadata,
+                scale_up_experimental: request.scaleUpExperimental != null ? serializers.PoolScaleUp.jsonOrThrow(request.scaleUpExperimental, { unrecognizedObjectKeys: "strip" }) : request.scaleUpExperimental,
             },
             timeoutMs: requestOptions?.timeoutInSeconds != null ? requestOptions.timeoutInSeconds * 1000 : 180000,
             maxRetries: requestOptions?.maxRetries,

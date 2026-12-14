@@ -33,6 +33,25 @@ const ROLLOUT_POLL_ATTEMPTS: u32 = 450;
 const UPLOAD_READY_INTERVAL: Duration = Duration::from_secs(10);
 const UPLOAD_READY_ATTEMPTS: u32 = 60;
 
+/// The context of a failure after which the same command is safe to run again.
+#[derive(Debug)]
+pub struct TemporaryFailure;
+
+impl std::fmt::Display for TemporaryFailure {
+	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+		f.write_str("temporary failure; it is safe to run this command again")
+	}
+}
+
+/// Marks a transient failure of a step that is safe to repeat.
+fn retryable(error: anyhow::Error) -> anyhow::Error {
+	if v2::is_transient(&error) {
+		error.context(TemporaryFailure)
+	} else {
+		error
+	}
+}
+
 pub struct ClusterDeploy {
 	pub cluster: String,
 	pub pool: String,
@@ -68,7 +87,9 @@ pub fn deployed_env(
 pub async fn deploy(cloud: &CloudClient, opts: ClusterDeploy) -> Result<()> {
 	let cluster = opts.cluster.as_str();
 	let pool = opts.pool.as_str();
-	let region = v2::resolve_region(cloud, cluster, opts.region).await?;
+	let region = v2::resolve_region(cloud, cluster, opts.region)
+		.await
+		.map_err(retryable)?;
 
 	// Check the variables before the build, so a missing secret does not
 	// surface only after a long build and upload.
@@ -77,10 +98,13 @@ pub async fn deploy(cloud: &CloudClient, opts: ClusterDeploy) -> Result<()> {
 		EnvValue::String(_) => false,
 	});
 	if names_secret {
-		let secrets = v2::list_secrets(cloud, cluster).await?;
+		let secrets = v2::list_secrets(cloud, cluster).await.map_err(retryable)?;
 		check_secrets_exist(cluster, &opts.env, &secrets)?;
 	}
 
+	// After an upload, running the command again would upload a second build.
+	let uploads = opts.build.is_none();
+	let before_rollout = |error| if uploads { error } else { retryable(error) };
 	let build_id = match opts.build {
 		Some(build_id) => build_id,
 		None => {
@@ -97,11 +121,15 @@ pub async fn deploy(cloud: &CloudClient, opts: ClusterDeploy) -> Result<()> {
 
 	// A pool refuses a build until its boot image is ready, including one passed
 	// with --build that is still being prepared.
-	wait_for_build(cloud, cluster, &build_id).await?;
+	wait_for_build(cloud, cluster, &build_id)
+		.await
+		.map_err(before_rollout)?;
 
 	// The upsert replaces the allowlist, so an existing pool's is sent back,
 	// and the variables this deploy sets are merged into the pool's own.
-	let existing = v2::find_runner_pool(cloud, cluster, &region, pool).await?;
+	let existing = v2::find_runner_pool(cloud, cluster, &region, pool)
+		.await
+		.map_err(before_rollout)?;
 	let (cidr_allowlist, current_env) = match existing {
 		Some(pool) => (pool.cidr_allowlist, pool.env),
 		None => (Vec::new(), BTreeMap::new()),
@@ -129,11 +157,7 @@ pub async fn deploy(cloud: &CloudClient, opts: ClusterDeploy) -> Result<()> {
 			"unpinned variables a rollback had pinned; they now take the secret's latest version"
 		);
 	}
-	wait_for_rollout(cloud, cluster, &region, pool, &build_id).await?;
-	if let Some(url) = v2::find_runner_pool(cloud, cluster, &region, pool)
-		.await?
-		.and_then(|pool| pool.endpoints.public)
-	{
+	if let Some(url) = wait_for_rollout(cloud, cluster, &region, pool, &build_id).await? {
 		tracing::info!(%pool, %url, "deployed; the pool serves the app's PORT at this URL");
 	}
 
@@ -248,8 +272,10 @@ async fn upload_build(
 		);
 	}
 
-	let build =
-		create_build_when_ready(cloud, cluster, image_ref, content_length, &content_md5).await?;
+	// A failed create may leave a build behind, but without an upload no pool can run it.
+	let build = create_build_when_ready(cloud, cluster, image_ref, content_length, &content_md5)
+		.await
+		.map_err(retryable)?;
 	tracing::info!(build_id = %build.build_id, content_length, "uploading build");
 	v2::upload_build(cloud, &build.upload_url, &tar, content_length, &content_md5).await?;
 	let completed = v2::complete_build(cloud, cluster, &build.build_id).await?;
@@ -392,13 +418,14 @@ fn failure_message(build_id: &str, failure: Option<&BuildFailure>) -> String {
 	)
 }
 
+/// Waits until every machine runs the build, then returns the pool's public URL.
 async fn wait_for_rollout(
 	cloud: &CloudClient,
 	cluster: &str,
 	region: &str,
 	pool: &str,
 	build_id: &str,
-) -> Result<()> {
+) -> Result<Option<String>> {
 	let mut last_message: Option<String> = None;
 	for _ in 0..ROLLOUT_POLL_ATTEMPTS {
 		let current = v2::find_runner_pool(cloud, cluster, region, pool)
@@ -409,7 +436,7 @@ async fn wait_for_rollout(
 		}
 		let status = current.status;
 		if status.rolled_out() {
-			return Ok(());
+			return Ok(current.endpoints.public);
 		}
 		match status.state {
 			State::Deleting => bail!("runner pool {pool} is being deleted"),

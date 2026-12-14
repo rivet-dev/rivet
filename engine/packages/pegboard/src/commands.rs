@@ -1,5 +1,6 @@
 //! Routed commands execute under a shared partition mutex and acknowledge durability.
 use crate::actor_machine::{ActorStateMachine, Event, State, executor::Executor};
+use crate::envoy_lb::EnvoyLoadBalancer;
 use crate::errors::MigrateFromV2Unsupported;
 use crate::keys;
 use crate::keys::kv::at_write_version;
@@ -156,10 +157,12 @@ pub fn register(
 	ctx: &EngineContext,
 ) -> Result<()> {
 	let concurrency = &ctx.config().pegboard().command_concurrency;
+	let envoy_lb = Arc::new(EnvoyLoadBalancer::default());
 	let ctx2 = ctx.clone();
+	let lb = envoy_lb.clone();
 	registry
 		.register_with_concurrency::<ActorCreate>(concurrency.actor(), move |db, request| {
-			actor_create_handler(ctx2.clone(), db, request)
+			actor_create_handler(ctx2.clone(), lb.clone(), db, request)
 		})?;
 	let ctx2 = ctx.clone();
 	registry.register_snapshot_read::<ActorRead>(
@@ -168,21 +171,26 @@ pub fn register(
 		move |db, request| actor_read_handler(ctx2.clone(), db, request),
 	)?;
 	let ctx2 = ctx.clone();
+	let lb = envoy_lb.clone();
 	registry.register_with_concurrency::<ActorEvent>(
 		concurrency.actor_event(),
-		move |db, request| actor_event_handler(ctx2.clone(), db, request),
+		move |db, request| actor_event_handler(ctx2.clone(), lb.clone(), db, request),
 	)?;
 
 	let ctx2 = ctx.clone();
+	let lb = envoy_lb.clone();
 	registry.register_with_concurrency::<ActorMigrateFromV2Begin>(
 		concurrency.actor_event(),
-		move |db, request| actor_migrate_from_v2_begin_handler(ctx2.clone(), db, request),
+		move |db, request| {
+			actor_migrate_from_v2_begin_handler(ctx2.clone(), lb.clone(), db, request)
+		},
 	)?;
 
 	let ctx2 = ctx.clone();
+	let lb = envoy_lb.clone();
 	registry.register_with_concurrency::<ActorAlarm>(
 		concurrency.actor_event(),
-		move |db, request| actor_alarm_handler(ctx2.clone(), db, request),
+		move |db, request| actor_alarm_handler(ctx2.clone(), lb.clone(), db, request),
 	)?;
 
 	registry.register_snapshot_read::<LegacyActorAlarmRead>(
@@ -202,6 +210,7 @@ pub fn register(
 /// is woken as by `TryStart`, keeping its own `init` including its input.
 async fn actor_create_handler(
 	ctx: EngineContext,
+	envoy_lb: Arc<EnvoyLoadBalancer>,
 	db: KvHandle,
 	request: wire::ActorCreateRequest,
 ) -> Result<wire::ActorCreateResponse> {
@@ -233,7 +242,7 @@ async fn actor_create_handler(
 		Method::GetOrCreate {
 			state: default_state(&ctx, &request.init),
 		},
-		Arc::new(Executor::new(&ctx, db, group, actor_id)),
+		Arc::new(Executor::new(&ctx, envoy_lb, db, group, actor_id)),
 		Event(wire::ActorEvent::Create(wire::Create {
 			init: request.init,
 			waiter: request.waiter.clone(),
@@ -243,7 +252,11 @@ async fn actor_create_handler(
 	.await?;
 
 	Ok(wire::ActorCreateResponse {
-		outcome: try_start_outcome(&state, request.waiter.as_ref()),
+		outcome: try_start_outcome(
+			&state,
+			request.waiter.as_ref(),
+			ctx.config().pegboard().actor_start_waiters_capacity(),
+		),
 	})
 }
 
@@ -288,6 +301,7 @@ fn default_state(ctx: &EngineContext, init: &wire::ActorCreateData) -> State {
 /// refused before anything is written while the cluster cannot store a held actor.
 async fn actor_migrate_from_v2_begin_handler(
 	ctx: EngineContext,
+	envoy_lb: Arc<EnvoyLoadBalancer>,
 	db: KvHandle,
 	request: wire::MigrateFromV2Begin,
 ) -> Result<wire::ActorMigrateFromV2BeginResponse> {
@@ -300,7 +314,7 @@ async fn actor_migrate_from_v2_begin_handler(
 		Method::GetOrCreate {
 			state: default_state(&ctx, &request.init),
 		},
-		Arc::new(Executor::new(&ctx, db, group, actor_id)),
+		Arc::new(Executor::new(&ctx, envoy_lb, db, group, actor_id)),
 		Event(wire::ActorEvent::MigrateFromV2(
 			wire::MigrateFromV2::MigrateFromV2Begin(request),
 		)),
@@ -330,9 +344,12 @@ fn ensure_actor_version(db: &KvHandle, required_version: u16) -> Result<()> {
 	Ok(())
 }
 
+/// The answer to an event that carried `waiter`, read from the state the event left.
+/// `start_waiters_capacity` is the cap the transition stored the waiter under.
 fn try_start_outcome(
 	state: &wire::ActorState,
 	waiter: Option<&wire::StartWaiter>,
+	start_waiters_capacity: u32,
 ) -> wire::TryStartOutcome {
 	// Legacy: a wake of an actor the backfill is moving started nothing; a running one still
 	// serves until the backfill's sleep stops it.
@@ -340,7 +357,8 @@ fn try_start_outcome(
 		wire::ActorPhase::Initializing(_)
 		| wire::ActorPhase::Starting(_)
 		| wire::ActorPhase::Stopping(_)
-		| wire::ActorPhase::Sleeping(_) => true,
+		| wire::ActorPhase::Sleeping(_)
+		| wire::ActorPhase::PendingScaleUp(_) => true,
 		// A held actor is V2's to serve, which its own outcome below says.
 		wire::ActorPhase::Running(_)
 		| wire::ActorPhase::Destroying(_)
@@ -383,11 +401,23 @@ fn try_start_outcome(
 		wire::ActorPhase::DelegatedToV2 => wire::TryStartOutcome::TryStartDelegatedToV2,
 		wire::ActorPhase::Initializing(_)
 		| wire::ActorPhase::Stopping(_)
-		| wire::ActorPhase::Sleeping(_) => {
-			if waiter.is_some_and(|waiter| !crate::actor_machine::has_start_waiter(state, waiter)) {
-				return wire::TryStartOutcome::TryStartFull;
+		| wire::ActorPhase::Sleeping(_)
+		| wire::ActorPhase::PendingScaleUp(_) => {
+			let stored =
+				waiter.is_none_or(|waiter| crate::actor_machine::has_start_waiter(state, waiter));
+			if stored {
+				return wire::TryStartOutcome::TryStartWaiting;
 			}
-			wire::TryStartOutcome::TryStartWaiting
+			// A waiter is left out only of a full list, and a full list stays full through the
+			// transition. A sleeping actor that dropped every waiter, this one included, with
+			// room to spare told them its pool has no nodes; no other path empties the list of
+			// an actor that stays asleep.
+			let room_left = state.start_waiters.len() < start_waiters_capacity as usize;
+			let sleeping = matches!(&state.phase, wire::ActorPhase::Sleeping(_));
+			if sleeping && room_left {
+				return wire::TryStartOutcome::TryStartNoNodes;
+			}
+			wire::TryStartOutcome::TryStartFull
 		}
 	}
 }
@@ -503,6 +533,7 @@ async fn legacy_row_alarm_unix_ms(snapshot: &mut Transaction) -> Result<Option<i
 
 async fn actor_event_handler(
 	ctx: EngineContext,
+	envoy_lb: Arc<EnvoyLoadBalancer>,
 	db: KvHandle,
 	event: wire::ActorEvent,
 ) -> Result<wire::ActorEventResponse> {
@@ -531,7 +562,8 @@ async fn actor_event_handler(
 		| wire::ActorEvent::LegacyMarkMoving(_)
 		| wire::ActorEvent::LegacyClearMoving(_)
 		| wire::ActorEvent::LegacyMoveDestroy(_)
-		| wire::ActorEvent::LegacyMoveAbandon(_) => None,
+		| wire::ActorEvent::LegacyMoveAbandon(_)
+		| wire::ActorEvent::ScaleUpResponse(_) => None,
 	};
 
 	let envoy_epoch = match &event {
@@ -554,14 +586,15 @@ async fn actor_event_handler(
 		| wire::ActorEvent::LegacyClearMoving(_)
 		| wire::ActorEvent::LegacyMoveDestroy(_)
 		| wire::ActorEvent::LegacyMoveAbandon(_)
-		| wire::ActorEvent::MigrateFromV2(_) => None,
+		| wire::ActorEvent::MigrateFromV2(_)
+		| wire::ActorEvent::ScaleUpResponse(_) => None,
 	};
 
 	let State(state) = rivet_state_machine_durable::Runner::process_event(
 		&ctx,
 		db.clone(),
 		Method::Get,
-		Arc::new(Executor::new(&ctx, db.clone(), group, actor_id)),
+		Arc::new(Executor::new(&ctx, envoy_lb, db.clone(), group, actor_id)),
 		Event(event),
 	)
 	.await?;
@@ -574,7 +607,13 @@ async fn actor_event_handler(
 	}
 
 	Ok(wire::ActorEventResponse {
-		outcome: waiter.map(|waiter| try_start_outcome(&state, waiter.as_ref())),
+		outcome: waiter.map(|waiter| {
+			try_start_outcome(
+				&state,
+				waiter.as_ref(),
+				ctx.config().pegboard().actor_start_waiters_capacity(),
+			)
+		}),
 	})
 }
 
@@ -615,6 +654,7 @@ async fn legacy_refuses_envoy_event(
 /// retries it against the current owner.
 async fn actor_alarm_handler(
 	ctx: EngineContext,
+	envoy_lb: Arc<EnvoyLoadBalancer>,
 	db: KvHandle,
 	request: rivet_data::generated::pegboard_actor_alarm_v1::ActorAlarmRequest,
 ) -> Result<wire::ActorEventResponse> {
@@ -628,7 +668,7 @@ async fn actor_alarm_handler(
 	rivet_state_machine_durable::Runner::<ActorStateMachine>::process_alarm(
 		&ctx,
 		db.clone(),
-		Arc::new(Executor::new(&ctx, db, group, actor_id)),
+		Arc::new(Executor::new(&ctx, envoy_lb, db, group, actor_id)),
 		request.revision,
 	)
 	.await?;

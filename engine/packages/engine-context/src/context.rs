@@ -1,14 +1,12 @@
 use std::{
 	any::Any,
-	collections::BTreeMap,
 	sync::{Arc, OnceLock},
 };
 
 use anyhow::*;
 use depot_client::Client as DepotClient;
-use parking_lot::Mutex;
 use rivet_config::Config;
-use rivet_data::generated::{pegboard_namespace_v1 as ns, shared_depot_types_v1::VolumeKey};
+use rivet_data::generated::pegboard_namespace_v1 as ns;
 use rivet_topology::topology::Topology;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
@@ -87,27 +85,22 @@ impl CachedNamespace {
 pub struct EngineAdapters {
 	pub fs: rivet_env::fs::Fs,
 	pub object_stores: ObjectStores,
+	/// The HTTP/2 client for engine workers found through topology. Never for outside servers.
 	pub http: Arc<dyn rivet_env::capabilities::http::HttpClient>,
-	/// HTTP and WebSocket clients for servers outside the cluster.
+	/// Clients for servers outside the cluster whose URLs come from the operator's engine config,
+	/// such as the V2 deployment a migration from V2 proxies to and lists actors through. These
+	/// destinations are trusted like the config itself and often sit on a private network, so no
+	/// destination policy applies, and WebSockets are allowed. Never pass a URL a user supplied:
+	/// use `external_http` for those. Engine workers are reached through `http`.
+	pub operator_http: Arc<dyn rivet_env::capabilities::http::ExternalHttpClient>,
+	/// Clients for servers at URLs users supply, such as a node pool's scale-up endpoint. Every
+	/// request is screened by the `outbound` destination policy, both its URL and every address
+	/// it connects to, so a user cannot aim the engine at internal addresses. HTTP only, with no
+	/// redirects and no WebSockets. Use this for any URL that reached the engine through an API
+	/// or a user-written record.
 	pub external_http: Arc<dyn rivet_env::capabilities::http::ExternalHttpClient>,
 	pub http_server: Arc<dyn rivet_env::capabilities::http::HttpServer>,
 	pub depot_databases: Arc<dyn rivet_env::capabilities::slatedb::SlateDbFactory>,
-}
-
-#[derive(Default)]
-struct EnvoyLoadEstimates {
-	window: u64,
-	pools: BTreeMap<VolumeKey, BTreeMap<String, u32>>,
-}
-
-impl EnvoyLoadEstimates {
-	fn for_pool(&mut self, pool: &VolumeKey, window: u64) -> &mut BTreeMap<String, u32> {
-		if window > self.window {
-			self.window = window;
-			self.pools.clear();
-		}
-		self.pools.entry(pool.clone()).or_default()
-	}
 }
 
 // Context clones share capabilities; EngineBackground owns process task lifetime.
@@ -118,13 +111,13 @@ pub(crate) struct EngineContextInner {
 	pub(crate) depot_databases: Arc<dyn rivet_env::capabilities::slatedb::SlateDbFactory>,
 	pub(crate) shutdown: rivet_env::capabilities::shutdown::Shutdown,
 	pub(crate) http: Arc<dyn rivet_env::capabilities::http::HttpClient>,
+	pub(crate) operator_http: Arc<dyn rivet_env::capabilities::http::ExternalHttpClient>,
 	pub(crate) external_http: Arc<dyn rivet_env::capabilities::http::ExternalHttpClient>,
 	pub(crate) http_server: Arc<dyn rivet_env::capabilities::http::HttpServer>,
 	pub(crate) config: Config,
 	pub(crate) node_id: NodeId,
 	pub(crate) worker_identity: rivet_topology::worker::WorkerIdentity,
 	background_started: AtomicBool,
-	envoy_load_estimates: Mutex<EnvoyLoadEstimates>,
 	/// Namespace states by name. Names never change or disappear, so an entry is permanent;
 	/// its phase is re-read by the caller once it is older than the namespace status TTL.
 	namespaces: scc::HashMap<String, CachedNamespace>,
@@ -385,6 +378,7 @@ impl EngineContext {
 	pub fn jwt(&self) -> &rivet_auth_jwt::runtime::Cache {
 		&self.0.jwt
 	}
+
 	#[tracing::instrument(skip_all)]
 	pub async fn new(
 		env: Arc<dyn rivet_env::Env>,
@@ -411,6 +405,7 @@ impl EngineContext {
 			fs,
 			object_stores,
 			http,
+			operator_http,
 			external_http,
 			http_server,
 			depot_databases,
@@ -457,7 +452,7 @@ impl EngineContext {
 			topology,
 		};
 		let filesystem_cache = depot_client::filesystem::CacheBudget::new(
-			config.depot().filesystem.max_process_cache_bytes,
+			config.depot().filesystem.max_process_cache_bytes(),
 		);
 		let legacy_backfill_name_tasks = rivet_env::TaskScope::new(env.clone());
 		let namespace_refresh_tasks = rivet_env::TaskScope::new(env.clone());
@@ -471,6 +466,7 @@ impl EngineContext {
 				fs,
 				depot_databases,
 				http,
+				operator_http,
 				external_http,
 				http_server,
 				env,
@@ -479,7 +475,6 @@ impl EngineContext {
 				node_id,
 				worker_identity,
 				background_started: AtomicBool::new(false),
-				envoy_load_estimates: Default::default(),
 				namespaces: Default::default(),
 				group_names: Default::default(),
 				legacy_backfill_names: Default::default(),
@@ -756,16 +751,6 @@ impl EngineContext {
 		entry
 	}
 
-	/// Shares one window of estimated loads among this process's picks for a pool.
-	pub fn with_envoy_load_estimates<T>(
-		&self,
-		pool: &VolumeKey,
-		window: u64,
-		pick: impl FnOnce(&mut BTreeMap<String, u32>) -> T,
-	) -> T {
-		pick(self.0.envoy_load_estimates.lock().for_pool(pool, window))
-	}
-
 	pub fn env(&self) -> &Arc<dyn rivet_env::Env> {
 		&self.0.env
 	}
@@ -832,8 +817,20 @@ impl EngineContext {
 		self.0.fs.clone()
 	}
 
-	/// Clients for servers outside the cluster, such as the V2 deployment a migration from V2
-	/// proxies to.
+	/// Clients for servers outside the cluster whose URLs come from the operator's engine config,
+	/// such as the V2 deployment a migration from V2 proxies to and lists actors through. These
+	/// destinations are trusted like the config itself and often sit on a private network, so no
+	/// destination policy applies, and WebSockets are allowed. Never pass a URL a user supplied:
+	/// use `external_http` for those. Engine workers are reached through `http`.
+	pub fn operator_http(&self) -> Arc<dyn rivet_env::capabilities::http::ExternalHttpClient> {
+		self.0.operator_http.clone()
+	}
+
+	/// Clients for servers at URLs users supply, such as a node pool's scale-up endpoint. Every
+	/// request is screened by the `outbound` destination policy, both its URL and every address
+	/// it connects to, so a user cannot aim the engine at internal addresses. HTTP only, with no
+	/// redirects and no WebSockets. Use this for any URL that reached the engine through an API
+	/// or a user-written record.
 	pub fn external_http(&self) -> Arc<dyn rivet_env::capabilities::http::ExternalHttpClient> {
 		self.0.external_http.clone()
 	}

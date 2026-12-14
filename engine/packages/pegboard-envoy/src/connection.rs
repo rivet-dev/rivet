@@ -22,7 +22,7 @@ use rivet_envoy_protocol as p;
 use rivetkit_shared_types::actor_key;
 use std::sync::{
 	Arc,
-	atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering},
+	atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, Ordering},
 };
 use tokio::sync::{Mutex, mpsc};
 use universalpubsub::{RequestClass, Turn, Turns};
@@ -71,6 +71,10 @@ struct Connection {
 	queue_pressure: Arc<crate::queue::QueuePressure>,
 	/// Unix time of the last pong, or of the connection's start before the first one.
 	last_pong_unix_ms: AtomicI64,
+	/// Actor generations the envoy last reported hosting, in its metadata or a pong. An envoy
+	/// older than [`pegboard::envoy_protocol::ACTOR_COUNT_PROTOCOL_VERSION`] reports none, and
+	/// its messages upgrade with zero, which [`allocation_load`] never reads.
+	reported_actor_count: AtomicU32,
 	/// Boot time of the last pong, or of the connection's start before the first one. The pong
 	/// watchdog uses this monotonic clock, so a wall-clock step cannot move its deadline.
 	last_pong_boot_ms: AtomicU64,
@@ -99,6 +103,15 @@ struct Connection {
 }
 
 impl Connection {
+	/// The actor count allocation weighs this envoy by; see [`allocation_load`].
+	fn allocation_load(&self) -> u32 {
+		allocation_load(
+			self.version,
+			self.reported_actor_count.load(Ordering::Acquire),
+			self.actor_handle_budget.in_use(),
+		)
+	}
+
 	/// Admission is not delivery. Lifecycle callers use this only after their durable
 	/// delivery or proof that ownership ended; writer pressure retains the ACK.
 	async fn ack_events(&self, checkpoints: Vec<p::ActorCheckpoint>) -> Result<()> {
@@ -257,6 +270,7 @@ pub async fn run(
 		event_failure,
 		queue_pressure,
 		last_pong_unix_ms: AtomicI64::new(now),
+		reported_actor_count: AtomicU32::new(0),
 		last_pong_boot_ms: AtomicU64::new(started.boot_ms),
 		ping,
 		gateway_handles: scc::HashMap::new(),
@@ -1530,7 +1544,7 @@ where
 					}
 				};
 				match msg {
-					p::ToRivet::ToRivetPong(_) => record_pong(ctx, conn)?,
+					p::ToRivet::ToRivetPong(pong) => record_pong(ctx, conn, &pong)?,
 					// Acks are held here, off the ordered dispatcher, so they never wait behind
 					// event delivery. A later running or stopped report discards one in the
 					// dispatcher, which reads frames after this reader.
@@ -1602,8 +1616,23 @@ fn control_send_error<T>(error: mpsc::error::TrySendError<T>) -> anyhow::Error {
 	}
 }
 
-fn record_pong(ctx: &EngineContext, conn: &Connection) -> Result<()> {
+/// The actor count allocation weighs an envoy by: what the envoy reports hosting, or the actor
+/// handles its connection holds when its protocol version predates the report. The report is
+/// right after a reconnect to another worker, where the envoy runs actors this connection holds
+/// no handle for, and a handle that outlives its actor does not count. Starts the envoy has not
+/// reported yet are covered by the allocator's own estimates until the report catches up.
+fn allocation_load(protocol_version: u16, reported: u32, handles: usize) -> u32 {
+	if protocol_version >= pegboard::envoy_protocol::ACTOR_COUNT_PROTOCOL_VERSION {
+		reported
+	} else {
+		u32::try_from(handles).unwrap_or(u32::MAX)
+	}
+}
+
+fn record_pong(ctx: &EngineContext, conn: &Connection, pong: &p::ToRivetPong) -> Result<()> {
 	let now = ctx.env().clock().observe()?;
+	conn.reported_actor_count
+		.store(pong.actor_count, Ordering::Release);
 	conn.last_pong_unix_ms.store(now.unix_ms, Ordering::Release);
 	conn.last_pong_boot_ms.store(now.boot_ms, Ordering::Release);
 	Ok(())
@@ -1625,6 +1654,11 @@ async fn handle_ws_msg(
 				.into_keys()
 				.map(|name| name.to_string())
 				.collect();
+
+			// The count is in place before the connect's first index write, so an envoy that
+			// reconnects with running actors is weighed by them from the start.
+			conn.reported_actor_count
+				.store(metadata.actor_count, Ordering::Release);
 
 			// Init waits for the connect writes. Init clears the envoy's lost timer, and until
 			// the record names this connection, commands and gateway requests still go to the
@@ -1678,7 +1712,7 @@ async fn handle_ws_msg(
 				}))
 				.await?;
 		}
-		p::ToRivet::ToRivetPong(_) => record_pong(ctx, conn)?,
+		p::ToRivet::ToRivetPong(pong) => record_pong(ctx, conn, &pong)?,
 		p::ToRivet::ToRivetStopping => {
 			// The record is written first so a heartbeat racing this cannot re-enter the index.
 			write_record(ctx, conn, false, |entry| {
@@ -2892,7 +2926,7 @@ async fn started_elsewhere(conn: &Connection, actor_id: &str, epoch: u32) -> Res
 			Some(wire::ActorPhase::Running(_)) | Some(wire::ActorPhase::Stopping(_)) => true,
 			Some(wire::ActorPhase::Starting(_))
 			| Some(wire::ActorPhase::Initializing(_))
-			| Some(wire::ActorPhase::Sleeping(_))
+			| Some(wire::ActorPhase::Sleeping(_) | wire::ActorPhase::PendingScaleUp(_))
 			| Some(wire::ActorPhase::Destroying(_))
 			| Some(wire::ActorPhase::Destroyed)
 			| Some(wire::ActorPhase::MigratingFromV2(_))
@@ -3076,6 +3110,7 @@ fn record_owner(
 		| wire::ActorPhase::Stopping(wire::Stopping { allocation, .. }) => allocation,
 		wire::ActorPhase::Initializing(_)
 		| wire::ActorPhase::Sleeping(_)
+		| wire::ActorPhase::PendingScaleUp(_)
 		| wire::ActorPhase::Destroying(_)
 		| wire::ActorPhase::Destroyed
 		| wire::ActorPhase::MigratingFromV2(_)

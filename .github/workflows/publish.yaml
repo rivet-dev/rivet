@@ -381,6 +381,10 @@ jobs:
   publish:
     needs: [context, build, build-wasm, docker-images]
     name: "Publish"
+    # Check release candidates after any concurrent stable publish has finished.
+    concurrency:
+      group: ${{ needs.context.outputs.trigger == 'release' && 'publish-release' || format('publish-preview-{0}', github.run_id) }}
+      queue: max
     # build-wasm / docker-images are skipped (not 'success') when their target
     # is out of scope for a selective preview; treat skipped as acceptable.
     if: |
@@ -401,6 +405,28 @@ jobs:
           # Need history for tag operations in the release tail.
           fetch-depth: 0
           lfs: ${{ needs.context.outputs.trigger == 'release' }}
+      - name: Reject release candidates after stable
+        if: needs.context.outputs.trigger == 'release'
+        env:
+          RELEASE_VERSION: ${{ needs.context.outputs.version }}
+        run: |
+          [[ "$RELEASE_VERSION" =~ ^[[:space:]]*v?([0-9]+\.[0-9]+\.[0-9]+)-rc ]] || exit 0
+          stable=${BASH_REMATCH[1]}
+          if ! git show-ref --verify --quiet "refs/tags/v$stable"; then
+            # npm can have the stable version before the workflow pushes its tag.
+            status=$(curl -sS --head --output /dev/null --write-out '%{http_code}' \
+              --max-time 10 "https://registry.npmjs.org/rivetkit/$stable") || status="no HTTP response"
+            case "$status" in
+              404) exit 0 ;;
+              200) ;;
+              *)
+                echo "::error::Could not verify rivetkit@$stable on npm ($status). Check access to registry.npmjs.org from the runner, then rerun the failed Publish job."
+                exit 1
+                ;;
+            esac
+          fi
+          echo "::error::Stable $stable has shipped. Choose an unreleased patch and its next unused RC number. In the public rivet-dev/rivet release checkout, run pnpm --filter=publish release --version X.Y.Z-rc.N --no-latest with the new version."
+          exit 1
       - run: corepack enable
       - uses: actions/setup-node@v4
         with:

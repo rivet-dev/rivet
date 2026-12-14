@@ -65,6 +65,7 @@ curl -X PUT "$RIVET_API/pools/gpu?namespace=$RIVET_NAMESPACE" \
 | `actor_eviction_period` | `u32` (seconds) | `0` | Window after the delay over which a draining node's actors are evicted. Every actor has been evicted by its end. `0` evicts them all at once. |
 | `actor_eviction_rate` | `f32` (actors/sec) | `1.0` | Slowest pace of eviction once it is underway. Eviction goes faster when the period requires it, so the rate only shortens a drain. |
 | `metadata` | `object` | none | Your own JSON metadata, up to 16 KiB. |
+| `scale_up_experimental` | `object` | none | Experimental. Endpoint the control plane calls when an actor finds no node in the pool. See [Scale up on demand](#scale-up-on-demand). |
 
 ### Tuning eviction
 
@@ -81,6 +82,34 @@ A longer period spreads the reschedule load of a large node further. Raise `acto
 When a node shuts down, for example during a rolling deploy, it stops accepting new actors and the control plane stops its actors for it, paced by the pool's eviction settings, so a deploy does not move every actor of a node at once. They wake on other nodes on their next request. Every actor has been asked to stop once `actor_eviction_delay` plus `actor_eviction_period` have passed, and each still has the actor stop threshold (30 seconds by default) to finish.
 
 A node therefore needs the eviction delay plus the period plus the actor stop threshold to shut down. RivetKit waits that long by default, and whatever supervises the node must allow it too, for example with Kubernetes `terminationGracePeriodSeconds`.
+
+### Scale up on demand
+
+<Warning>
+Scale up on demand is experimental. Its configuration and behavior may change in any release, which is why the field is named `scale_up_experimental`.
+</Warning>
+
+Set `scale_up_experimental` to have the control plane ask your autoscaler for capacity when an actor has nowhere to run:
+
+```bash
+curl -X PUT "$RIVET_API/pools/default?namespace=$RIVET_NAMESPACE" \
+  -H "Authorization: Bearer $RIVET_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "scale_up_experimental": {
+      "url": "https://autoscaler.example.com/scale?token=SECRET",
+      "timeout_ms": 30000
+    }
+  }'
+```
+
+When a request, create, alarm or retry finds no connected node in the pool, the control plane sends one `POST` to `url` per actor with a JSON body of `namespace`, `pool`, `actor_name` and `actor_id`. While the call is pending, the actor is pending a scale-up: requests, alarms and retries that arrive wait for the same call instead of looking for a node themselves, and the actor lists with `pending_scale_up_ts` set to when the call started. Once the endpoint answers, with any status, or `timeout_ms` (default 30 seconds, at most 5 minutes) passes, the control plane looks for a node once. Respond once the new node has connected so the actor starts on the first try.
+
+Asking the actor to sleep while the call is pending ends the wait when nothing else needs the actor. A due alarm, a retry of a failed start, or a request still waiting keeps it.
+
+If the pool still has no node, the actor goes back to sleep and alarms and retries wait their usual backoff. Requests to it keep waiting for a node to connect until their deadline, then fail with `actor.no_nodes` (503) instead of a timeout. A pool without `scale_up_experimental` behaves the same way without the call.
+
+Put any credential in the URL's path or query. The control plane follows no redirects and refuses URLs with user info, a fragment, or a destination its outbound policy blocks, with `pool.invalid`; the error's `reason` says which. A self-hosted control plane refuses private network addresses by default; to reach an autoscaler inside your network, set `outbound.allow_hosts` to its host name or `outbound.allow_private_networks` to `true` in its config. The control plane connects to the endpoint directly and ignores `HTTP_PROXY`, `HTTPS_PROXY` and `ALL_PROXY` for it, since a proxy would look up the destination outside the policy, so the endpoint must be reachable without one.
 
 ## Read pools and nodes
 

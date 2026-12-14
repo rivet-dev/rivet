@@ -28,12 +28,34 @@ pub struct Guard {
 	/// Cloudflare's roughly 100 second idle timeout. Must be greater than 0. Defaults to
 	/// 30000 ms.
 	pub websocket_keepalive_interval_ms: Option<u64>,
+	/// Longest time Guard keeps reading and discarding a request body that its handler stopped
+	/// reading, such as an upload the actor answered early. Without this read an HTTP/1.1 client
+	/// can stall on a full TCP window and have its connection reset, which can discard a
+	/// response it has not read yet, and an HTTP/2 stream is reset, whose late frames can make
+	/// h2 close the whole connection. Must be in 1..=60000. Defaults to 10000 ms.
+	pub upload_drain_timeout_ms: Option<u64>,
+	/// Most bytes Guard discards from one unread request body before it drops the body
+	/// instead. Must be in 1..=1073741824. Defaults to 16 MiB.
+	pub upload_drain_max_bytes: Option<u64>,
+	/// Most unread request bodies one Guard process drains at once. A body past this cap is
+	/// dropped unread as soon as its response ends. Must be in
+	/// 1..=1048576. Defaults to 4096.
+	pub upload_drains_capacity: Option<usize>,
 }
 
 impl Guard {
 	pub fn validate(&self) -> Result<()> {
 		if self.websocket_keepalive_interval_ms == Some(0) {
 			bail!("guard.websocket_keepalive_interval_ms must be greater than 0");
+		}
+		if !(1..=60_000).contains(&self.upload_drain_timeout_ms()) {
+			bail!("guard.upload_drain_timeout_ms must be in 1..=60000");
+		}
+		if !(1..=1_073_741_824).contains(&self.upload_drain_max_bytes()) {
+			bail!("guard.upload_drain_max_bytes must be in 1..=1073741824");
+		}
+		if !(1..=1_048_576).contains(&self.upload_drains_capacity()) {
+			bail!("guard.upload_drains_capacity must be in 1..=1048576");
 		}
 
 		Ok(())
@@ -65,5 +87,17 @@ impl Guard {
 
 	pub fn websocket_keepalive_interval_ms(&self) -> u64 {
 		self.websocket_keepalive_interval_ms.unwrap_or(30_000)
+	}
+
+	pub fn upload_drain_timeout_ms(&self) -> u64 {
+		self.upload_drain_timeout_ms.unwrap_or(10_000)
+	}
+
+	pub fn upload_drain_max_bytes(&self) -> u64 {
+		self.upload_drain_max_bytes.unwrap_or(16 * 1024 * 1024)
+	}
+
+	pub fn upload_drains_capacity(&self) -> usize {
+		self.upload_drains_capacity.unwrap_or(4_096)
 	}
 }

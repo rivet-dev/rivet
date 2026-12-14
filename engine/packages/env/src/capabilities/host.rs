@@ -11,6 +11,9 @@ pub struct CpuInfo {
 	pub logical_cpus: u32,
 	/// Model name as the kernel reports it, when it reports one.
 	pub model: Option<String>,
+	/// CPU time per second this process's cgroup quota allows, in thousandths of a CPU.
+	/// `None` when no cgroup sets a quota.
+	pub limit_millicpus: Option<u64>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

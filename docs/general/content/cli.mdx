@@ -116,6 +116,12 @@ To build early and roll out later, prepare the build with [`rivet build prepare`
 
 The saved image must be 5 GiB or smaller. `--namespace`, `--reuse-image`, and the resource and scaling flags apply to projects only and are rejected for a cluster. `--env` and `--secret` keep the pool's other variables, apply in the same rollout as the build, and are checked before the build starts. They also unpin any secret a rollback pinned. See [`rivet cluster env`](#rivet-cluster-env). `rivet pool`, `rivet logs`, and `rivet token` do not support clusters. Read a cluster's logs with [`rivet cluster logs`](#rivet-cluster-logs).
 
+### Retrying in CI
+
+`rivet deploy --cluster` and `rivet build prepare` exit with `75` when a Cloud API request fails temporarily and running the same command again is safe. Other failures exit with a different non-zero status, such as failing to sign in with GitHub Actions OIDC, or any failure after an upload or rollout has started.
+
+Limit the attempts, and retry only while the job is still the latest one. An older job that retries after a newer rollout puts its older build back.
+
 ## `rivet build prepare`
 
 Builds the image and uploads it as a cluster build without rolling it out, then prints the build ID. It exits while the build's boot image is still being prepared, which takes a few minutes, so CI can start it early and roll it out later with [`rivet deploy --build`](#deploying-to-a-cluster).

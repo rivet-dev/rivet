@@ -338,6 +338,19 @@ lazy_static::lazy_static! {
 		*REGISTRY
 	).unwrap();
 
+	pub static ref ACTOR_SCALE_UP_REQUESTS: IntCounterVec = register_int_counter_vec_with_registry!(
+		Opts::new(
+			"pegboard_actor_scale_up_requests_total",
+			"Requests to node pools' scale-up endpoints by namespace and result: ok for a 2xx, status for any other status, refused when the outbound destination policy refused the URL, failed when no response came, or timeout.",
+		),
+		&["namespace_id", "result"],
+		*REGISTRY
+	).unwrap();
+	pub static ref ACTOR_SCALE_UP_DURATION: HistogramVec = register_histogram_vec_with_registry!(
+		HistogramOpts::new("pegboard_actor_scale_up_duration_seconds", "Time from sending a request to a node pool's scale-up endpoint to its end, by namespace and result as in pegboard_actor_scale_up_requests_total.").buckets(BUCKETS.to_vec()),
+		&["namespace_id", "result"],
+		*REGISTRY
+	).unwrap();
 	pub static ref ENVOY_ALLOCATIONS: IntCounterVec = register_int_counter_vec_with_registry!(
 		Opts::new(
 			"pegboard_envoy_allocations_total",

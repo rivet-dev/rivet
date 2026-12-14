@@ -15,7 +15,7 @@ use rivet_config::config::Root;
 use rivet_engine_context::EngineContext;
 use rivet_env::capabilities::websocket::{CloseFrame, Message, WebSocketUpgrade};
 use rivet_envoy_protocol as protocol;
-use rivet_guard_core::{RequestContext, auth, errors};
+use rivet_guard_core::{RequestContext, ResponseSource, WebSocketRejected, auth, errors};
 use rivet_util::Id;
 use rivetkit_shared_types::actor_key;
 use serde::{Deserialize, Serialize};
@@ -1031,7 +1031,8 @@ fn reject(
 	};
 	let (code, reason) = errors::close_frame(&error, ray_id);
 	let protocols = forwarded_protocols(&ws);
-	ws.protocols(protocols)
+	let mut response = ws
+		.protocols(protocols)
 		.on_upgrade(move |mut socket| async move {
 			let close = Message::Close(Some(CloseFrame {
 				code,
@@ -1040,7 +1041,11 @@ fn reject(
 			if let Err(error) = socket.send(close).await {
 				tracing::debug!(?error, "failed to send gateway rejection close");
 			}
-		})
+		});
+	response
+		.extensions_mut()
+		.insert(WebSocketRejected { close_code: code });
+	response
 }
 
 /// Where a request's route led.
@@ -1247,11 +1252,20 @@ async fn proxy_to_v2(
 				request.method,
 				&request.headers,
 				&credentials,
+				migration.config.forward_host(),
 				body,
 			)
 			.await?;
-			let response = match outcome {
-				proxy::HttpOutcome::Response(response) => response,
+			let mut response = match outcome {
+				proxy::HttpOutcome::Response(response) => {
+					proxy::warn_v2_server_error(
+						served_route,
+						response.status(),
+						response.headers(),
+						ray_id.map(|id| id.to_string()),
+					);
+					response
+				}
 				proxy::HttpOutcome::NotFound => {
 					let state = match &v2.v3 {
 						Some(v3) => {
@@ -1263,6 +1277,7 @@ async fn proxy_to_v2(
 				}
 			};
 			migration.count_request(served_route);
+			response.extensions_mut().insert(ResponseSource::V2);
 			return Ok(response);
 		}
 	};
@@ -1273,6 +1288,7 @@ async fn proxy_to_v2(
 		uri,
 		&request.headers,
 		&credentials,
+		migration.config.forward_host(),
 	)
 	.await
 	{
@@ -1295,7 +1311,7 @@ async fn proxy_to_v2(
 	let keepalive_interval_ms = ctx.config().guard().websocket_keepalive_interval_ms();
 	let ctx = ctx.clone();
 	let decide_namespace = namespace.clone();
-	Ok(ws
+	let mut response = ws
 		.read_buffer_size(ACTOR_WEBSOCKET_READ_BUFFER_BYTES)
 		.on_upgrade(move |socket| async move {
 			let decide = move || async move {
@@ -1334,7 +1350,10 @@ async fn proxy_to_v2(
 			{
 				tracing::debug!(?error, "V2 WebSocket proxy stopped");
 			}
-		}))
+		});
+	// V2 accepted the upstream socket, so this upgrade is V2's answer.
+	response.extensions_mut().insert(ResponseSource::V2);
+	Ok(response)
 }
 
 /// The error for a request V2 does not hold, from this cluster's fresh state, counted by its
@@ -1631,7 +1650,8 @@ impl WebSocketRejection {
 			.filter(|p| !auth::is_token_protocol(p))
 			.map(ToOwned::to_owned)
 			.collect::<Vec<String>>();
-		ws.protocols(protocols)
+		let mut response = ws
+			.protocols(protocols)
 			.on_upgrade(move |mut socket| async move {
 				let close = Message::Close(Some(CloseFrame {
 					code,
@@ -1640,7 +1660,11 @@ impl WebSocketRejection {
 				if let Err(error) = socket.send(close).await {
 					tracing::debug!(?error, "failed to send actor WebSocket open rejection");
 				}
-			})
+			});
+		response
+			.extensions_mut()
+			.insert(WebSocketRejected { close_code: code });
+		response
 	}
 }
 

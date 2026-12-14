@@ -43,7 +43,7 @@ pub async fn recover(
 		.migrate_from_v2()
 		.cloned()
 		.context("migrate_from_v2 is not configured")?;
-	let v2 = V2Client::new(ctx.external_http(), &migration)?;
+	let v2 = V2Client::new(ctx.operator_http(), &migration)?;
 	let v3_actor_id = v3_actor_id.unwrap_or(v2_actor_id);
 
 	// Find the V3 actor's placement once. An actor migrated before its namespace had a volume
@@ -108,7 +108,7 @@ pub async fn recover(
 			}
 			false
 		}
-		Some(pb::ActorPhase::Sleeping(_)) => {
+		Some(pb::ActorPhase::Sleeping(_) | pb::ActorPhase::PendingScaleUp(_)) => {
 			v3_actor::send(
 				ctx,
 				group,

@@ -38,6 +38,12 @@ pub struct Runtime {
 	/// Defaults to nine minutes and 50 seconds, allowing the storage stop wait, singleton handover
 	/// and teardown reserve.
 	force_shutdown_duration: Option<u32>,
+	/// Longest time (in milliseconds) a pending timer waits before reading the boot clock again.
+	/// The process's timers pause while the host is suspended, so this bounds how late a timer
+	/// fires after a resume. Every pending timer wakes once per period, so a short period costs
+	/// CPU on hosts holding many open connections. Set to 0 to never recheck, which suits hosts
+	/// that never suspend; a timer then fires late by as long as the host slept. Defaults to 1000.
+	clock_suspend_recheck_ms: Option<u64>,
 }
 
 impl Runtime {
@@ -134,5 +140,12 @@ impl Runtime {
 	/// Returns the force shutdown duration, defaulting to nine minutes and 50 seconds.
 	pub fn force_shutdown_duration(&self) -> Duration {
 		Duration::from_secs(self.force_shutdown_duration.unwrap_or(9 * 60 + 50) as u64)
+	}
+
+	/// Returns the timer recheck period in milliseconds, where 0 never rechecks. One second keeps
+	/// a timer's lateness after a resume short while thousands of idle connections stay cheap; at
+	/// 100 ms, rechecks alone kept whole cores busy.
+	pub fn clock_suspend_recheck_ms(&self) -> u64 {
+		self.clock_suspend_recheck_ms.unwrap_or(1_000)
 	}
 }

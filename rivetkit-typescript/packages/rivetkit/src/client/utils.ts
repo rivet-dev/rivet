@@ -5,6 +5,7 @@ import { HTTP_RESPONSE_ERROR_VERSIONED } from "@/common/client-protocol-versione
 import { HttpResponseErrorSchema } from "@/common/client-protocol-zod";
 import type { Encoding } from "@/common/encoding";
 import { assertUnreachable } from "@/common/utils";
+import type { SerializedGatewayRequest } from "@/engine-client/driver";
 import {
 	contentTypeForEncoding,
 	decodeCborCompat,
@@ -92,7 +93,10 @@ export interface HttpRequestOpts<
 	encoding: Encoding;
 	skipParseResponse?: boolean;
 	signal?: AbortSignal;
-	customFetch?: (req: globalThis.Request) => Promise<globalThis.Response>;
+	/** Sends the serialized request instead of `fetch`, such as through the gateway. */
+	customFetch?: (
+		req: SerializedGatewayRequest,
+	) => Promise<globalThis.Response>;
 	requestVersionedDataHandler: VersionedDataHandler<RequestBare> | undefined;
 	requestVersion: number | undefined;
 	responseVersionedDataHandler:
@@ -151,23 +155,33 @@ export async function sendHttpRequest<
 	let response: globalThis.Response;
 	try {
 		// Make the HTTP request
-		response = await (opts.customFetch ?? fetch)(
-			new globalThis.Request(opts.url, {
-				method: opts.method,
-				headers: {
-					...opts.headers,
-					...(contentType
-						? {
-								"Content-Type": contentType,
-							}
-						: {}),
-					"User-Agent": httpUserAgent(),
-				},
-				body: bodyData,
-				credentials: "include",
-				signal: opts.signal,
-			}),
-		);
+		const headers = {
+			...opts.headers,
+			...(contentType
+				? {
+						"Content-Type": contentType,
+					}
+				: {}),
+			"User-Agent": httpUserAgent(),
+		};
+		response = opts.customFetch
+			? await opts.customFetch({
+					kind: "serialized",
+					url: opts.url,
+					method: opts.method,
+					headers,
+					body: bodyData,
+					signal: opts.signal,
+				})
+			: await fetch(
+					new globalThis.Request(opts.url, {
+						method: opts.method,
+						headers,
+						body: bodyData,
+						credentials: "include",
+						signal: opts.signal,
+					}),
+				);
 	} catch (error) {
 		// Credential providers and custom transports can already supply a structured error.
 		if (ActorError.isRivetError(error)) {

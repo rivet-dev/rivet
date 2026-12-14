@@ -296,15 +296,11 @@ function getOrCreateActor<
 
 			// Reconnect when re-enabled after being disabled
 			// Defer to avoid "Cannot update a component while rendering" React error
-			if (actor.connStatus === "idle" && actor.opts.enabled) {
+			if (shouldConnect(actor)) {
 				queueMicrotask(() => {
 					// Re-check state after microtask in case it changed
 					const currentActor = store.state.actors[key];
-					if (
-						currentActor &&
-						currentActor.connStatus === "idle" &&
-						currentActor.opts.enabled
-					) {
+					if (currentActor && shouldConnect(currentActor)) {
 						(create as Function)(client, store, key);
 					}
 				});
@@ -342,7 +338,7 @@ function getOrCreateActor<
 			// Effect doesn't run immediately on mount, only on state changes.
 			// Trigger initial connection if actor is enabled and idle.
 			const actor = store.state.actors[key];
-			if (actor?.opts.enabled && actor.connStatus === "idle") {
+			if (actor && shouldConnect(actor)) {
 				(create as Function)(client, store, key);
 			}
 		}
@@ -398,6 +394,17 @@ function getOrCreateActor<
 		state: derived as ActorsStateDerived<Registry, ActorName>,
 		key,
 	};
+}
+
+/** A refused connection is not replaced: a new one would be refused again. */
+function shouldConnect(actor: ActorStateReference) {
+	const error = actor.error as { group?: string; code?: string } | null;
+	const refused = error?.group === "auth" && error.code === "forbidden";
+	return (
+		actor.connStatus === "idle" &&
+		actor.opts.enabled &&
+		!(actor.connection && refused)
+	);
 }
 
 function create<Registry extends AnyActorRegistry>(

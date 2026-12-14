@@ -75,7 +75,10 @@ pub async fn proxy(
 		drop(scope);
 		return Ok(response);
 	}
-	let mut response = http::Response::builder().status(start.status);
+	// The actor chose this status, so guard does not count an actor's 5xx as the engine's.
+	let mut response = http::Response::builder()
+		.status(start.status)
+		.extension(rivet_guard_core::ResponseSource::Actor);
 	let connection_headers: Vec<_> = start
 		.headers
 		.iter()
@@ -263,7 +266,8 @@ async fn forward(
 					protocol::ToRivetTunnelMessageKind::ToRivetRequestBodyCancel => {
 						uploading = false;
 						pending = Bytes::new();
-						// Dropping upstream is independent of the actor response lifetime.
+						// Dropping upstream is independent of the actor response lifetime. Guard
+						// keeps reading and discarding what the client still sends.
 						upload = Body::empty().into_data_stream();
 					}
 					protocol::ToRivetTunnelMessageKind::ToRivetResponseStart(mut start) => {

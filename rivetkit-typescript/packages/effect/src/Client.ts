@@ -587,7 +587,7 @@ const makeConnect = (
 							/**
 							 * When `canSubscribe` refuses a subscription,
 							 * RivetKit closes the connection with
-							 * `auth.forbidden` and keeps reconnecting.
+							 * `auth.forbidden` and does not reconnect.
 							 */
 							const offError = conn.onError((error) => {
 								const rivetError =

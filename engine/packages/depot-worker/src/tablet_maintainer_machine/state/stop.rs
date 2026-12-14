@@ -1,6 +1,6 @@
 //! Stop checks consume only a complete barrier status round begun after admission.
 
-use super::{MaintainerPhase, MaintainerState, poll};
+use super::{MaintainerPhase, MaintainerState, lifecycle::ReplicaOpenStep, poll};
 use crate::tablet_maintainer_machine::{
 	Effects,
 	effect::MaintainerEffect,
@@ -123,7 +123,11 @@ fn quiesce_owner(state: &mut MaintainerState, request: &StopReadiness) -> bool {
 			.operations
 			.iter()
 			.filter_map(|(id, operation)| {
-				matches!(operation, super::Operation::Load { .. }).then_some(*id)
+				matches!(
+					operation,
+					super::Operation::Load { step, .. } if !matches!(step, ReplicaOpenStep::UnloadClaim(_))
+				)
+				.then_some(*id)
 			})
 			.collect(),
 	});

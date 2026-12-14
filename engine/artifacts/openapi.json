@@ -726,7 +726,7 @@
             }
           },
           "400": {
-            "description": "`pool.invalid`: the body has an unknown field or a value out of range. `pool.serverless_unsupported`: the body sets `serverless` or `kind: \"serverless\"`. `envoy.invalid_pool_name`: the pool name is not valid. `envoy.invalid_namespace_name`: the `namespace` value is not a DNS label of 1 to 63 lowercase letters, digits and hyphens. A body that is not valid JSON is rejected with a plain-text 400.",
+            "description": "`pool.invalid`: the body has an unknown field, a value out of range, or a `scale_up_experimental.url` that is not a valid `http` or `https` URL, carries credentials in its user info, has a fragment, or names a destination the control plane's outbound policy does not allow; `metadata.reason` names the field and the rule. `pool.serverless_unsupported`: the body sets `serverless` or `kind: \"serverless\"`. `envoy.invalid_pool_name`: the pool name is not valid. `envoy.invalid_namespace_name`: the `namespace` value is not a DNS label of 1 to 63 lowercase letters, digits and hyphens. A body that is not valid JSON is rejected with a plain-text 400.",
             "content": {
               "application/json": {
                 "schema": {
@@ -3065,7 +3065,7 @@
         "tags": [
           "actors::reschedule"
         ],
-        "summary": "Moves an actor to a new allocation. A running or stopping actor is stopped and allocated again, and a sleeping actor is allocated now. An actor that is still starting, or is destroyed, is left as is. The request body is ignored.",
+        "summary": "Moves an actor to a new allocation, whatever state it is in. A running or stopping actor is stopped and allocated again, a sleeping actor is allocated now, and an actor still starting is stopped and allocated again once it runs. A destroyed actor ignores the request. The request body is ignored.",
         "operationId": "actors_reschedule",
         "parameters": [
           {
@@ -3357,8 +3357,16 @@
               "null"
             ],
             "format": "int64",
-            "description": "When the actor started waiting for a node. Not recorded, so always `null`. An actor with no node to start on sleeps and retries instead of waiting.",
+            "description": "When the actor started waiting for a node. Not recorded, so always `null`. An actor waiting on its pool's scale-up endpoint reports it in `pending_scale_up_ts`.",
             "deprecated": true
+          },
+          "pending_scale_up_ts": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Experimental, and may change in any release. When the actor began waiting on its pool's scale-up endpoint, in Unix milliseconds: nothing could start the actor because no node was connected, so the control plane called the pool's `scale_up_experimental` endpoint and waits for its answer or timeout. `null` otherwise. See [Scale up on demand](/docs/nodes#scale-up-on-demand)."
           },
           "connectable_ts": {
             "type": [
@@ -4067,7 +4075,8 @@
           "actor_eviction_delay",
           "actor_eviction_period",
           "actor_eviction_rate",
-          "metadata"
+          "metadata",
+          "scale_up_experimental"
         ],
         "properties": {
           "name": {
@@ -4102,6 +4111,17 @@
           "metadata": {
             "description": "Opaque JSON stored with the pool, or `null` when unset.",
             "example": null
+          },
+          "scale_up_experimental": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/PoolScaleUp"
+              }
+            ],
+            "description": "Experimental, and may change in any release. How the pool's nodes scale up: the endpoint the engine asks for a node when an actor of the pool finds none, or `null` when the pool has none. The engine POSTs the actor's `namespace`, `pool`, `actor_name` and `actor_id` as JSON, waits for any answer or `timeout_ms`, then looks for a node again. An actor that still finds none answers its waiting requests with `actor.no_nodes`."
           }
         },
         "additionalProperties": false
@@ -4116,6 +4136,30 @@
             "$ref": "#/components/schemas/Pool"
           }
         }
+      },
+      "PoolScaleUp": {
+        "type": "object",
+        "required": [
+          "url"
+        ],
+        "properties": {
+          "url": {
+            "type": "string",
+            "format": "uri",
+            "maxLength": 2048,
+            "description": "Endpoint the control plane POSTs to. Put a credential in the path or query, like a webhook token: credentials in the URL's user info are refused with `pool.invalid`, and so are a fragment and any URL the control plane's outbound destination policy does not allow. The URL is stored and returned in normalized form, with an international host in punycode and other characters percent-encoded.",
+            "example": "https://nodes.example.com/scale?token=secret"
+          },
+          "timeout_ms": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 1,
+            "maximum": 300000,
+            "default": 30000,
+            "description": "Milliseconds the engine waits for the endpoint's answer before it looks for a node again. Any answer counts, whatever its status."
+          }
+        },
+        "additionalProperties": false
       },
       "PoolUpsertRequest": {
         "type": "object",
@@ -4151,6 +4195,18 @@
           },
           "metadata": {
             "description": "Opaque JSON stored with the pool, at most 16 KiB when serialized."
+          },
+          "scale_up_experimental": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/PoolScaleUp"
+              }
+            ],
+            "default": null,
+            "description": "Experimental, and may change in any release. How the pool's nodes scale up: the endpoint the engine asks for a node when an actor of the pool finds none, or `null` when the pool has none. The engine POSTs the actor's `namespace`, `pool`, `actor_name` and `actor_id` as JSON, waits for any answer or `timeout_ms`, then looks for a node again. An actor that still finds none answers its waiting requests with `actor.no_nodes`."
           }
         },
         "additionalProperties": false

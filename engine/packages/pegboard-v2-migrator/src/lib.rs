@@ -15,6 +15,7 @@ pub mod recover;
 pub mod requests;
 pub mod services;
 pub mod settings;
+pub mod unmigrated;
 pub mod v2_client;
 pub mod v3_actor;
 
