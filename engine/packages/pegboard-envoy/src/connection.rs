@@ -32,6 +32,8 @@ use vbare::Versioned;
 
 mod inbound;
 mod index_writer;
+#[cfg(test)]
+mod tests;
 pub(crate) use index_writer::IndexWriter;
 
 struct Connection {
@@ -1156,6 +1158,7 @@ async fn handle_sub_stream(
 			let reply_version =
 				pegboard::envoy_protocol::reply_version(&ctx, &peer, request_version);
 			let mut stream_finalized_by_reply = false;
+			let mut admitted_actor = None;
 			let handler = async {
 				let actor_handle = Box::pin(actor_handle(&conn, &tasks, &actor_id)).await?;
 
@@ -1163,6 +1166,7 @@ async fn handle_sub_stream(
 				// is on the lane ahead of it; overload cancellation also covers this setup.
 				Box::pin(actor_handle.await_start(&conn, &actor_id, actor_epoch)).await;
 				Box::pin(actor_handle.recv_tunnel_msg(tunnel_msg)).await?;
+				let actor_handle = admitted_actor.insert(actor_handle);
 				gateway_handle.sent.store(true, Ordering::Release);
 				loop {
 					rivet_env::select!( ctx.env().rng("envoy.subs");
@@ -1274,30 +1278,14 @@ async fn handle_sub_stream(
 
 			// Handle ungraceful termination with best effort closure
 			if !stream_finalized_by_reply && !connection_ended {
-				last_message_id.message_index = last_message_id.message_index.wrapping_add(1);
-
-				let message_kind = if is_websocket {
-					p::ToEnvoyTunnelMessageKind::ToEnvoyWebSocketClose(p::ToEnvoyWebSocketClose {
-						code: Some(1001),
-						reason: Some("gateway disconnected".into()),
-					})
-				} else {
-					p::ToEnvoyTunnelMessageKind::ToEnvoyRequestAbort(p::ToEnvoyRequestAbort {
-						actor_id: Some(actor_id),
-						actor_generation: Some(actor_epoch),
-						reason: p::HttpStreamAbortReason {
-							kind: p::HttpStreamAbortReasonKind::Cancelled,
-							detail: Some("gateway disconnected".into()),
-						},
-					})
-				};
-
-				let _ = Box::pin(conn.to_envoy_tx.send(p::ToEnvoy::ToEnvoyTunnelMessage(
-					p::ToEnvoyTunnelMessage {
-						message_id: last_message_id,
-						message_kind,
-					},
-				)))
+				Box::pin(disconnect_gateway(
+					&conn.to_envoy_tx,
+					admitted_actor.as_deref(),
+					last_message_id,
+					is_websocket,
+					actor_id,
+					actor_epoch,
+				))
 				.await;
 			}
 
@@ -1307,6 +1295,51 @@ async fn handle_sub_stream(
 	}
 
 	Ok(())
+}
+
+async fn disconnect_gateway(
+	socket: &crate::queue::Sender<ToEnvoyFrame>,
+	admitted_actor: Option<&ActorHandle>,
+	mut last_message_id: p::MessageId,
+	is_websocket: bool,
+	actor_id: p::Id,
+	actor_epoch: u32,
+) {
+	last_message_id.message_index = last_message_id.message_index.wrapping_add(1);
+
+	if is_websocket {
+		// The first close removes the route in envoy-client. Queue the fallback behind
+		// the open, data and any client close on the exact lane that accepted the open.
+		let Some(actor) = admitted_actor else {
+			return;
+		};
+		let close = p::ToEnvoyTunnelMessage {
+			message_id: last_message_id,
+			message_kind: p::ToEnvoyTunnelMessageKind::ToEnvoyWebSocketClose(
+				p::ToEnvoyWebSocketClose {
+					code: Some(GOING_AWAY),
+					reason: Some("gateway disconnected".into()),
+				},
+			),
+		};
+		let _ = actor.recv_tunnel_msg(close).await;
+	} else {
+		// Exact-generation HTTP cancellation must still be able to beat a delayed start.
+		let abort = p::ToEnvoyTunnelMessage {
+			message_id: last_message_id,
+			message_kind: p::ToEnvoyTunnelMessageKind::ToEnvoyRequestAbort(
+				p::ToEnvoyRequestAbort {
+					actor_id: Some(actor_id),
+					actor_generation: Some(actor_epoch),
+					reason: p::HttpStreamAbortReason {
+						kind: p::HttpStreamAbortReasonKind::Cancelled,
+						detail: Some("gateway disconnected".into()),
+					},
+				},
+			),
+		};
+		let _ = socket.send(p::ToEnvoy::ToEnvoyTunnelMessage(abort)).await;
+	}
 }
 
 // The public WebSocket already limits one frame to 32 MiB. Bound the *whole*
