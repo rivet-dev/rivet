@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Fix a new actor's storage volume never opening again when its create reached only one storage instance before the creating instance's log write failed. The next open now promotes the other instances' empty replicas once a quorum of them proves no write was acknowledged.
 - Reject persistent storage logs paired with an in-memory primary object store, which loses cluster metadata and cold data on restart.
 - Stop nodes rejected with `pool.not_found` and report their namespace and pool instead of reconnecting indefinitely. Transient connection failures still retry.
 - Add `connection` to `@rivetkit/effect` action requests. It holds the caller's connection `id` and a `scope` that closes when the connection ends, and it is `None` for scheduled actions.
