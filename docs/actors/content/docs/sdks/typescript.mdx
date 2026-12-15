@@ -26,7 +26,11 @@ Add the [Rivet MCP server](/docs/mcp) to your coding agent.
 
 <Step title="Install Rivet">
 
+In an empty folder, create an ES module project and install RivetKit. The client below uses top-level `await`, which needs `"type": "module"`.
+
 ```sh
+npm init -y
+npm pkg set type=module
 npm install rivetkit
 ```
 
@@ -67,6 +71,12 @@ Your server is now running on `http://localhost:6420`. Clients connect directly 
 This code can run either in your frontend or within your backend:
 
 <CodeSnippet file="examples/docs/actors-quickstart-backend/client.ts" title="client.ts" />
+
+To run it from Node.js, leave the server running and open a second terminal:
+
+```sh
+npx tsx client.ts
+```
 
 For React, see [React](/docs/sdks/react).
 
