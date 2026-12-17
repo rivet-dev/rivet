@@ -12,6 +12,7 @@ export const Node: core.serialization.ObjectSchema<serializers.Node.Raw, Rivet.N
     lastPingTs: core.serialization.property("last_ping_ts", core.serialization.number()),
     connected: core.serialization.boolean(),
     stopping: core.serialization.boolean(),
+    stoppingTs: core.serialization.property("stopping_ts", core.serialization.number().nullable()),
 });
 
 export declare namespace Node {
@@ -25,5 +26,6 @@ export declare namespace Node {
         last_ping_ts: number;
         connected: boolean;
         stopping: boolean;
+        stopping_ts: number | null;
     }
 }

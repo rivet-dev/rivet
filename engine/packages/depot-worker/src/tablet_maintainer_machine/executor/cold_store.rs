@@ -62,6 +62,8 @@ pub struct ColdStoreConfig {
 	/// The idle timeout of a session opened at the latest position, which HTTP directory
 	/// cursors resume between pages.
 	pub latest_session_idle_ms: u64,
+	/// Longest a read session lives however often it is read; a reader reopens it after.
+	pub max_read_session_ms: u64,
 	/// Records whose old rows one flush stage reads at once.
 	pub flush_stage_concurrency: usize,
 	/// Volume lock stripes of the tablet's filesystem store.
@@ -88,27 +90,31 @@ impl Default for ColdStoreConfig {
 	fn default() -> Self {
 		Self {
 			checkpoints: Default::default(),
-			l0_sst_size_bytes: 64 * 1024 * 1024,
-			l0_max_ssts: 16,
+			l0_sst_size_bytes: rivet_config_defaults::cold_store::L0_SST_BYTES as usize,
+			l0_max_ssts: rivet_config_defaults::cold_store::L0_MAX_SSTS,
 			compacted_sst_size_bytes: 16 * 1024 * 1024,
-			max_unflushed_bytes: 512 * 1024 * 1024,
+			max_unflushed_bytes: rivet_config_defaults::cold_store::MAX_PARTITION_UNFLUSHED_BYTES
+				as usize,
 			unflushed_budget_bytes: DEFAULT_UNFLUSHED_BUDGET_BYTES,
-			compactor_poll_interval_ms: 5000,
-			manifest_poll_interval_ms: 5000,
-			compactor_commit_interval_ms: 250,
+			compactor_poll_interval_ms:
+				rivet_config_defaults::cold_store::COMPACTOR_POLL_INTERVAL_MS,
+			manifest_poll_interval_ms: rivet_config_defaults::cold_store::MANIFEST_POLL_INTERVAL_MS,
+			compactor_commit_interval_ms:
+				rivet_config_defaults::cold_store::COMPACTOR_COMMIT_INTERVAL_MS,
 			max_concurrent_compactions: 2,
 			cleanup_budget: Default::default(),
 			max_read_sessions: depot_fs_core::wire::DEFAULT_MAX_SESSIONS,
 			read_session_idle_ms: depot_fs_core::wire::DEFAULT_READ_SESSION_IDLE_MS,
 			latest_session_idle_ms: depot_fs_core::wire::DEFAULT_LATEST_SESSION_IDLE_MS,
+			max_read_session_ms: depot_fs_core::wire::DEFAULT_READ_SESSION_MS,
 			flush_stage_concurrency: crate::filesystem::store::DEFAULT_FLUSH_STAGE_CONCURRENCY,
 			volume_lock_stripes: crate::filesystem::locks::DEFAULT_VOLUME_LOCK_STRIPES,
 			volume_locks: Default::default(),
 			bulk_run: Default::default(),
 			inline_metadata_bytes: 256 * 1024,
 			bulk_budget: None,
-			min_compaction_sources: 4,
-			max_compaction_sources: 16,
+			min_compaction_sources: rivet_config_defaults::cold_store::MIN_COMPACTION_SOURCES,
+			max_compaction_sources: rivet_config_defaults::cold_store::L0_MAX_SSTS,
 			min_filter_keys: 1,
 			compression_codec: Some(CompressionCodec::Lz4),
 		}
@@ -271,6 +277,7 @@ impl ColdStore {
 			max_sessions: config.max_read_sessions,
 			read_session_idle_ms: config.read_session_idle_ms,
 			latest_session_idle_ms: config.latest_session_idle_ms,
+			max_read_session_ms: config.max_read_session_ms,
 			bulk: config.bulk_run,
 			inline_metadata_bytes: config.inline_metadata_bytes,
 			..Default::default()

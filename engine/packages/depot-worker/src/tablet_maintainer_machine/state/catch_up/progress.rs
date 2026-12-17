@@ -22,6 +22,10 @@ impl Goal {
 		position.volume_seq >= self.observed.volume_seq.max(self.committed_floor)
 			&& position.client_epoch >= self.observed.client_epoch
 	}
+
+	pub(crate) fn match_after_boot_ms(&self) -> u64 {
+		self.match_after_boot_ms
+	}
 }
 
 fn discovered(state: &MaintainerState) -> bool {
@@ -94,7 +98,23 @@ pub(crate) struct Checks {
 	/// When a round blocked by lifecycle work may next ask for a tiering pass. See
 	/// [`pass_for_lifecycle`].
 	lifecycle_pass_after_boot_ms: u64,
+	/// Tracks non-decreasing uncovered volume counts across rounds to emit a throttled stall warning.
+	stall_log: StallLog,
 }
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+struct StallLog {
+	/// Lowest uncovered count observed in the current non-decreasing streak.
+	uncovered: usize,
+	/// Boot timestamp when the current non-decreasing uncovered streak started.
+	stalled_since_boot_ms: Option<u64>,
+	/// Boot timestamp when the last stall warning was emitted.
+	last_warned_boot_ms: Option<u64>,
+}
+
+const LEARNING_STALL_WARN_AFTER_MS: u64 = 60_000;
+const LEARNING_STALL_WARN_INTERVAL_MS: u64 = 300_000;
+const LEARNING_STALL_SAMPLE_LIMIT: usize = 5;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 enum Scan {
@@ -214,11 +234,6 @@ pub(super) fn next_copy_key(
 	}
 }
 
-/// A normal holder allowance outlasts a pod drain. Keep the existing recovery
-/// protocol, but reserve time for ownership transfer and cleanup: give a writer that never matches fifteen seconds before claiming
-/// it. The renewable goal deadline remains the single source of its time origin.
-const STOP_HOLDER_WAIT_MS: u64 = 15_000;
-
 pub(crate) fn stop_requested(state: &mut MaintainerState, worker: &Id) {
 	if state.tablet.replica_set.phase != TabletPhase::Stable
 		&& state
@@ -232,7 +247,7 @@ pub(crate) fn stop_requested(state: &mut MaintainerState, worker: &Id) {
 	}
 }
 
-fn holder_wait_until(state: &MaintainerState, goal: &Goal) -> u64 {
+pub(crate) fn holder_wait_until(state: &MaintainerState, goal: &Goal) -> u64 {
 	if state.membership_checks.stop_requested {
 		goal.holder_wait_until_boot_ms
 			.saturating_sub(state.config.tuning().membership_holder_wait_ms)
@@ -241,7 +256,7 @@ fn holder_wait_until(state: &MaintainerState, goal: &Goal) -> u64 {
 					.config
 					.tuning()
 					.membership_holder_wait_ms
-					.min(STOP_HOLDER_WAIT_MS),
+					.min(state.config.tuning().stop_holder_wait_ms),
 			)
 	} else {
 		goal.holder_wait_until_boot_ms
@@ -386,8 +401,10 @@ fn next_covered(state: &MaintainerState, key: &VolumeLogKey, goal: &Goal) -> boo
 // Learning deadline aborts a change whose learner never catches up.
 fn phase_covered(state: &MaintainerState, key: &VolumeLogKey, goal: &Goal) -> bool {
 	if state.unloading.contains_key(key)
-		&& super::super::unload::closed_through(state, key)
+		&& (super::super::unload::closed_through(state, key)
 			.is_some_and(|cold| cold.volume_seq >= goal.committed_floor)
+			|| super::super::unload::fenced_learning_cold(state, key)
+				.is_some_and(|cold| goal.covers(cold)))
 	{
 		return true;
 	}
@@ -424,6 +441,20 @@ pub(super) fn ready_to_report(state: &MaintainerState) -> bool {
 
 /// A membership operation selects existing bounded matching, without another recovery service.
 pub(super) fn match_members(state: &mut MaintainerState, fx: &mut Effects) {
+	match_members_inner(state, fx, false);
+}
+
+/// Runs bounded matching while a learner copy is in flight. A listed learner's copy
+/// can itself complete the next quorum, so let it finish before recovering the same volume.
+pub(super) fn match_members_while_copying(state: &mut MaintainerState, fx: &mut Effects) {
+	match_members_inner(state, fx, true);
+}
+
+fn match_members_inner(
+	state: &mut MaintainerState,
+	fx: &mut Effects,
+	skip_active_learner_copy: bool,
+) {
 	if !discovered(state)
 		|| repair::active_jobs(state) >= state.config.tuning().max_repairs as usize
 	{
@@ -434,7 +465,6 @@ pub(super) fn match_members(state: &mut MaintainerState, fx: &mut Effects) {
 	// writer and still leave it uncovered, so such a volume waits for the listing.
 	let learner_unlisted = matches!(state.tablet.replica_set.phase, TabletPhase::Learning(_))
 		&& learner(state).is_some_and(|worker| !state.listed.contains(&worker));
-
 	let after = state.membership_checks.matching_after.clone();
 	let candidates: Vec<_> = state
 		.membership_checks
@@ -448,11 +478,38 @@ pub(super) fn match_members(state: &mut MaintainerState, fx: &mut Effects) {
 	} else {
 		None
 	};
+	let active_learner_copy = |key: &VolumeLogKey| {
+		skip_active_learner_copy
+			&& !learner_unlisted
+			&& learner(state).is_some_and(|target| {
+				state
+					.operations
+					.index()
+					.catch_up_learners
+					.get(&target)
+					.into_iter()
+					.flatten()
+					.any(|id| {
+						matches!(
+							state.operations.get(id),
+							Some(Operation::CatchUp {
+								key: copy_key,
+								step: CopyStep::Load { .. }
+									| CopyStep::Read(_)
+									| CopyStep::Append { .. }
+									| CopyStep::Match { .. },
+								..
+							}) if copy_key == key
+						)
+					})
+			})
+	};
 	let selected = candidates.iter().find_map(|key| {
 		let goal = state.membership_goals.get(key)?;
 		let volume = state.loaded_volumes.get(key)?;
 		if phase_covered(state, key, goal)
 			|| (learner_unlisted && next_covered(state, key, goal))
+			|| active_learner_copy(key)
 			|| !lifecycle_eligible(state, key)
 			|| goal.verification.as_ref().is_some_and(|barrier| {
 				!poll::volume_refreshed(state, barrier)
@@ -536,7 +593,7 @@ pub(super) fn recovered(
 /// it. A held volume's activity moves only on opens, and the holder check keeps it loaded
 /// while its holder is live, so it waits a holder check interval; a volume with no recorded
 /// holder waits one repair interval.
-fn quiet_after(state: &MaintainerState, volume: &LoadedVolume) -> u64 {
+pub(crate) fn quiet_after(state: &MaintainerState, volume: &LoadedVolume) -> u64 {
 	match holders::holder(volume) {
 		Some(_) => state
 			.config
@@ -558,4 +615,316 @@ pub(super) fn membership_recovery_finished(state: &mut MaintainerState, key: &Vo
 	if let Some(goal) = state.membership_goals.get_mut(key) {
 		goal.holder_wait_until_boot_ms = wait_until;
 	}
+}
+
+/// Cleans up minority leftovers blocking `Learning` progress without waiting for the 60-minute
+/// Learning deadline:
+/// 1. Loads missing cold records (`StopProof`) for uncovered voter minorities so their cold
+///    coverage or absence can be proved.
+/// 2. Queues trims for minorities lagging an already-durable cold row.
+/// 3. Hands proven cold-only minorities, uncommitted minorities, and stale learner-only replicas
+///    to orphan cleanup (after `goal.match_after_boot_ms` for voter minorities).
+pub(super) fn cleanup_learning_minorities(state: &mut MaintainerState, fx: &mut Effects) {
+	if !discovered(state) || !matches!(state.tablet.replica_set.phase, TabletPhase::Learning(_)) {
+		return;
+	}
+	let candidates: Vec<_> = state
+		.membership_checks
+		.uncovered
+		.iter()
+		.take(CHECK_BUDGET)
+		.cloned()
+		.collect();
+	let mut load_records = Vec::new();
+	let mut trim_keys = Vec::new();
+	let mut abandoned_keys = Vec::new();
+	let mut forget_keys = Vec::new();
+	for key in candidates {
+		let Some(volume) = state.loaded_volumes.get(&key) else {
+			continue;
+		};
+		if state.operations.index().forget_orphans.contains_key(&key) {
+			continue;
+		}
+		if super::super::opening::stale_learner_only(state, &key, volume).is_some()
+			|| super::super::opening::learning_cleanup_orphan(state, &key, volume)
+		{
+			forget_keys.push(key);
+			continue;
+		}
+		if !lifecycle_eligible(state, &key)
+			|| volume.creation.is_some()
+			|| volume.unacknowledged_cold_open.is_some()
+			|| volume.abandoned_create
+			|| super::super::unload::store_busy(state, &key)
+			|| filesystem::is_record_missing(state, &key)
+			|| super::super::maintainer_log::replay::pending_for(state, &key.0.volume_key)
+			|| super::super::operator_repair::claims::holds(state, &key)
+			|| state.operations.index().loads.contains_key(&key)
+			|| membership::quorum(&state.tablet.replica_set, |worker| {
+				volume.members.contains_key(worker)
+			}) {
+			continue;
+		}
+		let has_intact_voter = state.tablet.replica_set.members.iter().any(|member| {
+			let worker = WorkerId::from_bytes(*member);
+			volume
+				.members
+				.get(&worker)
+				.is_some_and(|replica| replica.status != Status::Deleted && !replica.lost_entries)
+		});
+		let empty_all_listed =
+			volume.members.is_empty() && super::super::opening::all_voters_listed(state);
+		if !has_intact_voter && !empty_all_listed {
+			continue;
+		}
+		match &volume.stored_row {
+			super::super::StoredRow::Unknown => {
+				load_records.push(key);
+			}
+			super::super::StoredRow::Absent => {
+				if super::super::opening::is_proven_uncommitted_minority(state, &key, volume) {
+					abandoned_keys.push(key);
+				}
+			}
+			super::super::StoredRow::Present(row)
+				if row.status == FsVolumeStatus::Live
+					&& row.volume_incarnation == key.0.volume_incarnation =>
+			{
+				let needs_trim = volume.members.values().any(|replica| {
+					replica.status != Status::Deleted
+						&& !replica.lost_entries
+						&& replica.cold.volume_seq < row.cold.volume_seq
+						&& replica.appended.volume_seq <= row.cold.volume_seq
+				});
+				if needs_trim {
+					trim_keys.push(key);
+				}
+			}
+			super::super::StoredRow::Present(_) | super::super::StoredRow::Lost => {}
+		}
+	}
+	for key in load_records {
+		filesystem::load_stop_record(state, key);
+	}
+	for key in trim_keys {
+		super::super::cold::queue_lagging_trims(state, &key);
+	}
+	if !abandoned_keys.is_empty() {
+		for key in &abandoned_keys {
+			if state.unloading.contains_key(key) {
+				super::super::unload::cancel(state, key, fx);
+			}
+			if let Some(id) = state.volume_keys.find(key) {
+				holders::unpark(&mut state.held_volumes, id);
+			}
+			state.release_initial_entries(key);
+			if let Some(volume) = state.loaded_volumes.get_mut(key) {
+				volume.abandoned_create = true;
+			}
+			state.orphan_backlog.insert(key.clone());
+		}
+		super::super::opening::collect_orphans(
+			state,
+			"uncommitted_minority",
+			super::super::opening::OrphanScan::Volumes(abandoned_keys),
+			fx,
+		);
+		fx.arm_timer_after(
+			crate::tablet_maintainer_machine::types::MaintainerTimer::OrphanSweep,
+			state.config.tuning().retry_ms,
+		);
+	}
+	if !forget_keys.is_empty() {
+		for key in &forget_keys {
+			if let Some(id) = state.volume_keys.find(key) {
+				holders::unpark(&mut state.held_volumes, id);
+			}
+		}
+		super::super::opening::collect_orphans(
+			state,
+			"learning_minority",
+			super::super::opening::OrphanScan::Volumes(forget_keys),
+			fx,
+		);
+	}
+}
+
+/// Promotes cold-covered `Repairing` voters on uncovered `Learning` volumes when a voting quorum
+/// is present without an `InSync` quorum.
+pub(super) fn repair_cold_voters(state: &mut MaintainerState, fx: &mut Effects) {
+	if !discovered(state) || !matches!(state.tablet.replica_set.phase, TabletPhase::Learning(_)) {
+		return;
+	}
+	let candidates: Vec<_> = state
+		.membership_checks
+		.uncovered
+		.iter()
+		.take(CHECK_BUDGET)
+		.cloned()
+		.collect();
+	if candidates.is_empty() {
+		return;
+	}
+	super::super::member_repair::repair_cold_voters_for_keys(state, &candidates, fx);
+}
+
+/// Resets membership catch-up stall tracking once the phase becomes ready to report.
+pub(super) fn reset_stall_progress(state: &mut MaintainerState) {
+	state.membership_checks.stall_log = StallLog::default();
+}
+
+/// Emits a throttled warning with sample diagnostics when uncovered volumes remain non-empty
+/// and non-decreasing for at least `LEARNING_STALL_WARN_AFTER_MS`.
+pub(super) fn record_stall_progress(state: &mut MaintainerState, emit_logs: bool) {
+	let count = state.membership_checks.uncovered.len();
+	if count == 0 {
+		reset_stall_progress(state);
+		return;
+	}
+	let now = state.now_boot_ms;
+	let stall = &mut state.membership_checks.stall_log;
+	if stall.stalled_since_boot_ms.is_none() || count < stall.uncovered {
+		stall.uncovered = count;
+		stall.stalled_since_boot_ms = Some(now);
+		stall.last_warned_boot_ms = None;
+		return;
+	}
+	let stalled_since = stall.stalled_since_boot_ms.expect("stalled timestamp");
+	let stalled_ms = now.saturating_sub(stalled_since);
+	if stalled_ms < LEARNING_STALL_WARN_AFTER_MS
+		|| stall
+			.last_warned_boot_ms
+			.is_some_and(|last| now.saturating_sub(last) < LEARNING_STALL_WARN_INTERVAL_MS)
+	{
+		return;
+	}
+	stall.last_warned_boot_ms = Some(now);
+	if !emit_logs {
+		return;
+	}
+
+	let learner_worker = super::learner(state);
+	let samples: Vec<String> = state
+		.membership_checks
+		.uncovered
+		.iter()
+		.take(LEARNING_STALL_SAMPLE_LIMIT)
+		.map(|key| format_stall_sample(state, key, learner_worker.as_ref()))
+		.collect();
+	tracing::warn!(
+		tablet_id = %uuid::Uuid::from_bytes(state.tablet.id),
+		tablet_replica_set_version = state.tablet.replica_set.tablet_replica_set_version,
+		phase = ?state.tablet.replica_set.phase,
+		uncovered = count,
+		stalled_ms,
+		samples = ?samples,
+		"tablet maintainer membership catch-up stalled with uncovered volumes"
+	);
+}
+
+fn format_stall_sample(
+	state: &MaintainerState,
+	key: &VolumeLogKey,
+	learner_worker: Option<&WorkerId>,
+) -> String {
+	let skip_reason = stall_skip_reason(state, key);
+	let hash = uuid::Uuid::from_bytes(depot_types::partition_key_hash(&key.0.volume_key));
+	let inc = uuid::Uuid::from_bytes(key.0.volume_incarnation);
+	let Some(volume) = state.loaded_volumes.get(key) else {
+		return format!("hash={hash} inc={inc} reason={skip_reason}");
+	};
+	let stored_row = match &volume.stored_row {
+		super::super::StoredRow::Unknown => "unknown".to_owned(),
+		super::super::StoredRow::Absent => "absent".to_owned(),
+		super::super::StoredRow::Lost => "lost".to_owned(),
+		super::super::StoredRow::Present(row) => match row.status {
+			FsVolumeStatus::Live => format!("live(cold={})", row.cold.volume_seq),
+			FsVolumeStatus::Deleted => format!("deleted(cold={})", row.cold.volume_seq),
+		},
+	};
+	let fmt_member = |worker: &WorkerId| match volume.members.get(worker) {
+		Some(r) => format!(
+			"{}:{:?}(app={},cold={},lost_entries={})",
+			worker, r.status, r.appended.volume_seq, r.cold.volume_seq, r.lost_entries
+		),
+		None => format!("{worker}:absent"),
+	};
+	let voters: Vec<String> = state
+		.tablet
+		.replica_set
+		.members
+		.iter()
+		.map(|id| fmt_member(&WorkerId::from_bytes(*id)))
+		.collect();
+	let learner_desc = learner_worker
+		.map(fmt_member)
+		.unwrap_or_else(|| "none".to_owned());
+	format!(
+		"hash={hash} inc={inc} reason={skip_reason} stored_row={stored_row} voters=[{}] learner={learner_desc}",
+		voters.join(", ")
+	)
+}
+
+fn stall_skip_reason(state: &MaintainerState, key: &VolumeLogKey) -> &'static str {
+	let Some(volume) = state.loaded_volumes.get(key) else {
+		return "missing_loaded_volume";
+	};
+	if state.blocked_copies.contains_key(key) {
+		return "blocked_copy";
+	}
+	if super::holds_key(state, &key.0.volume_key) {
+		return "copy_in_flight";
+	}
+	if state.pending_trims.contains_key(key) {
+		return "pending_trim";
+	}
+	if state.pending.contains_key(&key.0.volume_key) {
+		return "pending_open";
+	}
+	if super::super::unload::blocks_replica_repair(state, key) {
+		return "unloading";
+	}
+	if super::super::deletion::holds_key(state, &key.0.volume_key) {
+		return "deleting";
+	}
+	if super::super::forks::holds_key(state, &key.0.volume_key) {
+		return "fork_held";
+	}
+	if super::super::repair::holds_key(state, &key.0.volume_key) {
+		return "repair_in_flight";
+	}
+	if state.operations.index().forget_orphans.contains_key(key) {
+		return "forget_orphan_in_flight";
+	}
+	if !super::eligible(state, key) {
+		return "lifecycle_held";
+	}
+	if !membership::quorum(&state.tablet.replica_set, |w| {
+		volume
+			.members
+			.get(w)
+			.is_some_and(|r| r.status == Status::InSync)
+	}) {
+		return "not_in_sync_quorum";
+	}
+	if volume
+		.row(key)
+		.is_none_or(|row| row.status != FsVolumeStatus::Live)
+	{
+		return "no_live_row";
+	}
+	if matches!(state.tablet.replica_set.phase, TabletPhase::Learning(_))
+		&& super::learner(state).is_some_and(|worker| !state.listed.contains(&worker))
+	{
+		return "learner_unlisted";
+	}
+	if state.membership_goals.get(key).is_some_and(|goal| {
+		goal.verification
+			.as_ref()
+			.is_some_and(|b| !poll::volume_refreshed(state, b))
+	}) {
+		return "awaiting_verification";
+	}
+	"awaiting_match_or_copy"
 }

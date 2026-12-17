@@ -167,7 +167,7 @@ impl IndexWriter {
 /// Flushes one pool on every tick of the flush interval and whenever woken, until the pool has
 /// no connections.
 async fn run_pool(ctx: &EngineContext, writer: &IndexWriter, pool: &Arc<PoolWriter>) -> Result<()> {
-	let period_ms = ctx.config().pegboard().envoy_index_flush_interval();
+	let period_ms = ctx.config().pegboard().node_index_flush_interval();
 	let mut interval = rivet_env::interval(ctx.env().clock(), period_ms);
 	loop {
 		rivet_env::select!( ctx.env().rng("envoy.index_writer");
@@ -257,7 +257,7 @@ impl Connection {
 			names: record.entry.names.clone(),
 			heartbeat_unix_ms,
 			actor_count,
-			stopping: record.entry.stopping,
+			stopping: record.entry.stopping_unix_ms.is_some(),
 		}))
 	}
 

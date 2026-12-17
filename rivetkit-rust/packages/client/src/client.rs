@@ -346,18 +346,13 @@ impl Client {
 		Ok(handle)
 	}
 
+	/// Makes the connections of this client and its clones give up after their next failed dial.
+	/// Dropping every clone and handle does the same. Open connections stay open.
 	pub fn disconnect(self) {
-		drop(self)
+		self.shutdown_tx.send(()).ok();
 	}
 
 	pub fn dispose(self) {
 		self.disconnect()
-	}
-}
-
-impl Drop for Client {
-	fn drop(&mut self) {
-		// Notify all subscribers to shutdown
-		let _ = self.shutdown_tx.send(());
 	}
 }

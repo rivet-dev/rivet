@@ -74,6 +74,14 @@ pub struct Config {
 	/// Delay before retrying an idle cache release that could not run. Sweeps themselves
 	/// run when the idle queue head is due.
 	pub sweep_interval_ms: u64,
+	/// First wait of the doubling backoff before a command volume whose open failed is
+	/// opened again.
+	pub reopen_backoff_min_ms: u64,
+	/// Longest wait of that backoff.
+	pub reopen_backoff_max_ms: u64,
+	/// Deadline of one volume lifecycle request and of one log shard request a command volume
+	/// sends; see `storage.volume_request_timeout_ms`.
+	pub request_timeout_ms: u64,
 	/// Asks this worker's tablet manifest watcher to read the manifest now. The service
 	/// signals it on every routing miss, so the watcher's interval is only a fallback.
 	pub manifest_refresh: Option<watch::Sender<()>>,
@@ -86,24 +94,26 @@ pub struct Config {
 
 impl Default for Config {
 	fn default() -> Self {
+		let depot = rivet_config::config::DepotConfig::default();
+		let kv = &depot.kv_commands;
 		Self {
-			request_capacity: rivet_config::config::depot::KvCommandConfig::default()
-				.request_capacity(),
+			request_capacity: kv.request_capacity(),
 			max_open_volumes: 128,
 			max_inflight_commands: 256,
 			max_command_bytes: 1024 * 1024,
-			max_inflight_command_bytes: rivet_config::config::depot::KvCommandConfig::default()
-				.max_inflight_command_bytes(),
+			max_inflight_command_bytes: kv.max_inflight_command_bytes(),
 			volume_idle_close_ms: 60_000,
 			evicted_idle_warn_ms: 15_000,
-			max_eviction_closes: rivet_config::config::depot::KvCommandConfig::default()
-				.max_eviction_closes(),
+			max_eviction_closes: kv.max_eviction_closes(),
 			filesystem: FilesystemConfig::default(),
 			process_cache: None,
 			worker_volumes: None,
 			command_timeout_floor: None,
 			payload_codec: rivet_data::generated::depot_log_shard_v1::PayloadCodec::Lz4,
-			sweep_interval_ms: 20,
+			sweep_interval_ms: kv.sweep_interval_ms(),
+			reopen_backoff_min_ms: kv.reopen_backoff_base_ms(),
+			reopen_backoff_max_ms: kv.reopen_backoff_max_ms(),
+			request_timeout_ms: depot.volume_request_timeout_ms(),
 			manifest_refresh: None,
 			log_inflight_per_worker: depot_volume::ups::DEFAULT_INFLIGHT_PER_WORKER,
 		}
@@ -481,17 +491,30 @@ fn readiness_failure(
 	}
 }
 
-/// Reopen backoff after a transient open failure: 100 ms doubling to 5 s.
-const REOPEN_BACKOFF_MIN_MS: u64 = 100;
-const REOPEN_BACKOFF_MAX_MS: u64 = 5_000;
+/// The bounds of one host's reopen backoff, from `Config`.
+#[derive(Clone, Copy, Debug)]
+struct ReopenBackoff {
+	min_ms: u64,
+	max_ms: u64,
+}
 
-/// The backoff ceiling after `failures` consecutive failures. The delay is drawn from its
-/// upper half so reopens of many volumes spread out.
-fn reopen_backoff_ceiling_ms(failures: u32) -> u64 {
-	let doublings = failures.saturating_sub(1).min(16);
-	REOPEN_BACKOFF_MIN_MS
-		.saturating_mul(1 << doublings)
-		.min(REOPEN_BACKOFF_MAX_MS)
+impl Default for ReopenBackoff {
+	fn default() -> Self {
+		let kv = rivet_config::config::depot::KvCommandConfig::default();
+		Self {
+			min_ms: kv.reopen_backoff_base_ms(),
+			max_ms: kv.reopen_backoff_max_ms(),
+		}
+	}
+}
+
+impl ReopenBackoff {
+	/// The backoff ceiling after `failures` consecutive failures. The delay is drawn from its
+	/// upper half so reopens of many volumes spread out.
+	fn ceiling_ms(&self, failures: u32) -> u64 {
+		let doublings = failures.saturating_sub(1).min(16);
+		self.min_ms.saturating_mul(1 << doublings).min(self.max_ms)
+	}
 }
 
 /// The open whose refusal started an eviction close, released when that close finishes.
@@ -503,6 +526,8 @@ struct RoomRequest {
 #[derive(Default)]
 struct Cache {
 	volumes: BTreeMap<depot_types::VolumeKey, Slot>,
+	/// Bounds of the backoff a transient open failure arms.
+	reopen_backoff: ReopenBackoff,
 	/// Idle check times. A slot enters when it becomes idle with a finished open and keeps
 	/// its entry while later commands run, so steady traffic never touches the queue. A
 	/// due key is revalidated by the sweep, which reschedules a slot used since. The
@@ -720,7 +745,7 @@ impl Cache {
 			}
 			OpenOutcome::Transient => {
 				slot.open_failures = slot.open_failures.saturating_add(1);
-				let ceiling = reopen_backoff_ceiling_ms(slot.open_failures);
+				let ceiling = self.reopen_backoff.ceiling_ms(slot.open_failures);
 				let delay = ceiling / 2 + jitter(ceiling / 2);
 				slot.retry_at = Some(now.saturating_add(delay));
 				self.failed.insert(key.clone());
@@ -824,6 +849,12 @@ impl VolumeHost {
 				&& factory.config.max_eviction_closes > 0,
 			"KV command limits must be positive"
 		);
+		ensure!(
+			factory.config.request_timeout_ms > 0
+				&& factory.config.reopen_backoff_min_ms > 0
+				&& factory.config.reopen_backoff_max_ms >= factory.config.reopen_backoff_min_ms,
+			"KV command request timeout and reopen backoff must be positive, with the longest backoff at least the first"
+		);
 		factory.config.max_command_bytes = factory
 			.config
 			.max_command_bytes
@@ -860,8 +891,14 @@ impl VolumeHost {
 			env: factory.pubsub.env().clone(),
 			tasks: TaskScope::new(factory.pubsub.env().clone()),
 			rng: factory.pubsub.env().rng("depot.kv.reopen_backoff"),
+			cache: Mutex::new(Cache {
+				reopen_backoff: ReopenBackoff {
+					min_ms: factory.config.reopen_backoff_min_ms,
+					max_ms: factory.config.reopen_backoff_max_ms,
+				},
+				..Cache::default()
+			}),
 			factory,
-			cache: Mutex::new(Cache::default()),
 			next_sweep_at: AtomicU64::new(u64::MAX),
 			active,
 			may_serve: Arc::new(move || {
@@ -1917,7 +1954,7 @@ impl VolumeHost {
 				UpsLogClient::new(
 					self.factory.pubsub.clone(),
 					self.factory.log_capacities,
-					Duration::from_secs(5),
+					Duration::from_millis(self.factory.config.request_timeout_ms),
 					Arc::new(move || guard() && authority()),
 				)?
 				.with_lanes(self.factory.log_lanes.clone()),
@@ -2483,7 +2520,10 @@ impl Config {
 			process_cache: None,
 			worker_volumes: None,
 			command_timeout_floor: config.command_timeout_floor(),
-			sweep_interval_ms: defaults.sweep_interval_ms,
+			sweep_interval_ms: overrides.sweep_interval_ms(),
+			reopen_backoff_min_ms: overrides.reopen_backoff_base_ms(),
+			reopen_backoff_max_ms: overrides.reopen_backoff_max_ms(),
+			request_timeout_ms: config.volume_request_timeout_ms(),
 			manifest_refresh: None,
 			log_inflight_per_worker: config.log_client_inflight_per_worker(),
 			payload_codec: match config.volume_client.payload_codec {

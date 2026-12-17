@@ -12,26 +12,14 @@ pub mod executor;
 
 const EFFECT_TIMEOUT_MS: u64 = 15 * 1000;
 const EFFECT_MAX_ATTEMPTS: u32 = 10;
-/// How long an unacknowledged stop command goes unanswered before it is sent again. It is
-/// resent until the envoy reports the epoch stopped, the executor proves the envoy gone, or the
-/// stop deadline passes. Once the envoy acknowledges it, it is resent every envoy lost threshold
-/// instead, until the stopped report or the envoy's proven absence ends the epoch.
-const STOP_RESEND_MS: u64 = 5 * 1000;
 /// How far past the stop threshold an unanswered stop ends its epoch as lost. The margin covers
 /// the stop's delivery and the node's own grace, which RivetKit counts from when it receives
 /// the stop, so a healthy node that drains for the full threshold never overlaps the next
 /// epoch.
 pub(crate) const STOP_LOST_MARGIN_MS: u64 = 5 * 1000;
-/// The most a resend is delayed past `STOP_RESEND_MS`, drawn per resend, so the actors of one
-/// envoy that were stopped together do not resend and read its record in lockstep.
+/// The most a resend is delayed past `pegboard.actor_stop_resend_ms`, drawn per resend, so the
+/// actors of one envoy that were stopped together do not resend and read its record in lockstep.
 const STOP_RESEND_JITTER_MS: u64 = 2 * 1000;
-/// How long a due alarm that found no envoy to start its actor on first waits before it tries
-/// again. Envoys reconnect about a second after the engine starts, so a short wait keeps the
-/// alarm close to its deadline. The wait doubles with each retry.
-const ALARM_NO_ENVOY_RETRY_BASE_MS: u64 = 1000;
-/// The longest wait between two retries of a due alarm, so an alarm still fires soon after a
-/// long outage ends.
-const ALARM_NO_ENVOY_RETRY_MAX_MS: u64 = 30 * 1000;
 /// The most a retry of a due alarm is delayed past its wait, drawn per retry, so the actors whose
 /// alarms came due together do not retry in lockstep.
 const ALARM_NO_ENVOY_RETRY_JITTER_MS: u64 = 2 * 1000;
@@ -68,18 +56,7 @@ pub const COMMAND_ACK_VERSION: u16 = 8;
 /// The first `pegboard.actor` version that carries the scale-up phase, timer, event and notice.
 /// Below it, a look that finds no node sleeps as before.
 const SCALE_UP_VERSION: u16 = 9;
-/// The first wait before a wake is retried after a counted start failure. It doubles with each
-/// failure in the streak.
-const FAILURE_RETRY_BASE_MS: u64 = 1000;
-/// The longest wait between two retries of a failed wake.
-const FAILURE_RETRY_MAX_MS: u64 = 30 * 1000;
-/// The most a failure retry is delayed past its wait, drawn per retry, so actors that failed
-/// together do not retry in lockstep.
-const FAILURE_RETRY_JITTER_MS: u64 = 2 * 1000;
-/// How long after the last counted failure the next one starts a new streak at one. It must
-/// exceed the longest retry wait, its jitter and the start threshold together, or a crash loop
-/// would start its streak over every round and never reach the cap.
-const FAILURE_RETRY_RESET_MS: u64 = 5 * 60 * 1000;
+use rivet_config::config::pegboard::{ACTOR_FAILURE_RETRY_JITTER_MS, ACTOR_FAILURE_RETRY_RESET_MS};
 /// Counted failures in one streak after which the actor stays asleep and is recorded lost
 /// instead of being retried again.
 const FAILURE_RETRY_MAX: u32 = 10;
@@ -123,6 +100,10 @@ impl DurableStateMachine for ActorStateMachine {
 			start_waiters_capacity,
 			envoy_lost_threshold_ms,
 			alarm_ack_timeout_ms,
+			stop_resend_ms,
+			failure_retry,
+			no_node_retry,
+			effect_retry,
 			write_version,
 			create_placement,
 			fork_reset,
@@ -131,6 +112,7 @@ impl DurableStateMachine for ActorStateMachine {
 		let stop_deadline = StopDeadline {
 			wait_ms: stop_threshold_ms.max(envoy_lost_threshold_ms),
 			envoy_lost_threshold_ms,
+			stop_resend_ms,
 			write_version,
 			now_unix_ms,
 		};
@@ -143,6 +125,8 @@ impl DurableStateMachine for ActorStateMachine {
 			write_version,
 			now_unix_ms,
 			entropy: raw_event.entropy.clone(),
+			failure_retry,
+			no_node_retry,
 		};
 		let entropy = raw_event.entropy.clone();
 		let event = match raw_event.body {
@@ -155,7 +139,7 @@ impl DurableStateMachine for ActorStateMachine {
 			crate::metrics::ACTOR_FORK_RESETS
 				.with_label_values(&[phase_label(&state.phase)])
 				.inc();
-			reset_for_fork(state, incarnation, effects);
+			reset_for_fork_with(state, incarnation, effects, effect_retry);
 		}
 
 		// Legacy: the backfill's marks and their deadline, and its destroys, which are fenced by
@@ -168,6 +152,7 @@ impl DurableStateMachine for ActorStateMachine {
 					effects,
 					&selection,
 					start_threshold_ms,
+					no_node_retry,
 					entropy.clone(),
 					now_unix_ms,
 				) {
@@ -183,6 +168,7 @@ impl DurableStateMachine for ActorStateMachine {
 						timeout.mover,
 						&selection,
 						start_threshold_ms,
+						no_node_retry,
 						entropy,
 						now_unix_ms,
 					);
@@ -241,6 +227,7 @@ impl DurableStateMachine for ActorStateMachine {
 						effects,
 						Some(effect_state),
 						None,
+						effect_retry,
 					);
 					advance_initialization(
 						state,
@@ -264,6 +251,7 @@ impl DurableStateMachine for ActorStateMachine {
 							create_unix_ms: timeout.create_unix_ms,
 						}),
 						None,
+						effect_retry,
 					);
 					advance_initialization(
 						state,
@@ -311,7 +299,13 @@ impl DurableStateMachine for ActorStateMachine {
 				}
 				RuntimeEvent::Timer(wire::ActorTimer::ForkDatabaseTimeout(timeout)) => {
 					if let Some(fork) = &mut init.fork_database {
-						handle_fork_database_timeout(fork, state.create_unix_ms, effects, timeout);
+						handle_fork_database_timeout(
+							fork,
+							state.create_unix_ms,
+							effects,
+							timeout,
+							effect_retry,
+						);
 					}
 					advance_initialization(
 						state,
@@ -324,7 +318,13 @@ impl DurableStateMachine for ActorStateMachine {
 				}
 				RuntimeEvent::Timer(wire::ActorTimer::ForkDatabaseRetry(retry)) => {
 					if let Some(fork) = &mut init.fork_database {
-						handle_fork_database_retry(fork, state.create_unix_ms, effects, retry);
+						handle_fork_database_retry(
+							fork,
+							state.create_unix_ms,
+							effects,
+							retry,
+							effect_retry,
+						);
 					}
 				}
 				RuntimeEvent::Input(wire::ActorEvent::Sleep) => {
@@ -354,6 +354,7 @@ impl DurableStateMachine for ActorStateMachine {
 						state.create_unix_ms,
 						effects,
 						Some(effect_state),
+						effect_retry,
 					);
 				}
 				RuntimeEvent::Timer(wire::ActorTimer::WriteIndexTimeout(timeout)) => {
@@ -367,6 +368,7 @@ impl DurableStateMachine for ActorStateMachine {
 							attempt: timeout.attempt,
 							create_unix_ms: timeout.create_unix_ms,
 						}),
+						effect_retry,
 					);
 				}
 				RuntimeEvent::Input(wire::ActorEvent::Destroy) => {
@@ -655,6 +657,7 @@ impl DurableStateMachine for ActorStateMachine {
 						state.create_unix_ms,
 						effects,
 						Some(effect_state),
+						effect_retry,
 					);
 				}
 				RuntimeEvent::Timer(wire::ActorTimer::WriteIndexTimeout(timeout)) => {
@@ -668,6 +671,7 @@ impl DurableStateMachine for ActorStateMachine {
 							attempt: timeout.attempt,
 							create_unix_ms: timeout.create_unix_ms,
 						}),
+						effect_retry,
 					);
 				}
 				RuntimeEvent::Input(wire::ActorEvent::Destroy) => {
@@ -826,7 +830,7 @@ impl DurableStateMachine for ActorStateMachine {
 							wire::PendingAction::PendingReallocate,
 						);
 
-						// The epoch is stopped whether its envoy is lost or draining, and ends
+						// The epoch is stopped whether its envoy is lost or stopping, and ends
 						// on the stopped report, once the envoy is proven gone, or at the stop
 						// deadline.
 						let allocation = phase.allocation.clone();
@@ -850,6 +854,7 @@ impl DurableStateMachine for ActorStateMachine {
 						state.create_unix_ms,
 						effects,
 						Some(effect_state),
+						effect_retry,
 					);
 				}
 				RuntimeEvent::Timer(wire::ActorTimer::WriteIndexTimeout(timeout)) => {
@@ -863,6 +868,7 @@ impl DurableStateMachine for ActorStateMachine {
 							attempt: timeout.attempt,
 							create_unix_ms: timeout.create_unix_ms,
 						}),
+						effect_retry,
 					);
 				}
 				RuntimeEvent::Input(wire::ActorEvent::Destroy) => {
@@ -926,13 +932,18 @@ impl DurableStateMachine for ActorStateMachine {
 					if timeout.epoch == state.epoch {
 						let allocation = phase.allocation.clone();
 						let interval_ms = match phase.delivery {
-							wire::CommandDelivery::Sent => STOP_RESEND_MS,
+							wire::CommandDelivery::Sent => stop_deadline.stop_resend_ms,
 							wire::CommandDelivery::Acknowledged => {
 								stop_deadline.envoy_lost_threshold_ms
 							}
 						};
 						let jitter_ms = entropy.rng().gen_range(0..STOP_RESEND_JITTER_MS);
-						resend_stop(state, effects, allocation, interval_ms + jitter_ms);
+						resend_stop(
+							state,
+							effects,
+							allocation,
+							interval_ms.saturating_add(jitter_ms),
+						);
 					}
 				}
 				// The stop went unacknowledged past its deadline and margin, the longer of the stop
@@ -1076,6 +1087,7 @@ impl DurableStateMachine for ActorStateMachine {
 						state.create_unix_ms,
 						effects,
 						Some(effect_state),
+						effect_retry,
 					);
 				}
 				RuntimeEvent::Timer(wire::ActorTimer::WriteIndexTimeout(timeout)) => {
@@ -1089,6 +1101,7 @@ impl DurableStateMachine for ActorStateMachine {
 							attempt: timeout.attempt,
 							create_unix_ms: timeout.create_unix_ms,
 						}),
+						effect_retry,
 					);
 				}
 				RuntimeEvent::Input(wire::ActorEvent::Destroy) => {
@@ -1157,7 +1170,13 @@ impl DurableStateMachine for ActorStateMachine {
 								now_unix_ms,
 							);
 							if outcome != NoNodeOutcome::ScaleUpStarted {
-								arm_retry_for_no_envoys(state, effects, retry, entropy);
+								arm_retry_for_no_envoys(
+									state,
+									effects,
+									retry,
+									no_node_retry,
+									entropy,
+								);
 							}
 						}
 					}
@@ -1184,6 +1203,7 @@ impl DurableStateMachine for ActorStateMachine {
 								state,
 								effects,
 								wire::ActorTimer::FailureRetry,
+								no_node_retry,
 								entropy,
 							);
 						}
@@ -1254,6 +1274,7 @@ impl DurableStateMachine for ActorStateMachine {
 											state,
 											effects,
 											retry.attempt,
+											no_node_retry,
 											entropy,
 										);
 									}
@@ -1275,6 +1296,7 @@ impl DurableStateMachine for ActorStateMachine {
 						state.create_unix_ms,
 						effects,
 						Some(effect_state),
+						effect_retry,
 					);
 				}
 				RuntimeEvent::Timer(wire::ActorTimer::WriteIndexTimeout(timeout)) => {
@@ -1288,6 +1310,7 @@ impl DurableStateMachine for ActorStateMachine {
 							attempt: timeout.attempt,
 							create_unix_ms: timeout.create_unix_ms,
 						}),
+						effect_retry,
 					);
 				}
 				RuntimeEvent::Input(wire::ActorEvent::Destroy) => {
@@ -1349,6 +1372,7 @@ impl DurableStateMachine for ActorStateMachine {
 						&selection,
 						ScaleUpEndInputs {
 							start_threshold_ms,
+							no_node_retry,
 							entropy,
 							now_unix_ms,
 						},
@@ -1363,6 +1387,7 @@ impl DurableStateMachine for ActorStateMachine {
 						&selection,
 						ScaleUpEndInputs {
 							start_threshold_ms,
+							no_node_retry,
 							entropy,
 							now_unix_ms,
 						},
@@ -1375,6 +1400,7 @@ impl DurableStateMachine for ActorStateMachine {
 						state.create_unix_ms,
 						effects,
 						Some(effect_state),
+						effect_retry,
 					);
 				}
 				RuntimeEvent::Timer(wire::ActorTimer::WriteIndexTimeout(timeout)) => {
@@ -1388,6 +1414,7 @@ impl DurableStateMachine for ActorStateMachine {
 							attempt: timeout.attempt,
 							create_unix_ms: timeout.create_unix_ms,
 						}),
+						effect_retry,
 					);
 				}
 				RuntimeEvent::Input(wire::ActorEvent::Destroy) => {
@@ -1415,6 +1442,7 @@ impl DurableStateMachine for ActorStateMachine {
 						legacy_keeps_index_entry(&state.legacy_move),
 						effects,
 						Some(effect_state),
+						effect_retry,
 					);
 
 					if let wire::DestroyPhase::DestroyPhaseSuccess = phase.destroy.state.phase {
@@ -1440,6 +1468,7 @@ impl DurableStateMachine for ActorStateMachine {
 							attempt: timeout.attempt,
 							create_unix_ms: timeout.create_unix_ms,
 						}),
+						effect_retry,
 					);
 				}
 				_ => {}
@@ -1501,6 +1530,7 @@ impl DurableStateMachine for ActorStateMachine {
 							effects,
 							Some(effect_state),
 							None,
+							effect_retry,
 						);
 					}
 				}
@@ -1517,6 +1547,7 @@ impl DurableStateMachine for ActorStateMachine {
 								create_unix_ms: timeout.create_unix_ms,
 							}),
 							None,
+							effect_retry,
 						);
 					}
 				}
@@ -1529,6 +1560,7 @@ impl DurableStateMachine for ActorStateMachine {
 						state.create_unix_ms,
 						effects,
 						Some(effect_state),
+						effect_retry,
 					);
 				}
 				RuntimeEvent::Timer(wire::ActorTimer::WriteIndexTimeout(timeout)) => {
@@ -1542,6 +1574,7 @@ impl DurableStateMachine for ActorStateMachine {
 							attempt: timeout.attempt,
 							create_unix_ms: timeout.create_unix_ms,
 						}),
+						effect_retry,
 					);
 				}
 				// The user's delete wins once V3 owns the actor: the activation destroys it.
@@ -1585,6 +1618,7 @@ impl DurableStateMachine for ActorStateMachine {
 							activate.alarm_unix_ms,
 							alarm_due,
 							effects,
+							effect_retry,
 							now_unix_ms,
 						);
 					}
@@ -1692,13 +1726,33 @@ pub struct Preparation {
 	/// reported as such. `pegboard.actor_start_waiters_capacity`.
 	pub start_waiters_capacity: u32,
 	/// How long an envoy may go without the engine before it stops every actor it holds, and
-	/// so how long the engine waits before judging its record; `pegboard.envoy_lost_threshold`.
+	/// so how long the engine waits before judging its record; `pegboard.node_lost_threshold`.
 	/// It is also how often an acknowledged start or stop checks its envoy, since an envoy can
 	/// be proven gone no sooner.
 	pub envoy_lost_threshold_ms: u64,
 	/// How long the engine waits for the runtime's ack or progress after an alarm fired before
 	/// it gives the alarm up; `pegboard.alarm_ack_timeout_ms`.
 	pub alarm_ack_timeout_ms: u64,
+	/// How long an unacknowledged stop command goes unanswered before it is sent again. It is
+	/// resent until the envoy reports the epoch stopped, the executor proves the envoy gone, or
+	/// the stop deadline passes. Once the envoy acknowledges it, it is resent every envoy lost
+	/// threshold instead, until the stopped report or the envoy's proven absence ends the epoch;
+	/// `pegboard.actor_stop_resend_ms`.
+	pub stop_resend_ms: u64,
+	/// The wait before a wake is retried after a counted start failure, doubling with each
+	/// failure in the streak up to its longest wait; `pegboard.actor_failure_retry_base_ms` and
+	/// `pegboard.actor_failure_retry_max_ms`.
+	pub failure_retry: RetryBackoff,
+	/// The wait before a due alarm, a failed start's retry or a replacement allocation that found
+	/// no envoy to start the actor on tries again. Envoys reconnect about a second after the
+	/// engine starts, so a short first wait keeps an alarm close to its deadline, and the longest
+	/// wait lets an alarm still fire soon after a long outage ends;
+	/// `pegboard.alarm_no_node_retry_base_ms` and `pegboard.alarm_no_node_retry_max_ms`.
+	pub no_node_retry: RetryBackoff,
+	/// The wait before a failed actor state machine effect is tried again, doubling per failure
+	/// up to its longest wait; `pegboard.actor_effect_backoff_base_ms` and
+	/// `pegboard.actor_effect_backoff_max_ms`.
+	pub effect_retry: RetryBackoff,
 	/// The `pegboard.actor` version the actor's volume writes: the highest every live storage
 	/// worker reads. A timer that version cannot carry is not armed.
 	pub write_version: u16,
@@ -1740,20 +1794,49 @@ pub struct NoNode {
 	pub scale_up: Option<pool_wire::PoolScaleUp>,
 }
 
-impl Default for Preparation {
-	fn default() -> Self {
-		let defaults = rivet_config::config::pegboard::Pegboard::default();
+/// A retry wait that starts at `base_ms` and doubles with each retry up to `max_ms`, before its
+/// jitter.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RetryBackoff {
+	pub base_ms: u64,
+	pub max_ms: u64,
+}
+
+impl Preparation {
+	/// The preparation of an event that starts nothing, with the configuration read from
+	/// `pegboard`, at the version this binary writes. The executor's `prepare` fills in what it
+	/// found for the event.
+	pub fn from_config(pegboard: &rivet_config::config::pegboard::Pegboard) -> Self {
 		Self {
 			selection: Selection::NoAnswer,
-			start_threshold_ms: defaults.actor_start_threshold(),
-			stop_threshold_ms: defaults.actor_stop_threshold(),
-			start_waiters_capacity: defaults.actor_start_waiters_capacity(),
-			envoy_lost_threshold_ms: defaults.envoy_lost_threshold(),
-			alarm_ack_timeout_ms: defaults.alarm_ack_timeout_ms(),
+			start_threshold_ms: pegboard.actor_start_threshold(),
+			stop_threshold_ms: pegboard.actor_stop_threshold(),
+			start_waiters_capacity: pegboard.actor_start_waiters_capacity(),
+			envoy_lost_threshold_ms: pegboard.node_lost_threshold(),
+			alarm_ack_timeout_ms: pegboard.alarm_ack_timeout_ms(),
+			stop_resend_ms: pegboard.actor_stop_resend_ms(),
+			failure_retry: RetryBackoff {
+				base_ms: pegboard.actor_failure_retry_base_ms(),
+				max_ms: pegboard.actor_failure_retry_max_ms(),
+			},
+			no_node_retry: RetryBackoff {
+				base_ms: pegboard.alarm_no_node_retry_base_ms(),
+				max_ms: pegboard.alarm_no_node_retry_max_ms(),
+			},
+			effect_retry: RetryBackoff {
+				base_ms: pegboard.actor_effect_backoff_base_ms(),
+				max_ms: pegboard.actor_effect_backoff_max_ms(),
+			},
 			write_version: rivet_data::generated::PEGBOARD_ACTOR_VERSION,
 			create_placement: CreatePlacement::Standard,
 			fork_reset: None,
 		}
+	}
+}
+
+impl Default for Preparation {
+	fn default() -> Self {
+		Self::from_config(&rivet_config::config::pegboard::Pegboard::default())
 	}
 }
 
@@ -2035,6 +2118,7 @@ fn initialize(
 		init.legacy_namespace
 			.as_ref()
 			.map(|namespace| namespace.to_string()),
+		executor::DEFAULT_EFFECT_BACKOFF,
 	);
 	walk_write_index(
 		&mut state.write_index,
@@ -2042,6 +2126,7 @@ fn initialize(
 		create_unix_ms,
 		effects,
 		None,
+		executor::DEFAULT_EFFECT_BACKOFF,
 	);
 
 	let reservation = init_phase.reserve_epoxy.state.phase.clone();
@@ -2195,6 +2280,7 @@ fn walk_reserve_epoxy(
 	effects: &mut Effects<Effect, wire::ActorTimer, WriteEffect>,
 	new_state: Option<wire::ReserveEpoxyState>,
 	legacy_namespace: Option<String>,
+	effect_retry: RetryBackoff,
 ) {
 	// An actor without a key has nothing to reserve
 	let Some(key) = &effect_data.key else {
@@ -2260,13 +2346,13 @@ fn walk_reserve_epoxy(
 		legacy_namespace,
 	});
 
-	let backoff = executor::effect_backoff(effect_data.state.attempt);
+	let backoff = executor::effect_backoff_for(effect_data.state.attempt, effect_retry);
 	effects.arm_timer_after(
 		wire::ActorTimer::ReserveEpoxyTimeout(wire::ReserveEpoxyTimeout {
 			attempt: effect_data.state.attempt,
 			create_unix_ms,
 		}),
-		EFFECT_TIMEOUT_MS + backoff,
+		EFFECT_TIMEOUT_MS.saturating_add(backoff),
 	);
 }
 
@@ -2472,6 +2558,7 @@ fn handle_fork_database_retry(
 	create_unix_ms: i64,
 	effects: &mut Effects<Effect, wire::ActorTimer, WriteEffect>,
 	retry: wire::ForkDatabaseRetry,
+	effect_retry: RetryBackoff,
 ) {
 	if retry.create_unix_ms != create_unix_ms || retry.attempt != fork.state.attempt {
 		return;
@@ -2480,14 +2567,14 @@ fn handle_fork_database_retry(
 		return;
 	}
 
-	let backoff_ms = executor::effect_backoff(fork.state.attempt);
+	let backoff_ms = executor::effect_backoff_for(fork.state.attempt, effect_retry);
 	effects.execute(Effect::ForkDatabase {
 		data: fork.clone(),
 		backoff_ms,
 	});
 	effects.arm_timer_after(
 		fork_database_timer(fork, create_unix_ms),
-		EFFECT_TIMEOUT_MS + backoff_ms,
+		EFFECT_TIMEOUT_MS.saturating_add(backoff_ms),
 	);
 }
 
@@ -2501,6 +2588,7 @@ fn handle_fork_database_timeout(
 	create_unix_ms: i64,
 	effects: &mut Effects<Effect, wire::ActorTimer, WriteEffect>,
 	timeout: wire::ForkDatabaseTimeout,
+	effect_retry: RetryBackoff,
 ) {
 	if timeout.create_unix_ms != create_unix_ms || timeout.attempt != fork.state.attempt {
 		return;
@@ -2523,7 +2611,12 @@ fn handle_fork_database_timeout(
 		observe_fork_step(effects, ForkStepResult::Failed, None);
 		return;
 	}
-	fork_database_attempt(fork, create_unix_ms, effects, AttemptStart::Retry);
+	fork_database_attempt(
+		fork,
+		create_unix_ms,
+		effects,
+		AttemptStart::Retry(effect_retry),
+	);
 }
 
 /// Why a fork database attempt starts, which decides whether its step waits a backoff.
@@ -2532,7 +2625,7 @@ enum AttemptStart {
 	/// The fork's first step, or the step a successful one leads to: sent at once.
 	Progress,
 	/// The previous attempt went unanswered: the step is sent again after the effect backoff.
-	Retry,
+	Retry(RetryBackoff),
 }
 
 /// Whether the fork still has a step to send.
@@ -2562,7 +2655,9 @@ fn fork_database_attempt(
 
 	let backoff_ms = match start {
 		AttemptStart::Progress => 0,
-		AttemptStart::Retry => executor::effect_backoff(fork.state.attempt),
+		AttemptStart::Retry(effect_retry) => {
+			executor::effect_backoff_for(fork.state.attempt, effect_retry)
+		}
 	};
 	effects.execute(Effect::ForkDatabase {
 		data: fork.clone(),
@@ -2571,7 +2666,7 @@ fn fork_database_attempt(
 
 	effects.arm_timer_after(
 		fork_database_timer(fork, create_unix_ms),
-		EFFECT_TIMEOUT_MS + backoff_ms,
+		EFFECT_TIMEOUT_MS.saturating_add(backoff_ms),
 	);
 }
 
@@ -2601,6 +2696,7 @@ fn walk_write_index(
 	create_unix_ms: i64,
 	effects: &mut Effects<Effect, wire::ActorTimer, WriteEffect>,
 	new_state: Option<wire::WriteIndexState>,
+	effect_retry: RetryBackoff,
 ) {
 	if let Some(new_state) = new_state {
 		if new_state.create_unix_ms != create_unix_ms
@@ -2642,13 +2738,13 @@ fn walk_write_index(
 		attempt: effect_data.state.attempt,
 	});
 
-	let backoff = executor::effect_backoff(effect_data.state.attempt);
+	let backoff = executor::effect_backoff_for(effect_data.state.attempt, effect_retry);
 	effects.arm_timer_after(
 		wire::ActorTimer::WriteIndexTimeout(wire::WriteIndexTimeout {
 			attempt: effect_data.state.attempt,
 			create_unix_ms,
 		}),
-		EFFECT_TIMEOUT_MS + backoff,
+		EFFECT_TIMEOUT_MS.saturating_add(backoff),
 	);
 }
 
@@ -2658,6 +2754,7 @@ fn walk_destroy(
 	legacy_keep_index_entry: bool,
 	effects: &mut Effects<Effect, wire::ActorTimer, WriteEffect>,
 	new_state: Option<wire::DestroyState>,
+	effect_retry: RetryBackoff,
 ) {
 	let create_unix_ms = effect_data.create_unix_ms;
 	if let Some(new_state) = new_state {
@@ -2695,13 +2792,13 @@ fn walk_destroy(
 		legacy_keep_index_entry,
 	});
 
-	let backoff = executor::effect_backoff(effect_data.state.attempt);
+	let backoff = executor::effect_backoff_for(effect_data.state.attempt, effect_retry);
 	effects.arm_timer_after(
 		wire::ActorTimer::DestroyTimeout(wire::DestroyTimeout {
 			attempt: effect_data.state.attempt,
 			create_unix_ms,
 		}),
-		EFFECT_TIMEOUT_MS + backoff,
+		EFFECT_TIMEOUT_MS.saturating_add(backoff),
 	);
 }
 
@@ -2860,7 +2957,7 @@ fn mark_lost(
 }
 
 /// Removes the actor from the lost actor index when a wake found it there. The streak counter
-/// is not reset; it decays through `FAILURE_RETRY_RESET_MS` instead.
+/// is not reset; it decays through `ACTOR_FAILURE_RETRY_RESET_MS` instead.
 fn clear_lost(
 	state: &mut wire::ActorState,
 	effects: &mut Effects<Effect, wire::ActorTimer, WriteEffect>,
@@ -2871,16 +2968,19 @@ fn clear_lost(
 }
 
 /// What a counted start failure needs: the version the actor's volume writes, the transition's
-/// clock, and the entropy its retry's jitter is drawn from.
+/// clock, the entropy its retry's jitter is drawn from, and the backoffs of its retry and of a
+/// replacement allocation that finds no envoy.
 #[derive(Clone, Debug)]
 struct FailureInputs {
 	write_version: u16,
 	now_unix_ms: i64,
 	entropy: Entropy,
+	failure_retry: RetryBackoff,
+	no_node_retry: RetryBackoff,
 }
 
 /// Counts a failed start under `reason` and decides the retry. A failure more than
-/// `FAILURE_RETRY_RESET_MS` after the last one starts a new streak. At `FAILURE_RETRY_MAX` the
+/// `ACTOR_FAILURE_RETRY_RESET_MS` after the last one starts a new streak. At `FAILURE_RETRY_MAX` the
 /// actor is recorded lost and no retry is armed; otherwise `FailureRetry` is armed with a backoff
 /// that doubles with the streak, capped and jittered, under its own identity so the user's alarm
 /// is kept. The actor is left to sleep by the stop or the caller. Until every live storage worker
@@ -2896,12 +2996,15 @@ fn count_failure(
 		.with_label_values(&[reason])
 		.inc();
 	if failure.write_version < ALARM_ACK_VERSION {
-		let jitter_ms = failure.entropy.rng().gen_range(0..FAILURE_RETRY_JITTER_MS);
+		let jitter_ms = failure
+			.entropy
+			.rng()
+			.gen_range(0..ACTOR_FAILURE_RETRY_JITTER_MS);
 		effects.arm_timer_after(
 			wire::ActorTimer::AlarmTimeout(wire::AlarmTimeout {
 				alarm_unix_ms: None,
 			}),
-			FAILURE_RETRY_MAX_MS.saturating_add(jitter_ms),
+			failure.failure_retry.max_ms.saturating_add(jitter_ms),
 		);
 		return;
 	}
@@ -2913,7 +3016,7 @@ fn count_failure(
 				.now_unix_ms
 				.saturating_sub(last_failed_start_unix_ms)
 				.unsigned_abs()
-				> FAILURE_RETRY_RESET_MS
+				> ACTOR_FAILURE_RETRY_RESET_MS
 		});
 	state.failed_start_count = if streak_reset {
 		1
@@ -2932,7 +3035,7 @@ fn count_failure(
 		mark_lost(state, effects, failure.now_unix_ms);
 		return;
 	}
-	arm_retry_for_failure(state, effects, failure.entropy);
+	arm_retry_for_failure(state, effects, failure.failure_retry, failure.entropy);
 }
 
 /// Arms the failed start retry for the current streak: the base doubled per earlier failure,
@@ -2940,16 +3043,17 @@ fn count_failure(
 fn arm_retry_for_failure(
 	state: &wire::ActorState,
 	effects: &mut Effects<Effect, wire::ActorTimer, WriteEffect>,
+	backoff: RetryBackoff,
 	entropy: Entropy,
 ) {
 	let doublings = state.failed_start_count.saturating_sub(1);
 	let wait_ms = 1u64
 		.checked_shl(doublings)
 		.map_or(u64::MAX, |multiplier| {
-			FAILURE_RETRY_BASE_MS.saturating_mul(multiplier)
+			backoff.base_ms.saturating_mul(multiplier)
 		})
-		.min(FAILURE_RETRY_MAX_MS);
-	let jitter_ms = entropy.rng().gen_range(0..FAILURE_RETRY_JITTER_MS);
+		.min(backoff.max_ms);
+	let jitter_ms = entropy.rng().gen_range(0..ACTOR_FAILURE_RETRY_JITTER_MS);
 	effects.arm_timer_after(
 		wire::ActorTimer::FailureRetry,
 		wait_ms.saturating_add(jitter_ms),
@@ -3169,6 +3273,7 @@ fn legacy_move_input(
 	effects: &mut Effects<Effect, wire::ActorTimer, WriteEffect>,
 	selection: &Selection,
 	start_threshold_ms: u64,
+	no_node_retry: RetryBackoff,
 	entropy: Entropy,
 	now_unix_ms: i64,
 ) -> Option<wire::ActorEvent> {
@@ -3265,6 +3370,7 @@ fn legacy_move_input(
 					clear.mover,
 					selection,
 					start_threshold_ms,
+					no_node_retry,
 					entropy,
 					now_unix_ms,
 				);
@@ -3369,6 +3475,7 @@ fn legacy_end_mark(
 	by_mover: u64,
 	selection: &Selection,
 	start_threshold_ms: u64,
+	no_node_retry: RetryBackoff,
 	entropy: Entropy,
 	now_unix_ms: i64,
 ) {
@@ -3395,6 +3502,7 @@ fn legacy_end_mark(
 				wire::ActorTimer::AlarmTimeout(wire::AlarmTimeout {
 					alarm_unix_ms: None,
 				}),
+				no_node_retry,
 				entropy,
 			);
 		} else {
@@ -3443,6 +3551,20 @@ pub fn reset_for_fork(
 	state: &mut wire::ActorState,
 	incarnation: [u8; 16],
 	effects: &mut Effects<Effect, wire::ActorTimer, WriteEffect>,
+) {
+	reset_for_fork_with(
+		state,
+		incarnation,
+		effects,
+		executor::DEFAULT_EFFECT_BACKOFF,
+	);
+}
+
+fn reset_for_fork_with(
+	state: &mut wire::ActorState,
+	incarnation: [u8; 16],
+	effects: &mut Effects<Effect, wire::ActorTimer, WriteEffect>,
+	effect_retry: RetryBackoff,
 ) {
 	let create_unix_ms = state.create_unix_ms;
 	let index_bucket_count = state.index_bucket_count;
@@ -3520,6 +3642,7 @@ pub fn reset_for_fork(
 					legacy_keeps_index_entry(&state.legacy_move),
 					effects,
 					None,
+					effect_retry,
 				);
 				state.phase = wire::ActorPhase::Destroying(wire::Destroying {
 					destroy,
@@ -3533,6 +3656,7 @@ pub fn reset_for_fork(
 					create_unix_ms,
 					effects,
 					None,
+					effect_retry,
 				);
 			}
 		}
@@ -3570,6 +3694,7 @@ pub fn reset_for_fork(
 				legacy_keeps_index_entry(&state.legacy_move),
 				effects,
 				None,
+				effect_retry,
 			);
 			state.phase = wire::ActorPhase::Destroying(destroying);
 		}
@@ -3807,6 +3932,7 @@ fn arm_retry_for_no_envoys(
 	state: &mut wire::ActorState,
 	effects: &mut Effects<Effect, wire::ActorTimer, WriteEffect>,
 	timer: wire::ActorTimer,
+	backoff: RetryBackoff,
 	entropy: Entropy,
 ) {
 	let wire::ActorPhase::Sleeping(sleeping) = &mut state.phase else {
@@ -3815,13 +3941,13 @@ fn arm_retry_for_no_envoys(
 	let wait_ms = 1u64
 		.checked_shl(sleeping.wake_retries)
 		.map_or(u64::MAX, |multiplier| {
-			ALARM_NO_ENVOY_RETRY_BASE_MS.saturating_mul(multiplier)
+			backoff.base_ms.saturating_mul(multiplier)
 		})
-		.min(ALARM_NO_ENVOY_RETRY_MAX_MS);
+		.min(backoff.max_ms);
 	sleeping.wake_retries = sleeping.wake_retries.saturating_add(1);
 
 	let jitter_ms = entropy.rng().gen_range(0..ALARM_NO_ENVOY_RETRY_JITTER_MS);
-	effects.arm_timer_after(timer, wait_ms + jitter_ms);
+	effects.arm_timer_after(timer, wait_ms.saturating_add(jitter_ms));
 }
 
 /// Whether a destroy waits for the current stop, which ends the actor's alarm with it.
@@ -3839,13 +3965,14 @@ fn arm_allocation_retry(
 	state: &wire::ActorState,
 	effects: &mut Effects<Effect, wire::ActorTimer, WriteEffect>,
 	attempt: u32,
+	backoff: RetryBackoff,
 	entropy: Entropy,
 ) {
 	let wait = 1u64
 		.checked_shl(attempt)
 		.unwrap_or(u64::MAX)
-		.saturating_mul(ALARM_NO_ENVOY_RETRY_BASE_MS)
-		.min(ALARM_NO_ENVOY_RETRY_MAX_MS);
+		.saturating_mul(backoff.base_ms)
+		.min(backoff.max_ms);
 	let jitter = entropy.rng().gen_range(0..ALARM_NO_ENVOY_RETRY_JITTER_MS);
 	effects.arm_timer_after(
 		wire::ActorTimer::AllocationRetry(wire::AllocationRetry {
@@ -4079,6 +4206,7 @@ fn notify_waiters_no_nodes(
 /// The preparation inputs [`handle_scale_up_ended`] starts the actor or arms its retries with.
 struct ScaleUpEndInputs {
 	start_threshold_ms: u64,
+	no_node_retry: RetryBackoff,
 	entropy: Entropy,
 	now_unix_ms: i64,
 }
@@ -4148,6 +4276,7 @@ fn handle_scale_up_ended(
 					wire::ActorTimer::AlarmTimeout(wire::AlarmTimeout {
 						alarm_unix_ms: alarm.alarm_unix_ms,
 					}),
+					inputs.no_node_retry,
 					inputs.entropy.clone(),
 				);
 			}
@@ -4156,11 +4285,18 @@ fn handle_scale_up_ended(
 					state,
 					effects,
 					wire::ActorTimer::FailureRetry,
+					inputs.no_node_retry,
 					inputs.entropy.clone(),
 				);
 			}
 			if let Some(attempt) = scale_up.allocation_retry_attempt {
-				arm_allocation_retry(state, effects, attempt, inputs.entropy);
+				arm_allocation_retry(
+					state,
+					effects,
+					attempt,
+					inputs.no_node_retry,
+					inputs.entropy,
+				);
 			}
 		}
 	}
@@ -4334,7 +4470,7 @@ fn reallocate_after_stop(
 	legacy_defer_alarm(state, now_unix_ms);
 	if failure.write_version >= ALLOCATION_RETRY_VERSION {
 		set_sleeping(state, now_unix_ms);
-		arm_allocation_retry(state, effects, 0, failure.entropy);
+		arm_allocation_retry(state, effects, 0, failure.no_node_retry, failure.entropy);
 	} else {
 		allocate_actor(
 			state,
@@ -4532,6 +4668,8 @@ struct StopDeadline {
 	/// How often an acknowledged stop is resent: each resend checks the envoy, which cannot be
 	/// proven gone sooner than its lost threshold anyway.
 	envoy_lost_threshold_ms: u64,
+	/// How often an unacknowledged stop is resent; `pegboard.actor_stop_resend_ms`.
+	stop_resend_ms: u64,
 	write_version: u16,
 	now_unix_ms: i64,
 }
@@ -4558,7 +4696,7 @@ fn stop_actor(
 	);
 	effects.arm_timer_after(
 		wire::ActorTimer::StopResendTimeout(wire::StopResendTimeout { epoch: state.epoch }),
-		STOP_RESEND_MS,
+		deadline.stop_resend_ms,
 	);
 	arm_stop_deadline(effects, state.epoch, deadline);
 	effects.cancel_timer(wire::ActorTimer::EnvoyCheckTimeout(
@@ -4785,6 +4923,7 @@ fn destroy_actor(
 		legacy_keeps_index_entry(&state.legacy_move),
 		effects,
 		None,
+		executor::DEFAULT_EFFECT_BACKOFF,
 	);
 	state.phase = wire::ActorPhase::Destroying(wire::Destroying {
 		destroy: destroy_effect_data,
@@ -4862,6 +5001,7 @@ fn begin_migration_from_v2(
 		effects,
 		None,
 		legacy_namespace,
+		executor::DEFAULT_EFFECT_BACKOFF,
 	);
 
 	state.phase = wire::ActorPhase::MigratingFromV2(wire::MigratingFromV2 {
@@ -4880,6 +5020,7 @@ fn activate_from_v2(
 	alarm_unix_ms: Option<i64>,
 	alarm_due: bool,
 	effects: &mut Effects<Effect, wire::ActorTimer, WriteEffect>,
+	effect_retry: RetryBackoff,
 	now_unix_ms: i64,
 ) {
 	if let wire::PendingAction::PendingDestroy = state.pending_action {
@@ -4908,6 +5049,7 @@ fn activate_from_v2(
 				state.create_unix_ms,
 				effects,
 				None,
+				effect_retry,
 			);
 		}
 	}

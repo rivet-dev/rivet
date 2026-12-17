@@ -34,15 +34,23 @@ pub fn run_with_stderr_logs<F: Future>(f: F) -> F::Output {
 	run_inner(f, true)
 }
 
+/// Tokio's default maximum number of threads in the blocking pool when `TOKIO_MAX_BLOCKING_THREADS`
+/// is unset.
+const DEFAULT_MAX_BLOCKING_THREADS: usize = 512;
+
 fn run_inner<F: Future>(f: F, logs_to_stderr: bool) -> F::Output {
-	let mut rt_builder = build_tokio_runtime_builder();
+	let (mut rt_builder, max_blocking_threads) = build_tokio_runtime_builder();
 	let rt = rt_builder.build().expect("failed to build tokio runtime");
 	rt.block_on(async move {
 		// Must be called from within a tokio context
 		let providers = init_otel_providers();
 		traces::init_tracing_subscriber(&providers, logs_to_stderr);
 
-		tokio::spawn(sample_runtime_metrics(tokio::runtime::Handle::current()));
+		let handle = tokio::runtime::Handle::current();
+		metrics::TOKIO_WORKER_COUNT.set(handle.metrics().num_workers() as i64);
+		metrics::TOKIO_BLOCKING_THREAD_MAX.set(max_blocking_threads as i64);
+		tokio::spawn(sample_runtime_metrics(handle.clone()));
+		tokio::spawn(sample_blocking_schedule_delay(handle));
 		#[cfg(all(target_os = "linux", target_env = "gnu"))]
 		if let Some(interval) = malloc_trim::trim_interval() {
 			tokio::spawn(malloc_trim::trim_malloc_periodically(interval));
@@ -84,7 +92,7 @@ fn thread_cpu_time() -> Option<Duration> {
 	}
 }
 
-fn build_tokio_runtime_builder() -> tokio::runtime::Builder {
+fn build_tokio_runtime_builder() -> (tokio::runtime::Builder, usize) {
 	let mut rt_builder = tokio::runtime::Builder::new_multi_thread();
 	rt_builder.enable_all();
 
@@ -181,9 +189,13 @@ fn build_tokio_runtime_builder() -> tokio::runtime::Builder {
 		);
 	}
 
-	if let Ok(max_blocking_threads) = env::var("TOKIO_MAX_BLOCKING_THREADS") {
-		rt_builder.max_blocking_threads(max_blocking_threads.parse().unwrap());
-	}
+	let max_blocking_threads =
+		if let Ok(max_blocking_threads) = env::var("TOKIO_MAX_BLOCKING_THREADS") {
+			max_blocking_threads.parse().unwrap()
+		} else {
+			DEFAULT_MAX_BLOCKING_THREADS
+		};
+	rt_builder.max_blocking_threads(max_blocking_threads);
 
 	if let Ok(global_queue_interval) = env::var("TOKIO_GLOBAL_QUEUE_INTERVAL") {
 		rt_builder.global_queue_interval(global_queue_interval.parse().unwrap());
@@ -197,7 +209,23 @@ fn build_tokio_runtime_builder() -> tokio::runtime::Builder {
 		rt_builder.thread_keep_alive(Duration::from_millis(thread_keep_alive.parse().unwrap()));
 	}
 
-	rt_builder
+	(rt_builder, max_blocking_threads)
+}
+
+/// Measures how long a no-op blocking task waits in Tokio's blocking pool queue before starting.
+/// Runs in its own task so blocking-pool saturation cannot stall `sample_runtime_metrics`.
+async fn sample_blocking_schedule_delay(handle: tokio::runtime::Handle) {
+	let mut interval = tokio::time::interval(RUNTIME_METRICS_INTERVAL);
+	interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
+	loop {
+		interval.tick().await;
+		let enqueued_at = std::time::Instant::now();
+		let Ok(delay) = handle.spawn_blocking(move || enqueued_at.elapsed()).await else {
+			return;
+		};
+		metrics::TOKIO_BLOCKING_SCHEDULE_DELAY_SECONDS.observe(delay.as_secs_f64());
+	}
 }
 
 /// How often runtime state is read. Everything sampled here is either an
@@ -222,10 +250,14 @@ async fn sample_runtime_metrics(handle: tokio::runtime::Handle) {
 	let mut last_busy_nanos = vec![0u64; workers];
 	let mut last_worker_totals = vec![WorkerTotals::default(); workers];
 	let mut last_runtime_totals = RuntimeTotals::default();
-	metrics::TOKIO_WORKER_COUNT.set(workers as i64);
 
 	loop {
 		interval.tick().await;
+
+		let yield_started_at = std::time::Instant::now();
+		tokio::task::yield_now().await;
+		metrics::TOKIO_RUNTIME_SCHEDULE_DELAY_SECONDS
+			.observe(yield_started_at.elapsed().as_secs_f64());
 
 		let metrics = handle.metrics();
 
@@ -248,6 +280,19 @@ async fn sample_runtime_metrics(handle: tokio::runtime::Handle) {
 			last_runtime_totals.io_driver_ready_events,
 			runtime_totals.io_driver_ready_events,
 		));
+		metrics::TOKIO_IO_DRIVER_FD_REGISTERED_TOTAL.inc_by(counter_delta(
+			last_runtime_totals.io_driver_fd_registered,
+			runtime_totals.io_driver_fd_registered,
+		));
+		metrics::TOKIO_IO_DRIVER_FD_DEREGISTERED_TOTAL.inc_by(counter_delta(
+			last_runtime_totals.io_driver_fd_deregistered,
+			runtime_totals.io_driver_fd_deregistered,
+		));
+		metrics::TOKIO_IO_DRIVER_FD_COUNT.set(
+			runtime_totals
+				.io_driver_fd_registered
+				.saturating_sub(runtime_totals.io_driver_fd_deregistered) as i64,
+		);
 		last_runtime_totals = runtime_totals;
 
 		for worker in 0..metrics.num_workers() {
@@ -260,6 +305,9 @@ async fn sample_runtime_metrics(handle: tokio::runtime::Handle) {
 			metrics::TOKIO_WORKER_LOCAL_QUEUE_DEPTH
 				.with_label_values(&labels)
 				.set(metrics.worker_local_queue_depth(worker) as i64);
+			metrics::TOKIO_WORKER_MEAN_POLL_DURATION_SECONDS
+				.with_label_values(&labels)
+				.set(metrics.worker_mean_poll_time(worker).as_secs_f64());
 
 			if let Some(last) = last_worker_totals.get_mut(worker) {
 				let current = WorkerTotals::read(&metrics, worker);
@@ -275,6 +323,15 @@ async fn sample_runtime_metrics(handle: tokio::runtime::Handle) {
 				metrics::TOKIO_WORKER_STOLEN_TASKS_TOTAL
 					.with_label_values(&labels)
 					.inc_by(counter_delta(last.stolen_tasks, current.stolen_tasks));
+				metrics::TOKIO_WORKER_STEAL_OPERATIONS_TOTAL
+					.with_label_values(&labels)
+					.inc_by(counter_delta(
+						last.steal_operations,
+						current.steal_operations,
+					));
+				metrics::TOKIO_WORKER_LOCAL_SCHEDULES_TOTAL
+					.with_label_values(&labels)
+					.inc_by(counter_delta(last.local_schedules, current.local_schedules));
 				*last = current;
 			}
 
@@ -298,6 +355,8 @@ struct WorkerTotals {
 	parks: u64,
 	noops: u64,
 	stolen_tasks: u64,
+	steal_operations: u64,
+	local_schedules: u64,
 }
 
 impl WorkerTotals {
@@ -307,6 +366,8 @@ impl WorkerTotals {
 			parks: metrics.worker_park_count(worker),
 			noops: metrics.worker_noop_count(worker),
 			stolen_tasks: metrics.worker_steal_count(worker),
+			steal_operations: metrics.worker_steal_operations(worker),
+			local_schedules: metrics.worker_local_schedule_count(worker),
 		}
 	}
 }
@@ -317,6 +378,8 @@ struct RuntimeTotals {
 	remote_schedules: u64,
 	budget_forced_yields: u64,
 	io_driver_ready_events: u64,
+	io_driver_fd_registered: u64,
+	io_driver_fd_deregistered: u64,
 }
 
 impl RuntimeTotals {
@@ -325,6 +388,8 @@ impl RuntimeTotals {
 			remote_schedules: metrics.remote_schedule_count(),
 			budget_forced_yields: metrics.budget_forced_yield_count(),
 			io_driver_ready_events: metrics.io_driver_ready_count(),
+			io_driver_fd_registered: metrics.io_driver_fd_registered_count(),
+			io_driver_fd_deregistered: metrics.io_driver_fd_deregistered_count(),
 		}
 	}
 }

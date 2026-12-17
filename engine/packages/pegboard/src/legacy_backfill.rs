@@ -75,14 +75,6 @@ use rivet_metrics::GaugeGuardExt;
 use rivet_util::Id;
 use std::{collections::BTreeSet, ops::Bound, time::Duration};
 
-/// How often a move reads its new actor while that actor's initialization runs, and how often
-/// the end of the walk re-lists a bucket whose moved actors are still being destroyed. The waits
-/// have no notification to arm, the same as a fork request's wait for its copy.
-const MOVE_POLL_INTERVAL: Duration = Duration::from_millis(250);
-
-/// The longest wait between two claims of an old database this process holds.
-const CLAIM_RETRY_MAX_INTERVAL: Duration = Duration::from_secs(5);
-
 /// The time a move keeps for its own steps after its old actor stopped: the mark and reads
 /// before the sleep, then the claim, the fork, the old actor's destroy and the copy's confirm.
 const MOVE_AFTER_STOP_MS: u64 = 15_000;
@@ -95,7 +87,7 @@ const MOVE_AFTER_STOP_MS: u64 = 15_000;
 pub(crate) fn actor_stop_deadline_ms(pegboard: &rivet_config::config::Pegboard) -> u64 {
 	pegboard
 		.actor_stop_threshold()
-		.max(pegboard.envoy_lost_threshold())
+		.max(pegboard.node_lost_threshold())
 		.saturating_add(crate::actor_machine::STOP_LOST_MARGIN_MS)
 }
 
@@ -111,6 +103,25 @@ pub(crate) fn page_timeout_ms(pegboard: &rivet_config::config::Pegboard) -> u64 
 		.backfill
 		.page_timeout_ms()
 		.max(first_move_ms.saturating_mul(2))
+}
+
+/// How often a move reads its new actor while that actor's initialization runs, and how often
+/// the end of the walk re-lists a bucket whose moved actors are still being destroyed:
+/// `pegboard.backfill.move_poll_interval_ms`. The waits have no notification to arm, the same
+/// as a fork request's wait for its copy.
+fn move_poll_interval(pegboard: &rivet_config::config::Pegboard) -> Duration {
+	Duration::from_millis(pegboard.backfill.move_poll_interval_ms())
+}
+
+/// The longest wait between two claims of an old database this process holds, and between two
+/// sleeps sent to an old actor that still runs: a sixteenth of [`page_timeout_ms`], kept between
+/// [`move_poll_interval`] and `pegboard.backfill.claim_retry_max_ms`. A configured maximum below
+/// the poll interval is raised to it.
+fn claim_retry_max_interval(pegboard: &rivet_config::config::Pegboard) -> Duration {
+	let poll_interval = move_poll_interval(pegboard);
+	let max_interval =
+		Duration::from_millis(pegboard.backfill.claim_retry_max_ms()).max(poll_interval);
+	Duration::from_millis(page_timeout_ms(pegboard) / 16).clamp(poll_interval, max_interval)
 }
 
 /// The recorded names one list request pages.
@@ -706,7 +717,8 @@ async fn settle_bucket(
 			BucketProbe::Deadline { after } => return Ok(BucketSettled::Deadline { after }),
 			BucketProbe::Destroying { after: before } => {
 				after = before;
-				rivet_env::sleep(clock.as_ref(), MOVE_POLL_INTERVAL).await?;
+				rivet_env::sleep(clock.as_ref(), move_poll_interval(ctx.config().pegboard()))
+					.await?;
 			}
 		}
 	}
@@ -2124,7 +2136,7 @@ fn classify_old_destroy(old: &wire::ActorReadResponse, mover: u64) -> OldDestroy
 /// deadline, the same barrier the actor state machine keeps before its own next epoch. A wait
 /// past `deadline_boot_ms` fails the page with the copy still held, and the next page's
 /// `AwaitOldStop` resumes it. Nothing notifies the end, so the wait reads the old actor at
-/// `MOVE_POLL_INTERVAL`, as `wait_ready` does.
+/// [`move_poll_interval`], as `wait_ready` does.
 async fn wait_old_ended(
 	ctx: &EngineContext,
 	legacy_volume: &VolumeKey,
@@ -2150,7 +2162,7 @@ async fn wait_old_ended(
 				"a moved legacy actor was still stopping at the end of the backfill page; the next page waits again"
 			);
 		}
-		rivet_env::sleep(clock.as_ref(), MOVE_POLL_INTERVAL).await?;
+		rivet_env::sleep(clock.as_ref(), move_poll_interval(ctx.config().pegboard())).await?;
 	}
 }
 
@@ -2172,10 +2184,8 @@ async fn sleep_old(
 	deadline_boot_ms: u64,
 ) -> Result<()> {
 	let clock = ctx.env().clock();
-	let page_timeout_ms = page_timeout_ms(ctx.config().pegboard());
-	let max_retry_interval = Duration::from_millis(page_timeout_ms / 16)
-		.clamp(MOVE_POLL_INTERVAL, CLAIM_RETRY_MAX_INTERVAL);
-	let mut retry_interval = MOVE_POLL_INTERVAL;
+	let max_retry_interval = claim_retry_max_interval(ctx.config().pegboard());
+	let mut retry_interval = move_poll_interval(ctx.config().pegboard());
 	let mut next_sleep_boot_ms = 0;
 	loop {
 		let old = read_actor(ctx, legacy_volume)
@@ -2207,7 +2217,7 @@ async fn sleep_old(
 		if now_boot_ms >= deadline_boot_ms {
 			bail!(StillStopping);
 		}
-		rivet_env::sleep(clock.as_ref(), MOVE_POLL_INTERVAL).await?;
+		rivet_env::sleep(clock.as_ref(), move_poll_interval(ctx.config().pegboard())).await?;
 	}
 }
 
@@ -2333,7 +2343,7 @@ async fn abandon_copy(
 		if clock.observe()?.boot_ms >= deadline_boot_ms {
 			bail!(AbandonPending);
 		}
-		rivet_env::sleep(clock.as_ref(), MOVE_POLL_INTERVAL).await?;
+		rivet_env::sleep(clock.as_ref(), move_poll_interval(ctx.config().pegboard())).await?;
 	}
 }
 
@@ -2411,7 +2421,7 @@ enum Claim {
 /// an open while this same process holds the volume (`InUse`), as a node connection on this
 /// worker does for a running actor, and offers no way to fence a local holder; then the old
 /// actor is asked to sleep, which closes its database, and the open is tried again until the
-/// page's deadline, backing off from `MOVE_POLL_INTERVAL` to a fraction of the page timeout.
+/// page's deadline, backing off from [`move_poll_interval`] to [`claim_retry_max_interval`].
 /// The sleep, a durable write, is sent again only while the actor reads as starting or running:
 /// the actor is marked moving, so no wake restarts it, and a sleep that raced a start still
 /// reaches it.
@@ -2428,10 +2438,8 @@ async fn claim_database(
 ) -> Result<Claim> {
 	let depot = ctx.depot();
 	let clock = ctx.env().clock();
-	let page_timeout_ms = page_timeout_ms(ctx.config().pegboard());
-	let max_retry_interval = Duration::from_millis(page_timeout_ms / 16)
-		.clamp(MOVE_POLL_INTERVAL, CLAIM_RETRY_MAX_INTERVAL);
-	let mut retry_interval = MOVE_POLL_INTERVAL;
+	let max_retry_interval = claim_retry_max_interval(ctx.config().pegboard());
+	let mut retry_interval = move_poll_interval(ctx.config().pegboard());
 	loop {
 		let error = match depot.open_filesystem(database.clone()).await {
 			Ok(claim) => return Ok(Claim::Claimed(claim)),
@@ -2706,7 +2714,7 @@ async fn wait_ready(
 		if clock.observe()?.boot_ms >= deadline_boot_ms {
 			bail!("a moved actor's initialization did not finish within the backfill page");
 		}
-		rivet_env::sleep(clock.as_ref(), MOVE_POLL_INTERVAL).await?;
+		rivet_env::sleep(clock.as_ref(), move_poll_interval(ctx.config().pegboard())).await?;
 	}
 }
 
@@ -2966,7 +2974,8 @@ async fn confirm_retrying(
 					?error,
 					"a give-up's confirm of a moved copy failed; it is retried"
 				);
-				rivet_env::sleep(clock.as_ref(), MOVE_POLL_INTERVAL).await?;
+				rivet_env::sleep(clock.as_ref(), move_poll_interval(ctx.config().pegboard()))
+					.await?;
 			}
 		}
 	}

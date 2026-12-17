@@ -493,7 +493,7 @@ fn persisted(state: &MaintainerState, key: &VolumeLogKey, plan: &RepairPlan) -> 
 		RepairPlan::RepairRebuildPlan(plan) => state
 			.loaded_volumes
 			.get(key)
-			.and_then(|volume| volume.stored_row.as_ref())
+			.and_then(|volume| volume.stored_row.as_record())
 			.is_some_and(|row| row.cold.volume_seq >= plan.record.cold.volume_seq),
 		RepairPlan::RepairClaimPlan(_)
 		| RepairPlan::RepairReleasePlan(_)

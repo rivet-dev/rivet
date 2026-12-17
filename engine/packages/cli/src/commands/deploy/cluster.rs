@@ -125,16 +125,17 @@ pub async fn deploy(cloud: &CloudClient, opts: ClusterDeploy) -> Result<()> {
 		.await
 		.map_err(before_rollout)?;
 
-	// The upsert replaces the allowlist, so an existing pool's is sent back,
-	// and the variables this deploy sets are merged into the pool's own.
-	let existing = v2::find_runner_pool(cloud, cluster, &region, pool)
-		.await
-		.map_err(before_rollout)?;
-	let (cidr_allowlist, current_env) = match existing {
-		Some(pool) => (pool.cidr_allowlist, pool.env),
-		None => (Vec::new(), BTreeMap::new()),
+	// Only a deploy that sets variables needs to read the current pool.
+	let env = if opts.env.is_empty() {
+		None
+	} else {
+		let current_env = v2::find_runner_pool(cloud, cluster, &region, pool)
+			.await
+			.map_err(before_rollout)?
+			.map(|pool| pool.env)
+			.unwrap_or_default();
+		deployed_env(&current_env, &opts.env)
 	};
-	let env = deployed_env(&current_env, &opts.env);
 
 	tracing::info!(%cluster, %region, %pool, %build_id, "rolling out build");
 	upsert_runner_pool(
@@ -143,7 +144,6 @@ pub async fn deploy(cloud: &CloudClient, opts: ClusterDeploy) -> Result<()> {
 		&region,
 		pool,
 		&build_id,
-		&cidr_allowlist,
 		env.as_ref().map(|change| &change.env),
 	)
 	.await?;
@@ -309,16 +309,12 @@ async fn upsert_runner_pool(
 	region: &str,
 	pool: &str,
 	build_id: &str,
-	cidr_allowlist: &[String],
 	env: Option<&BTreeMap<String, EnvValue>>,
 ) -> Result<()> {
-	let message =
-		match v2::put_runner_pool(cloud, cluster, region, pool, build_id, cidr_allowlist, env)
-			.await?
-		{
-			PoolUpsert::Applied => return Ok(()),
-			PoolUpsert::Conflict(message) => message,
-		};
+	let message = match v2::put_runner_pool(cloud, cluster, region, pool, build_id, env).await? {
+		PoolUpsert::Applied => return Ok(()),
+		PoolUpsert::Conflict(message) => message,
+	};
 	match v2::get_build(cloud, cluster, build_id).await?.status {
 		BuildStatus::Ready | BuildStatus::Failed | BuildStatus::Expired | BuildStatus::Deleting => {
 			bail!("runner pool {pool} refused build {build_id}: {message}")
@@ -328,7 +324,7 @@ async fn upsert_runner_pool(
 		}
 	}
 	wait_for_build(cloud, cluster, build_id).await?;
-	match v2::put_runner_pool(cloud, cluster, region, pool, build_id, cidr_allowlist, env).await? {
+	match v2::put_runner_pool(cloud, cluster, region, pool, build_id, env).await? {
 		PoolUpsert::Applied => Ok(()),
 		PoolUpsert::Conflict(message) => {
 			bail!("runner pool {pool} refused build {build_id}: {message}")

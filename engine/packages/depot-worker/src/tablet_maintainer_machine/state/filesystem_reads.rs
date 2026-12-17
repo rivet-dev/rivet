@@ -515,19 +515,13 @@ pub(crate) fn admit(
 	}
 }
 
-/// How long the memtable budget must stay full before reads start being refused. A write
-/// blocked behind one upload on a healthy store goes through within this, and reads that
-/// wait for it still finish; a slow store holds the budget full for tens of seconds or
-/// minutes, past any caller's deadline.
-pub(crate) const MEMTABLE_FULL_SHED_AFTER_MS: u64 = 1_000;
-
 /// Records whether the tablet store's memtable budget is full. While it is, every store write
 /// waits for a memtable upload, which a slow cold store can hold past any caller's deadline,
 /// so a read that must wait for an apply or for queued store work, or an open whose row
 /// lookup queues behind such work, would only time out. Once the budget has stayed full for
-/// `MEMTABLE_FULL_SHED_AFTER_MS`, the reads and opens already waiting that way are refused
-/// with a retry hint and later ones are refused at admission. Commits do not wait on applies,
-/// so the volumes' writers keep committing meanwhile.
+/// `MaintainerTuning::memtable_full_shed_after_ms`, the reads and opens already waiting that
+/// way are refused with a retry hint and later ones are refused at admission. Commits do not
+/// wait on applies, so the volumes' writers keep committing meanwhile.
 pub(crate) fn memtable_budget(state: &mut MaintainerState, full: bool, fx: &mut Effects) {
 	if state.memtable_budget_full_since.is_some() == full {
 		return;
@@ -546,13 +540,14 @@ pub(crate) fn memtable_budget(state: &mut MaintainerState, full: bool, fx: &mut 
 	state.memtable_budget_full_since = Some(state.now_boot_ms);
 	fx.arm_timer_after(
 		MaintainerTimer::MemtableBudgetShed,
-		MEMTABLE_FULL_SHED_AFTER_MS,
+		state.config.tuning().memtable_full_shed_after_ms,
 	);
 }
 
-/// The memtable budget stayed full for `MEMTABLE_FULL_SHED_AFTER_MS`: refuses the reads
-/// already parked for an apply or queued behind store work and the opens whose row lookup is
-/// queued behind it, and sheds later ones at admission until a write goes through again.
+/// The memtable budget stayed full for `MaintainerTuning::memtable_full_shed_after_ms`: refuses
+/// the reads already parked for an apply or queued behind store work and the opens whose row
+/// lookup is queued behind it, and sheds later ones at admission until a write goes through
+/// again.
 pub(crate) fn memtable_budget_shed(state: &mut MaintainerState, fx: &mut Effects) {
 	if state.memtable_budget_full_since.is_none() || state.memtable_budget_shedding {
 		return;
@@ -670,7 +665,7 @@ pub(crate) fn dispatch(state: &mut MaintainerState, id: RequestId, fx: &mut Effe
 		// opened frozen learns the volume from its members and never reads its stored record.
 		let known_cold = state.loaded_volumes.get(key).and_then(|volume| {
 			let members = volume.row(key).map(|row| row.cold.volume_seq);
-			let stored = volume.stored_row.as_deref().map(|row| row.cold.volume_seq);
+			let stored = volume.stored_row.as_record().map(|row| row.cold.volume_seq);
 			members.max(stored)
 		});
 		if !below

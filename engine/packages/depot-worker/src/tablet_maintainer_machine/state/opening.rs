@@ -188,7 +188,8 @@ pub(crate) fn listed(
 				last_activity: state.now_boot_ms,
 				creation: None,
 				unacknowledged_cold_open: None,
-				stored_row: None,
+				abandoned_create: false,
+				stored_row: super::StoredRow::Unknown,
 				status: Default::default(),
 			})
 			.members
@@ -210,15 +211,31 @@ pub(crate) fn listed(
 		list(state, worker, cursor, effects);
 		return;
 	}
+	let member_replicas = state
+		.loaded_volumes
+		.values()
+		.filter(|volume| volume.members.contains_key(&worker))
+		.count();
 	tracing::info!(
 		tablet_id = %uuid::Uuid::from_bytes(state.tablet.id),
 		grant_epoch = state.tablet.tablet_grant_epoch,
 		member = %worker,
-		loaded_volumes = state.loaded_volumes.len(),
+		member_replicas,
+		tablet_loaded_volumes = state.loaded_volumes.len(),
 		"tablet maintainer listed a member's replicas"
 	);
+	let had_voter_quorum =
+		super::membership::quorum(&state.tablet.replica_set, |w| state.listed.contains(w));
 	state.listed.insert(worker);
+	let has_voter_quorum =
+		super::membership::quorum(&state.tablet.replica_set, |w| state.listed.contains(w));
 	finish(state, effects);
+	if state.phase == MaintainerPhase::Serving && !had_voter_quorum && has_voter_quorum {
+		let keys = state.loaded_volumes.keys().cloned().collect::<Vec<_>>();
+		for key in keys {
+			super::member_repair::observe_cold_voter(state, &key);
+		}
+	}
 	collect_orphans(state, "listing", OrphanScan::Every, effects);
 }
 
@@ -239,6 +256,263 @@ pub(crate) fn orphans_provable(state: &MaintainerState) -> bool {
 		) && state.listed.len() == state.members().len()
 }
 
+/// Whether every current voting member of the replica set has completed its listing.
+pub(crate) fn all_voters_listed(state: &MaintainerState) -> bool {
+	state
+		.tablet
+		.replica_set
+		.members
+		.iter()
+		.all(|worker| state.listed.contains(&WorkerId::from_bytes(*worker)))
+}
+
+/// Whether a majority of the current voting set has completed its listing.
+fn discovered_voters(state: &MaintainerState) -> bool {
+	state
+		.tablet
+		.replica_set
+		.members
+		.iter()
+		.filter(|worker| state.listed.contains(&WorkerId::from_bytes(**worker)))
+		.count()
+		> state.tablet.replica_set.members.len() / 2
+}
+
+/// Common lifecycle exclusions shared by orphan and Learning minority cleanups.
+fn free_for_orphan_cleanup(
+	state: &MaintainerState,
+	key: &VolumeLogKey,
+	volume: &LoadedVolume,
+	allow_unloading: bool,
+) -> bool {
+	volume.creation.is_none()
+		&& volume.unacknowledged_cold_open.is_none()
+		&& !state.pending.contains_key(&key.0.volume_key)
+		&& (allow_unloading || !state.unloading.contains_key(key))
+		&& !super::filesystem::is_record_missing(state, key)
+		&& !super::deletion::holds_key(state, &key.0.volume_key)
+		&& !state.deleting.contains_key(key)
+		&& !state.deletion_candidates.contains(key)
+		&& !super::forks::holds_key(state, &key.0.volume_key)
+		&& !super::repair::holds_key(state, &key.0.volume_key)
+		&& !super::maintainer_log::replay::pending_for(state, &key.0.volume_key)
+		&& !super::operator_repair::claims::holds(state, key)
+		&& !state.operations.index().loads.contains_key(key)
+		&& !state
+			.operations
+			.index()
+			.read_rows
+			.contains_key(&key.0.volume_key)
+		&& !state.operations.index().catch_up_holds.contains_key(key)
+		&& !super::unload::forgetting(state, key)
+		&& !super::unload::store_busy(state, key)
+		&& !state
+			.loaded_volumes
+			.range(super::incarnations(&key.0.volume_key))
+			.any(|(other, candidate)| {
+				candidate.row(other).is_some_and(|row| {
+					row.status == rivet_data::generated::shared_depot_fs_v2::FsVolumeStatus::Deleted
+				})
+			})
+}
+
+/// Whether `key` is a stale replica present ONLY on the non-voting `Learning` learner (from an
+/// earlier membership generation) while a majority of current voters answered listing with zero
+/// voter replicas. Such replicas arise when a worker was offline during a shrink + unload and
+/// later rejoins on the same disk; no voter holds them and no client can commit on the learner.
+pub(crate) fn stale_learner_only(
+	state: &MaintainerState,
+	key: &VolumeLogKey,
+	volume: &LoadedVolume,
+) -> Option<WorkerId> {
+	if state.phase != MaintainerPhase::Serving
+		|| !matches!(
+			state.tablet.replica_set.phase,
+			rivet_data::generated::shared_depot_types_v1::TabletPhase::Learning(_)
+		) || !discovered_voters(state)
+		|| !free_for_orphan_cleanup(state, key, volume, false)
+	{
+		return None;
+	}
+	let learner = super::catch_up::learner(state)?;
+	if volume.members.len() != 1 {
+		return None;
+	}
+	let replica = volume.members.get(&learner)?;
+	if replica.status == VolumeLogReplicaStatus::Deleted {
+		return None;
+	}
+	let version = state.tablet.replica_set.tablet_replica_set_version;
+	if replica.learner_replica_set_version >= version {
+		// Current-generation learner-only replica (e.g. a failed open/create that landed only on
+		// the non-voting learner): require every voter listed and wait out `match_after_boot_ms`.
+		if !all_voters_listed(state) {
+			return None;
+		}
+		let goal = state.membership_goals.get(key)?;
+		if state.now_boot_ms < goal.match_after_boot_ms() {
+			return None;
+		}
+	}
+	// Verify no current voter holds a replica and no unlisted voter subset could form a quorum.
+	if super::membership::quorum(&state.tablet.replica_set, |worker| {
+		!state.listed.contains(worker) || volume.members.contains_key(worker)
+	}) {
+		return None;
+	}
+	Some(learner)
+}
+
+/// Whether `key` is a proven uncommitted minority create after a cold-store lookup confirmed no
+/// stored record exists (`StoredRow::Absent`): every current voter answered listing on
+/// its admitted disk, fewer than a quorum store it, committed/cold floors are all zero, and no
+/// lifecycle work owns it. Safe in both `Stable` and `Learning` because `Learning` keeps the old
+/// voting configuration as the sole committing set.
+pub(crate) fn is_proven_uncommitted_minority(
+	state: &MaintainerState,
+	key: &VolumeLogKey,
+	volume: &LoadedVolume,
+) -> bool {
+	let confirmed_absent = match &volume.stored_row {
+		super::StoredRow::Absent => true,
+		super::StoredRow::Unknown | super::StoredRow::Present(_) | super::StoredRow::Lost => false,
+	};
+	if state.phase != MaintainerPhase::Serving
+		|| !matches!(
+			state.tablet.replica_set.phase,
+			rivet_data::generated::shared_depot_types_v1::TabletPhase::Stable
+				| rivet_data::generated::shared_depot_types_v1::TabletPhase::Learning(_)
+		) || !all_voters_listed(state)
+		|| volume.members.is_empty()
+		|| !confirmed_absent
+		|| state.filesystem.volumes.contains_key(key)
+		|| super::membership::quorum(&state.tablet.replica_set, |worker| {
+			volume.members.contains_key(worker)
+		}) || !free_for_orphan_cleanup(state, key, volume, true)
+	{
+		return false;
+	}
+	if super::filesystem::known_committed(state, key) != 0
+		|| super::filesystem::committed_prefix(state, key).volume_seq != 0
+	{
+		return false;
+	}
+	let version = state.tablet.replica_set.tablet_replica_set_version;
+	volume.members.iter().all(|(worker, replica)| {
+		if replica.status == VolumeLogReplicaStatus::Deleted {
+			return false;
+		}
+		if state.tablet.replica_set.members.contains(worker.as_bytes()) {
+			!replica.lost_entries
+				&& replica.cold.volume_seq == 0
+				&& replica.known_committed_volume_seq == 0
+		} else {
+			replica.learner_replica_set_version < version
+				|| (!replica.lost_entries
+					&& replica.cold.volume_seq == 0
+					&& replica.known_committed_volume_seq == 0)
+		}
+	})
+}
+
+/// Whether a minority volume blocking `Learning` is proven safe to forget via `ForgetOrphan`:
+/// either an `abandoned_create` uncommitted minority (with all voters listed) or a cold-only
+/// minority whose live `stored_row` covers every observed voter replica and the committed floor.
+/// Waits `goal.match_after_boot_ms` so immediate opens and slow leaving-member listings settle
+/// first.
+pub(crate) fn learning_cleanup_orphan(
+	state: &MaintainerState,
+	key: &VolumeLogKey,
+	volume: &LoadedVolume,
+) -> bool {
+	let rivet_data::generated::shared_depot_types_v1::TabletPhase::Learning(phase) =
+		&state.tablet.replica_set.phase
+	else {
+		return false;
+	};
+	if state.phase != MaintainerPhase::Serving
+		|| !discovered_voters(state)
+		|| !free_for_orphan_cleanup(state, key, volume, false)
+		|| super::membership::quorum(&state.tablet.replica_set, |worker| {
+			volume.members.contains_key(worker)
+		}) {
+		return false;
+	}
+	let Some(goal) = state.membership_goals.get(key) else {
+		return false;
+	};
+	if state.now_boot_ms < goal.match_after_boot_ms() {
+		return false;
+	}
+	if volume.abandoned_create {
+		return is_proven_uncommitted_minority(state, key, volume);
+	}
+	// Every retained voter (`members ∩ next`) must have answered listing. If a leaving voter is
+	// still unlisted (e.g. down during a shrink), the retained voters already form a majority of
+	// `members` (checked by `discovered_voters`), so an intact cold-only voter plus absent peer(s)
+	// still rules out any commit above `row.cold`.
+	let retained_listed = state
+		.tablet
+		.replica_set
+		.members
+		.iter()
+		.filter(|worker| phase.next.contains(worker))
+		.all(|worker| state.listed.contains(&WorkerId::from_bytes(*worker)));
+	if !retained_listed {
+		return false;
+	}
+	let row = match &volume.stored_row {
+		super::StoredRow::Present(row) => row,
+		super::StoredRow::Unknown | super::StoredRow::Absent | super::StoredRow::Lost => {
+			return false;
+		}
+	};
+	if row.status != rivet_data::generated::shared_depot_fs_v2::FsVolumeStatus::Live
+		|| row.volume_incarnation != key.0.volume_incarnation
+	{
+		return false;
+	}
+	let committed = super::filesystem::committed_prefix(state, key);
+	if row.cold.volume_seq < committed.volume_seq
+		|| row.cold.client_epoch < committed.client_epoch
+		|| super::filesystem::known_committed(state, key) > row.cold.volume_seq
+	{
+		return false;
+	}
+	let version = state.tablet.replica_set.tablet_replica_set_version;
+	volume.members.iter().all(|(worker, replica)| {
+		if replica.status == VolumeLogReplicaStatus::Deleted {
+			return false;
+		}
+		if state.tablet.replica_set.members.contains(worker.as_bytes()) {
+			!replica.lost_entries
+				&& replica.appended == replica.cold
+				&& replica.cold == row.cold
+				&& replica.known_committed_volume_seq <= row.cold.volume_seq
+		} else {
+			replica.learner_replica_set_version < version
+				|| (!replica.lost_entries
+					&& replica.appended == replica.cold
+					&& replica.cold == row.cold
+					&& replica.known_committed_volume_seq <= row.cold.volume_seq)
+		}
+	})
+}
+
+/// Whether any incarnation of `volume_key` has an orphan forget in flight.
+pub(crate) fn forgetting_any_orphan(
+	state: &MaintainerState,
+	volume_key: &depot_types::VolumeKey,
+) -> bool {
+	state
+		.operations
+		.index()
+		.forget_orphans
+		.range(super::incarnations(volume_key))
+		.next()
+		.is_some()
+}
+
 /// Whether an idle loaded volume is an orphaned minority that `collect_orphans` forgets.
 /// Deletion and pending opens of its key take precedence. Another incarnation of the
 /// key is found through the key's contiguous range, not a scan of every loaded volume.
@@ -249,12 +523,16 @@ pub(crate) fn is_orphan(
 ) -> bool {
 	!super::membership::quorum(&state.tablet.replica_set, |worker| {
 		volume.members.contains_key(worker)
-	}) && volume.idle(state.now_boot_ms, state.config.idle_unload_after_ms)
+	}) && (volume.abandoned_create
+		|| volume.idle(state.now_boot_ms, state.config.idle_unload_after_ms))
 		&& volume.creation.is_none()
+		&& !super::holders::parked(state, key, volume)
 		&& !state.pending.contains_key(&key.0.volume_key)
 		&& !state.unloading.contains_key(key)
 		&& !super::filesystem::is_record_missing(state, key)
 		&& !super::deletion::holds_key(state, &key.0.volume_key)
+		&& !state.deleting.contains_key(key)
+		&& !state.deletion_candidates.contains(key)
 		&& !state
 			.loaded_volumes
 			.range(super::incarnations(&key.0.volume_key))
@@ -265,7 +543,7 @@ pub(crate) fn is_orphan(
 			}) && !volume
 		.members
 		.values()
-		.any(|r| r.status == VolumeLogReplicaStatus::Deleted)
+		.any(|r| r.status == VolumeLogReplicaStatus::Deleted || r.lost_entries)
 }
 
 /// Which volumes one orphan collection examines.
@@ -296,11 +574,40 @@ pub(crate) fn collect_orphans(
 ) {
 	// TODO: Revisit retained incarnations once assignment updates are wired. They
 	// consume loaded-volume slots and can block the key until replacement finishes.
-	if !orphans_provable(state) {
+	let stable_provable = orphans_provable(state);
+	let learning_cleanup = !stable_provable
+		&& state.phase == MaintainerPhase::Serving
+		&& matches!(
+			state.tablet.replica_set.phase,
+			rivet_data::generated::shared_depot_types_v1::TabletPhase::Learning(_)
+		) && discovered_voters(state);
+	if !stable_provable && !learning_cleanup {
 		return;
+	}
+	// Cold-only minorities parked while proofs were unavailable (for example during `Learning`)
+	// return to the idle check queue once `Stable` listing completes, so they unwatch their
+	// holder and are forgotten on their idle deadline instead of remaining parked forever.
+	if stable_provable && matches!(scan, OrphanScan::Every) {
+		let unparked: Vec<_> = state
+			.held_volumes
+			.parked
+			.keys()
+			.copied()
+			.filter_map(|id| {
+				let key = state.volume_keys.key(id)?.clone();
+				let volume = state.loaded_volumes.get(&key)?;
+				super::holders::can_skip_minority_cold_park(state, &key, volume)
+					.then_some((id, key))
+			})
+			.collect();
+		for (id, key) in unparked {
+			super::holders::unpark(&mut state.held_volumes, id);
+			super::unload::track_idle(state, &key);
+		}
 	}
 	crate::metrics::record_recovery_scan("orphan_sweep", trigger);
 	let mut candidates = std::mem::take(&mut state.orphan_backlog);
+	let scan_every = matches!(scan, OrphanScan::Every);
 	match scan {
 		OrphanScan::Every => candidates.extend(state.loaded_volumes.keys().cloned()),
 		OrphanScan::Volumes(keys) => candidates.extend(keys),
@@ -309,10 +616,36 @@ pub(crate) fn collect_orphans(
 		.into_iter()
 		.filter_map(|key| {
 			let volume = state.loaded_volumes.get(&key)?;
-			if !is_orphan(state, &key, volume) {
+			let eligible = if stable_provable {
+				is_orphan(state, &key, volume)
+			} else {
+				!scan_every
+					&& (stale_learner_only(state, &key, volume).is_some()
+						|| learning_cleanup_orphan(state, &key, volume))
+			};
+			if !eligible {
 				return None;
 			}
-			let members = volume.members.keys().cloned().collect::<Vec<_>>();
+			let abandoned_create = volume.abandoned_create;
+			let members = volume
+				.members
+				.iter()
+				.map(|(worker, replica)| {
+					let is_nonvoter = !state.tablet.replica_set.members.contains(worker.as_bytes());
+					let unconditional = abandoned_create
+						|| (is_nonvoter
+							&& (replica.appended != replica.cold || replica.lost_entries)
+							&& (replica.learner_replica_set_version
+								< state.tablet.replica_set.tablet_replica_set_version
+								|| volume.members.len() == 1));
+					(
+						worker.clone(),
+						replica.cold.clone(),
+						replica.claimed_client.clone(),
+						unconditional,
+					)
+				})
+				.collect::<Vec<_>>();
 			Some((key, members))
 		})
 		.collect();
@@ -322,11 +655,13 @@ pub(crate) fn collect_orphans(
 	let mut orphans = orphans.into_iter();
 	while let Some((key, members)) = orphans.next() {
 		if members.is_empty() {
-			super::filesystem::forget(state, &key, effects);
-			state.remove_loaded_volume(&key);
+			super::try_release_empty_volume(state, &key, "orphan_sweep", effects);
 			continue;
 		}
-		for worker in members {
+		if let Some(id) = state.volume_keys.find(&key) {
+			super::holders::unpark(&mut state.held_volumes, id);
+		}
+		for (worker, cold, claimed_client, unconditional) in members {
 			if active >= state.config.tuning().max_forgets_in_flight as usize {
 				// A finished forget frees a slot and collects the deferred volumes.
 				state.orphan_backlog.insert(key);
@@ -336,6 +671,14 @@ pub(crate) fn collect_orphans(
 			if forgetting_orphan(state, &key, &worker) {
 				continue;
 			}
+			// Only an abandoned create (or a stale non-voting learner replica with hot/lost
+			// entries from an earlier membership generation) forgets unconditionally. Every
+			// other orphan forget is conditional on the observed cold floor and claim.
+			let (expected_appended, expected_claim) = if unconditional {
+				(None, None)
+			} else {
+				(Some(cold), claimed_client)
+			};
 			let request = StorageWorkerRequest::ForgetVolumeRequest(wire::ForgetVolumeRequest {
 				observation: None,
 				header: wire::ReplicaRequestHeader::MaintainerRequestHeader(
@@ -344,8 +687,8 @@ pub(crate) fn collect_orphans(
 						tablet_grant: state.grant(),
 					},
 				),
-				expected_appended: None,
-				expected_claim: None,
+				expected_appended,
+				expected_claim,
 			});
 			active += 1;
 			let op_id = state.begin(
@@ -419,10 +762,20 @@ pub(crate) fn finish(state: &mut MaintainerState, effects: &mut Effects) {
 					state.config.write_to_cold_after_ms,
 				);
 			}
-			// Volumes listed while opening become eligible for filesystem apply now.
+			// Volumes listed while opening become eligible for filesystem apply now; empty
+			// volumes left behind by an assignment prune during opening can be released.
 			let keys = state.loaded_volumes.keys().cloned().collect::<Vec<_>>();
 			for key in keys {
-				super::filesystem::offer(state, &key);
+				if state
+					.loaded_volumes
+					.get(&key)
+					.is_some_and(|volume| volume.members.is_empty())
+				{
+					super::try_release_empty_volume(state, &key, "opening_finish", effects);
+				} else {
+					super::filesystem::offer(state, &key);
+					super::member_repair::observe_cold_voter(state, &key);
+				}
 			}
 		}
 	}

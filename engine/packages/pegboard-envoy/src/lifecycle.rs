@@ -191,7 +191,7 @@ async fn deliver_actor_event(
 	event: wire::ActorEvent,
 ) -> Result<Delivery> {
 	let id = Id::parse(actor_id).context("invalid envoy event actor id")?;
-	let budget = Duration::from_millis(ctx.config().pegboard().envoy_event_delivery_timeout_ms());
+	let timing = DeliveryTiming::from_config(ctx.config().pegboard());
 	loop {
 		let fallback = scope.legacy_fallback_now(ctx).await;
 		let store = DepotEventStore {
@@ -202,7 +202,7 @@ async fn deliver_actor_event(
 			event: event.clone(),
 		};
 		let falls_back = fallback.namespace_for(id).is_some();
-		let delivery = deliver_within(ctx.env().as_ref(), budget, scope, falls_back, &store).await;
+		let delivery = deliver_within(ctx.env().as_ref(), timing, scope, falls_back, &store).await;
 		// Legacy: a delivery ends this way only on a connection without a group, and an adopt
 		// gives the connection one, so the event is delivered again at most once.
 		if let Delivery::LegacyNamespaceMoved(group) = delivery
@@ -327,6 +327,29 @@ enum LegacyUngroupedRecord {
 	Absent(Absence),
 }
 
+/// How long one event delivery may take, and how it backs off between attempts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct DeliveryTiming {
+	/// The whole delivery, its first send included.
+	budget: Duration,
+	/// First wait between attempts; each later wait doubles it.
+	retry_base: Duration,
+	/// Longest wait between attempts.
+	retry_max: Duration,
+}
+
+impl DeliveryTiming {
+	/// Reads `pegboard.node_event_delivery_timeout_ms`, `pegboard.node_event_retry_base_ms` and
+	/// `pegboard.node_event_retry_max_ms`.
+	fn from_config(config: &rivet_config::config::Pegboard) -> Self {
+		Self {
+			budget: Duration::from_millis(config.node_event_delivery_timeout_ms()),
+			retry_base: Duration::from_millis(config.node_event_retry_base_ms()),
+			retry_max: Duration::from_millis(config.node_event_retry_max_ms()),
+		}
+	}
+}
+
 /// The storage operations a delivery makes, apart from its order and budget.
 trait EventStore {
 	/// Sends the event to the actor's state volume in `group`.
@@ -348,8 +371,8 @@ trait EventStore {
 	async fn legacy_namespace_group(&self) -> Result<Option<GroupId>>;
 }
 
-/// Delivers the event through `store` within `budget`, retrying failed sends and resolves with
-/// capped exponential backoff. The first send runs inside the budget too. `falls_back` is whether
+/// Delivers the event through `store` within `timing`'s budget, retrying failed sends and
+/// resolves with `timing`'s capped exponential backoff. The first send runs inside the budget too. `falls_back` is whether
 /// the connection's legacy fallback, as the delivery read it once, covers the actor, so a grouped
 /// scope sends to the grouped volume first and resolves the unprefixed one only if that is
 /// missing.
@@ -371,7 +394,7 @@ trait EventStore {
 /// path.
 async fn deliver_within<S: EventStore>(
 	env: &dyn rivet_env::Env,
-	budget: Duration,
+	timing: DeliveryTiming,
 	scope: &crate::routes::EnvoyScope,
 	falls_back: bool,
 	store: &S,
@@ -390,7 +413,7 @@ async fn deliver_within<S: EventStore>(
 	let mut legacy_unprefixed_answered = false;
 
 	let attempts = async {
-		let mut delay = Duration::from_millis(10);
+		let mut delay = timing.retry_base;
 		loop {
 			let absence = match target {
 				EventTarget::LegacyUngrouped => match store.legacy_ungrouped_record().await {
@@ -505,11 +528,11 @@ async fn deliver_within<S: EventStore>(
 			if rivet_env::sleep(clock.as_ref(), delay).await.is_err() {
 				return Delivery::Exhausted;
 			}
-			delay = (delay * 2).min(Duration::from_millis(500));
+			delay = delay.saturating_mul(2).min(timing.retry_max);
 		}
 	};
 
-	match rivet_env::timeout(clock.as_ref(), budget, attempts).await {
+	match rivet_env::timeout(clock.as_ref(), timing.budget, attempts).await {
 		Ok(delivery) => delivery,
 		Err(_elapsed) => Delivery::Exhausted,
 	}

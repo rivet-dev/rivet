@@ -132,11 +132,24 @@ The required `blobs` option sets where the core stores large values:
 | `s3({ bucket, region })` | An S3-compatible bucket |
 | `vercelBlob({ storeId })` | A private Vercel Blob store |
 
-Set S3 and Vercel Blob credentials in the `jazz-rivet` environment, not in your backend. You can move an app from `"sqlite"` to a bucket later, which also moves existing values. After you move to a bucket, you cannot move back to `"sqlite"`.
+Set S3 and Vercel Blob [credentials](https://jazz.tools/docs/setup/deployment/rivet#running-the-jazz-backend) in the `jazz-rivet` environment, not in your backend. You can move an app from `"sqlite"` to a bucket later, which also moves existing values. After you move to a bucket, you cannot move back to `"sqlite"`.
 
 ## Deploy to Rivet Cloud
 
-Package `jazz-rivet` and your backend in one image and run both from one entry point. Jazz's guide provides the [Dockerfile and start script](https://jazz.tools/docs/setup/deployment/rivet#deploy-to-rivet-cloud). Set the shared secret and deploy:
+Build your app on Jazz's base image. It includes Node.js 24 and the prebuilt Jazz core, and starts the core and your backend together. Use the tag that matches your `jazz-tools` version:
+
+```dockerfile
+FROM ghcr.io/garden-co/jazz-rivet:<jazz-tools-version>
+WORKDIR /app
+COPY package.json package-lock.json ./
+RUN npm ci --omit=dev
+COPY . .
+CMD ["node", "server.mjs"]
+```
+
+Set `CMD` to your backend's start command. To keep your own base image, see [Use your own base image](https://jazz.tools/docs/setup/deployment/rivet#use-your-own-base-image) in Jazz's guide.
+
+Set the shared secret and deploy:
 
 ```sh
 npx @rivetkit/cli login

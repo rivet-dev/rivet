@@ -14,6 +14,10 @@ use std::{
 };
 use tokio::sync::Mutex;
 
+/// The prefetch planner's limits a database opens with: reply pages, per-actor prefetch bytes,
+/// opening pages and how long sent pages are remembered.
+pub use sqlite_prefetch::Config as PrefetchConfig;
+
 /// The directory under the volume root that holds every SQLite-owned file.
 pub const ACTOR: &str = "actor";
 /// The KV inode beside the database that holds the prefetch planner's rows: the recent pages
@@ -159,6 +163,9 @@ pub struct Database {
 	pub(super) scan_windows: OnceLock<Mutex<ScanWindows>>,
 	pub(super) prefetch_ino: u64,
 	pub(super) prefetcher: sqlite_prefetch::Prefetcher,
+	/// The planner's limits, kept so a planner rebuilt after a failed request or a refused cache
+	/// charge keeps them.
+	pub(super) prefetch_config: PrefetchConfig,
 	pub(super) pending_lookups: Vec<sqlite_prefetch::Lookup>,
 	pub(super) background: Option<super::prefetch::BackgroundRows>,
 	pub(super) remove_old_hint: bool,
@@ -205,9 +212,19 @@ pub(super) fn storage_key(prefix: u8, key: &[u8]) -> Vec<u8> {
 }
 
 impl Database {
-	/// Finds the SQLite file, or, in a volume this opening found empty, stages its directory and
-	/// file into the volume's first commit so the open itself writes and reads nothing.
+	/// Opens the database as [`Database::from_filesystem_with`] does, with the planner's default
+	/// limits.
 	pub async fn from_filesystem(fs: Arc<Filesystem>) -> Result<Self> {
+		Self::from_filesystem_with(fs, PrefetchConfig::default()).await
+	}
+
+	/// Finds the SQLite file, or, in a volume this opening found empty, stages its directory and
+	/// file into the volume's first commit so the open itself writes and reads nothing. The
+	/// prefetch planner runs with `prefetch_config`.
+	pub async fn from_filesystem_with(
+		fs: Arc<Filesystem>,
+		prefetch_config: PrefetchConfig,
+	) -> Result<Self> {
 		use depot_client::filesystem::StagedFile;
 		let file = |name, kind, mode| StagedFile { name, kind, mode };
 		let files = [
@@ -248,14 +265,14 @@ impl Database {
 		};
 		let now = fs.clock().observe()?.boot_ms;
 		let mut prefetcher =
-			sqlite_prefetch::Prefetcher::open(rows, root.size_pages, now, Default::default());
+			sqlite_prefetch::Prefetcher::open(rows, root.size_pages, now, prefetch_config);
 		let prefetch_charge = fs.reserve_cache(prefetcher.memory_bytes());
 		if prefetch_charge.is_none() {
 			prefetcher = sqlite_prefetch::Prefetcher::open(
 				Default::default(),
 				root.size_pages,
 				now,
-				Default::default(),
+				prefetch_config,
 			);
 		}
 		Ok(Self {
@@ -265,6 +282,7 @@ impl Database {
 			scan_windows: OnceLock::new(),
 			prefetch_ino,
 			prefetcher,
+			prefetch_config,
 			pending_lookups: Vec::new(),
 			background: None,
 			remove_old_hint: !new_file,

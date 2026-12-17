@@ -24,7 +24,8 @@ use std::sync::{
 use tokio::sync::{Mutex, Notify};
 pub(crate) use trace_scope::scope as trace_request;
 
-/// Limits for the optional remote SQL session each actor lane may hold.
+/// Limits for each actor lane's storage requests and the optional remote SQL session it may
+/// hold.
 #[derive(Clone)]
 pub(crate) struct RemoteLimits {
 	pub idle_ms: u64,
@@ -32,15 +33,63 @@ pub(crate) struct RemoteLimits {
 	pub max_response_bytes: usize,
 	/// The worker pool shared by every remote SQL session in the process.
 	pub pool: sqlite_embedded::worker::SqlitePool,
+	/// How storage requests that depot refused without running them are sent again.
+	pub refusal: RefusalPolicy,
+	/// The prefetch planner's limits for every database a lane opens.
+	pub prefetch: database::PrefetchConfig,
 }
 
 impl Default for RemoteLimits {
 	fn default() -> Self {
+		let pegboard = rivet_config::config::Pegboard::default();
+		Self::from_config(
+			&pegboard,
+			sqlite_embedded::worker::SqlitePool::new(pegboard.sqlite_remote_worker_threads(), None),
+		)
+	}
+}
+
+impl RemoteLimits {
+	/// The limits `config` sets, with remote SQL running on `pool`.
+	pub(crate) fn from_config(
+		config: &rivet_config::config::Pegboard,
+		pool: sqlite_embedded::worker::SqlitePool,
+	) -> Self {
 		Self {
-			idle_ms: 30_000,
-			max_response_bytes: 24 * 1024 * 1024,
-			pool: sqlite_embedded::worker::SqlitePool::new(4, None),
+			idle_ms: config.sqlite_remote_idle_ms(),
+			max_response_bytes: config.sqlite_remote_max_response_bytes(),
+			pool,
+			refusal: RefusalPolicy::from_config(config),
+			prefetch: prefetch_config(config),
 		}
+	}
+}
+
+/// The prefetch planner's limits from `pegboard.sqlite_prefetch_max_reply_pages`,
+/// `pegboard.sqlite_prefetch_max_actor_bytes`, `pegboard.sqlite_prefetch_max_opening_pages` and
+/// `pegboard.sqlite_prefetch_sent_ttl_ms`. Unset values keep `sqlite-prefetch`'s defaults.
+fn prefetch_config(config: &rivet_config::config::Pegboard) -> database::PrefetchConfig {
+	let defaults = database::PrefetchConfig::default();
+	database::PrefetchConfig {
+		reply_pages: config
+			.sqlite_prefetch_max_reply_pages()
+			.map_or(defaults.reply_pages, |pages| {
+				usize::try_from(pages).unwrap_or(usize::MAX)
+			}),
+		actor_prefetch_bytes: config
+			.sqlite_prefetch_max_actor_bytes()
+			.map_or(defaults.actor_prefetch_bytes, |bytes| {
+				usize::try_from(bytes).unwrap_or(usize::MAX)
+			}),
+		opening_pages: config
+			.sqlite_prefetch_max_opening_pages()
+			.map_or(defaults.opening_pages, |pages| {
+				usize::try_from(pages).unwrap_or(usize::MAX)
+			}),
+		sent_ttl_ms: config
+			.sqlite_prefetch_sent_ttl_ms()
+			.unwrap_or(defaults.sent_ttl_ms),
+		..defaults
 	}
 }
 
@@ -160,6 +209,8 @@ struct Lane {
 	epoch: AtomicU64,
 	volume: std::sync::Mutex<Option<VolumeRetirement>>,
 	server_prefetch: ServerPrefetch,
+	/// How this lane's page requests that depot refused without running them are sent again.
+	refusal: RefusalPolicy,
 	/// Whether the volume this lane opened, or is opening, may still dispatch. The volume
 	/// client checks it before every request, and retiring the lane clears it.
 	serving: std::sync::Mutex<Arc<AtomicBool>>,
@@ -182,12 +233,13 @@ impl VolumeRetirement {
 }
 
 impl Lane {
-	fn new(server_prefetch: ServerPrefetch) -> Self {
+	fn new(server_prefetch: ServerPrefetch, refusal: RefusalPolicy) -> Self {
 		Self {
 			actor: Arc::new(Mutex::new(Actor::default())),
 			epoch: AtomicU64::new(0),
 			volume: std::sync::Mutex::new(None),
 			server_prefetch,
+			refusal,
 			serving: std::sync::Mutex::new(Arc::new(AtomicBool::new(true))),
 		}
 	}
@@ -366,11 +418,14 @@ impl Pages {
 			.fs)
 	}
 
-	/// Opens the SQLite file on first SQLite use.
-	async fn database(&mut self) -> Result<&mut database::Database> {
+	/// Opens the SQLite file on first SQLite use, its prefetch planner limited by `prefetch`.
+	async fn database(
+		&mut self,
+		prefetch: database::PrefetchConfig,
+	) -> Result<&mut database::Database> {
 		if self.database.is_none() {
 			let fs = self.fs()?.clone();
-			let opened = database::Database::from_filesystem(fs).await?;
+			let opened = database::Database::from_filesystem_with(fs, prefetch).await?;
 			self.database = Some(opened);
 		}
 		self.database
@@ -468,7 +523,15 @@ impl Sessions {
 			legacy_open_resolve(
 				self.group,
 				fallback_namespace,
-				|| legacy_namespace_group(client.env(), guard, started_boot_ms, namespace),
+				|| {
+					legacy_namespace_group(
+						client.env(),
+						guard,
+						started_boot_ms,
+						self.remote.refusal,
+						namespace,
+					)
+				},
 				|group, fallback_namespace| async move {
 					pegboard::legacy_volumes::legacy_resolve_actor_volume_in(
 						client,
@@ -499,6 +562,7 @@ impl Sessions {
 		-> std::pin::Pin<Box<dyn std::future::Future<Output = Result<OpenVolume>> + Send>>
 	+ use<> {
 		let group = self.group;
+		let refusal = self.remote.refusal;
 		// Legacy: only a legacy-bound epoch resolves on its open, so only its requests take
 		// the fallback and the namespace check; a grouped epoch's requests touch neither.
 		let legacy = match bound_group {
@@ -526,6 +590,7 @@ impl Sessions {
 								resolving_client.env(),
 								reading_guard,
 								started_boot_ms,
+								refusal,
 								namespace,
 							)
 						},
@@ -542,7 +607,16 @@ impl Sessions {
 					.await
 				})
 				.await?;
-				open_volume_in(client, group, id, create_unix_ms, guard, started_boot_ms).await
+				open_volume_in(
+					client,
+					group,
+					id,
+					create_unix_ms,
+					guard,
+					started_boot_ms,
+					refusal,
+				)
+				.await
 			})
 		}
 	}
@@ -858,25 +932,34 @@ impl Sessions {
 				Err(error) => return Err(fence_moved_epoch(&mut actor, epoch, error)),
 			};
 			tracing::debug!(actor_id = %id, ?group, create_unix_ms, "creating actor database volume with its first commit");
-			let open = retry_refused_open(client.env(), guard.clone(), started_boot_ms, || {
-				let request = message.clone();
-				let client = client.clone().with_dispatch_guard(guard.clone());
-				async move {
-					client
-						.open_or_create_filesystem_with_first_write(
-							ActorDatabaseVolume::in_namespace(group, id, create_unix_ms),
-							move |fs| {
-								Box::pin(async move {
-									let mut database =
-										database::Database::from_filesystem(fs).await?;
-									let mut stage = None;
-									page_protocol::execute(&mut stage, &mut database, request).await
-								})
-							},
-						)
-						.await
-				}
-			})
+			let prefetch = self.remote.prefetch;
+			let open = retry_refused_open(
+				client.env(),
+				guard.clone(),
+				started_boot_ms,
+				self.remote.refusal,
+				|| {
+					let request = message.clone();
+					let client = client.clone().with_dispatch_guard(guard.clone());
+					async move {
+						client
+							.open_or_create_filesystem_with_first_write(
+								ActorDatabaseVolume::in_namespace(group, id, create_unix_ms),
+								move |fs| {
+									Box::pin(async move {
+										let mut database =
+											database::Database::from_filesystem_with(fs, prefetch)
+												.await?;
+										let mut stage = None;
+										page_protocol::execute(&mut stage, &mut database, request)
+											.await
+									})
+								},
+							)
+							.await
+					}
+				},
+			)
 			.await?;
 
 			// The volume is open either way. Its SQLite file opens from it on the next request.
@@ -1007,7 +1090,8 @@ impl Sessions {
 				// These fallback hints apply only while opening the volume. The KV write
 				// has yet to run, and errors from its execution use Depot's own hints.
 				if p::util::is_kv_write(&data)
-					&& let Some(retry_after_ms) = unhinted_open_refusal_ms(&error)
+					&& let Some(retry_after_ms) =
+						unhinted_open_refusal_ms(&error, self.remote.refusal.base_backoff_ms)
 				{
 					lane.check()?;
 					return Err(depot_client::Overloaded {
@@ -1044,7 +1128,7 @@ impl Sessions {
 			scc::hash_map::Entry::Occupied(entry) => Ok(entry.get().clone()),
 			scc::hash_map::Entry::Vacant(entry) => {
 				self.reserve_lane()?;
-				let lane = Arc::new(Lane::new(self.server_prefetch.clone()));
+				let lane = Arc::new(Lane::new(self.server_prefetch.clone(), self.remote.refusal));
 				entry.insert_entry(lane.clone());
 				Ok(lane)
 			}
@@ -1189,7 +1273,7 @@ impl Sessions {
 		trace_scope::scope(span, async {
 			let (mut actor, mut pages) = Self::prepare(lane, epoch, create_unix_ms, open).await?;
 			if pages.database.is_none() {
-				pages.database().await?;
+				pages.database(self.remote.prefetch).await?;
 			}
 
 			let message = match remote::RemoteRequest::from_message(message) {
@@ -1245,7 +1329,8 @@ impl Sessions {
 			let database = database.as_mut().context("SQLite database is not open")?;
 			let guard = lane.guard();
 			database.set_server_prefetch((lane.server_prefetch)());
-			let result = execute_pages(&env, guard.as_ref(), stage, database, message).await;
+			let result =
+				execute_pages(&env, guard.as_ref(), lane.refusal, stage, database, message).await;
 			lane.check()?;
 			result
 		})
@@ -1254,7 +1339,7 @@ impl Sessions {
 }
 
 /// Opens the database volume of `id`'s incarnation `create_unix_ms` in `group` as its exclusive
-/// owner, dispatching only while the lane lives.
+/// owner, dispatching only while the lane lives and sending refused opens again under `refusal`.
 fn open_volume_in(
 	client: depot_client::Client,
 	group: Option<GroupId>,
@@ -1262,15 +1347,22 @@ fn open_volume_in(
 	create_unix_ms: i64,
 	guard: Arc<dyn Fn() -> bool + Send + Sync>,
 	started_boot_ms: u64,
+	refusal: RefusalPolicy,
 ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<OpenVolume>> + Send>> {
 	Box::pin(async move {
 		tracing::debug!(actor_id = %id, ?group, create_unix_ms, "opening actor database volume");
-		let owner = retry_refused_open(client.env(), guard.clone(), started_boot_ms, || {
-			database::open_volume(
-				client.clone().with_dispatch_guard(guard.clone()),
-				ActorDatabaseVolume::in_namespace(group, id, create_unix_ms),
-			)
-		})
+		let owner = retry_refused_open(
+			client.env(),
+			guard.clone(),
+			started_boot_ms,
+			refusal,
+			|| {
+				database::open_volume(
+					client.clone().with_dispatch_guard(guard.clone()),
+					ActorDatabaseVolume::in_namespace(group, id, create_unix_ms),
+				)
+			},
+		)
 		.await?;
 		Ok(OpenVolume {
 			fs: owner.filesystem().clone(),
@@ -1343,15 +1435,19 @@ where
 /// Legacy: the current group of the namespace `check` names, with its name, for
 /// [`legacy_open_resolve`]. The read is part of the open, so a read depot refused without
 /// running it, as while the namespace volume's maintainer moves or under overload, is sent again
-/// under `guard` within the refusal budget counted from `started_boot_ms`, like the open's own
+/// under `guard` within `refusal`'s budget counted from `started_boot_ms`, like the open's own
 /// refusals; any other error fails the open at once.
 async fn legacy_namespace_group(
 	env: &Arc<dyn rivet_env::Env>,
 	guard: Arc<dyn Fn() -> bool + Send + Sync>,
 	started_boot_ms: u64,
+	refusal: RefusalPolicy,
 	check: Arc<LegacyNamespaceCheck>,
 ) -> Result<Option<(GroupId, String)>> {
-	retry_refused_open(env, guard, started_boot_ms, || check.current_group()).await
+	retry_refused_open(env, guard, started_boot_ms, refusal, || {
+		check.current_group()
+	})
+	.await
 }
 
 /// Legacy: makes an epoch whose open found its legacy actor moved into its namespace's
@@ -1369,44 +1465,68 @@ fn fence_moved_epoch(actor: &mut Actor, epoch: u32, error: anyhow::Error) -> any
 	anyhow::Error::new(page_protocol::HeadFenceMismatch).context(LegacyEpochMoved)
 }
 
-/// The longest this envoy keeps sending one actor storage request that depot refused without
-/// running it. It covers a maintainer move: the old grant's lease expiry plus the successor's
-/// open.
-const REFUSAL_BUDGET: std::time::Duration = std::time::Duration::from_secs(10);
+/// How this envoy sends again an actor storage request that depot refused without running it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct RefusalPolicy {
+	/// The longest this envoy keeps sending one such request. It covers a maintainer move: the
+	/// old grant's lease expiry plus the successor's open.
+	pub budget_ms: u64,
+	/// The first backoff ceiling between refused sends, doubled per refusal up to
+	/// `max_backoff_ms`. An open refusal without a hint of its own waits this long.
+	pub base_backoff_ms: u64,
+	/// The largest backoff ceiling between refused sends.
+	pub max_backoff_ms: u64,
+}
 
-/// The first backoff ceiling between refused sends, doubled per refusal up to one second.
-const REFUSAL_BASE_BACKOFF_MS: u64 = 25;
+impl Default for RefusalPolicy {
+	fn default() -> Self {
+		Self::from_config(&rivet_config::config::Pegboard::default())
+	}
+}
 
-const REFUSAL_MAX_BACKOFF_MS: u64 = 1_000;
+impl RefusalPolicy {
+	/// Reads `pegboard.sqlite_refusal_budget_ms`, `pegboard.sqlite_refusal_backoff_base_ms` and
+	/// `pegboard.sqlite_refusal_backoff_max_ms`.
+	fn from_config(config: &rivet_config::config::Pegboard) -> Self {
+		Self {
+			budget_ms: config.sqlite_refusal_budget_ms(),
+			base_backoff_ms: config.sqlite_refusal_backoff_base_ms(),
+			max_backoff_ms: config.sqlite_refusal_backoff_max_ms(),
+		}
+	}
+}
 
 /// The waits between sends of one actor storage request that depot refused without running it,
 /// such as a moved maintainer, an overload or a missing route. The actor runtime treats a
 /// failed storage request as fatal and never retries it, so this envoy is the edge for actor
 /// storage: it waits a jittered exponential backoff that is never shorter than the refusal's
-/// hint, within [`REFUSAL_BUDGET`] of the first refusal and only while the lane still owns the
-/// actor.
+/// hint, within the [`RefusalPolicy`] budget of the first refusal and only while the lane still
+/// owns the actor.
 struct RefusalBackoff {
 	clock: Arc<dyn rivet_env::Clock>,
 	deadline: u64,
 	rng: rivet_env::RngStream,
 	ceiling_ms: u64,
+	max_backoff_ms: u64,
 }
 
 impl RefusalBackoff {
-	/// A backoff whose budget is counted from `started_boot_ms`, when the request arrived.
+	/// A backoff under `policy` whose budget is counted from `started_boot_ms`, when the request
+	/// arrived.
 	fn starting_at(
 		env: &Arc<dyn rivet_env::Env>,
 		label: &str,
 		started_boot_ms: u64,
+		policy: RefusalPolicy,
 	) -> Result<Self> {
 		let clock = env.clock();
-		let budget_ms = u64::try_from(REFUSAL_BUDGET.as_millis()).unwrap_or(u64::MAX);
-		let deadline = started_boot_ms.saturating_add(budget_ms);
+		let deadline = started_boot_ms.saturating_add(policy.budget_ms);
 		Ok(Self {
 			clock,
 			deadline,
 			rng: env.rng(label),
-			ceiling_ms: REFUSAL_BASE_BACKOFF_MS,
+			ceiling_ms: policy.base_backoff_ms,
+			max_backoff_ms: policy.max_backoff_ms,
 		})
 	}
 
@@ -1429,33 +1549,38 @@ impl RefusalBackoff {
 			return Ok(false);
 		}
 		self.clock.sleep_until(wake).await?;
-		self.ceiling_ms = (ceiling_ms * 2).min(REFUSAL_MAX_BACKOFF_MS);
+		self.ceiling_ms = ceiling_ms.saturating_mul(2).min(self.max_backoff_ms);
 		Ok(guard() && self.clock.observe()?.boot_ms < self.deadline)
 	}
 }
 
 /// Sends an actor database open, or a read the open makes first, again while depot refuses it
-/// without running it; see [`RefusalBackoff`]. The budget is counted from `started_boot_ms`, so
-/// an open and the reads before it share one. An error that may have run, such as an unanswered
-/// open that carried first writes, returns at once.
+/// without running it, under `policy`; see [`RefusalBackoff`]. The budget is counted from
+/// `started_boot_ms`, so an open and the reads before it share one. An error that may have run,
+/// such as an unanswered open that carried first writes, returns at once.
 async fn retry_refused_open<T, F, Fut>(
 	env: &Arc<dyn rivet_env::Env>,
 	guard: Arc<dyn Fn() -> bool + Send + Sync>,
 	started_boot_ms: u64,
+	policy: RefusalPolicy,
 	mut open: F,
 ) -> Result<T>
 where
 	F: FnMut() -> Fut,
 	Fut: std::future::Future<Output = Result<T>>,
 {
-	let mut backoff =
-		RefusalBackoff::starting_at(env, "pegboard_envoy.sqlite.open_refusal", started_boot_ms)?;
+	let mut backoff = RefusalBackoff::starting_at(
+		env,
+		"pegboard_envoy.sqlite.open_refusal",
+		started_boot_ms,
+		policy,
+	)?;
 	loop {
 		let error = match open().await {
 			Ok(opened) => return Ok(opened),
 			Err(error) => error,
 		};
-		let Some(hint_ms) = open_refusal_hint_ms(&error) else {
+		let Some(hint_ms) = open_refusal_hint_ms(&error, policy.base_backoff_ms) else {
 			return Err(error);
 		};
 		if !backoff.wait(hint_ms, guard.as_ref()).await? {
@@ -1470,13 +1595,14 @@ where
 /// refuses a commit's write before dispatching it under overload; see [`RefusalBackoff`].
 /// Such a refusal changed neither the database nor its staged commit, which the page protocol
 /// keeps for the identical request, so a staged commit's segment or finalize resumes the same
-/// stage. No resend starts later than [`REFUSAL_BUDGET`] after the request arrived, a third
-/// of the actor's request deadline; each attempt still carries the filesystem's own operation
+/// stage. No resend starts later than `policy`'s budget after the request arrived, by default a
+/// third of the actor's request deadline; each attempt still carries the filesystem's own operation
 /// deadline, as the first one does. Every other error, including one that may have run,
 /// returns at once.
 pub(super) async fn execute_pages(
 	env: &Arc<dyn rivet_env::Env>,
 	guard: &(dyn Fn() -> bool + Send + Sync),
+	policy: RefusalPolicy,
 	stage: &mut Option<Stage>,
 	database: &mut database::Database,
 	message: p::ToRivet,
@@ -1501,6 +1627,7 @@ pub(super) async fn execute_pages(
 				env,
 				"pegboard_envoy.sqlite.page_refusal",
 				arrived_boot_ms,
+				policy,
 			)?),
 		};
 		match backoff.wait(hint_ms, guard).await {
@@ -1567,13 +1694,14 @@ fn refused_cold_read_hint_ms(error: &anyhow::Error) -> Option<u64> {
 	depot_client::retry_after_ms(error)
 }
 
-/// The hint of an open that Depot refused before dispatch.
-fn open_refusal_hint_ms(error: &anyhow::Error) -> Option<u64> {
-	depot_client::retry_after_ms(error).or_else(|| unhinted_open_refusal_ms(error))
+/// The hint of an open that Depot refused before dispatch, `base_backoff_ms` for a refusal that
+/// carries none.
+fn open_refusal_hint_ms(error: &anyhow::Error, base_backoff_ms: u64) -> Option<u64> {
+	depot_client::retry_after_ms(error).or_else(|| unhinted_open_refusal_ms(error, base_backoff_ms))
 }
 
-/// The fallback delay for open refusals that carry no hint of their own.
-fn unhinted_open_refusal_ms(error: &anyhow::Error) -> Option<u64> {
+/// The fallback delay, `base_backoff_ms`, for open refusals that carry no hint of their own.
+fn unhinted_open_refusal_ms(error: &anyhow::Error, base_backoff_ms: u64) -> Option<u64> {
 	use depot_client::volumes::Error;
 	use depot_volume::volume_client_machine::{event::RpcError, types::WriteError};
 
@@ -1581,7 +1709,7 @@ fn unhinted_open_refusal_ms(error: &anyhow::Error) -> Option<u64> {
 		Some(
 			Error::Lifecycle(RpcError::RoutingUnavailable)
 			| Error::Write(WriteError::RoutingUnavailable),
-		) => Some(REFUSAL_BASE_BACKOFF_MS),
+		) => Some(base_backoff_ms),
 		Some(_) | None => None,
 	}
 }

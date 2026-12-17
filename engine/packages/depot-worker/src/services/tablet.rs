@@ -93,7 +93,7 @@ pub async fn start_with_commands(
 			.clone()
 			.unwrap_or_else(|| watch::channel(()).0),
 		capacities,
-		Duration::from_secs(5),
+		Duration::from_millis(config.request_timeout_ms),
 		Arc::new(move || lease.may_admit().unwrap_or(false)),
 		topology.clone(),
 	)?

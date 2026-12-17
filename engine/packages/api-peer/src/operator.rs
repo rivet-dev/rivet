@@ -33,11 +33,7 @@ use rivet_engine_context::EngineContext;
 use rivet_topology::worker::WorkerId;
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::time::Duration;
 use vbare::Versioned;
-
-/// How long one operator request may take. Dropping a large disk cache removes many files.
-const OPERATOR_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// Unloads one drop-caches request may begin per tablet when the caller names no limit.
 const DEFAULT_UNLOAD_LIMIT: u32 = 1024;
@@ -124,7 +120,7 @@ async fn send(ctx: &EngineContext, worker: &WorkerId, request: ClientRequest) ->
 			worker,
 			VolumeCommandSubject::new(worker.clone()),
 			&payload,
-			OPERATOR_TIMEOUT,
+			ctx.config().api_peer().operator_timeout(),
 		)
 		.await
 		.context("worker did not answer the operator request")?;

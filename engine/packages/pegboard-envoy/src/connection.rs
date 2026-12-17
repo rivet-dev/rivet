@@ -12,7 +12,7 @@ use pegboard::{
 	},
 	wire,
 };
-use rivet_data::families::VersionFamily;
+use rivet_data::{families::VersionFamily, versioned::ENVOY_DRAINED_ACTOR_VERSION};
 use rivet_engine_context::{EngineContext, ingress::IngressDrain};
 use rivet_env::{
 	TaskScope,
@@ -193,7 +193,7 @@ pub async fn run(
 			// storage outage from a network fault and retry after the hint.
 			let rejection = crate::rejection::Rejection::connect(
 				error,
-				ctx.config().pegboard().envoy_connect_retry_after_ms(),
+				ctx.config().pegboard().node_connect_retry_after_ms(),
 			);
 			log_connect_rejection(ctx, &service.missing_pools, &scope, &rejection).await;
 			if let Err(error) = socket.send(Message::Close(Some(rejection.frame))).await {
@@ -216,19 +216,22 @@ pub async fn run(
 		now,
 	));
 
-	let queue_pressure = Arc::new(crate::queue::QueuePressure::new(ctx.env().clock()));
+	let queue_pressure = Arc::new(crate::queue::QueuePressure::new(
+		ctx.env().clock(),
+		crate::queue::PressureSettings::from_config(ctx.config().pegboard()),
+	));
 	let (to_envoy_tx, mut to_envoy_rx) = crate::queue::channel(
 		crate::queue::QueueKind::Socket,
-		ctx.config().pegboard().envoy_socket_queue_capacity(),
+		ctx.config().pegboard().node_socket_queue_capacity(),
 		queue_pressure.clone(),
 	);
 	let (control_tx, mut control_rx) = crate::queue::channel(
 		crate::queue::QueueKind::SocketControl,
-		ctx.config().pegboard().envoy_socket_queue_capacity(),
+		ctx.config().pegboard().node_socket_queue_capacity(),
 		queue_pressure.clone(),
 	);
 	let (inbound_tx, mut inbound_rx) = inbound::channel(
-		ctx.config().pegboard().envoy_socket_queue_capacity(),
+		ctx.config().pegboard().node_socket_queue_capacity(),
 		queue_pressure.clone(),
 	);
 	let inbound_bytes = Arc::new(tokio::sync::Semaphore::new(SOCKET_INBOUND_BYTES));
@@ -238,7 +241,7 @@ pub async fn run(
 	let (ping, mut ping_rx) = tokio::sync::watch::channel(0);
 
 	let actor_handle_budget = crate::admission::ActorHandleBudget::new(
-		ctx.config().pegboard().envoy_actor_handles_capacity(),
+		ctx.config().pegboard().node_actor_handles_capacity(),
 		queue_pressure.clone(),
 	);
 	let conn = Arc::new(Connection {
@@ -247,11 +250,10 @@ pub async fn run(
 			scope.group(),
 			legacy_namespace_check(ctx, &scope.namespace),
 			ctx.config().pegboard().sqlite_sessions(),
-			crate::sqlite::RemoteLimits {
-				idle_ms: ctx.config().pegboard().sqlite_remote_idle_ms(),
-				max_response_bytes: ctx.config().pegboard().sqlite_remote_max_response_bytes(),
-				pool: service.sqlite_pool.clone(),
-			},
+			crate::sqlite::RemoteLimits::from_config(
+				ctx.config().pegboard(),
+				service.sqlite_pool.clone(),
+			),
 			{
 				let config = ctx.config().clone();
 				Arc::new(move || config.dynamic().pegboard().sqlite_server_prefetch())
@@ -284,7 +286,7 @@ pub async fn run(
 		actor_handle_budget,
 		command_acks: crate::command_acks::CommandAcks::new(
 			command_ack_hold_ms(ctx),
-			ctx.config().pegboard().envoy_actor_handles_capacity(),
+			ctx.config().pegboard().node_actor_handles_capacity(),
 		),
 		missing_pools: service.missing_pools.clone(),
 		connection_id,
@@ -381,7 +383,7 @@ pub async fn run(
 			let clock = conn2.ctx.env().clock();
 			rivet_env::timeout(
 				clock.as_ref(),
-				SHUTDOWN_CLOSE_QUEUE_TIMEOUT,
+				shutdown_close_queue_timeout(conn2.ctx.config().pegboard()),
 				conn2
 					.to_envoy_tx
 					.send(ToEnvoyFrame::Close(shutdown_close())),
@@ -456,14 +458,14 @@ pub async fn run(
 	let ctx2 = ctx.clone();
 	let pong_watchdog_task = tasks.spawn_result(async move {
 		let clock = ctx2.env().clock();
-		let ping_timeout_ms = ctx2.config().pegboard().envoy_ping_timeout();
+		let ping_timeout_ms = ctx2.config().pegboard().node_ping_timeout();
 		pong_watchdog(clock.as_ref(), &conn2.last_pong_boot_ms, ping_timeout_ms).await
 	});
 	let conn2 = conn.clone();
 	let ctx2 = ctx.clone();
 	let ping_task = tasks.spawn_result(async move {
 		let clock = ctx2.env().clock();
-		let period_ms = ctx2.config().pegboard().envoy_update_ping_interval();
+		let period_ms = ctx2.config().pegboard().node_update_ping_interval();
 		run_ping_loop(
 			clock, period_ms, &conn2.ping,
 			|| async {
@@ -651,7 +653,7 @@ async fn write_heartbeat(ctx: &EngineContext, conn: &Connection) -> Result<()> {
 		if heartbeat_unix_ms <= conn.last_heartbeat_unix_ms.load(Ordering::Acquire) {
 			return Ok(());
 		}
-		if record.entry.stopping {
+		if record.entry.stopping_unix_ms.is_some() {
 			conn.last_heartbeat_unix_ms
 				.fetch_max(heartbeat_unix_ms, Ordering::AcqRel);
 			return Ok(());
@@ -758,10 +760,13 @@ async fn evict_draining_actors(ctx: &EngineContext, conn: &Connection) -> Result
 }
 
 /// Writes the disconnect and leaves the active index, retrying with a short backoff within a
-/// fixed budget.
+/// fixed budget. A connection that ends drained records it in the same write, so the engine
+/// ends the epoch of a start this connection never received without waiting out the envoy's
+/// lost threshold.
 async fn disconnect(ctx: &EngineContext, conn: &Connection) {
 	const ATTEMPTS: u32 = 4;
 	let clock = ctx.env().clock();
+	let drained_unix_ms = drained_at(ctx, conn).await;
 	let mut backoff = std::time::Duration::from_millis(100);
 	for attempt in 1..=ATTEMPTS {
 		let result = async {
@@ -775,6 +780,9 @@ async fn disconnect(ctx: &EngineContext, conn: &Connection) {
 			leave_active_index(ctx, conn).await?;
 			write_record(ctx, conn, false, |entry| {
 				entry.connected = false;
+				if let Some(drained_unix_ms) = drained_unix_ms {
+					entry.drained_unix_ms.get_or_insert(drained_unix_ms);
+				}
 			})
 			.await
 		}
@@ -797,6 +805,53 @@ async fn disconnect(ctx: &EngineContext, conn: &Connection) {
 			return;
 		}
 		backoff *= 2;
+	}
+}
+
+/// The time this connection drained, if it did, read once its tasks are joined so no stopped
+/// report is still on its way: see [`crate::drain::State::drained`]. The record carries it only
+/// once every storage worker reads the version that stores it.
+async fn drained_at(ctx: &EngineContext, conn: &Connection) -> Option<i64> {
+	let write_version = match ctx
+		.depot()
+		.topology()
+		.write_version(VersionFamily::PEGBOARD_ACTOR)
+	{
+		Ok(write_version) => write_version,
+		Err(error) => {
+			tracing::debug!(
+				?error,
+				"actor write version unavailable; the disconnect does not record a drain"
+			);
+			return None;
+		}
+	};
+	if write_version < ENVOY_DRAINED_ACTOR_VERSION {
+		return None;
+	}
+
+	let mut bound_epochs = 0;
+	conn.actor_handles
+		.iter_async(|_, handle| {
+			if handle.epoch().is_some() {
+				bound_epochs += 1;
+			}
+			true
+		})
+		.await;
+	if !conn.drain.drained(bound_epochs).await {
+		return None;
+	}
+
+	match ctx.env().clock().observe() {
+		Ok(now) => Some(now.unix_ms),
+		Err(error) => {
+			tracing::debug!(
+				?error,
+				"clock unavailable; the disconnect does not record a drain"
+			);
+			None
+		}
 	}
 }
 
@@ -891,18 +946,13 @@ async fn handle_sub_stream(
 ) -> Result<()> {
 	let (to_recipient_tx, mut to_recipient_rx) = crate::queue::channel(
 		crate::queue::QueueKind::Tunnel,
-		ctx.config().pegboard().envoy_tunnel_queue_capacity(),
+		ctx.config().pegboard().node_tunnel_queue_capacity(),
 		conn.queue_pressure.clone(),
 	);
 
-	// The version the sender wrote its first message at, which it therefore reads. Commands
-	// get no reply in the envoy protocol, so theirs is not needed.
+	// The version the sender wrote its first message at, which it therefore reads.
 	let (first_msg, mut turns, request_version) = match arrival {
-		Some(arrival) => (
-			arrival.message,
-			arrival.turns,
-			p::versioned::MIN_PROTOCOL_VERSION,
-		),
+		Some(arrival) => (arrival.message, arrival.turns, arrival.version),
 		None => {
 			let first_payload = match first_payload {
 				Some(first_payload) => first_payload,
@@ -960,7 +1010,7 @@ async fn handle_sub_stream(
 				// actor's commands in arrival order on its lane, while other actors' commands go
 				// ahead.
 				let turn_deadline_boot_ms = deadline_boot_ms.unwrap_or_else(|| {
-					now_boot_ms + conn.ctx.config().pegboard().envoy_lost_threshold()
+					now_boot_ms + conn.ctx.config().pegboard().node_lost_threshold()
 				});
 				// Actor ids repeat across a namespace and its forks, so a command naming another
 				// group was routed on another namespace's allocation and must not reach the actor
@@ -978,7 +1028,7 @@ async fn handle_sub_stream(
 					};
 					let checked =
 						check_group(&conn.scope, named, &mut legacy_group_read, read_group).await?;
-					let refusal = match checked {
+					match checked {
 						GroupCheck::Serves => continue,
 						GroupCheck::Foreign => {
 							tracing::warn!(
@@ -986,12 +1036,15 @@ async fn handle_sub_stream(
 								epoch = command.checkpoint.generation,
 								"refusing actor commands for another namespace's actor with the same id; the sender's allocation names an envoy of another namespace"
 							);
-							pegboard::actor_machine::executor::COMMANDS_REFUSED_FOREIGN_GROUP
 						}
-					};
-					stream_tx.send(Bytes::from_static(refusal)).await?;
-					stream_tx.finish().await?;
-					return anyhow::Ok(());
+					}
+					let refusal = pegboard::envoy_protocol::commands_reply(
+						&ctx,
+						&peer,
+						request_version,
+						p::ToPegboardCommandsOutcome::RefusedForeignGroup,
+					)?;
+					return answer_commands(stream_tx, refusal).await;
 				}
 				let mut turns = turns.drain(..);
 				for command in commands {
@@ -1018,6 +1071,23 @@ async fn handle_sub_stream(
 							.await;
 					}
 					if let p::Command::CommandStartActor(start) = &command.inner {
+						// A stopping envoy takes no new actor. The admission is held until the
+						// epoch is bound below, so a connection that later finds no epoch bound
+						// knows no admitted start is still on its way.
+						let Some(admitted) = conn.drain.admit_start().await else {
+							tracing::debug!(
+								actor_id = %command.checkpoint.actor_id,
+								epoch = command.checkpoint.generation,
+								"refusing an actor start on a stopping envoy; the engine starts the actor on another envoy"
+							);
+							let refusal = pegboard::envoy_protocol::commands_reply(
+								&ctx,
+								&peer,
+								request_version,
+								p::ToPegboardCommandsOutcome::RefusedStopping,
+							)?;
+							return answer_commands(stream_tx, refusal).await;
+						};
 						// The group check above admitted only a command naming this connection's
 						// group, or none for a legacy actor, so that is the group the instance's
 						// storage opens in for its whole life.
@@ -1033,6 +1103,7 @@ async fn handle_sub_stream(
 						handle = actor_handle_with_incarnation(
 							&conn, &tasks, actor_id, ActorHandleBinding::Start(owned),
 						).await?;
+						drop(admitted);
 						let id = rivet_util_id::Id::parse(actor_id);
 						// A start whose storage was never written, as only a first epoch's
 						// preload shows, creates its database volume with its first SQLite
@@ -1084,18 +1155,25 @@ async fn handle_sub_stream(
 
 				// The sender waits for this acknowledgement before treating the commands as
 				// delivered, so a connection that closed mid-request is retried.
-				stream_tx
-					.send(Bytes::from_static(
-						pegboard::actor_machine::executor::COMMANDS_ACK,
-					))
-					.await?;
-				stream_tx.finish().await?;
-				anyhow::Ok(())
+				let delivered = pegboard::envoy_protocol::commands_reply(
+					&ctx,
+					&peer,
+					request_version,
+					p::ToPegboardCommandsOutcome::Delivered,
+				)?;
+				answer_commands(stream_tx, delivered).await
 			})
 			.await?
 		}
 		p::ToEnvoy::ToEnvoySqliteProveTail(request) => {
-			Box::pin(prove_sqlite_tail(&conn, stream_tx, request)).await?
+			Box::pin(prove_sqlite_tail(
+				&conn,
+				&peer,
+				request_version,
+				stream_tx,
+				request,
+			))
+			.await?
 		}
 		p::ToEnvoy::ToEnvoyTunnelMessage(mut tunnel_msg) => {
 			let mut last_message_id = tunnel_msg.message_id.clone();
@@ -1600,7 +1678,7 @@ async fn hold_command_acks(
 					.inc();
 				if conn.queue_pressure.claim_warning(now_boot_ms) {
 					tracing::warn!(
-						capacity = ctx.config().pegboard().envoy_actor_handles_capacity(),
+						capacity = ctx.config().pegboard().node_actor_handles_capacity(),
 						"held command acks reached node_actor_handles_capacity; dropping acks, so their actors keep their start and stop thresholds"
 					);
 				}
@@ -1820,6 +1898,8 @@ async fn handle_ws_msg(
 			// reconnects with running actors is weighed by them from the start.
 			conn.reported_actor_count
 				.store(metadata.actor_count, Ordering::Release);
+			conn.drain
+				.record_connect_actor_count(conn.version, metadata.actor_count);
 
 			// Init waits for the connect writes. Init clears the envoy's lost timer, and until
 			// the record names this connection, commands and gateway requests still go to the
@@ -1831,7 +1911,7 @@ async fn handle_ws_msg(
 				Err(error) => {
 					let mut rejection = crate::rejection::Rejection::connect(
 						error,
-						ctx.config().pegboard().envoy_connect_retry_after_ms(),
+						ctx.config().pegboard().node_connect_retry_after_ms(),
 					);
 					let structured = rivet_error::RivetError::extract(&rejection.error);
 					if (structured.group(), structured.code()) == ("pool", "not_found") {
@@ -1845,7 +1925,7 @@ async fn handle_ws_msg(
 				.send(p::ToEnvoy::ToEnvoyInit(p::ToEnvoyInit {
 					metadata: p::ProtocolMetadata {
 						envoy_lost_threshold: i64::try_from(
-							ctx.config().pegboard().envoy_lost_threshold(),
+							ctx.config().pegboard().node_lost_threshold(),
 						)
 						.context("pegboard.node_lost_threshold exceeds the protocol's range")?,
 						actor_stop_threshold: i64::try_from(
@@ -1880,9 +1960,14 @@ async fn handle_ws_msg(
 			bail!("envoy sent the engine-internal ToRivetRouteClosed");
 		}
 		p::ToRivet::ToRivetStopping => {
+			// Starts close before the record says stopping, so no start lands after it.
+			conn.drain.close_starts().await;
+
 			// The record is written first so a heartbeat racing this cannot re-enter the index.
+			// A repeated stopping message keeps the first stopping time.
+			let now_unix_ms = ctx.env().clock().observe()?.unix_ms;
 			write_record(ctx, conn, false, |entry| {
-				entry.stopping = true;
+				entry.stopping_unix_ms.get_or_insert(now_unix_ms);
 			})
 			.await?;
 			leave_active_index(ctx, conn).await?;
@@ -2582,17 +2667,17 @@ impl ActorHandle {
 		let pegboard = conn.ctx.config().pegboard();
 		let (tx, rx) = crate::queue::channel(
 			crate::queue::QueueKind::ActorLane,
-			pegboard.envoy_actor_lane_capacity(),
+			pegboard.node_actor_lane_capacity(),
 			conn.queue_pressure.clone(),
 		);
 		let (inbound_tx, inbound_rx) = crate::queue::channel(
 			crate::queue::QueueKind::ActorInbound,
-			pegboard.envoy_actor_inbound_capacity(),
+			pegboard.node_actor_inbound_capacity(),
 			conn.queue_pressure.clone(),
 		);
 		let (storage_tx, storage_rx) = crate::queue::channel(
 			crate::queue::QueueKind::ActorStorage,
-			pegboard.envoy_actor_inbound_capacity(),
+			pegboard.node_actor_inbound_capacity(),
 			conn.queue_pressure.clone(),
 		);
 
@@ -2661,7 +2746,7 @@ impl ActorHandle {
 	}
 
 	/// Holds a gateway request for `epoch` until its start command is queued ahead of it,
-	/// for at most `pegboard.envoy_start_wait_ms`. A start this connection did not forward, such
+	/// for at most `pegboard.node_start_wait_ms`. A start this connection did not forward, such
 	/// as one delivered before a reconnect, is found in the actor's record instead. The request
 	/// is forwarded however the wait ends; an Envoy without the actor refuses it as not found.
 	///
@@ -2681,7 +2766,7 @@ impl ActorHandle {
 
 		let clock = conn.ctx.env().clock();
 		let wait =
-			std::time::Duration::from_millis(conn.ctx.config().pegboard().envoy_start_wait_ms());
+			std::time::Duration::from_millis(conn.ctx.config().pegboard().node_start_wait_ms());
 		let Ok(deadline) = rivet_env::deadline_after(clock.as_ref(), wait) else {
 			return;
 		};
@@ -2846,7 +2931,7 @@ impl ActorHandle {
 						conn.ctx
 							.config()
 							.pegboard()
-							.envoy_event_delivery_timeout_ms(),
+							.node_event_delivery_timeout_ms(),
 					);
 					drained = drain_storage_lane_within(
 						conn.ctx.env().clock().as_ref(),
@@ -3473,8 +3558,11 @@ enum ToEnvoyFrame {
 /// WebSocket close code for an endpoint that is going away, as on server shutdown.
 const GOING_AWAY: u16 = 1001;
 
-/// How long the shutdown close waits for room in the socket queue.
-const SHUTDOWN_CLOSE_QUEUE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+/// How long the shutdown close waits for room in the socket queue, from
+/// `pegboard.node_shutdown_close_timeout_ms`.
+fn shutdown_close_queue_timeout(config: &rivet_config::config::Pegboard) -> std::time::Duration {
+	std::time::Duration::from_millis(config.node_shutdown_close_timeout_ms())
+}
 
 /// The close an engine sends its envoys when it starts shutting down. The envoy reconnects
 /// after it, and the reason names the cause in the `<group>.<code>` form envoys parse.
@@ -3710,8 +3798,10 @@ impl GatewayHandle {
 }
 
 /// How long an ending connection waits for its gateway streams to send their final answers
-/// before its tasks are cancelled.
-const TUNNEL_END_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+/// before its tasks are cancelled, from `pegboard.node_tunnel_end_timeout_ms`.
+fn tunnel_end_timeout(config: &rivet_config::config::Pegboard) -> std::time::Duration {
+	std::time::Duration::from_millis(config.node_tunnel_end_timeout_ms())
+}
 
 /// What identifies a gateway stream's messages to its gateway.
 struct TunnelIdentity<'a> {
@@ -3802,7 +3892,7 @@ async fn answer_ended_tunnel(
 /// Answers every gateway stream still open on an ending connection before its tasks are
 /// cancelled, so the gateway never sees a stream dropped without a reply: a request the actor
 /// never saw is refused retryably, one it may be running is aborted as of unknown outcome, and a
-/// WebSocket is closed so the client reconnects. Waits up to [`TUNNEL_END_TIMEOUT`] for the
+/// WebSocket is closed so the client reconnects. Waits up to [`tunnel_end_timeout`] for the
 /// streams to finish; one still sending then is cancelled as before.
 async fn end_tunnels(conn: &Connection) {
 	conn.tunnels_ending.store(true, Ordering::Release);
@@ -3815,7 +3905,8 @@ async fn end_tunnels(conn: &Connection) {
 		.await;
 
 	let clock = conn.ctx.env().clock();
-	let drained = rivet_env::timeout(clock.as_ref(), TUNNEL_END_TIMEOUT, async {
+	let timeout = tunnel_end_timeout(conn.ctx.config().pegboard());
+	let drained = rivet_env::timeout(clock.as_ref(), timeout, async {
 		loop {
 			let removed = conn.tunnel_removed.notified();
 			tokio::pin!(removed);
@@ -3862,6 +3953,8 @@ const PROVE_TAIL_ACK_MARGIN_MS: u64 = 250;
 /// Nothing here retries.
 async fn prove_sqlite_tail(
 	conn: &Arc<Connection>,
+	sender: &universalpubsub::WorkerId,
+	request_version: u16,
 	mut stream_tx: universalpubsub::PacketSender,
 	request: p::ToEnvoySqliteProveTail,
 ) -> Result<()> {
@@ -3929,11 +4022,8 @@ async fn prove_sqlite_tail(
 		"proved an actor database volume's tail for a fork"
 	);
 
-	stream_tx
-		.send(Bytes::from_static(
-			pegboard::actor_machine::executor::TAIL_PROVEN_ACK,
-		))
-		.await?;
+	let proven = pegboard::envoy_protocol::tail_proven_reply(&conn.ctx, sender, request_version)?;
+	stream_tx.send(proven).await?;
 	stream_tx.finish().await?;
 	Ok(())
 }
@@ -3941,6 +4031,8 @@ async fn prove_sqlite_tail(
 /// A command stream's first message, read in arrival order, with one actor turn per command.
 struct CommandArrival {
 	message: p::ToEnvoy,
+	/// The version the sender wrote the message at, which it reads.
+	version: u16,
 	turns: Vec<Turn>,
 }
 
@@ -3956,6 +4048,7 @@ async fn command_arrival(
 ) -> Result<CommandArrival> {
 	let payload = stream_rx.recv().await?.context("expected request")?;
 	let message = p::versioned::ToEnvoy::deserialize_with_embedded_version(&payload)?;
+	let version = embedded_version(&payload)?;
 	let mut turns = Vec::new();
 	if let p::ToEnvoy::ToEnvoyCommands(commands) = &message {
 		for command in commands {
@@ -3963,7 +4056,24 @@ async fn command_arrival(
 			turns.push(handle.command_turns.take());
 		}
 	}
-	Ok(CommandArrival { message, turns })
+	Ok(CommandArrival {
+		message,
+		version,
+		turns,
+	})
+}
+
+/// Ends a command stream with pegboard-envoy's answer. A stream whose answer the sender's version
+/// cannot express ends with none, which the sender reads as a failed send.
+async fn answer_commands(
+	mut stream_tx: universalpubsub::PacketSender,
+	reply: Option<Bytes>,
+) -> Result<()> {
+	if let Some(reply) = reply {
+		stream_tx.send(reply).await?;
+	}
+	stream_tx.finish().await?;
+	Ok(())
 }
 
 /// Whether a command whose sender's deadline is `deadline_boot_ms` has passed it at

@@ -2394,62 +2394,6 @@ export function writeCommandWrapper(bc: bare.ByteCursor, x: CommandWrapper): voi
     write18(bc, x.group)
 }
 
-/**
- * We redeclare this so its top level
- */
-export type ActorCommandKeyData =
-    | { readonly tag: "CommandStartActor"; readonly val: CommandStartActor }
-    | { readonly tag: "CommandStopActor"; readonly val: CommandStopActor }
-
-export function readActorCommandKeyData(bc: bare.ByteCursor): ActorCommandKeyData {
-    const offset = bc.offset
-    const tag = bare.readU8(bc)
-    switch (tag) {
-        case 0:
-            return { tag: "CommandStartActor", val: readCommandStartActor(bc) }
-        case 1:
-            return { tag: "CommandStopActor", val: readCommandStopActor(bc) }
-        default: {
-            bc.offset = offset
-            throw new bare.BareError(offset, "invalid tag")
-        }
-    }
-}
-
-export function writeActorCommandKeyData(bc: bare.ByteCursor, x: ActorCommandKeyData): void {
-    switch (x.tag) {
-        case "CommandStartActor": {
-            bare.writeU8(bc, 0)
-            writeCommandStartActor(bc, x.val)
-            break
-        }
-        case "CommandStopActor": {
-            bare.writeU8(bc, 1)
-            writeCommandStopActor(bc, x.val)
-            break
-        }
-    }
-}
-
-export function encodeActorCommandKeyData(x: ActorCommandKeyData, config?: Partial<bare.Config>): Uint8Array {
-    const fullConfig = config != null ? bare.Config(config) : DEFAULT_CONFIG
-    const bc = new bare.ByteCursor(
-        new Uint8Array(fullConfig.initialBufferLength),
-        fullConfig,
-    )
-    writeActorCommandKeyData(bc, x)
-    return new Uint8Array(bc.view.buffer, bc.view.byteOffset, bc.offset)
-}
-
-export function decodeActorCommandKeyData(bytes: Uint8Array): ActorCommandKeyData {
-    const bc = new bare.ByteCursor(bytes, DEFAULT_CONFIG)
-    const result = readActorCommandKeyData(bc)
-    if (bc.offset < bc.view.byteLength) {
-        throw new bare.BareError(bc.offset, "remaining bytes")
-    }
-    return result
-}
-
 export type MessageId = {
     /**
      * Globally unique ID
@@ -4204,51 +4148,36 @@ export function decodeToEnvoy(bytes: Uint8Array): ToEnvoy {
 }
 
 /**
- * MARK: To Envoy Conn
+ * Whether pegboard-envoy queued routed commands on its envoy's socket.
  */
-export type ToEnvoyConnPing = {
-    readonly gatewayId: GatewayId
-    readonly requestId: RequestId
-    readonly ts: i64
+export enum ToPegboardCommandsOutcome {
+    /**
+     * Every command was queued, in order, on the envoy's socket.
+     */
+    Delivered = "Delivered",
+    /**
+     * The commands name another volume group than the connection's namespace, so the allocation
+     * addressed an envoy of another namespace. Nothing was queued.
+     */
+    RefusedForeignGroup = "RefusedForeignGroup",
+    /**
+     * The commands hold an actor start and the envoy is stopping, so the connection admits no
+     * start. Nothing was queued. A connection that refuses every start once it is stopping can
+     * record that it drained once it holds no actor.
+     */
+    RefusedStopping = "RefusedStopping",
 }
 
-export function readToEnvoyConnPing(bc: bare.ByteCursor): ToEnvoyConnPing {
-    return {
-        gatewayId: readGatewayId(bc),
-        requestId: readRequestId(bc),
-        ts: bare.readI64(bc),
-    }
-}
-
-export function writeToEnvoyConnPing(bc: bare.ByteCursor, x: ToEnvoyConnPing): void {
-    writeGatewayId(bc, x.gatewayId)
-    writeRequestId(bc, x.requestId)
-    bare.writeI64(bc, x.ts)
-}
-
-export type ToEnvoyConnClose = null
-
-export type ToEnvoyConn =
-    | { readonly tag: "ToEnvoyConnPing"; readonly val: ToEnvoyConnPing }
-    | { readonly tag: "ToEnvoyConnClose"; readonly val: ToEnvoyConnClose }
-    | { readonly tag: "ToEnvoyCommands"; readonly val: ToEnvoyCommands }
-    | { readonly tag: "ToEnvoyAckEvents"; readonly val: ToEnvoyAckEvents }
-    | { readonly tag: "ToEnvoyTunnelMessage"; readonly val: ToEnvoyTunnelMessage }
-
-export function readToEnvoyConn(bc: bare.ByteCursor): ToEnvoyConn {
+export function readToPegboardCommandsOutcome(bc: bare.ByteCursor): ToPegboardCommandsOutcome {
     const offset = bc.offset
     const tag = bare.readU8(bc)
     switch (tag) {
         case 0:
-            return { tag: "ToEnvoyConnPing", val: readToEnvoyConnPing(bc) }
+            return ToPegboardCommandsOutcome.Delivered
         case 1:
-            return { tag: "ToEnvoyConnClose", val: null }
+            return ToPegboardCommandsOutcome.RefusedForeignGroup
         case 2:
-            return { tag: "ToEnvoyCommands", val: readToEnvoyCommands(bc) }
-        case 3:
-            return { tag: "ToEnvoyAckEvents", val: readToEnvoyAckEvents(bc) }
-        case 4:
-            return { tag: "ToEnvoyTunnelMessage", val: readToEnvoyTunnelMessage(bc) }
+            return ToPegboardCommandsOutcome.RefusedStopping
         default: {
             bc.offset = offset
             throw new bare.BareError(offset, "invalid tag")
@@ -4256,86 +4185,58 @@ export function readToEnvoyConn(bc: bare.ByteCursor): ToEnvoyConn {
     }
 }
 
-export function writeToEnvoyConn(bc: bare.ByteCursor, x: ToEnvoyConn): void {
-    switch (x.tag) {
-        case "ToEnvoyConnPing": {
+export function writeToPegboardCommandsOutcome(bc: bare.ByteCursor, x: ToPegboardCommandsOutcome): void {
+    switch (x) {
+        case ToPegboardCommandsOutcome.Delivered: {
             bare.writeU8(bc, 0)
-            writeToEnvoyConnPing(bc, x.val)
             break
         }
-        case "ToEnvoyConnClose": {
+        case ToPegboardCommandsOutcome.RefusedForeignGroup: {
             bare.writeU8(bc, 1)
             break
         }
-        case "ToEnvoyCommands": {
+        case ToPegboardCommandsOutcome.RefusedStopping: {
             bare.writeU8(bc, 2)
-            writeToEnvoyCommands(bc, x.val)
-            break
-        }
-        case "ToEnvoyAckEvents": {
-            bare.writeU8(bc, 3)
-            writeToEnvoyAckEvents(bc, x.val)
-            break
-        }
-        case "ToEnvoyTunnelMessage": {
-            bare.writeU8(bc, 4)
-            writeToEnvoyTunnelMessage(bc, x.val)
             break
         }
     }
-}
-
-export function encodeToEnvoyConn(x: ToEnvoyConn, config?: Partial<bare.Config>): Uint8Array {
-    const fullConfig = config != null ? bare.Config(config) : DEFAULT_CONFIG
-    const bc = new bare.ByteCursor(
-        new Uint8Array(fullConfig.initialBufferLength),
-        fullConfig,
-    )
-    writeToEnvoyConn(bc, x)
-    return new Uint8Array(bc.view.buffer, bc.view.byteOffset, bc.offset)
-}
-
-export function decodeToEnvoyConn(bytes: Uint8Array): ToEnvoyConn {
-    const bc = new bare.ByteCursor(bytes, DEFAULT_CONFIG)
-    const result = readToEnvoyConn(bc)
-    if (bc.offset < bc.view.byteLength) {
-        throw new bare.BareError(bc.offset, "remaining bytes")
-    }
-    return result
 }
 
 /**
- * MARK: To Gateway
+ * The answer to `ToEnvoyCommands`.
  */
-export type ToGatewayPong = {
-    readonly requestId: RequestId
-    readonly ts: i64
+export type ToPegboardCommandsReply = {
+    readonly outcome: ToPegboardCommandsOutcome
 }
 
-export function readToGatewayPong(bc: bare.ByteCursor): ToGatewayPong {
+export function readToPegboardCommandsReply(bc: bare.ByteCursor): ToPegboardCommandsReply {
     return {
-        requestId: readRequestId(bc),
-        ts: bare.readI64(bc),
+        outcome: readToPegboardCommandsOutcome(bc),
     }
 }
 
-export function writeToGatewayPong(bc: bare.ByteCursor, x: ToGatewayPong): void {
-    writeRequestId(bc, x.requestId)
-    bare.writeI64(bc, x.ts)
+export function writeToPegboardCommandsReply(bc: bare.ByteCursor, x: ToPegboardCommandsReply): void {
+    writeToPegboardCommandsOutcome(bc, x.outcome)
 }
 
-export type ToGateway =
-    | { readonly tag: "ToGatewayPong"; readonly val: ToGatewayPong }
-    | { readonly tag: "ToRivetTunnelMessage"; readonly val: ToRivetTunnelMessage }
+/**
+ * The answer to `ToEnvoySqliteProveTail` once a quorum of the volume's members proved its tail
+ * committed. A proof that does not decide before the request's deadline gets no answer.
+ */
+export type ToPegboardTailProven = null
 
-export function readToGateway(bc: bare.ByteCursor): ToGateway {
+export type ToPegboard =
+    | { readonly tag: "ToPegboardCommandsReply"; readonly val: ToPegboardCommandsReply }
+    | { readonly tag: "ToPegboardTailProven"; readonly val: ToPegboardTailProven }
+
+export function readToPegboard(bc: bare.ByteCursor): ToPegboard {
     const offset = bc.offset
     const tag = bare.readU8(bc)
     switch (tag) {
         case 0:
-            return { tag: "ToGatewayPong", val: readToGatewayPong(bc) }
+            return { tag: "ToPegboardCommandsReply", val: readToPegboardCommandsReply(bc) }
         case 1:
-            return { tag: "ToRivetTunnelMessage", val: readToRivetTunnelMessage(bc) }
+            return { tag: "ToPegboardTailProven", val: null }
         default: {
             bc.offset = offset
             throw new bare.BareError(offset, "invalid tag")
@@ -4343,105 +4244,33 @@ export function readToGateway(bc: bare.ByteCursor): ToGateway {
     }
 }
 
-export function writeToGateway(bc: bare.ByteCursor, x: ToGateway): void {
+export function writeToPegboard(bc: bare.ByteCursor, x: ToPegboard): void {
     switch (x.tag) {
-        case "ToGatewayPong": {
+        case "ToPegboardCommandsReply": {
             bare.writeU8(bc, 0)
-            writeToGatewayPong(bc, x.val)
+            writeToPegboardCommandsReply(bc, x.val)
             break
         }
-        case "ToRivetTunnelMessage": {
+        case "ToPegboardTailProven": {
             bare.writeU8(bc, 1)
-            writeToRivetTunnelMessage(bc, x.val)
             break
         }
     }
 }
 
-export function encodeToGateway(x: ToGateway, config?: Partial<bare.Config>): Uint8Array {
+export function encodeToPegboard(x: ToPegboard, config?: Partial<bare.Config>): Uint8Array {
     const fullConfig = config != null ? bare.Config(config) : DEFAULT_CONFIG
     const bc = new bare.ByteCursor(
         new Uint8Array(fullConfig.initialBufferLength),
         fullConfig,
     )
-    writeToGateway(bc, x)
+    writeToPegboard(bc, x)
     return new Uint8Array(bc.view.buffer, bc.view.byteOffset, bc.offset)
 }
 
-export function decodeToGateway(bytes: Uint8Array): ToGateway {
+export function decodeToPegboard(bytes: Uint8Array): ToPegboard {
     const bc = new bare.ByteCursor(bytes, DEFAULT_CONFIG)
-    const result = readToGateway(bc)
-    if (bc.offset < bc.view.byteLength) {
-        throw new bare.BareError(bc.offset, "remaining bytes")
-    }
-    return result
-}
-
-/**
- * MARK: To Outbound
- */
-export type ToOutboundActorStart = {
-    readonly namespaceId: Id
-    readonly poolName: string
-    readonly checkpoint: ActorCheckpoint
-    readonly actorConfig: ActorConfig
-}
-
-export function readToOutboundActorStart(bc: bare.ByteCursor): ToOutboundActorStart {
-    return {
-        namespaceId: readId(bc),
-        poolName: bare.readString(bc),
-        checkpoint: readActorCheckpoint(bc),
-        actorConfig: readActorConfig(bc),
-    }
-}
-
-export function writeToOutboundActorStart(bc: bare.ByteCursor, x: ToOutboundActorStart): void {
-    writeId(bc, x.namespaceId)
-    bare.writeString(bc, x.poolName)
-    writeActorCheckpoint(bc, x.checkpoint)
-    writeActorConfig(bc, x.actorConfig)
-}
-
-export type ToOutbound =
-    | { readonly tag: "ToOutboundActorStart"; readonly val: ToOutboundActorStart }
-
-export function readToOutbound(bc: bare.ByteCursor): ToOutbound {
-    const offset = bc.offset
-    const tag = bare.readU8(bc)
-    switch (tag) {
-        case 0:
-            return { tag: "ToOutboundActorStart", val: readToOutboundActorStart(bc) }
-        default: {
-            bc.offset = offset
-            throw new bare.BareError(offset, "invalid tag")
-        }
-    }
-}
-
-export function writeToOutbound(bc: bare.ByteCursor, x: ToOutbound): void {
-    switch (x.tag) {
-        case "ToOutboundActorStart": {
-            bare.writeU8(bc, 0)
-            writeToOutboundActorStart(bc, x.val)
-            break
-        }
-    }
-}
-
-export function encodeToOutbound(x: ToOutbound, config?: Partial<bare.Config>): Uint8Array {
-    const fullConfig = config != null ? bare.Config(config) : DEFAULT_CONFIG
-    const bc = new bare.ByteCursor(
-        new Uint8Array(fullConfig.initialBufferLength),
-        fullConfig,
-    )
-    writeToOutbound(bc, x)
-    return new Uint8Array(bc.view.buffer, bc.view.byteOffset, bc.offset)
-}
-
-export function decodeToOutbound(bytes: Uint8Array): ToOutbound {
-    const bc = new bare.ByteCursor(bytes, DEFAULT_CONFIG)
-    const result = readToOutbound(bc)
+    const result = readToPegboard(bc)
     if (bc.offset < bc.view.byteLength) {
         throw new bare.BareError(bc.offset, "remaining bytes")
     }
@@ -4453,4 +4282,4 @@ function assert(condition: boolean, message?: string): asserts condition {
     if (!condition) throw new Error(message ?? "Assertion failed")
 }
 
-export const VERSION = 13;
+export const VERSION = 14;

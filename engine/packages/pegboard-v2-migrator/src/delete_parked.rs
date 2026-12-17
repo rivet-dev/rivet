@@ -27,12 +27,6 @@ use serde::Serialize;
 
 use crate::{backup, recover::legacy_moved_keyed_copy, v2_client::V2Client, v3_actor};
 
-/// How often a requested delete is asked about while V2's workflow destroys the actor.
-const DELETE_POLL: Duration = Duration::from_secs(2);
-/// How long one actor's destroy may run before the run reports it as still deleting and moves on.
-/// A later run asks about it again.
-const DELETE_TIMEOUT: Duration = Duration::from_secs(10 * 60);
-
 pub struct DeleteOptions {
 	/// Actors deleted at once.
 	pub concurrency: usize,
@@ -62,6 +56,16 @@ pub struct SkippedActor {
 	pub reason: String,
 }
 
+/// How a run waits on V2's workflow while it destroys an actor.
+#[derive(Clone, Copy)]
+struct DeleteWait {
+	/// How often a requested delete is asked about.
+	poll: Duration,
+	/// How long one actor's destroy may run before the run reports it as still deleting and moves
+	/// on. A later run asks about it again.
+	timeout_ms: u64,
+}
+
 /// What became of one parked actor.
 enum Deletion {
 	Deleted,
@@ -88,6 +92,10 @@ pub async fn delete_parked(
 	let destroy_failed_workflows = options.destroy_failed_workflows;
 	let page_limit = usize::try_from(migration.parked_page_limit())
 		.context("migrate_from_v2.parked_page_limit does not fit in usize")?;
+	let wait = DeleteWait {
+		poll: Duration::from_millis(migration.delete_poll_ms()),
+		timeout_ms: migration.delete_timeout_ms(),
+	};
 
 	let mut summaries = Vec::new();
 	for datacenter_label in datacenter_labels {
@@ -98,6 +106,7 @@ pub async fn delete_parked(
 			concurrency,
 			page_limit,
 			destroy_failed_workflows,
+			wait,
 		)
 		.await?;
 		summaries.push(summary);
@@ -113,6 +122,7 @@ async fn delete_in_datacenter(
 	concurrency: usize,
 	page_limit: usize,
 	destroy_failed_workflows: bool,
+	wait: DeleteWait,
 ) -> Result<DatacenterSummary> {
 	let mut summary = DatacenterSummary {
 		datacenter_label,
@@ -134,7 +144,7 @@ async fn delete_in_datacenter(
 			let ctx = ctx.clone();
 			let v2 = v2.clone();
 			async move {
-				let deletion = delete_one(&ctx, &v2, &actor, destroy_failed_workflows).await;
+				let deletion = delete_one(&ctx, &v2, &actor, destroy_failed_workflows, wait).await;
 				(actor, deletion)
 			}
 		});
@@ -210,6 +220,7 @@ async fn delete_one(
 	v2: &V2Client,
 	actor: &proto::ParkedActor,
 	destroy_failed_workflow: bool,
+	wait: DeleteWait,
 ) -> Result<Deletion> {
 	if actor.deleted_at.is_some() {
 		return Ok(Deletion::AlreadyDeleted);
@@ -228,10 +239,7 @@ async fn delete_one(
 		destroy_failed_workflow,
 	};
 	let clock = ctx.env().clock();
-	let deadline_ms = clock
-		.observe()?
-		.boot_ms
-		.saturating_add(DELETE_TIMEOUT.as_millis() as u64);
+	let deadline_ms = clock.observe()?.boot_ms.saturating_add(wait.timeout_ms);
 	loop {
 		match v2.delete(v2_actor_id, &request).await? {
 			proto::DeleteResponse::Deleted => return Ok(Deletion::Deleted),
@@ -254,7 +262,7 @@ async fn delete_one(
 				"V2 is still destroying the actor; a later run checks it again".into(),
 			));
 		}
-		rivet_env::tokio::time::sleep(clock.as_ref(), DELETE_POLL).await?;
+		rivet_env::tokio::time::sleep(clock.as_ref(), wait.poll).await?;
 	}
 }
 

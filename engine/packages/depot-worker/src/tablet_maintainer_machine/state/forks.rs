@@ -1209,7 +1209,12 @@ fn available(state: &MaintainerState, spec: &FsForkSpec) -> std::result::Result<
 			// A restore of a volume whose first record has not reached the store checks
 			// the record registered for it instead; see `unrecorded_replaced`.
 			Some(_)
-				if volume.stored_row.is_none() && unrecorded_replaced(state, spec).is_none() =>
+				if match &volume.stored_row {
+					super::StoredRow::Present(_) => false,
+					super::StoredRow::Unknown
+					| super::StoredRow::Absent
+					| super::StoredRow::Lost => true,
+				} && unrecorded_replaced(state, spec).is_none() =>
 			{
 				return Err(FsForkError::Busy);
 			}
@@ -1230,8 +1235,9 @@ fn unrecorded_replaced(state: &MaintainerState, spec: &FsForkSpec) -> Option<FsV
 			volume_incarnation: replaced,
 		});
 	let loaded = state.loaded_volumes.get(&key)?;
-	if loaded.stored_row.is_some() {
-		return None;
+	match &loaded.stored_row {
+		super::StoredRow::Present(_) | super::StoredRow::Lost => return None,
+		super::StoredRow::Unknown | super::StoredRow::Absent => {}
 	}
 	let record = state.filesystem.volumes.get(&key)?.record.to_record();
 	(record.status == FsVolumeStatus::Live).then_some(record)

@@ -1,5 +1,10 @@
+use std::time::Duration;
+
+use anyhow::Result;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
+
+use super::validation::ensure_positive_opt;
 
 /// Policy for outbound HTTP requests to user-configured destinations, such as serverless node
 /// URLs.
@@ -36,6 +41,10 @@ pub struct Outbound {
 	/// Anything served at a listed host becomes reachable by every node config, so list
 	/// individual hosts rather than a shared entry point.
 	pub allow_hosts: Option<Vec<String>>,
+	/// Maximum time in milliseconds a TCP/TLS connection attempt to a server outside the cluster
+	/// may take, for both user-supplied destinations and operator-configured URLs. The caller's
+	/// deadline still bounds the whole request. Must be greater than 0. Defaults to 10000.
+	pub connect_timeout_ms: Option<u64>,
 	/// Deprecated and ignored: the engine follows no redirects on outbound requests.
 	///
 	/// Legacy: releases up to 3.1 documented this as the number of redirects to follow, but no
@@ -69,6 +78,18 @@ impl Outbound {
 
 	pub fn allow_hosts(&self) -> &[String] {
 		self.allow_hosts.as_deref().unwrap_or(&[])
+	}
+
+	/// The configured connect timeout, or `None` to keep the external HTTP client's default (10 s).
+	pub fn connect_timeout(&self) -> Option<Duration> {
+		self.connect_timeout_ms.map(Duration::from_millis)
+	}
+
+	pub fn validate(&self) -> Result<()> {
+		ensure_positive_opt(
+			"outbound",
+			&[("connect_timeout_ms", self.connect_timeout_ms)],
+		)
 	}
 
 	/// Legacy: whether the config sets the deprecated `outbound.max_redirects`, which the engine

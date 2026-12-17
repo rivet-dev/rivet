@@ -70,6 +70,9 @@ pub struct Settings {
 	pub tablets_per_core: u32,
 	pub destination_stability_ms: u64,
 	pub missing_worker_ms: u64,
+	/// Grace period for workers that departed under a durable stop permit before shrinking or
+	/// treating them as gone. Defaults to 600000 ms (10 minutes).
+	pub planned_stop_missing_worker_ms: u64,
 	pub max_disk_probes: u32,
 }
 impl Default for Settings {
@@ -79,9 +82,24 @@ impl Default for Settings {
 			tablets_per_core: 2,
 			destination_stability_ms: 60_000,
 			missing_worker_ms: 120_000,
+			planned_stop_missing_worker_ms: 600_000,
 			max_disk_probes: 4,
 		}
 	}
+}
+/// One continuous absence episode for an assigned worker.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+struct Absence {
+	since_boot_ms: u64,
+	/// Sticky while this absence episode observed a durable stop permit (`permitted_at.is_some()`),
+	/// so a returning worker does not lose planned-stop grace during the brief window after
+	/// `cleanup_stops` clears `manifest.stopping` and before its disk probe completes. Cleared
+	/// immediately if the worker verifies on a different disk incarnation.
+	planned_stop: bool,
+	/// Set once the coordinator logs that this planned-stop worker stayed absent past
+	/// `missing_worker_ms` and is waiting on the extended `planned_stop_missing_worker_ms` grace.
+	#[serde(default)]
+	warned_extended_grace: bool,
 }
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 enum Probe {
@@ -113,7 +131,7 @@ pub struct Balancing {
 	reported: Option<Status>,
 	pub settings: Settings,
 	workers: BTreeMap<Id, Observation>,
-	absent_since_boot_ms: BTreeMap<Id, u64>,
+	absent_since_boot_ms: BTreeMap<Id, Absence>,
 	pub search: Option<placement::Search>,
 	armed_at: Option<u64>,
 }
@@ -306,7 +324,11 @@ impl Balancing {
 					.unwrap_or(TabletBalancingConfig::MILLICORES_PER_CORE)
 					== observation.capacity;
 			if !same {
-				self.absent_since_boot_ms.entry(*id).or_insert(now);
+				self.absent_since_boot_ms.entry(*id).or_insert(Absence {
+					since_boot_ms: now,
+					planned_stop: false,
+					warned_extended_grace: false,
+				});
 				if let Probe::Running { operation } = observation.probe {
 					effects.cancel_timer(Timer::DiskProbe(*id, operation));
 				}
@@ -359,14 +381,32 @@ impl Balancing {
 			},
 		};
 	}
+	fn grace_ms(&self, absence: Absence) -> u64 {
+		if absence.planned_stop {
+			self.settings
+				.planned_stop_missing_worker_ms
+				.max(self.settings.missing_worker_ms)
+		} else {
+			self.settings.missing_worker_ms
+		}
+	}
+
 	/// Assigned workers that storage discovery has not shown on their assigned disk for at
 	/// least the replacement grace, the same evidence that lets the balancer replace them.
 	pub(in crate::tablet_coordinator_machine) fn missing(&self, now: u64) -> BTreeSet<Id> {
 		self.absent_since_boot_ms
 			.iter()
-			.filter(|(_, since)| now.saturating_sub(**since) >= self.settings.missing_worker_ms)
+			.filter(|(_, absence)| {
+				now.saturating_sub(absence.since_boot_ms) >= self.grace_ms(**absence)
+			})
 			.map(|(id, _)| *id)
 			.collect()
+	}
+
+	pub(in crate::tablet_coordinator_machine) fn record_planned_stop(&mut self, worker: Id) {
+		if let Some(absence) = self.absent_since_boot_ms.get_mut(&worker) {
+			absence.planned_stop = true;
+		}
 	}
 
 	pub(in crate::tablet_coordinator_machine) fn timer(&mut self) {
@@ -387,14 +427,61 @@ impl Balancing {
 		self.absent_since_boot_ms
 			.retain(|id, _| assigned.contains_key(id));
 		for (id, disks) in &assigned {
+			let has_stop_permit = manifest
+				.stopping
+				.iter()
+				.any(|s| s.worker_id == *id && s.permitted_at.is_some());
 			match self.workers.get(id).map(|w| &w.probe) {
 				Some(Probe::Verified { disk }) if disks.iter().all(|assigned| assigned == disk) => {
 					self.absent_since_boot_ms.remove(id);
 				}
-				None | Some(Probe::Verified { .. }) => {
-					self.absent_since_boot_ms.entry(*id).or_insert(now);
+				Some(Probe::Verified { .. }) => {
+					// Verified on a different disk incarnation: the previous disk did not come
+					// back, so planned-stop restart grace no longer applies.
+					let absence = self.absent_since_boot_ms.entry(*id).or_insert(Absence {
+						since_boot_ms: now,
+						planned_stop: false,
+						warned_extended_grace: false,
+					});
+					absence.planned_stop = false;
+					absence.warned_extended_grace = false;
 				}
-				_ => {}
+				None => {
+					let absence = self.absent_since_boot_ms.entry(*id).or_insert(Absence {
+						since_boot_ms: now,
+						planned_stop: has_stop_permit,
+						warned_extended_grace: false,
+					});
+					absence.planned_stop |= has_stop_permit;
+				}
+				Some(Probe::Waiting { .. } | Probe::Running { .. }) => {
+					// Preserve planned-stop absence while a returning worker's disk probe is in
+					// flight after `cleanup_stops` removed its stopping entry.
+					if let Some(absence) = self.absent_since_boot_ms.get_mut(id) {
+						absence.planned_stop |= has_stop_permit;
+					}
+				}
+			}
+		}
+		if self.settings.planned_stop_missing_worker_ms > self.settings.missing_worker_ms {
+			let missing_worker_ms = self.settings.missing_worker_ms;
+			let planned_stop_missing_worker_ms = self.settings.planned_stop_missing_worker_ms;
+			for (id, absence) in &mut self.absent_since_boot_ms {
+				if !absence.planned_stop || absence.warned_extended_grace {
+					continue;
+				}
+				let absent_ms = now.saturating_sub(absence.since_boot_ms);
+				let grace_ms = planned_stop_missing_worker_ms.max(missing_worker_ms);
+				if absent_ms >= missing_worker_ms && absent_ms < grace_ms {
+					absence.warned_extended_grace = true;
+					tracing::warn!(
+						worker_id = %uuid::Uuid::from_bytes(*id),
+						absent_ms,
+						missing_worker_ms,
+						planned_stop_missing_worker_ms,
+						"holding replica placement for planned-stop worker past missing_worker_ms until planned_stop_missing_worker_ms"
+					);
+				}
 			}
 		}
 		let available: BTreeMap<Id, placement::Worker> = self
@@ -466,6 +553,8 @@ impl Balancing {
 		}
 	}
 	fn arm(&mut self, now: u64, effects: &mut Effects) {
+		let warn_extended_grace =
+			self.settings.planned_stop_missing_worker_ms > self.settings.missing_worker_ms;
 		let next = self
 			.workers
 			.values()
@@ -484,7 +573,25 @@ impl Balancing {
 			.chain(
 				self.absent_since_boot_ms
 					.values()
-					.map(|since| since.saturating_add(self.settings.missing_worker_ms)),
+					.flat_map(|absence| {
+						let grace = absence
+							.since_boot_ms
+							.saturating_add(self.grace_ms(*absence));
+						let extended_grace_warn = if warn_extended_grace
+							&& absence.planned_stop
+							&& !absence.warned_extended_grace
+						{
+							Some(
+								absence
+									.since_boot_ms
+									.saturating_add(self.settings.missing_worker_ms),
+							)
+						} else {
+							None
+						};
+						[Some(grace), extended_grace_warn]
+					})
+					.flatten(),
 			)
 			.filter(|deadline| *deadline > now)
 			.min();
@@ -503,6 +610,34 @@ impl Balancing {
 	}
 }
 
+/// Drops stopping entries whose worker has already appeared under a different `instance_id`.
+/// Before discarding a permitted stop entry, promotes any active absence record for that worker to
+/// `planned_stop = true` so planned-stop grace survives when `cleanup_stops` or `request_stop`
+/// clears `manifest.stopping` before `prepare_balancing` runs.
+pub(in crate::tablet_coordinator_machine) fn prune_replaced_stops(
+	manifest: &mut TabletManifest,
+	topology: &super::StopTopology,
+	mut balancing: Option<&mut Balancing>,
+) -> bool {
+	let before = manifest.stopping.len();
+	manifest.stopping.retain(|entry| {
+		// Discovery omissions are hints, not proof that this process stopped.
+		// Only an observed replacement can discard its durable intent.
+		let keep = topology
+			.workers
+			.get(&entry.worker_id)
+			.is_none_or(|instance| instance == &entry.instance_id);
+		if !keep
+			&& entry.permitted_at.is_some()
+			&& let Some(balance) = balancing.as_deref_mut()
+		{
+			balance.record_planned_stop(entry.worker_id);
+		}
+		keep
+	});
+	before != manifest.stopping.len()
+}
+
 impl State {
 	pub(in crate::tablet_coordinator_machine) fn cleanup_stops(
 		&mut self,
@@ -515,14 +650,7 @@ impl State {
 		if effects.now_boot_ms() >= topology.valid_until_boot_ms {
 			return false;
 		}
-		let before = manifest.stopping.len();
-		manifest.stopping.retain(|s| {
-			// A lagging discovery listing must not readmit the same stopping process.
-			topology
-				.workers
-				.get(&s.worker_id)
-				.is_none_or(|instance| instance == &s.instance_id)
-		});
+		let removed = prune_replaced_stops(manifest, topology, self.balancing.as_mut());
 		self.stop_rounds.retain(|worker, round| {
 			let keep = manifest.stopping.iter().any(|s| {
 				s.worker_id == *worker && s.instance_id == round.check.request.instance_id
@@ -532,7 +660,7 @@ impl State {
 			}
 			keep
 		});
-		before != manifest.stopping.len()
+		removed
 	}
 	/// A verified disk is valid only for the process that answered the balancer's probe.
 	pub(super) fn verified_disk(&self, worker: &Id, topology: &super::StopTopology) -> Option<Id> {

@@ -81,9 +81,10 @@ fn storage_service(
 			async move {
 				let mut commands = depot_worker::command::CommandRegistry::with_core()?;
 
-				epoxy::commands::register(
+				epoxy::commands::register_with_concurrency(
 					&mut commands,
 					config.depot().kv_commands.short_idle_close(),
+					config.epoxy().replica_command_concurrency(),
 				)?;
 				crate::depot_command::kv::register(&mut commands)?;
 				pegboard::commands::register(&mut commands, &ctx)?;
@@ -435,7 +436,9 @@ async fn prepare_shutdown(
 	close_clients: impl Future<Output = Result<()>>,
 	wait_for_permit: impl Future<Output = Result<()>>,
 ) -> Result<()> {
+	tracing::info!("closing local depot volume clients");
 	close_clients.await?;
+	tracing::info!("closed local depot volume clients");
 	wait_for_permit.await
 }
 
@@ -457,6 +460,9 @@ async fn wait_for_singleton_handover(
 		);
 		return Ok(());
 	}
+	tracing::info!("handing over singleton tenure");
 	let deadline = shutdown.deadline(force_after)?.saturating_sub(teardown_ms);
-	rivet_env::timeout_at(clock, deadline, handover).await?
+	rivet_env::timeout_at(clock, deadline, handover).await??;
+	tracing::info!("singleton tenure handover complete");
+	Ok(())
 }

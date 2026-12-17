@@ -1,13 +1,20 @@
+use super::validation::{ensure_positive, ensure_positive_opt};
 use anyhow::Context;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
-use std::net::{IpAddr, SocketAddr};
+use std::{
+	net::{IpAddr, SocketAddr},
+	time::Duration,
+};
 
 /// Configuration for the private API service.
 /// This port is plaintext and unauthenticated. It must only be reachable on a private network.
 #[derive(Debug, Serialize, Deserialize, Clone, Default, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ApiPeer {
+	#[serde(default)]
+	pub volumes: VolumesConfig,
+
 	/// Bind IP. Defaults to the host of advertise_address, or loopback for single-node development.
 	/// DNS advertisements require an explicit bind IP. Explicit wildcard binds expose every interface.
 	pub host: Option<IpAddr>,
@@ -15,8 +22,10 @@ pub struct ApiPeer {
 	/// Address reachable by other nodes. Defaults to a concrete bind address. Wildcard binds require an explicit advertisement.
 	/// Explicit loopback is valid only when all participating workers share the same host.
 	pub advertise_address: Option<String>,
-	#[serde(default)]
-	pub volumes: VolumesConfig,
+	/// Maximum time in milliseconds a storage operator request (such as tiering or dropping
+	/// caches) waits for the worker's reply. Dropping a large disk cache removes many files. Must
+	/// be greater than 0. Defaults to 60000.
+	pub operator_timeout_ms: Option<u64>,
 }
 
 impl ApiPeer {
@@ -37,6 +46,10 @@ impl ApiPeer {
 
 	pub fn port(&self) -> u16 {
 		self.port.unwrap_or(crate::defaults::ports::API_PEER)
+	}
+
+	pub fn operator_timeout(&self) -> Duration {
+		Duration::from_millis(self.operator_timeout_ms.unwrap_or(60_000))
 	}
 
 	/// Returns the advertised URL after startup configuration validation.
@@ -87,7 +100,18 @@ impl ApiPeer {
 		);
 
 		self.host()?;
+		self.validate_settings()
+	}
+
+	/// Validates listener-independent `api_peer` bounds during `Root::validate_and_set_defaults()`.
+	/// Bind and advertisement checks stay in [`Self::validate`] because only processes running the
+	/// API-peer listener require a concrete advertised address.
+	pub fn validate_settings(&self) -> anyhow::Result<()> {
 		self.volumes.validate()?;
+		ensure_positive_opt(
+			"api_peer",
+			&[("operator_timeout_ms", self.operator_timeout_ms)],
+		)?;
 		Ok(())
 	}
 }
@@ -113,12 +137,18 @@ impl Default for VolumesConfig {
 }
 impl VolumesConfig {
 	pub fn validate(&self) -> anyhow::Result<()> {
+		ensure_positive(
+			"api_peer.volumes",
+			&[("request_timeout_ms", self.request_timeout_ms)],
+		)?;
+		ensure_positive("api_peer.volumes", &[("max_requests", self.max_requests)])?;
 		anyhow::ensure!(
-			self.request_timeout_ms > 0
-				&& self.max_requests > 0
-				&& (1..=1024).contains(&self.directory_page_size)
-				&& (1..=65_536).contains(&self.max_path_bytes),
-			"invalid API-peer volume bounds"
+			(1..=1024).contains(&self.directory_page_size),
+			"api_peer.volumes.directory_page_size must be in 1..=1024"
+		);
+		anyhow::ensure!(
+			(1..=65_536).contains(&self.max_path_bytes),
+			"api_peer.volumes.max_path_bytes must be in 1..=65536"
 		);
 		Ok(())
 	}

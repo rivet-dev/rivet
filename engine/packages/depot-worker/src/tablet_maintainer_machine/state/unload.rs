@@ -4,7 +4,6 @@ use super::{
 	MaintainerPhase, MaintainerState, Operation, cold, lifecycle::ReplicaOpenStep,
 	store::StoreWork, volume_keys::KeyId,
 };
-use crate::tablet_maintainer_machine::types::CLOSE_NOTICE_WAIT_MS;
 use crate::tablet_maintainer_machine::{Effects, effect::MaintainerEffect, types::*};
 use depot_types::{VolumeLogKey, partition_key_hash};
 use rivet_data::generated::{
@@ -58,6 +57,15 @@ pub(crate) struct Unloading {
 pub(crate) struct UnloadFence {
 	client: ClientIdentity,
 	replica_set_version: u64,
+	/// An intact old-quorum fence at this exact cold row, established before Learning forgets.
+	learning_cold: Option<LearningColdFence>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+struct LearningColdFence {
+	replica_set_version: u64,
+	cold: VolumeLogPosition,
+	replica_incarnations: BTreeMap<WorkerId, [u8; 16]>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -197,7 +205,10 @@ pub(crate) fn admit(
 				// before it decides what it may forget; see `notices_due`.
 				if let Some(unloading) = state.unloading.get_mut(&key) {
 					unloading.notices = CloseNotices::Awaiting;
-					fx.arm_timer_after(MaintainerTimer::CloseNotices(key), CLOSE_NOTICE_WAIT_MS);
+					fx.arm_timer_after(
+						MaintainerTimer::CloseNotices(key),
+						state.config.tuning().close_notice_wait_ms,
+					);
 				}
 			}
 			CloseMatch::Unobserved(client) if !deleted && !state.unloading.contains_key(&key) => {
@@ -384,6 +395,27 @@ pub(crate) fn begin(state: &mut MaintainerState, key: VolumeLogKey, reason: Unlo
 	{
 		return;
 	}
+	// A replica emptied by corruption recovery carries `lost_entries` until a client repairs
+	// it via `mark_in_sync`. The shard refuses conditional forgets on it, so starting a
+	// background unload would leave an inert `unloading` entry that blocks repair and parking.
+	if matches!(
+		reason,
+		UnloadReason::Idle | UnloadReason::HolderGone { .. } | UnloadReason::Quiet { .. }
+	) && state
+		.loaded_volumes
+		.get(&key)
+		.is_some_and(|volume| volume.members.values().any(|replica| replica.lost_entries))
+	{
+		crate::metrics::TABLET_LEFTOVER_KEPT
+			.with_label_values(&["lost_entries"])
+			.inc();
+		tracing::warn!(
+			tablet_id = %uuid::Uuid::from_bytes(state.tablet.id),
+			volume = ?key,
+			"skipping background unload for volume with lost_entries replica; awaiting client repair"
+		);
+		return;
+	}
 	// A holder-gone unload always reads its row through the store, where its verdict is
 	// rechecked, so it never takes the stored-row shortcut below.
 	let recheck = matches!(reason, UnloadReason::HolderGone { .. });
@@ -393,10 +425,9 @@ pub(crate) fn begin(state: &mut MaintainerState, key: VolumeLogKey, reason: Unlo
 			row_check: RowCheck::Queued,
 			reason,
 			requested_client: None,
-			abandoned_create: state
-				.loaded_volumes
-				.get(&key)
-				.is_some_and(|v| v.creation.as_ref().is_some_and(|c| !c.acknowledged)),
+			abandoned_create: state.loaded_volumes.get(&key).is_some_and(|v| {
+				v.abandoned_create || v.creation.as_ref().is_some_and(|c| !c.acknowledged)
+			}),
 			remaining: state.members().into_iter().collect(),
 			confirmed: BTreeSet::new(),
 			closed: None,
@@ -433,7 +464,7 @@ fn wrote_stored_row(state: &MaintainerState, key: &VolumeLogKey) -> bool {
 	state
 		.loaded_volumes
 		.get(key)
-		.and_then(|volume| volume.stored_row.as_ref())
+		.and_then(|volume| volume.stored_row.as_record())
 		.is_some_and(|row| (&row.cold, &row.status) == (&written.0, &written.1))
 }
 
@@ -459,9 +490,31 @@ pub(crate) fn cancel_key(
 	key: &depot_types::VolumeKey,
 	fx: &mut Effects,
 ) {
+	cancel_incarnations(state, key, fx, |_, _| true);
+}
+
+/// Keep a certified Learning unload through the opener's metadata lookup. A
+/// read-only attempt can expire before it issues a claim or changes any replicas.
+pub(super) fn prepare_for_open(
+	state: &mut MaintainerState,
+	key: &depot_types::VolumeKey,
+	fx: &mut Effects,
+) {
+	cancel_incarnations(state, key, fx, |state, unload| {
+		learning_fence_for_assignment(state, unload).is_none()
+	});
+}
+
+fn cancel_incarnations(
+	state: &mut MaintainerState,
+	key: &depot_types::VolumeKey,
+	fx: &mut Effects,
+	should_cancel: impl Fn(&MaintainerState, &Unloading) -> bool,
+) {
 	let keys = state
 		.unloading
 		.range(super::incarnations(key))
+		.filter(|(_, unload)| should_cancel(state, unload))
 		.map(|(key, _)| key.clone())
 		.collect::<Vec<_>>();
 	for key in keys {
@@ -486,6 +539,7 @@ pub(crate) fn cancel(state: &mut MaintainerState, key: &VolumeLogKey, fx: &mut E
 	fx.cancel_timer(MaintainerTimer::UnloadRetry(key.clone()));
 	fx.cancel_timer(MaintainerTimer::UnloadRecoveryRetry(key.clone()));
 	detach_forgets(state, key);
+	super::member_repair::observe_cold_voter(state, key);
 	// An active store read keeps its reservation until completion; its result is ignored.
 }
 
@@ -546,14 +600,15 @@ pub(crate) fn late_forget(
 		.with_label_values(&["late"])
 		.inc();
 	let incarnation = response.state.replica_incarnation;
-	if let Some(volume) = state.loaded_volumes.get_mut(&key)
-		&& volume
-			.members
-			.get(&worker)
-			.is_some_and(|member| member.replica_incarnation == incarnation)
-	{
-		volume.members.remove(&worker);
-		super::catch_up::mark(state, &key);
+	let matches = state
+		.loaded_volumes
+		.get(&key)
+		.and_then(|volume| volume.members.get(&worker))
+		.is_some_and(|member| member.replica_incarnation == incarnation);
+	if matches {
+		super::member_removed(state, &key, &worker, Some("late_forget"), fx);
+	} else {
+		super::try_release_empty_volume(state, &key, "late_forget", fx);
 	}
 	super::lifecycle::member_lost(state, &key, &worker, incarnation, fx);
 	super::member_repair::absent(state, &key, &worker, fx);
@@ -603,18 +658,33 @@ pub(crate) fn row(
 		super::filesystem::mark_record_missing(state, &key, fx);
 		return;
 	}
-	if let Some(row) = row {
-		if let Some(volume) = state.loaded_volumes.get_mut(&key) {
-			volume.stored_row = Some(row.clone().into());
+	match row {
+		Some(row) => {
+			if let Some(volume) = state.loaded_volumes.get_mut(&key) {
+				state.filesystem.record_missing.remove(&key);
+				volume.stored_row = super::StoredRow::Present(row.clone().into());
+			}
+			// The stored row can make an unregistered volume eligible for filesystem apply.
+			super::filesystem::offer(state, &key);
+			if row.status == FsVolumeStatus::Deleted {
+				super::deletion::observe_loaded(state, &key);
+				cancel_key(state, &key.0.volume_key, fx);
+				return;
+			}
+			super::filesystem::stored(state, &key, &row, fx);
 		}
-		// The stored row can make an unregistered volume eligible for filesystem apply.
-		super::filesystem::offer(state, &key);
-		if row.status == FsVolumeStatus::Deleted {
-			super::deletion::observe_loaded(state, &key);
-			cancel_key(state, &key.0.volume_key, fx);
-			return;
+		None => {
+			if !super::maintainer_log::replay::pending_for(state, &key.0.volume_key)
+				&& let Some(volume) = state.loaded_volumes.get_mut(&key)
+			{
+				match &volume.stored_row {
+					super::StoredRow::Unknown => volume.stored_row = super::StoredRow::Absent,
+					super::StoredRow::Absent
+					| super::StoredRow::Present(_)
+					| super::StoredRow::Lost => {}
+				}
+			}
 		}
-		super::filesystem::stored(state, &key, &row, fx);
 	}
 	state
 		.unloading
@@ -741,7 +811,20 @@ pub(crate) fn idle_due(state: &mut MaintainerState, fx: &mut Effects) {
 				&& !state.unloading.contains_key(&key)
 			{
 				match held_by {
-					Some(holder) => super::holders::park(state, id, &holder),
+					Some(holder) => {
+						if super::holders::can_skip_minority_cold_park(state, &key, volume) {
+							state.idle_checks.queue.schedule(id, deadline);
+						} else {
+							if super::holders::is_post_handoff_cold_minority_without_row(
+								state, volume,
+							) {
+								crate::metrics::TABLET_LEFTOVER_KEPT
+									.with_label_values(&["post_handoff_no_row"])
+									.inc();
+							}
+							super::holders::park(state, id, &holder);
+						}
+					}
 					None => state.idle_checks.queue.schedule(id, deadline),
 				}
 			} else {
@@ -756,7 +839,22 @@ pub(crate) fn idle_due(state: &mut MaintainerState, fx: &mut Effects) {
 			&& !state.pending.contains_key(&key.0.volume_key)
 			&& !state.unloading.contains_key(&key)
 		{
-			begin(state, key.clone(), UnloadReason::Idle);
+			let holder_due =
+				last_activity.saturating_add(state.config.tuning().holder_check_after_ms);
+			if holder_due < deadline
+				&& let Some(holder) = super::holders::holder(volume)
+				&& !super::holders::can_skip_minority_cold_park(state, &key, volume)
+				&& !volume.members.values().any(|replica| replica.lost_entries)
+			{
+				if super::holders::is_post_handoff_cold_minority_without_row(state, volume) {
+					crate::metrics::TABLET_LEFTOVER_KEPT
+						.with_label_values(&["post_handoff_no_row"])
+						.inc();
+				}
+				super::holders::park(state, id, &holder);
+			} else {
+				begin(state, key.clone(), UnloadReason::Idle);
+			}
 		}
 		// No recheck is queued. An unload removes the volume, and a cancelled unload or a
 		// finished open schedules the next check from the volume's activity.
@@ -874,12 +972,7 @@ pub(crate) fn mark_scope(state: &mut MaintainerState, scope: UnloadScope) {
 			super::lazy_fork_waiters::keys_marked(state, &volume_keys);
 			for volume_key in volume_keys {
 				super::deletion::mark_volume_key(state, &volume_key);
-				let keys = state
-					.unloading
-					.range(super::incarnations(&volume_key))
-					.map(|(key, _)| key.clone())
-					.collect::<Vec<_>>();
-				state.unload_drive.dirty.extend(keys);
+				mark_incarnations(state, &volume_key);
 			}
 		}
 		UnloadScope::All => {
@@ -888,6 +981,15 @@ pub(crate) fn mark_scope(state: &mut MaintainerState, scope: UnloadScope) {
 			super::deletion::mark_all(state);
 		}
 	}
+}
+
+pub(super) fn mark_incarnations(state: &mut MaintainerState, volume_key: &depot_types::VolumeKey) {
+	state.unload_drive.dirty.extend(
+		state
+			.unloading
+			.range(super::incarnations(volume_key))
+			.map(|(key, _)| key.clone()),
+	);
 }
 
 /// Marks every unloading volume, for rare changes that affect all of them and for the
@@ -1092,6 +1194,7 @@ pub(crate) fn event_scope(
 		| RuntimeEvent::Timer(MaintainerTimer::Operation(_))
 		| RuntimeEvent::Timer(MaintainerTimer::ListRetry(_))
 		| RuntimeEvent::Timer(MaintainerTimer::MemberRepairRetry(..))
+		| RuntimeEvent::Timer(MaintainerTimer::ColdVoterRepair)
 		| RuntimeEvent::Timer(MaintainerTimer::PromotionRetry(_))
 		| RuntimeEvent::Timer(MaintainerTimer::MaintainerLogDue)
 		| RuntimeEvent::Timer(MaintainerTimer::MemtableBudgetShed)
@@ -1196,10 +1299,155 @@ fn needs_fence(state: &MaintainerState, key: &VolumeLogKey) -> bool {
 					.any(|member| member.claimed_client.is_some())))
 }
 
+/// During `Learning`, only current voters can commit writes; the non-voting learner cannot
+/// commit on its own. When every member (current voters and learner) is listed, no catch-up
+/// copy is in flight, and the volume is already durable at cold with no hot suffix or lost
+/// entries, fencing every listed member and conditionally forgetting it is safe and avoids
+/// starving idle unloads across a long `Learning` phase. An intact old quorum must be available
+/// to certify the fence before any forget starts, so partial cleanup can yield to Joint.
+fn learning_cold_unload_eligible(state: &MaintainerState, key: &VolumeLogKey) -> bool {
+	if !matches!(state.tablet.replica_set.phase, TabletPhase::Learning(_)) {
+		return false;
+	}
+	let Some(unload) = state.unloading.get(key) else {
+		return false;
+	};
+	let Some(volume) = state.loaded_volumes.get(key) else {
+		return false;
+	};
+	let certified = learning_fence_for_assignment(state, unload).is_some();
+	if (!certified
+		&& !super::membership::quorum(&state.tablet.replica_set, |worker| {
+			unload.remaining.contains(worker)
+				&& volume.members.get(worker).is_some_and(|member| {
+					member.status == VolumeLogReplicaStatus::InSync && !member.lost_entries
+				})
+		})) || super::catch_up::holds_key(state, &key.0.volume_key)
+		|| (!certified && !all_members_listed(state))
+		|| volume.is_deleted()
+		|| volume.creation.is_some()
+		|| volume.unacknowledged_cold_open.is_some()
+		|| volume.abandoned_create
+		|| volume
+			.members
+			.values()
+			.any(|r| r.lost_entries || r.status == VolumeLogReplicaStatus::Deleted)
+	{
+		return false;
+	}
+	match &volume.stored_row {
+		super::StoredRow::Present(row) => {
+			row.status == FsVolumeStatus::Live
+				&& row.volume_incarnation == key.0.volume_incarnation
+				&& super::filesystem::known_committed(state, key) <= row.cold.volume_seq
+				&& volume.members.values().all(|r| {
+					r.appended == row.cold
+						&& r.cold == row.cold
+						&& r.known_committed_volume_seq <= row.cold.volume_seq
+				})
+		}
+		// Allow the initial `ReadUnloadRow` lookup to establish the durable cold floor before
+		// deciding whether a cold-looking volume can fence and forget during `Learning`.
+		super::StoredRow::Unknown => {
+			unload.row_check != RowCheck::Checked
+				&& !volume.members.is_empty()
+				&& volume.members.values().all(|r| r.appended == r.cold)
+		}
+		super::StoredRow::Absent | super::StoredRow::Lost => false,
+	}
+}
+
+/// A delayed observation with an older claim cannot describe the current state of
+/// a replica whose exact incarnation acknowledged this Learning unload fence.
+pub(super) fn superseded_by_learning_fence(
+	state: &MaintainerState,
+	key: &VolumeLogKey,
+	worker: &WorkerId,
+	observed: &VolumeLogReplicaState,
+) -> bool {
+	let Some(fence) = state
+		.unloading
+		.get(key)
+		.and_then(|unload| unload.fence.as_ref())
+	else {
+		return false;
+	};
+	observed.status != VolumeLogReplicaStatus::Deleted
+		&& !observed.lost_entries
+		&& fence.learning_cold.as_ref().is_some_and(|proof| {
+			proof.replica_incarnations.get(worker) == Some(&observed.replica_incarnation)
+		}) && observed
+		.claimed_client
+		.as_ref()
+		.is_none_or(|claim| claim.client_epoch < fence.client.client_epoch)
+}
+
+fn learning_fence_for_assignment<'a>(
+	state: &MaintainerState,
+	unload: &'a Unloading,
+) -> Option<&'a LearningColdFence> {
+	let proof = unload.fence.as_ref()?.learning_cold.as_ref()?;
+	let version = match state.tablet.replica_set.phase {
+		TabletPhase::Stable => return None,
+		TabletPhase::Learning(_) => proof.replica_set_version,
+		TabletPhase::Joint(_) => proof.replica_set_version.checked_add(1)?,
+	};
+	(version == state.tablet.replica_set.tablet_replica_set_version).then_some(proof)
+}
+
+/// A Learning unload can cover the next Joint membership proof once it has fenced an
+/// intact old quorum at the durable row. The same voters bound old-only commits and
+/// still participate in every Joint commit. The remaining cleanup resumes in Stable.
+pub(super) fn fenced_learning_cold<'a>(
+	state: &'a MaintainerState,
+	key: &VolumeLogKey,
+) -> Option<&'a VolumeLogPosition> {
+	if !matches!(state.tablet.replica_set.phase, TabletPhase::Joint(_)) {
+		return None;
+	}
+	let unload = state.unloading.get(key)?;
+	let fence = unload.fence.as_ref()?;
+	let proof = learning_fence_for_assignment(state, unload)?;
+	let cold = &proof.cold;
+	let volume = state.loaded_volumes.get(key)?;
+	let row = volume.stored_row.as_record()?;
+	let frontier = super::promotion::frontier_position(state, key);
+	let committed = super::filesystem::committed_prefix(state, key);
+	(row.status == FsVolumeStatus::Live
+		&& row.volume_incarnation == key.0.volume_incarnation
+		&& row.cold == *cold
+		&& frontier.volume_seq <= cold.volume_seq
+		&& frontier.client_epoch <= cold.client_epoch
+		&& !volume.is_deleted()
+		&& super::claim_epochs::get(state, key)
+			.open
+			.is_none_or(|epoch| epoch <= fence.client.client_epoch)
+		&& committed.volume_seq <= cold.volume_seq
+		&& committed.client_epoch <= cold.client_epoch
+		&& volume.members.values().all(|member| {
+			member.claimed_client.as_ref() == Some(&fence.client)
+				&& member.status != VolumeLogReplicaStatus::Deleted
+				&& !member.lost_entries
+				&& member.appended == *cold
+				&& member.cold == *cold
+				&& member.known_committed_volume_seq <= cold.volume_seq
+		}))
+	.then_some(cold)
+}
+
+fn all_members_listed(state: &MaintainerState) -> bool {
+	state
+		.members()
+		.iter()
+		.all(|worker| state.listed.contains(worker))
+}
+
 fn waits_for_membership(state: &MaintainerState, key: &VolumeLogKey) -> bool {
 	state.tablet.replica_set.phase != TabletPhase::Stable
 		&& needs_fence(state, key)
 		&& closed_through(state, key).is_none()
+		&& fenced_learning_cold(state, key).is_none()
+		&& !learning_cold_unload_eligible(state, key)
 }
 
 /// A deferred close retains its intent but lets membership copy and repair its replicas.
@@ -1220,11 +1468,20 @@ fn fence_before_forget(
 	if !needs_fence(state, key) {
 		return true;
 	}
-	let unload = &state.unloading[key];
-	let volume = &state.loaded_volumes[key];
-	if state.tablet.replica_set.phase != TabletPhase::Stable {
+	// Learner rediscovery pauses new forgets but leaves an already-certified
+	// Learning unload intact so its fence can still cover the Joint transition.
+	let may_forget = match state.tablet.replica_set.phase {
+		TabletPhase::Stable => true,
+		TabletPhase::Learning(_) => {
+			learning_cold_unload_eligible(state, key) && all_members_listed(state)
+		}
+		TabletPhase::Joint(_) => false,
+	};
+	if !may_forget {
 		return false;
 	}
+	let unload = &state.unloading[key];
+	let volume = &state.loaded_volumes[key];
 	let version = state.tablet.replica_set.tablet_replica_set_version;
 	let counts = state.operations.index().counts;
 	let used = (counts.forget_volume + counts.forget_orphan) as usize + queued_forgets;
@@ -1254,6 +1511,7 @@ fn fence_before_forget(
 		if let Some(fence) = &mut unload.fence {
 			// The new assignment may have loaded a member we previously found absent.
 			fence.replica_set_version = version;
+			fence.learning_cold = None;
 			unload.remaining.extend(
 				members
 					.into_iter()
@@ -1271,6 +1529,7 @@ fn fence_before_forget(
 			state.unloading.get_mut(key).unwrap().fence = Some(UnloadFence {
 				client,
 				replica_set_version: version,
+				learning_cold: None,
 			});
 		}
 	}
@@ -1292,6 +1551,30 @@ fn fence_before_forget(
 		.cloned()
 		.collect::<Vec<_>>();
 	if workers.is_empty() {
+		// Learning admission required an intact old quorum in `remaining` at the
+		// durable row. Every remaining replica has now installed this fence.
+		if matches!(state.tablet.replica_set.phase, TabletPhase::Learning(_))
+			&& fence.learning_cold.is_none()
+		{
+			let replica_incarnations = volume
+				.members
+				.iter()
+				.filter(|(_, member)| member.claimed_client.as_ref() == Some(&client))
+				.map(|(worker, member)| (worker.clone(), member.replica_incarnation))
+				.collect();
+			state
+				.unloading
+				.get_mut(key)
+				.unwrap()
+				.fence
+				.as_mut()
+				.unwrap()
+				.learning_cold = Some(LearningColdFence {
+				replica_set_version: version,
+				cold: cold.clone(),
+				replica_incarnations,
+			});
+		}
 		return true;
 	}
 	// An empty reply is authoritative only after this assignment has listed the
@@ -1333,7 +1616,7 @@ fn send_fence(
 			),
 			cold: state.loaded_volumes[key]
 				.stored_row
-				.as_ref()
+				.as_record()
 				.expect("fencing requires a durable row")
 				.cold
 				.clone(),
@@ -1507,19 +1790,34 @@ pub(crate) fn drive(state: &mut MaintainerState, fx: &mut Effects) {
 			}
 			continue;
 		}
-		// Only this lifetime's never-acknowledged create can return to orphan cleanup.
-		// A loaded minority from an earlier lifetime is not equivalent evidence.
-		if state.unloading[&key].abandoned_create
+		// An abandoned create (or a minority whose cold lookup confirmed no stored record
+		// exists while every voter answered with zero cold/committed state) cannot publish a
+		// row and must return to unconditional orphan cleanup instead of wedging in `unloading`.
+		let stored_absent = match &volume.stored_row {
+			super::StoredRow::Absent => true,
+			super::StoredRow::Unknown => {
+				state.unloading[&key].abandoned_create || volume.abandoned_create
+			}
+			super::StoredRow::Present(_) | super::StoredRow::Lost => false,
+		};
+		if (state.unloading[&key].abandoned_create
+			|| volume.abandoned_create
+			|| super::opening::is_proven_uncommitted_minority(state, &key, volume))
 			&& state.unloading[&key].row_check == RowCheck::Checked
-			&& volume.stored_row.is_none()
+			&& stored_absent
 			&& !super::membership::quorum(&state.tablet.replica_set, |w| {
 				volume.members.contains_key(w)
 			}) && !state.pending.contains_key(&key.0.volume_key)
 			&& !state.operations.index().loads.contains_key(&key)
 		{
 			cancel(state, &key, fx);
+			if let Some(id) = state.volume_keys.find(&key) {
+				super::holders::unpark(&mut state.held_volumes, id);
+			}
 			state.release_initial_entries(&key);
-			state.loaded_volumes.get_mut(&key).unwrap().creation = None;
+			let volume = state.loaded_volumes.get_mut(&key).unwrap();
+			volume.creation = None;
+			volume.abandoned_create = true;
 			super::opening::collect_orphans(
 				state,
 				"abandoned_create",
@@ -1550,7 +1848,11 @@ pub(crate) fn drive(state: &mut MaintainerState, fx: &mut Effects) {
 		}
 		// An expired, unacknowledged create is not permission to publish a new row.
 		// TODO: Resolve retention or cleanup of uncertain minority creates before releasing this unload.
-		if volume.stored_row.is_none()
+		let has_stored_row = match &volume.stored_row {
+			super::StoredRow::Present(_) => true,
+			super::StoredRow::Unknown | super::StoredRow::Absent | super::StoredRow::Lost => false,
+		};
+		if !has_stored_row
 			&& !super::membership::quorum(&state.tablet.replica_set, |w| {
 				volume.members.contains_key(w)
 			}) {
@@ -1610,10 +1912,14 @@ pub(crate) fn drive(state: &mut MaintainerState, fx: &mut Effects) {
 		// The row written by this exact pass must cover every replica that may be forgotten.
 		// A filesystem volume's row rides its next tiering pass, since the cold pass skips
 		// rows the filesystem owns; that pass's completion marks this volume.
-		if volume.stored_row.as_deref() != Some(&row) && super::filesystem::owns(state, &key) {
+		let stored_matches = match &volume.stored_row {
+			super::StoredRow::Present(stored) => **stored == row,
+			super::StoredRow::Unknown | super::StoredRow::Absent | super::StoredRow::Lost => false,
+		};
+		if !stored_matches && super::filesystem::owns(state, &key) {
 			continue;
 		}
-		if volume.stored_row.as_deref() != Some(&row) {
+		if !stored_matches {
 			// A queued row stays queued until a pass writes it: a pass that leaves it out
 			// queues the next one, and the pass that writes it marks this volume. This pass
 			// uploads, unlike a deletion's: the replicas may be forgotten only once the row
@@ -1839,7 +2145,12 @@ pub(crate) fn closed_through<'a>(
 ) -> Option<&'a VolumeLogPosition> {
 	let proof = state.unloading.get(key)?.closed.as_ref()?;
 	let volume = state.loaded_volumes.get(key)?;
-	let row = volume.stored_row.as_ref()?;
+	let row = match &volume.stored_row {
+		super::StoredRow::Present(row) => row,
+		super::StoredRow::Unknown | super::StoredRow::Absent | super::StoredRow::Lost => {
+			return None;
+		}
+	};
 	(row.status == FsVolumeStatus::Live
 		&& row.volume_incarnation == key.0.volume_incarnation
 		&& (row.cold == proof.cold || row.cold.volume_seq > proof.cold.volume_seq)
@@ -1862,6 +2173,10 @@ pub(crate) fn forgotten(
 	result: Result<StorageWorkerResponse, String>,
 	fx: &mut Effects,
 ) {
+	if !state.members().contains(&worker) {
+		super::try_release_empty_volume(state, &key, "unload_removed", fx);
+		return;
+	}
 	if !state.unloading.contains_key(&key) {
 		return;
 	}
@@ -1950,7 +2265,7 @@ pub(crate) fn forgotten(
 		&& let Some(row) = state
 			.loaded_volumes
 			.get(&key)
-			.and_then(|v| v.stored_row.as_ref())
+			.and_then(|v| v.stored_row.as_record())
 		&& row.status == FsVolumeStatus::Live
 		&& row.volume_incarnation == key.0.volume_incarnation
 		&& (row.cold == expected || row.cold.volume_seq > expected.volume_seq)
@@ -1968,6 +2283,7 @@ fn remove_member(
 	worker: WorkerId,
 	fx: &mut Effects,
 ) {
+	super::filesystem::raise_committed_floor(state, &key);
 	if let Some(volume) = state.loaded_volumes.get_mut(&key) {
 		volume.members.remove(&worker);
 	}
@@ -2012,6 +2328,7 @@ pub(crate) fn members_changed(
 		unload.remaining.retain(|worker| members.contains(worker));
 		unload.waiting.retain(|worker| members.contains(worker));
 		let finished = unload.remaining.is_empty();
+		super::filesystem::raise_committed_floor(state, &key);
 		if let Some(volume) = state.loaded_volumes.get_mut(&key) {
 			volume.members.retain(|worker, _| members.contains(worker));
 		}
@@ -2031,12 +2348,8 @@ fn finish(state: &mut MaintainerState, key: VolumeLogKey, fx: &mut Effects) {
 			duration_ms: state.now_boot_ms.saturating_sub(unload.began_boot_ms),
 		});
 	}
-	state.remove_loaded_volume(&key);
 	super::filesystem::forget(state, &key, fx);
-	state.pending_rows.remove(&key);
-	state.trim_ready.retain(|(k, _)| k != &key);
-	state.trim_backoff.retain(|(k, _)| k != &key);
-	state.pending_trims.remove(&key);
+	state.remove_loaded_volume(&key);
 	fx.cancel_timer(MaintainerTimer::UnloadRetry(key.clone()));
 	fx.cancel_timer(MaintainerTimer::UnloadRecoveryRetry(key));
 }

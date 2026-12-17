@@ -1,6 +1,11 @@
-use anyhow::{Result, bail};
+use anyhow::{Result, bail, ensure};
+use rivet_config_defaults::{
+	cold_store, coordinator, log_shard, maintainer, read_session, topology, volume_client,
+};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
+
+use super::validation::{ensure_min_le_max, ensure_positive, ensure_positive_opt};
 
 /// Longest `storage.zone`, which every worker's heartbeat carries.
 const MAX_ZONE_BYTES: usize = 128;
@@ -12,30 +17,45 @@ const FILESYSTEM_CACHE_CAP_BYTES: usize = 1024 * 1024 * 1024;
 #[serde(deny_unknown_fields)]
 #[schemars(rename = "StorageConfig")]
 pub struct DepotConfig {
-	/// Permanently retire this worker on SIGTERM once a live successor can serve alone.
-	#[serde(default)]
-	pub retire_on_sigterm: bool,
-	#[serde(default)]
-	pub balancing: TabletBalancingConfig,
 	/// Bounded, deadline-driven volume alarm delivery.
 	#[serde(default)]
 	pub alarms: AlarmConfig,
+	#[serde(default)]
+	pub balancing: TabletBalancingConfig,
+	#[serde(default)]
+	pub checkpoints: CheckpointConfig,
+	#[serde(default)]
+	pub cold_store: ColdStoreConfig,
+	/// Cluster-wide storage events every storage worker polls: group forks and archives.
+	#[serde(default)]
+	pub events: EventsConfig,
+	#[serde(default)]
+	pub filesystem: FilesystemConfig,
+	#[serde(default)]
+	pub forks: ForkConfig,
+	/// Volume groups: the lineage depth cap and the inline metadata threshold.
+	#[serde(default)]
+	pub groups: GroupsConfig,
+	/// Background heartbeat reclamation; separate from membership lease expiration.
+	#[serde(default)]
+	pub heartbeat_gc: HeartbeatGcConfig,
+	#[serde(default)]
+	pub kv_commands: KvCommandConfig,
+	/// Optional overrides for the shard's disk, memory and operation bounds.
+	#[serde(default)]
+	pub log_shard: LogShardConfig,
+	#[serde(default)]
+	pub volume_client: VolumeClientConfig,
+
+	/// Permanently retire this worker on SIGTERM once a live successor can serve alone.
+	#[serde(default)]
+	pub retire_on_sigterm: bool,
 	/// Stop-permit retry interval. Defaults to one second.
 	pub stop_poll_ms: Option<u64>,
 	/// Maximum coordinated stop wait from the first signal. Defaults to eight minutes.
 	pub stop_timeout_ms: Option<u64>,
 	/// Teardown budget after a stop permit or timeout. Defaults to one minute.
 	pub stop_teardown_ms: Option<u64>,
-	#[serde(default)]
-	pub checkpoints: CheckpointConfig,
-	#[serde(default)]
-	pub forks: ForkConfig,
-	/// The depot-wide events every storage worker polls: group forks and archives.
-	#[serde(default)]
-	pub events: EventsConfig,
-	/// Volume groups: the lineage depth cap and the inline metadata threshold.
-	#[serde(default)]
-	pub groups: GroupsConfig,
 	/// Cold-write age from the first unflushed entry, plus up to a tenth of it as jitter.
 	/// Defaults to one minute. Storage workers require the age with its jitter to stay below
 	/// `stop_timeout_ms`, so a stopping worker never waits on a slower tiering cadence than
@@ -44,9 +64,10 @@ pub struct DepotConfig {
 	pub idle_unload_after_ms: Option<u64>,
 	/// How long a partition replica-set change may stay in Learning before the coordinator
 	/// aborts it and the partition returns to its old members. Defaults to one hour and must be
-	/// at least 45 minutes. It counts from the phase's start, not from the learner's
-	/// progress, so it must outlast the membership holder wait (15 minutes) plus the copy of
-	/// the largest log suffix a learner may have to catch up.
+	/// at least `maintainer_membership_holder_wait_ms` plus 30 minutes (45 minutes by default).
+	/// It counts from the phase's start, not from the learner's progress, so it must outlast
+	/// the membership holder wait plus the copy of the largest log suffix a learner may have to
+	/// catch up.
 	pub learning_deadline_ms: Option<u64>,
 	/// Committed suffix threshold, default 64 MiB and maximum 256 MiB.
 	pub write_to_cold_above_bytes: Option<u64>,
@@ -57,12 +78,6 @@ pub struct DepotConfig {
 	/// waits up to this long, so passes that come due close together share one upload and
 	/// one L0 SST. Defaults to ten seconds.
 	pub memtable_flush_throttle_ms: Option<u64>,
-	#[serde(default)]
-	pub filesystem: FilesystemConfig,
-	#[serde(default)]
-	pub kv_commands: KvCommandConfig,
-	#[serde(default)]
-	pub cold_store: ColdStoreConfig,
 	/// Exact replica subject capacity, shared by local clients and the shard. Defaults to 2048.
 	pub log_request_capacity: Option<usize>,
 	/// Log shard requests a client keeps in flight to one storage worker. Later requests queue
@@ -83,9 +98,6 @@ pub struct DepotConfig {
 	/// workers leave it unset and run `storage partition provision` instead.
 	#[serde(rename = "auto_provision_partitions")]
 	pub auto_provision_tablets: Option<usize>,
-	/// Optional overrides for the shard's disk, memory and operation bounds.
-	#[serde(default)]
-	pub log_shard: LogShardConfig,
 	/// Fallback interval for re-reading the partition manifest. Routing misses and
 	/// `NotMaintainer` replies refresh it at once. Defaults to 30 seconds.
 	pub manifest_refresh_ms: Option<u64>,
@@ -93,11 +105,6 @@ pub struct DepotConfig {
 	pub volume_request_capacity: Option<usize>,
 	/// Entire lifecycle RPC budget, including route refreshes. Defaults to five seconds.
 	pub volume_request_timeout_ms: Option<u64>,
-	#[serde(default)]
-	pub volume_client: VolumeClientConfig,
-	/// Background heartbeat reclamation; separate from membership lease expiration.
-	#[serde(default)]
-	pub heartbeat_gc: HeartbeatGcConfig,
 	/// Maximum cached endpoint hints, including missing workers. Defaults to 4096.
 	#[serde(default)]
 	pub endpoint_cache_capacity: Option<usize>,
@@ -105,6 +112,48 @@ pub struct DepotConfig {
 	pub membership_refresh_cooldown_ms: Option<u64>,
 	/// Concurrent topology endpoint lookups and heartbeat inspections admitted per process. Defaults to 128.
 	pub lookup_request_capacity: Option<usize>,
+	/// Interval in milliseconds between topology heartbeat lease renewals. Must be greater than
+	/// 0, `topology_renew_interval_ms + topology_io_timeout_ms` and
+	/// `topology_renew_interval_ms + topology_heartbeat_attempt_ms` must each stay below
+	/// 27000 ms (30000 ms TTL minus 3000 ms safety margin), and
+	/// `balancing.destination_stability_ms` must exceed `32000 + topology_renew_interval_ms`.
+	/// Defaults to 3000.
+	pub topology_renew_interval_ms: Option<u64>,
+	/// Deadline in milliseconds for a single topology object-store read or write, and the retry
+	/// delay after a failure. Must be greater than 0, `topology_renew_interval_ms +
+	/// topology_io_timeout_ms` must stay below 27000 ms, and must not exceed
+	/// `topology_watch_poll_interval_ms`. Defaults to 1000.
+	pub topology_io_timeout_ms: Option<u64>,
+	/// Delay in milliseconds before starting a parallel hedged heartbeat renewal write while an
+	/// earlier attempt is still stalled in object storage. Must be greater than 0, and
+	/// `topology_renew_interval_ms + topology_heartbeat_attempt_ms` must stay below 27000 ms.
+	/// Defaults to 3000.
+	pub topology_heartbeat_attempt_ms: Option<u64>,
+	/// Interval in milliseconds between background storage worker discovery listings. Must be
+	/// greater than 0. Defaults to 10000.
+	pub topology_discovery_interval_ms: Option<u64>,
+	/// Maximum time in milliseconds a starting worker may take to register its topology lease
+	/// before aborting startup. Must exceed 36000 ms (30000 ms lease TTL plus 2000 ms takeover
+	/// grace, 1000 ms timestamp uncertainty, and 3000 ms safety margin). Defaults to 60000.
+	pub topology_boot_timeout_ms: Option<u64>,
+	/// Deadline in milliseconds for one full storage worker discovery listing. Must be greater
+	/// than 0. Defaults to 5000.
+	pub topology_discovery_timeout_ms: Option<u64>,
+	/// Maximum concurrent object-store reads one process runs for worker endpoint lookups and
+	/// heartbeat inspections (as distinct from `lookup_request_capacity`, which bounds admitted
+	/// requests). Must be in 1..=64. Defaults to 32.
+	pub topology_lookup_concurrency: Option<usize>,
+	/// Cache lifetime in milliseconds for a missing worker lookup, and the minimum cache
+	/// lifetime for a found worker endpoint (found endpoints otherwise stay cached until their
+	/// lease expires). Must be greater than 0. Defaults to 2000.
+	pub topology_lookup_ttl_ms: Option<u64>,
+	/// Minimum age in milliseconds since a cached worker endpoint was last confirmed before a
+	/// request timeout evicts it. Set to 0 to evict on every timeout. Defaults to 5000.
+	pub topology_endpoint_timeout_invalidate_after_ms: Option<u64>,
+	/// Interval in milliseconds at which background crash-cleanup watches poll watched stateless
+	/// workers' heartbeats (for example, to unload volumes left open by crashed processes). Must
+	/// be greater than 0 and at least `topology_io_timeout_ms`. Defaults to 120000.
+	pub topology_watch_poll_interval_ms: Option<u64>,
 	/// Most events of one durable state machine applied in one commit. Events that arrive while
 	/// a commit is in flight are grouped up to this bound. Defaults to 16.
 	pub durable_max_events_per_commit: Option<u32>,
@@ -159,7 +208,8 @@ pub struct DepotConfig {
 	/// How long a session opened at the latest position stays registered after its last read,
 	/// in milliseconds. An HTTP directory cursor resumes such a session between pages, and no
 	/// client reopens it at its position, so a paging client keeps its cursor for this long
-	/// between pages. Must be positive. Defaults to 30,000, the session lifetime.
+	/// between pages. Must be greater than 0 and at most `read_session_max_ms`. Defaults to
+	/// `read_session_max_ms` (30000 ms by default).
 	pub read_cursor_session_idle_ms: Option<u64>,
 	/// Codec for SlateDB SST blocks in the cold store; defaults to `lz4`. Each SST records
 	/// its own codec, so changing it keeps existing SSTs readable.
@@ -208,11 +258,189 @@ pub struct DepotConfig {
 	/// overloaded. A loaded volume costs about 1.8 KiB of maintainer heap, so the default of
 	/// 500,000 holds under 1 GiB per partition. Must be positive.
 	pub maintainer_max_loaded_volumes: Option<u32>,
+	/// Delay in milliseconds before retrying a cold-store deletion sweep that was deferred
+	/// because an active read session or hold pinned the data, when no hold-releasing store
+	/// operation completes sooner. Must be greater than 0. Defaults to 60000.
+	pub maintainer_delete_sweep_retry_ms: Option<u64>,
+	/// Maximum volume deletion steps (delete claims, cold tombstone sweeps, and final replica
+	/// forgets) one partition maintainer keeps in flight at once. Must be greater than 0.
+	/// Defaults to 16.
+	pub maintainer_max_delete_requests: Option<u32>,
+	/// Maximum filesystem row tombstones one partition maintainer processes in a single
+	/// cold-store deletion sweep. Must be greater than 0. Defaults to 1024.
+	pub maintainer_max_delete_rows: Option<u32>,
+	/// Maximum concurrent volume log recovery sessions one partition maintainer runs at once
+	/// (for crash or membership repair). Must be greater than 0. Defaults to 4.
+	pub maintainer_max_repairs: Option<u32>,
+	/// Quiet interval in milliseconds across which two fresh replica listings must observe
+	/// unchanged client claims and log tails before a volume repair proceeds. Must be greater
+	/// than 0 and at most `maintainer_membership_holder_wait_ms`. Defaults to 1000.
+	pub maintainer_repair_quiet_ms: Option<u64>,
+	/// Maximum time in milliseconds a volume reopen waits behind an in-progress learner
+	/// membership recovery before canceling that recovery so a slow learner cannot stall opens.
+	/// Must be greater than 0. Defaults to 1000.
+	pub maintainer_repair_open_wait_ms: Option<u64>,
+	/// Maximum volume replicas returned per page when the partition maintainer lists a log
+	/// replica member. Must be greater than 0. Defaults to 128.
+	pub maintainer_listing_page_size: Option<u32>,
+	/// Deadline in milliseconds for a single replica, coordinator, or store operation by a
+	/// partition maintainer. Must be greater than 0 and less than `maintainer_creation_retry_ms`,
+	/// so a retry never overlaps the prior attempt. Defaults to 5000.
+	pub maintainer_operation_timeout_ms: Option<u64>,
+	/// Deadline in milliseconds for cold-store reads, writes, and metadata operations by a
+	/// partition maintainer. Must be greater than 0. Defaults to 60000.
+	pub maintainer_cold_io_timeout_ms: Option<u64>,
+	/// Maximum volume metadata rows one partition maintainer writes in a single cold-store pass.
+	/// Must be greater than 0. Defaults to 128.
+	pub maintainer_max_rows_per_pass: Option<u32>,
+	/// Maximum volume records published in one partition filesystem cold-store flush, bounding
+	/// the partition's unload rate to roughly this many volumes per flush upload. Must be greater
+	/// than 0. Defaults to 1024.
+	pub maintainer_max_flush_records: Option<u32>,
+	/// Maximum unload forget requests one partition maintainer keeps in flight to log replicas at
+	/// once. Must be greater than 0. Defaults to 32.
+	pub maintainer_max_forget_requests: Option<u32>,
+	/// Maximum total bytes of inline initial write payloads retained in memory across
+	/// unacknowledged volume creations on one partition for retries. Opens past this budget
+	/// create the volume empty and write initial data afterward. Must be at least 262144
+	/// (256 KiB), the largest initial write one creation carries. Defaults to 16777216 (16 MiB).
+	pub maintainer_max_pending_initial_bytes: Option<u64>,
+	/// Base delay in milliseconds before retrying a failed or refused partition maintainer step,
+	/// and the base of doubling backoffs for member reloads, fork copies, and group reads. Must
+	/// be greater than 0 and at most `maintainer_member_repair_max_backoff_ms`,
+	/// `maintainer_materialize_max_backoff_ms`, and `maintainer_group_read_max_backoff_ms`.
+	/// Defaults to 1000.
+	pub maintainer_retry_ms: Option<u64>,
+	/// Maximum concurrent background reloads of missing log-replica members for loaded volumes on
+	/// one partition. Set to 0 to disable background member reloads (missing members are then
+	/// reloaded on the volume's next open). Defaults to 16.
+	pub maintainer_max_member_repair_loads: Option<u32>,
+	/// Maximum status requests one partition maintainer keeps in flight to log replica members at
+	/// once. Must be greater than 0. Defaults to 16.
+	pub maintainer_max_status_requests: Option<u32>,
+	/// Maximum volumes queried in one batched status request to a log replica member. Must be
+	/// greater than 0. Defaults to 256.
+	pub maintainer_max_status_batch_volumes: Option<u32>,
+	/// Maximum replica trim requests one partition maintainer keeps in flight at once, bounding
+	/// how fast a burst of volume unloads drains. Must be greater than 0. Defaults to 512.
+	pub maintainer_max_trim_requests: Option<u32>,
+	/// Base interval in milliseconds between status polls for a loaded volume that needs an
+	/// observation from its replicas. Must be greater than 0. Defaults to 2000.
+	pub maintainer_status_poll_ms: Option<u64>,
+	/// Idle time in milliseconds after which a volume held by a known worker process starts
+	/// periodic liveness checks on that holder, and the interval between checks. Setting this to
+	/// at least `idle_unload_after_ms` (default 600000) disables holder checks so held volumes
+	/// idle-unload normally. Must be greater than 0 and at most
+	/// `maintainer_membership_holder_wait_ms`. Defaults to 300000.
+	pub maintainer_holder_check_after_ms: Option<u64>,
+	/// Maximum time in milliseconds a partition membership change waits for a held volume's
+	/// active writer to adopt the new replica set before recovery claims the volume and fences
+	/// that writer. Must be greater than 0, at least `maintainer_holder_check_after_ms` and
+	/// `maintainer_repair_quiet_ms`, and `learning_deadline_ms` must be at least
+	/// `maintainer_membership_holder_wait_ms + 1800000` (30 minutes). Defaults to 900000.
+	pub maintainer_membership_holder_wait_ms: Option<u64>,
+	/// Maximum time in milliseconds an apply or fork copy may hold a row whose data format
+	/// version is newer than the current partition grant negotiated before the maintainer
+	/// releases the grant so a new grant re-negotiates versions from updated topology. Must be
+	/// greater than 0. Defaults to 30000.
+	pub maintainer_version_mismatch_hold_ms: Option<u64>,
+	/// Deadline in milliseconds for one operator-initiated repair cycle of a volume. Must be
+	/// greater than 0. Defaults to 60000.
+	pub maintainer_repair_timeout_ms: Option<u64>,
+	/// Wait in milliseconds before resending an unacknowledged volume creation. Must exceed
+	/// `maintainer_operation_timeout_ms`, so a retry never overlaps the attempt before it.
+	/// Defaults to 60000.
+	pub maintainer_creation_retry_ms: Option<u64>,
+	/// Coalescing window in milliseconds for grouping ready cold-store writes from different
+	/// volumes into one flush pass. Set to 0 to start each pass immediately. Defaults to 10.
+	pub maintainer_cold_batch_delay_ms: Option<u64>,
+	/// Maximum wait in milliseconds for the doubling backoff (starting from `maintainer_retry_ms`)
+	/// between failed background reloads of a missing log-replica member. Must be at least
+	/// `maintainer_retry_ms`. Defaults to 30000.
+	pub maintainer_member_repair_max_backoff_ms: Option<u64>,
+	/// Maximum bytes of in-flight cold-store reads and writes one partition maintainer holds in
+	/// memory at once. Must be at least 8396928 bytes (two 4 MiB cold reads plus 4 KiB keys and
+	/// 64 B framing each). Defaults to 67108864 (64 MiB).
+	pub maintainer_max_cold_io_bytes: Option<u64>,
+	/// Maximum encoded bytes of unflushed maintainer log entries and pending log operations held
+	/// in memory per partition before new operations are refused as overloaded until cold-store
+	/// flushes trim the log. Must be greater than 0. Defaults to 16777216 (16 MiB).
+	pub maintainer_max_log_bytes: Option<u64>,
+	/// Time in milliseconds a requested volume close waits for replica status notices confirming
+	/// the writer's final appends before unloading decides which replicas may be forgotten.
+	/// Should exceed `storage.log_shard.append_notice_delay_ms`. Must be greater than 0. Defaults
+	/// to 500.
+	pub maintainer_close_notice_wait_ms: Option<u64>,
+	/// Estimated bytes of unapplied log entries past which opens of that volume are temporarily
+	/// refused with a retry hint so the maintainer's apply can catch up. Must be greater than 0.
+	/// Defaults to 67108864 (64 MiB).
+	pub maintainer_open_apply_lag_bytes: Option<u64>,
+	/// Maximum time in milliseconds a lagging volume's apply may make no progress while opens are
+	/// refused; after this, opens are admitted again and replay unapplied entries themselves. Set
+	/// to 0 to never refuse opens for apply lag. Defaults to 5000.
+	pub maintainer_open_apply_stall_ms: Option<u64>,
+	/// Deadline in milliseconds for the object-store fencing and recovery steps that open a
+	/// partition's cold store. Must be greater than 0. Defaults to 60000.
+	pub maintainer_cold_open_timeout_ms: Option<u64>,
+	/// Deadline in milliseconds for a partition split's cold-store checkpoint or clone step;
+	/// expiry fences the grant and waits for storage cleanup. Must be greater than 0. Defaults
+	/// to 60000.
+	pub maintainer_split_storage_timeout_ms: Option<u64>,
+	/// Maximum wait in milliseconds for the doubling backoff (starting from `maintainer_retry_ms`)
+	/// between failed fork image materialization copy attempts. Must be at least
+	/// `maintainer_retry_ms`. Defaults to 60000.
+	pub maintainer_materialize_max_backoff_ms: Option<u64>,
+	/// Maximum wait in milliseconds for the doubling backoff (starting from `maintainer_retry_ms`)
+	/// between failed volume group record reads. Must be at least `maintainer_retry_ms`. Defaults
+	/// to 30000.
+	pub maintainer_group_read_max_backoff_ms: Option<u64>,
+	/// Maximum time in milliseconds a membership change waits for a held volume's writer to adopt
+	/// new members while this storage worker is stopping, replacing
+	/// `maintainer_membership_holder_wait_ms`. Must be greater than 0. Defaults to 15000.
+	pub maintainer_stop_holder_wait_ms: Option<u64>,
+	/// Duration in milliseconds a partition's cold-store memtable budget may stay full before
+	/// queued reads and volume opens waiting behind store work are shed as overloaded (and
+	/// further waiting reads and opens are refused at admission until space frees). Must be
+	/// greater than 0. Defaults to 1000.
+	pub maintainer_memtable_full_shed_after_ms: Option<u64>,
+	/// Duration in milliseconds a partition may remain unrecovered after startup before readiness
+	/// logs a warning. Must be greater than 0. Defaults to 120000.
+	pub maintainer_startup_readiness_warn_after_ms: Option<u64>,
+	/// Minimum interval in milliseconds between repeated readiness warnings for the same
+	/// unrecovered partition. Must be greater than 0. Defaults to 60000.
+	pub maintainer_startup_readiness_warn_interval_ms: Option<u64>,
+	/// Maximum number of sample volume names included in each unrecovered-partition readiness
+	/// warning. Set to 0 to omit sample volume names. Defaults to 4.
+	pub maintainer_startup_readiness_sample_limit: Option<usize>,
+	/// Deadline in milliseconds for one partition coordinator manifest read, conditional write,
+	/// or disk probe. Must be greater than 0 and should exceed the object store's conditional
+	/// write latency. Defaults to 5000.
+	pub coordinator_operation_timeout_ms: Option<u64>,
+	/// Delay in milliseconds before the partition coordinator retries a failed manifest step or
+	/// handoff. Must be greater than 0. Defaults to 100.
+	pub coordinator_retry_ms: Option<u64>,
+	/// Maximum commands queued inside the partition coordinator state machine before new commands
+	/// are refused as overloaded (distinct from `coordinator_request_capacity`, which bounds
+	/// transport admission). Also bounds concurrent stop rounds. Must be greater than 0. Defaults
+	/// to 128.
+	pub coordinator_max_requests: Option<usize>,
+	/// Minimum interval in milliseconds between partition manifest writes to object storage.
+	/// Backends that rate-limit single-object mutations (such as GCS) require spacing; set to 0
+	/// to write immediately. Defaults to 1000 on GCS and 0 on other backends.
+	pub manifest_write_interval_ms: Option<u64>,
+	/// Deadline in milliseconds for a storage worker supervisor's partition manifest read. Must
+	/// be greater than 0 and should stay below `manifest_refresh_ms`. Defaults to 5000.
+	pub manifest_read_timeout_ms: Option<u64>,
+	/// Base delay in milliseconds between startup readiness checks waiting for every partition to
+	/// recover (actual waits are jittered uniformly between this value and twice this value).
+	/// Must be greater than 0. Defaults to 2500.
+	pub startup_readiness_recheck_ms: Option<u64>,
+	/// Maximum lifetime in milliseconds of a filesystem read session, regardless of read
+	/// activity; readers reopen expired sessions on their next read. Must be greater than 0 and
+	/// at least both `read_session_idle_ms` and `read_cursor_session_idle_ms` (which defaults to
+	/// this value). Defaults to 30000.
+	pub read_session_max_ms: Option<u64>,
 }
-
-/// Floor for `learning_deadline_ms`: the partition maintainer's 15 minute membership holder wait
-/// plus 30 minutes for the learner's copy.
-const MIN_LEARNING_DEADLINE_MS: u64 = (15 + 30) * 60 * 1000;
 
 impl DepotConfig {
 	/// Leave about two thirds of RAM for other Engine allocations and the OS page cache.
@@ -268,7 +496,8 @@ impl DepotConfig {
 		self.stop_teardown_ms.unwrap_or(60 * 1000)
 	}
 	pub fn learning_deadline_ms(&self) -> u64 {
-		self.learning_deadline_ms.unwrap_or(60 * 60 * 1000)
+		self.learning_deadline_ms
+			.unwrap_or(coordinator::DEFAULT_LEARNING_DEADLINE_MS)
 	}
 	pub fn write_to_cold_after_ms(&self) -> u64 {
 		self.write_to_cold_after_ms.unwrap_or(60 * 1000)
@@ -282,11 +511,16 @@ impl DepotConfig {
 	/// Only storage processes need the permit wait; service selection owns this validation.
 	pub fn validate_storage_shutdown(&self, force: std::time::Duration) -> Result<()> {
 		self.validate()?;
-		if self.stop_poll_ms() == 0 || self.stop_timeout_ms() == 0 || self.stop_teardown_ms() == 0 {
-			bail!("Depot stop durations must be positive");
-		}
+		ensure_positive(
+			"storage",
+			&[
+				("stop_poll_ms", self.stop_poll_ms()),
+				("stop_timeout_ms", self.stop_timeout_ms()),
+				("stop_teardown_ms", self.stop_teardown_ms()),
+			],
+		)?;
 		let Some(total) = self.stop_timeout_ms().checked_add(self.stop_teardown_ms()) else {
-			bail!("Depot stop durations overflow");
+			bail!("storage.stop_timeout_ms + storage.stop_teardown_ms overflows u64");
 		};
 		if force <= std::time::Duration::from_millis(total) {
 			bail!(
@@ -328,15 +562,70 @@ impl DepotConfig {
 	}
 
 	pub fn endpoint_cache_capacity(&self) -> usize {
-		self.endpoint_cache_capacity.unwrap_or(4096)
+		self.endpoint_cache_capacity
+			.unwrap_or(topology::ENDPOINT_CAPACITY)
 	}
 
 	pub fn membership_refresh_cooldown(&self) -> std::time::Duration {
-		std::time::Duration::from_millis(self.membership_refresh_cooldown_ms.unwrap_or(1_000))
+		std::time::Duration::from_millis(
+			self.membership_refresh_cooldown_ms
+				.unwrap_or(topology::LEASE_REFRESH_HINT_INTERVAL_MS),
+		)
 	}
 
 	pub fn lookup_request_capacity(&self) -> usize {
-		self.lookup_request_capacity.unwrap_or(128)
+		self.lookup_request_capacity
+			.unwrap_or(topology::LOOKUP_REQUEST_CAPACITY)
+	}
+
+	pub fn topology_renew_interval_ms(&self) -> u64 {
+		self.topology_renew_interval_ms
+			.unwrap_or(topology::LEASE_RENEW_INTERVAL_MS)
+	}
+
+	pub fn topology_io_timeout_ms(&self) -> u64 {
+		self.topology_io_timeout_ms
+			.unwrap_or(topology::LEASE_IO_TIMEOUT_MS)
+	}
+
+	pub fn topology_heartbeat_attempt_ms(&self) -> u64 {
+		self.topology_heartbeat_attempt_ms
+			.unwrap_or(topology::LEASE_HEARTBEAT_ATTEMPT_MS)
+	}
+
+	pub fn topology_discovery_interval_ms(&self) -> u64 {
+		self.topology_discovery_interval_ms
+			.unwrap_or(topology::DEFAULT_REFRESH_INTERVAL_MS)
+	}
+
+	pub fn topology_boot_timeout_ms(&self) -> u64 {
+		self.topology_boot_timeout_ms
+			.unwrap_or(topology::LEASE_BOOT_TIMEOUT_MS)
+	}
+
+	pub fn topology_discovery_timeout_ms(&self) -> u64 {
+		self.topology_discovery_timeout_ms
+			.unwrap_or(topology::DISCOVERY_TIMEOUT_MS)
+	}
+
+	pub fn topology_lookup_concurrency(&self) -> usize {
+		self.topology_lookup_concurrency
+			.unwrap_or(topology::LOOKUP_CONCURRENCY)
+	}
+
+	pub fn topology_lookup_ttl_ms(&self) -> u64 {
+		self.topology_lookup_ttl_ms
+			.unwrap_or(topology::LOOKUP_TTL_MS)
+	}
+
+	pub fn topology_endpoint_timeout_invalidate_after_ms(&self) -> u64 {
+		self.topology_endpoint_timeout_invalidate_after_ms
+			.unwrap_or(topology::ENDPOINT_TIMEOUT_INVALIDATE_AFTER_MS)
+	}
+
+	pub fn topology_watch_poll_interval_ms(&self) -> u64 {
+		self.topology_watch_poll_interval_ms
+			.unwrap_or(topology::WATCH_POLL_INTERVAL_MS)
 	}
 
 	pub fn durable_max_events_per_commit(&self) -> u32 {
@@ -349,6 +638,514 @@ impl DepotConfig {
 			.map(std::time::Duration::from_millis)
 	}
 
+	pub fn max_read_sessions(&self) -> usize {
+		self.max_read_sessions
+			.unwrap_or(read_session::DEFAULT_MAX_SESSIONS)
+	}
+
+	pub fn read_session_max_ms(&self) -> u64 {
+		self.read_session_max_ms
+			.unwrap_or(read_session::DEFAULT_READ_SESSION_MS)
+	}
+
+	pub fn read_session_idle_ms(&self) -> u64 {
+		self.read_session_idle_ms
+			.unwrap_or(read_session::DEFAULT_READ_SESSION_IDLE_MS)
+	}
+
+	pub fn read_cursor_session_idle_ms(&self) -> u64 {
+		self.read_cursor_session_idle_ms
+			.unwrap_or_else(|| self.read_session_max_ms())
+	}
+
+	pub fn coordinator_operation_timeout_ms(&self) -> u64 {
+		self.coordinator_operation_timeout_ms
+			.unwrap_or(coordinator::OPERATION_TIMEOUT_MS)
+	}
+
+	pub fn coordinator_retry_ms(&self) -> u64 {
+		self.coordinator_retry_ms.unwrap_or(coordinator::RETRY_MS)
+	}
+
+	pub fn coordinator_max_requests(&self) -> usize {
+		self.coordinator_max_requests
+			.unwrap_or(coordinator::MAX_REQUESTS)
+	}
+
+	pub fn manifest_read_timeout_ms(&self) -> u64 {
+		self.manifest_read_timeout_ms.unwrap_or(5_000)
+	}
+
+	pub fn startup_readiness_recheck_ms(&self) -> u64 {
+		self.startup_readiness_recheck_ms.unwrap_or(2_500)
+	}
+
+	pub fn maintainer_delete_sweep_retry_ms(&self) -> u64 {
+		self.maintainer_delete_sweep_retry_ms
+			.unwrap_or(maintainer::HELD_SWEEP_RETRY_MS)
+	}
+
+	pub fn maintainer_max_delete_requests(&self) -> u32 {
+		self.maintainer_max_delete_requests
+			.unwrap_or(maintainer::MAX_DELETE_REQUESTS)
+	}
+
+	pub fn maintainer_max_delete_rows(&self) -> u32 {
+		self.maintainer_max_delete_rows
+			.unwrap_or(maintainer::MAX_DELETE_ROWS)
+	}
+
+	pub fn maintainer_max_repairs(&self) -> u32 {
+		self.maintainer_max_repairs
+			.unwrap_or(maintainer::MAX_REPAIRS)
+	}
+
+	pub fn maintainer_repair_quiet_ms(&self) -> u64 {
+		self.maintainer_repair_quiet_ms
+			.unwrap_or(maintainer::REPAIR_QUIET_MS)
+	}
+
+	pub fn maintainer_repair_open_wait_ms(&self) -> u64 {
+		self.maintainer_repair_open_wait_ms
+			.unwrap_or(maintainer::REPAIR_OPEN_WAIT_MS)
+	}
+
+	pub fn maintainer_listing_page_size(&self) -> u32 {
+		self.maintainer_listing_page_size
+			.unwrap_or(maintainer::LISTING_PAGE_SIZE)
+	}
+
+	pub fn maintainer_operation_timeout_ms(&self) -> u64 {
+		self.maintainer_operation_timeout_ms
+			.unwrap_or(maintainer::OPERATION_TIMEOUT_MS)
+	}
+
+	pub fn maintainer_cold_io_timeout_ms(&self) -> u64 {
+		self.maintainer_cold_io_timeout_ms
+			.unwrap_or(maintainer::COLD_IO_TIMEOUT_MS)
+	}
+
+	pub fn maintainer_max_rows_per_pass(&self) -> u32 {
+		self.maintainer_max_rows_per_pass
+			.unwrap_or(maintainer::MAX_ROWS_PER_PASS)
+	}
+
+	pub fn maintainer_max_flush_records(&self) -> u32 {
+		self.maintainer_max_flush_records
+			.unwrap_or(maintainer::MAX_FLUSH_RECORDS)
+	}
+
+	pub fn maintainer_max_forget_requests(&self) -> u32 {
+		self.maintainer_max_forget_requests
+			.unwrap_or(maintainer::MAX_FORGETS_IN_FLIGHT)
+	}
+
+	pub fn maintainer_max_pending_initial_bytes(&self) -> u64 {
+		self.maintainer_max_pending_initial_bytes
+			.unwrap_or(maintainer::MAX_PENDING_INITIAL_BYTES)
+	}
+
+	pub fn maintainer_retry_ms(&self) -> u64 {
+		self.maintainer_retry_ms.unwrap_or(maintainer::RETRY_MS)
+	}
+
+	pub fn maintainer_max_member_repair_loads(&self) -> u32 {
+		self.maintainer_max_member_repair_loads
+			.unwrap_or(maintainer::MAX_MEMBER_REPAIR_LOADS)
+	}
+
+	pub fn maintainer_max_status_requests(&self) -> u32 {
+		self.maintainer_max_status_requests
+			.unwrap_or(maintainer::MAX_STATUS_REQUESTS)
+	}
+
+	pub fn maintainer_max_status_batch_volumes(&self) -> u32 {
+		self.maintainer_max_status_batch_volumes
+			.unwrap_or(maintainer::MAX_STATUS_BATCH_VOLUMES)
+	}
+
+	pub fn maintainer_max_trim_requests(&self) -> u32 {
+		self.maintainer_max_trim_requests
+			.unwrap_or(maintainer::MAX_TRIM_REQUESTS)
+	}
+
+	pub fn maintainer_status_poll_ms(&self) -> u64 {
+		self.maintainer_status_poll_ms
+			.unwrap_or(maintainer::STATUS_POLL_MS)
+	}
+
+	pub fn maintainer_holder_check_after_ms(&self) -> u64 {
+		self.maintainer_holder_check_after_ms
+			.unwrap_or(maintainer::HOLDER_CHECK_AFTER_MS)
+	}
+
+	pub fn maintainer_membership_holder_wait_ms(&self) -> u64 {
+		self.maintainer_membership_holder_wait_ms
+			.unwrap_or(maintainer::MEMBERSHIP_HOLDER_WAIT_MS)
+	}
+
+	pub fn maintainer_version_mismatch_hold_ms(&self) -> u64 {
+		self.maintainer_version_mismatch_hold_ms
+			.unwrap_or(maintainer::INEXPRESSIBLE_HOLD_MS)
+	}
+
+	pub fn maintainer_repair_timeout_ms(&self) -> u64 {
+		self.maintainer_repair_timeout_ms
+			.unwrap_or(maintainer::REPAIR_TIMEOUT_MS)
+	}
+
+	pub fn maintainer_creation_retry_ms(&self) -> u64 {
+		self.maintainer_creation_retry_ms
+			.unwrap_or(maintainer::CREATION_RETRY_MS)
+	}
+
+	pub fn maintainer_cold_batch_delay_ms(&self) -> u64 {
+		self.maintainer_cold_batch_delay_ms
+			.unwrap_or(maintainer::COLD_BATCH_DELAY_MS)
+	}
+
+	pub fn maintainer_member_repair_max_backoff_ms(&self) -> u64 {
+		self.maintainer_member_repair_max_backoff_ms
+			.unwrap_or(maintainer::MEMBER_REPAIR_MAX_BACKOFF_MS)
+	}
+
+	pub fn maintainer_max_cold_io_bytes(&self) -> u64 {
+		self.maintainer_max_cold_io_bytes
+			.unwrap_or(maintainer::MAX_COLD_BYTES)
+	}
+
+	pub fn maintainer_max_log_bytes(&self) -> u64 {
+		self.maintainer_max_log_bytes
+			.unwrap_or(maintainer::MAX_LOG_BYTES)
+	}
+
+	pub fn maintainer_close_notice_wait_ms(&self) -> u64 {
+		self.maintainer_close_notice_wait_ms
+			.unwrap_or(maintainer::CLOSE_NOTICE_WAIT_MS)
+	}
+
+	pub fn maintainer_open_apply_lag_bytes(&self) -> u64 {
+		self.maintainer_open_apply_lag_bytes
+			.unwrap_or(maintainer::OPEN_APPLY_LAG_BYTES)
+	}
+
+	pub fn maintainer_open_apply_stall_ms(&self) -> u64 {
+		self.maintainer_open_apply_stall_ms
+			.unwrap_or(maintainer::OPEN_APPLY_STALL_MS)
+	}
+
+	pub fn maintainer_cold_open_timeout_ms(&self) -> u64 {
+		self.maintainer_cold_open_timeout_ms
+			.unwrap_or(maintainer::COLD_OPEN_TIMEOUT_MS)
+	}
+
+	pub fn maintainer_split_storage_timeout_ms(&self) -> u64 {
+		self.maintainer_split_storage_timeout_ms
+			.unwrap_or(maintainer::SPLIT_STORAGE_TIMEOUT_MS)
+	}
+
+	pub fn maintainer_materialize_max_backoff_ms(&self) -> u64 {
+		self.maintainer_materialize_max_backoff_ms
+			.unwrap_or(maintainer::MATERIALIZE_MAX_BACKOFF_MS)
+	}
+
+	pub fn maintainer_group_read_max_backoff_ms(&self) -> u64 {
+		self.maintainer_group_read_max_backoff_ms
+			.unwrap_or(maintainer::GROUP_READ_MAX_BACKOFF_MS)
+	}
+
+	pub fn maintainer_stop_holder_wait_ms(&self) -> u64 {
+		self.maintainer_stop_holder_wait_ms
+			.unwrap_or(maintainer::STOP_HOLDER_WAIT_MS)
+	}
+
+	pub fn maintainer_memtable_full_shed_after_ms(&self) -> u64 {
+		self.maintainer_memtable_full_shed_after_ms
+			.unwrap_or(maintainer::MEMTABLE_FULL_SHED_AFTER_MS)
+	}
+
+	pub fn maintainer_startup_readiness_warn_after_ms(&self) -> u64 {
+		self.maintainer_startup_readiness_warn_after_ms
+			.unwrap_or(maintainer::STARTUP_READINESS_WARN_AFTER_MS)
+	}
+
+	pub fn maintainer_startup_readiness_warn_interval_ms(&self) -> u64 {
+		self.maintainer_startup_readiness_warn_interval_ms
+			.unwrap_or(maintainer::STARTUP_READINESS_WARN_INTERVAL_MS)
+	}
+
+	pub fn maintainer_startup_readiness_sample_limit(&self) -> usize {
+		self.maintainer_startup_readiness_sample_limit
+			.unwrap_or(maintainer::STARTUP_READINESS_SAMPLE_LIMIT)
+	}
+
+	/// Mirrors the partition maintainer's own start checks, so a bad value fails at process
+	/// startup instead of at every partition grant.
+	fn validate_maintainer(&self) -> Result<()> {
+		ensure_positive(
+			"storage",
+			&[
+				(
+					"maintainer_delete_sweep_retry_ms",
+					self.maintainer_delete_sweep_retry_ms(),
+				),
+				(
+					"maintainer_repair_quiet_ms",
+					self.maintainer_repair_quiet_ms(),
+				),
+				(
+					"maintainer_repair_open_wait_ms",
+					self.maintainer_repair_open_wait_ms(),
+				),
+				(
+					"maintainer_operation_timeout_ms",
+					self.maintainer_operation_timeout_ms(),
+				),
+				(
+					"maintainer_cold_io_timeout_ms",
+					self.maintainer_cold_io_timeout_ms(),
+				),
+				("maintainer_retry_ms", self.maintainer_retry_ms()),
+				(
+					"maintainer_status_poll_ms",
+					self.maintainer_status_poll_ms(),
+				),
+				(
+					"maintainer_holder_check_after_ms",
+					self.maintainer_holder_check_after_ms(),
+				),
+				(
+					"maintainer_membership_holder_wait_ms",
+					self.maintainer_membership_holder_wait_ms(),
+				),
+				(
+					"maintainer_version_mismatch_hold_ms",
+					self.maintainer_version_mismatch_hold_ms(),
+				),
+				(
+					"maintainer_repair_timeout_ms",
+					self.maintainer_repair_timeout_ms(),
+				),
+				(
+					"maintainer_creation_retry_ms",
+					self.maintainer_creation_retry_ms(),
+				),
+				(
+					"maintainer_member_repair_max_backoff_ms",
+					self.maintainer_member_repair_max_backoff_ms(),
+				),
+				("maintainer_max_log_bytes", self.maintainer_max_log_bytes()),
+				(
+					"maintainer_close_notice_wait_ms",
+					self.maintainer_close_notice_wait_ms(),
+				),
+				(
+					"maintainer_open_apply_lag_bytes",
+					self.maintainer_open_apply_lag_bytes(),
+				),
+				(
+					"maintainer_cold_open_timeout_ms",
+					self.maintainer_cold_open_timeout_ms(),
+				),
+				(
+					"maintainer_split_storage_timeout_ms",
+					self.maintainer_split_storage_timeout_ms(),
+				),
+				(
+					"maintainer_materialize_max_backoff_ms",
+					self.maintainer_materialize_max_backoff_ms(),
+				),
+				(
+					"maintainer_group_read_max_backoff_ms",
+					self.maintainer_group_read_max_backoff_ms(),
+				),
+				(
+					"maintainer_stop_holder_wait_ms",
+					self.maintainer_stop_holder_wait_ms(),
+				),
+				(
+					"maintainer_memtable_full_shed_after_ms",
+					self.maintainer_memtable_full_shed_after_ms(),
+				),
+				(
+					"maintainer_startup_readiness_warn_after_ms",
+					self.maintainer_startup_readiness_warn_after_ms(),
+				),
+				(
+					"maintainer_startup_readiness_warn_interval_ms",
+					self.maintainer_startup_readiness_warn_interval_ms(),
+				),
+			],
+		)?;
+		ensure_positive(
+			"storage",
+			&[
+				(
+					"maintainer_max_delete_requests",
+					self.maintainer_max_delete_requests(),
+				),
+				(
+					"maintainer_max_delete_rows",
+					self.maintainer_max_delete_rows(),
+				),
+				("maintainer_max_repairs", self.maintainer_max_repairs()),
+				(
+					"maintainer_listing_page_size",
+					self.maintainer_listing_page_size(),
+				),
+				(
+					"maintainer_max_rows_per_pass",
+					self.maintainer_max_rows_per_pass(),
+				),
+				(
+					"maintainer_max_flush_records",
+					self.maintainer_max_flush_records(),
+				),
+				(
+					"maintainer_max_forget_requests",
+					self.maintainer_max_forget_requests(),
+				),
+				(
+					"maintainer_max_status_requests",
+					self.maintainer_max_status_requests(),
+				),
+				(
+					"maintainer_max_status_batch_volumes",
+					self.maintainer_max_status_batch_volumes(),
+				),
+				(
+					"maintainer_max_trim_requests",
+					self.maintainer_max_trim_requests(),
+				),
+			],
+		)?;
+		if self.maintainer_operation_timeout_ms() >= self.maintainer_creation_retry_ms() {
+			bail!(
+				"storage.maintainer_operation_timeout_ms must stay below storage.maintainer_creation_retry_ms"
+			);
+		}
+		if self.maintainer_max_cold_io_bytes() < maintainer::MIN_COLD_BYTES {
+			bail!(
+				"storage.maintainer_max_cold_io_bytes must be at least {}, two of the largest cold reads with their keys",
+				maintainer::MIN_COLD_BYTES
+			);
+		}
+		if self.maintainer_max_pending_initial_bytes() < maintainer::MAX_INITIAL_BYTES {
+			bail!(
+				"storage.maintainer_max_pending_initial_bytes must be at least {}, the largest initial write of one creation",
+				maintainer::MAX_INITIAL_BYTES
+			);
+		}
+		if self.maintainer_membership_holder_wait_ms() < self.maintainer_holder_check_after_ms() {
+			bail!(
+				"storage.maintainer_membership_holder_wait_ms must be at least storage.maintainer_holder_check_after_ms"
+			);
+		}
+		if self.maintainer_membership_holder_wait_ms() < self.maintainer_repair_quiet_ms() {
+			bail!(
+				"storage.maintainer_membership_holder_wait_ms must be at least storage.maintainer_repair_quiet_ms"
+			);
+		}
+		ensure_min_le_max(
+			"storage",
+			&[
+				(
+					"maintainer_retry_ms",
+					self.maintainer_retry_ms(),
+					"maintainer_member_repair_max_backoff_ms",
+					self.maintainer_member_repair_max_backoff_ms(),
+				),
+				(
+					"maintainer_retry_ms",
+					self.maintainer_retry_ms(),
+					"maintainer_materialize_max_backoff_ms",
+					self.maintainer_materialize_max_backoff_ms(),
+				),
+				(
+					"maintainer_retry_ms",
+					self.maintainer_retry_ms(),
+					"maintainer_group_read_max_backoff_ms",
+					self.maintainer_group_read_max_backoff_ms(),
+				),
+			],
+		)?;
+		Ok(())
+	}
+
+	/// Mirrors `TopologyConfig::validate` against the fixed cluster lease constants, so an
+	/// invalid topology timing fails at config load instead of when topology starts.
+	fn validate_topology(&self) -> Result<()> {
+		ensure_positive_opt(
+			"storage",
+			&[
+				(
+					"topology_renew_interval_ms",
+					self.topology_renew_interval_ms,
+				),
+				("topology_io_timeout_ms", self.topology_io_timeout_ms),
+				(
+					"topology_heartbeat_attempt_ms",
+					self.topology_heartbeat_attempt_ms,
+				),
+				(
+					"topology_discovery_interval_ms",
+					self.topology_discovery_interval_ms,
+				),
+				("topology_boot_timeout_ms", self.topology_boot_timeout_ms),
+				(
+					"topology_discovery_timeout_ms",
+					self.topology_discovery_timeout_ms,
+				),
+				("topology_lookup_ttl_ms", self.topology_lookup_ttl_ms),
+				(
+					"topology_watch_poll_interval_ms",
+					self.topology_watch_poll_interval_ms,
+				),
+			],
+		)?;
+		ensure!(
+			(1..=topology::MAX_LOOKUP_CONCURRENCY).contains(&self.topology_lookup_concurrency()),
+			"storage.topology_lookup_concurrency must be between 1 and {}",
+			topology::MAX_LOOKUP_CONCURRENCY
+		);
+		let renew_ms = self.topology_renew_interval_ms();
+		let io_ms = self.topology_io_timeout_ms();
+		let attempt_ms = self.topology_heartbeat_attempt_ms();
+		let serving_ms = topology::LEASE_TTL_MS.saturating_sub(topology::LEASE_SAFETY_MARGIN_MS);
+		ensure!(
+			topology::LEASE_TTL_MS
+				> topology::LEASE_SAFETY_MARGIN_MS
+					.saturating_add(renew_ms)
+					.saturating_add(io_ms),
+			"storage.topology_renew_interval_ms ({renew_ms}) + storage.topology_io_timeout_ms ({io_ms}) must stay below {serving_ms} ms (fixed lease TTL minus safety margin)"
+		);
+		ensure!(
+			topology::LEASE_TTL_MS
+				> topology::LEASE_SAFETY_MARGIN_MS
+					.saturating_add(renew_ms)
+					.saturating_add(attempt_ms),
+			"storage.topology_renew_interval_ms ({renew_ms}) + storage.topology_heartbeat_attempt_ms ({attempt_ms}) must stay below {serving_ms} ms (fixed lease TTL minus safety margin)"
+		);
+		let min_boot_exclusive_ms = topology::LEASE_TTL_MS
+			.saturating_add(topology::LEASE_ZOMBIE_GRACE_MS)
+			.saturating_add(topology::LEASE_STORE_TIMESTAMP_UNCERTAINTY_MS)
+			.saturating_add(topology::LEASE_SAFETY_MARGIN_MS);
+		ensure!(
+			self.topology_boot_timeout_ms() > min_boot_exclusive_ms,
+			"storage.topology_boot_timeout_ms must exceed {min_boot_exclusive_ms} ms to outlast a same-ID takeover wait"
+		);
+		ensure_min_le_max(
+			"storage",
+			&[(
+				"topology_io_timeout_ms",
+				io_ms,
+				"topology_watch_poll_interval_ms",
+				self.topology_watch_poll_interval_ms(),
+			)],
+		)?;
+		Ok(())
+	}
+
 	pub fn validate(&self) -> Result<()> {
 		self.balancing.validate()?;
 		if let Some(zone) = &self.zone
@@ -357,25 +1154,53 @@ impl DepotConfig {
 			bail!("storage.zone must be between 1 and {MAX_ZONE_BYTES} bytes");
 		}
 		if self.auto_provision_tablets == Some(0) {
-			bail!("storage.auto_provision_partitions must be positive when set");
+			bail!("storage.auto_provision_partitions must be greater than 0");
 		}
-		if self.learning_deadline_ms() < MIN_LEARNING_DEADLINE_MS {
+		self.validate_maintainer()?;
+		self.validate_topology()?;
+		let listed_after_death_ms = topology::LEASE_TTL_MS
+			.saturating_add(self.topology_renew_interval_ms())
+			.saturating_add(topology::LEASE_ZOMBIE_GRACE_MS);
+		ensure!(
+			self.balancing.destination_stability_ms > listed_after_death_ms,
+			"storage.balancing.destination_stability_ms must exceed {listed_after_death_ms} ms (fixed lease TTL + storage.topology_renew_interval_ms + takeover grace)"
+		);
+		let min_learning_deadline_ms = self
+			.maintainer_membership_holder_wait_ms()
+			.saturating_add(coordinator::LEARNING_COPY_MARGIN_MS);
+		if self.learning_deadline_ms() < min_learning_deadline_ms {
 			bail!(
-				"storage.learning_deadline_ms must be at least {MIN_LEARNING_DEADLINE_MS}: the partition maintainer waits 15 minutes for a held writer to match a learner, and a shorter Learning phase aborts replacements that are still making progress"
+				"storage.learning_deadline_ms must be at least {min_learning_deadline_ms}: the partition maintainer waits storage.maintainer_membership_holder_wait_ms for a held writer to match a learner, and a shorter Learning phase aborts replacements that are still making progress"
 			);
 		}
-		if self.stop_poll_ms() == 0
-			|| self.stop_timeout_ms() == 0
-			|| self.stop_teardown_ms() == 0
-			|| self.log_request_capacity() == 0
-			|| self.log_client_inflight_per_worker() == 0
-			|| self.coordinator_request_capacity() == 0
-			|| self.manifest_refresh_ms() == 0
-			|| self.volume_request_capacity() == 0
-			|| self.volume_request_timeout_ms() == 0
-		{
-			bail!("Depot manifest and volume transport bounds must be positive");
-		}
+		ensure_positive(
+			"storage",
+			&[
+				("stop_poll_ms", self.stop_poll_ms()),
+				("stop_timeout_ms", self.stop_timeout_ms()),
+				("stop_teardown_ms", self.stop_teardown_ms()),
+				("manifest_refresh_ms", self.manifest_refresh_ms()),
+				(
+					"volume_request_timeout_ms",
+					self.volume_request_timeout_ms(),
+				),
+			],
+		)?;
+		ensure_positive(
+			"storage",
+			&[
+				("log_request_capacity", self.log_request_capacity()),
+				(
+					"log_client_inflight_per_worker",
+					self.log_client_inflight_per_worker(),
+				),
+				(
+					"coordinator_request_capacity",
+					self.coordinator_request_capacity(),
+				),
+				("volume_request_capacity", self.volume_request_capacity()),
+			],
+		)?;
 		self.volume_client.validate()?;
 		self.heartbeat_gc.validate()?;
 		self.filesystem.validate()?;
@@ -383,38 +1208,99 @@ impl DepotConfig {
 		self.forks.validate()?;
 		self.events.validate()?;
 		self.groups.validate()?;
-		if self.idle_unload_after_ms == Some(0)
-			|| self.write_to_cold_after_ms == Some(0)
-			|| self
-				.write_to_cold_above_bytes
-				.is_some_and(|bytes| !(1..=256 * 1024 * 1024).contains(&bytes))
+		ensure_positive_opt(
+			"storage",
+			&[
+				("idle_unload_after_ms", self.idle_unload_after_ms),
+				("write_to_cold_after_ms", self.write_to_cold_after_ms),
+				("command_timeout_ms", self.command_timeout_ms),
+				("read_session_idle_ms", self.read_session_idle_ms),
+				(
+					"read_cursor_session_idle_ms",
+					self.read_cursor_session_idle_ms,
+				),
+				("read_session_max_ms", self.read_session_max_ms),
+				(
+					"coordinator_operation_timeout_ms",
+					self.coordinator_operation_timeout_ms,
+				),
+				("coordinator_retry_ms", self.coordinator_retry_ms),
+				("manifest_read_timeout_ms", self.manifest_read_timeout_ms),
+				(
+					"startup_readiness_recheck_ms",
+					self.startup_readiness_recheck_ms,
+				),
+			],
+		)?;
+		ensure_positive_opt(
+			"storage",
+			&[
+				("max_read_sessions", self.max_read_sessions),
+				("coordinator_max_requests", self.coordinator_max_requests),
+				("flush_stage_concurrency", self.flush_stage_concurrency),
+				("store_volume_lock_stripes", self.store_volume_lock_stripes),
+			],
+		)?;
+		ensure_positive_opt(
+			"storage",
+			&[
+				("max_cold_reads", self.max_cold_reads),
+				("max_background_cold_reads", self.max_background_cold_reads),
+				("max_base_reads", self.max_base_reads),
+				("store_max_keyed_in_flight", self.store_max_keyed_in_flight),
+				("store_max_flush_staging", self.store_max_flush_staging),
+				("store_max_flush_uploads", self.store_max_flush_uploads),
+				(
+					"store_admission_scan_limit",
+					self.store_admission_scan_limit,
+				),
+				("maintainer_inbox_capacity", self.maintainer_inbox_capacity),
+				("maintainer_max_requests", self.maintainer_max_requests),
+				(
+					"maintainer_max_queued_opens",
+					self.maintainer_max_queued_opens,
+				),
+				(
+					"maintainer_max_loaded_volumes",
+					self.maintainer_max_loaded_volumes,
+				),
+			],
+		)?;
+		if self
+			.write_to_cold_above_bytes
+			.is_some_and(|bytes| !(1..=256 * 1024 * 1024).contains(&bytes))
 		{
-			bail!("cold-write age must be positive and suffix threshold must be 1..=256 MiB");
+			bail!("storage.write_to_cold_above_bytes must be between 1 and 268435456 (256 MiB)");
 		}
-		if [
-			self.kv_commands.request_capacity,
-			self.kv_commands.max_open_volumes,
-			self.kv_commands.max_worker_open_volumes,
-			self.kv_commands.max_inflight_commands,
-			self.kv_commands.max_command_bytes,
-			self.kv_commands.max_inflight_command_bytes,
-			self.kv_commands.max_eviction_closes,
-		]
-		.contains(&Some(0))
-			|| self.kv_commands.max_worker_open_volume_bytes == Some(0)
-			|| self.kv_commands.volume_idle_close_ms == Some(0)
-			|| self.kv_commands.short_idle_close_ms == Some(0)
-		{
-			bail!("Depot KV command limits must be positive");
+		if self.store_max_flush_uploads.unwrap_or(2) < self.store_max_flush_staging.unwrap_or(1) {
+			bail!(
+				"storage.store_max_flush_uploads must be at least storage.store_max_flush_staging"
+			);
 		}
+		ensure_min_le_max(
+			"storage",
+			&[
+				(
+					"read_session_idle_ms",
+					self.read_session_idle_ms(),
+					"read_session_max_ms",
+					self.read_session_max_ms(),
+				),
+				(
+					"read_cursor_session_idle_ms",
+					self.read_cursor_session_idle_ms(),
+					"read_session_max_ms",
+					self.read_session_max_ms(),
+				),
+			],
+		)?;
 		if self.endpoint_cache_capacity() == 0
 			|| i64::try_from(self.endpoint_cache_capacity()).is_err()
 		{
 			bail!("storage.endpoint_cache_capacity must be between 1 and i64::MAX");
 		}
-
 		if self.membership_refresh_cooldown().is_zero() {
-			bail!("storage.membership_refresh_cooldown_ms must be positive");
+			bail!("storage.membership_refresh_cooldown_ms must be greater than 0");
 		}
 		if self.lookup_request_capacity() == 0
 			|| i64::try_from(self.lookup_request_capacity()).is_err()
@@ -424,36 +1310,9 @@ impl DepotConfig {
 		if !(1..=1_024).contains(&self.durable_max_events_per_commit()) {
 			bail!("storage.durable_max_events_per_commit must be between 1 and 1024");
 		}
-		if self.command_timeout_ms == Some(0) {
-			bail!("storage.command_timeout_ms must be positive");
-		}
-		if self.read_session_idle_ms == Some(0) || self.read_cursor_session_idle_ms == Some(0) {
-			bail!(
-				"storage.read_session_idle_ms and storage.read_cursor_session_idle_ms must be positive"
-			);
-		}
-		if self.max_read_sessions == Some(0) {
-			bail!("storage.max_read_sessions must be positive");
-		}
-		if self.cold_store.unflushed_budget_bytes == Some(0)
-			|| self.cold_store.max_concurrent_compactions == Some(0)
-		{
-			bail!(
-				"storage.cold_store.unflushed_budget_bytes and max_concurrent_compactions must be positive"
-			);
-		}
-		if self.cold_store.l0_max_ssts.is_some_and(|ssts| ssts < 4) {
-			bail!("storage.cold_store.l0_max_ssts must be at least 4");
-		}
-		if self.max_cold_reads == Some(0) {
-			bail!("storage.max_cold_reads must be positive");
-		}
-		if self.max_background_cold_reads == Some(0) {
-			bail!("storage.max_background_cold_reads must be positive");
-		}
-		if self.max_base_reads == Some(0) {
-			bail!("storage.max_base_reads must be positive");
-		}
+		self.cold_store.validate()?;
+		self.kv_commands.validate()?;
+		self.log_shard.validate()?;
 		Ok(())
 	}
 }
@@ -478,6 +1337,11 @@ pub struct TabletBalancingConfig {
 	/// replaced. Counted from when discovery drops it, which is itself one lease after its
 	/// last renewal.
 	pub missing_worker_ms: u64,
+	/// How long an assigned worker that exited after receiving a durable stop permit may stay
+	/// missing from discovery before the balancer shrinks its replica sets or treats it as gone.
+	/// Defaults to 600000 ms (10 minutes), or `missing_worker_ms` if larger. Must be at least
+	/// `missing_worker_ms`.
+	pub planned_stop_missing_worker_ms: Option<u64>,
 	/// Maximum concurrent disk admission requests made by the partition coordinator.
 	pub max_disk_probes: u32,
 }
@@ -488,6 +1352,7 @@ impl Default for TabletBalancingConfig {
 			tablets_per_core: 2,
 			destination_stability_ms: 60_000,
 			missing_worker_ms: 120_000,
+			planned_stop_missing_worker_ms: None,
 			max_disk_probes: 4,
 		}
 	}
@@ -496,15 +1361,42 @@ impl TabletBalancingConfig {
 	/// Unit conversion for the CPU capacity advertised by storage workers.
 	pub const MILLICORES_PER_CORE: u32 = 1000;
 
+	/// Default grace period for a worker that exited under a durable planned-stop permit before
+	/// its replicas are shrunk or treated as gone.
+	pub const DEFAULT_PLANNED_STOP_MISSING_WORKER_MS: u64 = 600_000;
+
+	pub fn planned_stop_missing_worker_ms(&self) -> u64 {
+		self.planned_stop_missing_worker_ms.unwrap_or_else(|| {
+			self.missing_worker_ms
+				.max(Self::DEFAULT_PLANNED_STOP_MISSING_WORKER_MS)
+		})
+	}
+
 	pub fn validate(&self) -> Result<()> {
-		if self.tablets_per_core == 0
-			|| self.destination_stability_ms == 0
-			|| self.missing_worker_ms == 0
-			|| self.max_disk_probes == 0
-		{
-			bail!(
-				"Depot balancing weights, observation durations and probe limit must be positive"
-			);
+		ensure_positive(
+			"storage.balancing",
+			&[
+				("partitions_per_core", self.tablets_per_core),
+				("max_disk_probes", self.max_disk_probes),
+			],
+		)?;
+		ensure_positive(
+			"storage.balancing",
+			&[
+				("destination_stability_ms", self.destination_stability_ms),
+				("missing_worker_ms", self.missing_worker_ms),
+			],
+		)?;
+		if let Some(planned_ms) = self.planned_stop_missing_worker_ms {
+			ensure_min_le_max(
+				"storage.balancing",
+				&[(
+					"missing_worker_ms",
+					self.missing_worker_ms,
+					"planned_stop_missing_worker_ms",
+					planned_ms,
+				)],
+			)?;
 		}
 		Ok(())
 	}
@@ -553,24 +1445,30 @@ impl HeartbeatGcConfig {
 	/// concurrency against a defaulted batch size, are checked where the collector starts,
 	/// because topology owns those defaults.
 	fn validate(&self) -> Result<()> {
-		if [
-			self.retention_ms,
-			self.batch_timeout_ms,
-			self.batch_interval_ms,
-			self.pass_interval_ms,
-		]
-		.contains(&Some(0))
-			|| self.batch_size == Some(0)
-			|| self.delete_concurrency == Some(0)
-		{
-			bail!("Depot heartbeat GC bounds must be positive");
-		}
+		ensure_positive_opt(
+			"storage.heartbeat_gc",
+			&[
+				("retention_ms", self.retention_ms),
+				("batch_timeout_ms", self.batch_timeout_ms),
+				("batch_interval_ms", self.batch_interval_ms),
+				("pass_interval_ms", self.pass_interval_ms),
+			],
+		)?;
+		ensure_positive_opt(
+			"storage.heartbeat_gc",
+			&[
+				("batch_size", self.batch_size),
+				("delete_concurrency", self.delete_concurrency),
+			],
+		)?;
 		if self.batch_size.is_some_and(|size| size > 1000) {
 			bail!("storage.heartbeat_gc.batch_size must be 1..=1000");
 		}
 		if let (Some(concurrency), Some(size)) = (self.delete_concurrency, self.batch_size) {
 			if concurrency > size {
-				bail!("storage.heartbeat_gc.delete_concurrency must not exceed batch_size");
+				bail!(
+					"storage.heartbeat_gc.delete_concurrency must not exceed storage.heartbeat_gc.batch_size"
+				);
 			}
 		}
 
@@ -595,6 +1493,41 @@ pub struct VolumeClientConfig {
 	/// Codec for logged write payloads: `lz4` (the default) or `none`. Each log entry records
 	/// its codec, so changing this affects only new writes.
 	pub payload_codec: Option<VolumePayloadCodec>,
+	/// Deadline in milliseconds for one claim round against a volume's log replicas. Must be
+	/// greater than 0. Defaults to 2000.
+	pub claim_timeout_ms: Option<u64>,
+	/// Maximum claim rounds a volume open attempts before failing. Must be greater than 0.
+	/// Defaults to 5.
+	pub claim_attempts: Option<u32>,
+	/// Deadline in milliseconds for a quorum of log replicas to acknowledge a write. Must be
+	/// greater than 0. Defaults to 3000.
+	pub quorum_timeout_ms: Option<u64>,
+	/// Maximum time in milliseconds a held volume may make no write progress before its client
+	/// fails it. Must be greater than 0. Defaults to 30000.
+	pub stall_timeout_ms: Option<u64>,
+	/// Deadline in milliseconds for a recovering client to finish replaying and committing
+	/// unconfirmed tail entries to remaining log replicas. Must be greater than 0. Defaults to
+	/// 10000.
+	pub finish_recovery_timeout_ms: Option<u64>,
+	/// Maximum queued writes one volume holds before refusing new writes. Must be greater than 0.
+	/// Defaults to 1024.
+	pub max_pending_writes: Option<u32>,
+	/// Maximum queued write payload bytes one volume may buffer in memory. Must be greater than
+	/// 0. Defaults to 67108864 (64 MiB).
+	pub max_memory_bytes: Option<u64>,
+	/// Maximum write appends one volume keeps in flight per log replica. Must be greater than 0.
+	/// Defaults to 16.
+	pub max_in_flight_appends: Option<u32>,
+	/// Maximum idle volumes released in a single volume-client sweep. Must be greater than 0.
+	/// Defaults to 32.
+	pub max_idle_releases: Option<usize>,
+	/// Initial wait in milliseconds of the doubling backoff between failed replica repair
+	/// attempts for a volume. Must be greater than 0 and at most `repair_backoff_max_ms`.
+	/// Defaults to 50.
+	pub repair_backoff_base_ms: Option<u64>,
+	/// Maximum wait in milliseconds of the doubling backoff between failed replica repair
+	/// attempts for a volume. Must be at least `repair_backoff_base_ms`. Defaults to 3000.
+	pub repair_backoff_max_ms: Option<u64>,
 }
 
 /// Codec for a volume's logged write payloads.
@@ -607,21 +1540,52 @@ pub enum VolumePayloadCodec {
 
 impl VolumeClientConfig {
 	fn validate(&self) -> Result<()> {
-		if [
-			self.max_loaded_volumes,
-			self.max_requests,
-			self.max_volume_key_bytes,
-		]
-		.contains(&Some(0))
-			|| [
-				self.sweep_interval_ms,
-				self.close_after_idle_ms,
-				self.open_timeout_ms,
-			]
-			.contains(&Some(0))
-		{
-			bail!("Depot volume client bounds must be positive");
-		}
+		ensure_positive_opt(
+			"storage.volume_client",
+			&[
+				("max_loaded_volumes", self.max_loaded_volumes),
+				("max_requests", self.max_requests),
+				("max_volume_key_bytes", self.max_volume_key_bytes),
+				("max_idle_releases", self.max_idle_releases),
+			],
+		)?;
+		ensure_positive_opt(
+			"storage.volume_client",
+			&[
+				("sweep_interval_ms", self.sweep_interval_ms),
+				("close_after_idle_ms", self.close_after_idle_ms),
+				("open_timeout_ms", self.open_timeout_ms),
+				("claim_timeout_ms", self.claim_timeout_ms),
+				("quorum_timeout_ms", self.quorum_timeout_ms),
+				("stall_timeout_ms", self.stall_timeout_ms),
+				(
+					"finish_recovery_timeout_ms",
+					self.finish_recovery_timeout_ms,
+				),
+				("max_memory_bytes", self.max_memory_bytes),
+				("repair_backoff_base_ms", self.repair_backoff_base_ms),
+				("repair_backoff_max_ms", self.repair_backoff_max_ms),
+			],
+		)?;
+		ensure_positive_opt(
+			"storage.volume_client",
+			&[
+				("claim_attempts", self.claim_attempts),
+				("max_pending_writes", self.max_pending_writes),
+				("max_in_flight_appends", self.max_in_flight_appends),
+			],
+		)?;
+		ensure_min_le_max(
+			"storage.volume_client",
+			&[(
+				"repair_backoff_base_ms",
+				self.repair_backoff_base_ms
+					.unwrap_or(volume_client::REPAIR_BACKOFF_BASE_MS),
+				"repair_backoff_max_ms",
+				self.repair_backoff_max_ms
+					.unwrap_or(volume_client::REPAIR_BACKOFF_MAX_MS),
+			)],
+		)?;
 		Ok(())
 	}
 }
@@ -697,6 +1661,69 @@ pub struct LogShardConfig {
 	/// Retry hint, in milliseconds, on a request refused because the inbox or a request
 	/// budget is full. Defaults to 100.
 	pub overload_retry_after_ms: Option<u64>,
+	/// Coalescing delay in milliseconds that the log shard holds a replica's status notice to
+	/// batch additional appends into it. Set to 0 to send each notice immediately. Defaults to
+	/// 100.
+	pub append_notice_delay_ms: Option<u64>,
+	/// Maximum bytes of committed log entries inlined per volume in one status notice to the
+	/// partition maintainer. Set to 0 to disable inlining (the maintainer then reads entries on
+	/// demand). Must be at most 4294967295 (u32::MAX). Defaults to 65536 (64 KiB).
+	pub max_notice_entry_bytes: Option<u64>,
+	/// Maximum total bytes of inlined committed log entries carried across all volumes in one
+	/// batched status notice request. Must be greater than 0. Defaults to 1048576 (1 MiB).
+	pub max_notice_request_entry_bytes: Option<u64>,
+	/// Deadline in milliseconds for one status notice request from the log shard to a partition
+	/// maintainer. Must be greater than 0 and should exceed `storage.volume_request_timeout_ms`.
+	/// Defaults to 10000.
+	pub notice_timeout_ms: Option<u64>,
+	/// Initial wait in milliseconds of the doubling backoff before resending a failed status
+	/// notice. Must be greater than 0 and at most `notice_retry_max_ms`. Defaults to 500.
+	pub notice_retry_base_ms: Option<u64>,
+	/// Maximum wait in milliseconds of the doubling backoff before resending a failed status
+	/// notice. Must be at least `notice_retry_base_ms`. Defaults to 30000.
+	pub notice_retry_max_ms: Option<u64>,
+	/// Duration in milliseconds an in-flight disk write must run before the log shard treats it
+	/// as slow-disk evidence and shrinks the queued write batch limit to match the observed disk
+	/// rate. Must be greater than 0. Defaults to 100.
+	pub slow_write_ms: Option<u64>,
+}
+
+impl LogShardConfig {
+	/// Rejects zero bounds for the notice settings; the log shard validates the rest of its
+	/// limits and their relationships when it starts.
+	fn validate(&self) -> Result<()> {
+		ensure_positive_opt(
+			"storage.log_shard",
+			&[
+				(
+					"max_notice_request_entry_bytes",
+					self.max_notice_request_entry_bytes,
+				),
+				("notice_timeout_ms", self.notice_timeout_ms),
+				("notice_retry_base_ms", self.notice_retry_base_ms),
+				("notice_retry_max_ms", self.notice_retry_max_ms),
+				("slow_write_ms", self.slow_write_ms),
+			],
+		)?;
+		ensure_min_le_max(
+			"storage.log_shard",
+			&[(
+				"notice_retry_base_ms",
+				self.notice_retry_base_ms
+					.unwrap_or(log_shard::NOTICE_RETRY_BASE_MS),
+				"notice_retry_max_ms",
+				self.notice_retry_max_ms
+					.unwrap_or(log_shard::NOTICE_RETRY_MAX_MS),
+			)],
+		)?;
+		if self
+			.max_notice_entry_bytes
+			.is_some_and(|bytes| bytes > u32::MAX as u64)
+		{
+			bail!("storage.log_shard.max_notice_entry_bytes must fit in 32 bits");
+		}
+		Ok(())
+	}
 }
 
 /// SlateDB caches shared by every cold-store database of one engine process.
@@ -713,8 +1740,8 @@ pub struct ColdStoreConfig {
 	/// An index miss loads and decodes the SST's whole index, about 2% of its size.
 	pub meta_cache_bytes: Option<u64>,
 	/// Unflushed memtable bytes for the whole process, split evenly across the partitions this
-	/// worker maintains (at most 512 MiB per partition). Defaults to 1/8
-	/// of available RAM, up to 1 GiB.
+	/// worker maintains (capped per partition by `max_partition_unflushed_bytes`, default
+	/// 512 MiB). Defaults to 1/8 of available RAM, up to 1 GiB.
 	pub unflushed_budget_bytes: Option<u64>,
 	/// Concurrent compactions per partition database. A worker maintaining more than 8 partitions
 	/// runs one per database. Defaults to 2.
@@ -745,6 +1772,36 @@ pub struct ColdStoreConfig {
 	/// large databases is mostly cold, and caching it costs local disk writes on the disk the
 	/// log shard shares, so write-heavy deployments turn it off. Defaults to true.
 	pub disk_cache_on_compaction: Option<bool>,
+	/// Interval in milliseconds at which each partition database's SlateDB compactor polls for
+	/// compaction work. Must be greater than 0. Defaults to 5000.
+	pub compactor_poll_interval_ms: Option<u64>,
+	/// Interval in milliseconds at which each partition database rereads its SlateDB manifest.
+	/// Must be greater than 0. Defaults to 5000.
+	pub manifest_poll_interval_ms: Option<u64>,
+	/// Interval in milliseconds at which a running compaction commits progress to the SlateDB
+	/// manifest. Must be greater than 0. Defaults to 250.
+	pub compactor_commit_interval_ms: Option<u64>,
+	/// Minimum number of L0 SSTs required to trigger a compaction. Must be at least 2 and at most
+	/// `l0_max_ssts`. Defaults to 4.
+	pub min_compaction_sources: Option<usize>,
+	/// Maximum unflushed memtable bytes a single partition database may hold, capped by its share
+	/// of `unflushed_budget_bytes`. Must be at least 2, and must exceed `l0_sst_bytes` when
+	/// `l0_sst_bytes` is explicitly set. Defaults to 536870912 (512 MiB).
+	pub max_partition_unflushed_bytes: Option<u64>,
+	/// Memtable size in bytes at which SlateDB flushes an L0 SST (a partition flush pass starts
+	/// at three quarters of this size; at runtime capped to half the partition's share of
+	/// `unflushed_budget_bytes`). Must be greater than 0 and less than
+	/// `max_partition_unflushed_bytes`. Defaults to 67108864 (64 MiB).
+	pub l0_sst_bytes: Option<u64>,
+	/// Maximum concurrent cold-store space-reclamation probes and merges one storage worker runs
+	/// across its partitions. Must be greater than 0. Defaults to 2.
+	pub reclaim_concurrency: Option<usize>,
+	/// Minimum interval in milliseconds between full-segment space-reclamation rewrites of a
+	/// single partition. Must be greater than 0. Defaults to 900000 (15 minutes).
+	pub reclaim_min_interval_ms: Option<u64>,
+	/// Maximum compacted bytes rewritten in a single space-reclamation compaction pass. Must be
+	/// greater than 0. Defaults to 134217728 (128 MiB).
+	pub reclaim_max_input_bytes: Option<u64>,
 }
 
 impl ColdStoreConfig {
@@ -766,7 +1823,7 @@ impl ColdStoreConfig {
 	}
 
 	pub fn l0_max_ssts(&self) -> usize {
-		self.l0_max_ssts.unwrap_or(16)
+		self.l0_max_ssts.unwrap_or(cold_store::L0_MAX_SSTS)
 	}
 
 	pub fn compacted_sst_bytes(&self) -> usize {
@@ -785,6 +1842,84 @@ impl ColdStoreConfig {
 
 	pub fn disk_cache_on_compaction(&self) -> bool {
 		self.disk_cache_on_compaction.unwrap_or(true)
+	}
+
+	fn validate(&self) -> Result<()> {
+		ensure_positive_opt(
+			"storage.cold_store",
+			&[
+				("unflushed_budget_bytes", self.unflushed_budget_bytes),
+				("compacted_sst_bytes", self.compacted_sst_bytes),
+				("disk_cache_part_bytes", self.disk_cache_part_bytes),
+				(
+					"compactor_poll_interval_ms",
+					self.compactor_poll_interval_ms,
+				),
+				("manifest_poll_interval_ms", self.manifest_poll_interval_ms),
+				(
+					"compactor_commit_interval_ms",
+					self.compactor_commit_interval_ms,
+				),
+				(
+					"max_partition_unflushed_bytes",
+					self.max_partition_unflushed_bytes,
+				),
+				("l0_sst_bytes", self.l0_sst_bytes),
+				("reclaim_min_interval_ms", self.reclaim_min_interval_ms),
+				("reclaim_max_input_bytes", self.reclaim_max_input_bytes),
+			],
+		)?;
+		ensure_positive_opt(
+			"storage.cold_store",
+			&[
+				(
+					"max_concurrent_compactions",
+					self.max_concurrent_compactions,
+				),
+				("reclaim_concurrency", self.reclaim_concurrency),
+			],
+		)?;
+		if self.disk_cache_part_bytes.is_some_and(|b| b % 1024 != 0) {
+			bail!("storage.cold_store.disk_cache_part_bytes must be a multiple of 1024");
+		}
+		if self.l0_max_ssts.is_some_and(|ssts| ssts < 4) {
+			bail!("storage.cold_store.l0_max_ssts must be at least 4");
+		}
+		if let Some(min_sources) = self.min_compaction_sources {
+			if min_sources < 2 {
+				bail!("storage.cold_store.min_compaction_sources must be at least 2");
+			}
+			if min_sources > self.l0_max_ssts() {
+				bail!(
+					"storage.cold_store.min_compaction_sources must not exceed storage.cold_store.l0_max_ssts"
+				);
+			}
+		}
+		if let Some(unflushed) = self.max_partition_unflushed_bytes {
+			ensure!(
+				unflushed >= 2,
+				"storage.cold_store.max_partition_unflushed_bytes must be at least 2"
+			);
+		}
+		// Checked only when l0_sst_bytes is set; lowering max_partition_unflushed_bytes alone
+		// automatically scales l0_sst_size_bytes down to half the per-partition share.
+		if let Some(l0_sst_bytes) = self.l0_sst_bytes {
+			let max_unflushed = self
+				.max_partition_unflushed_bytes
+				.unwrap_or(cold_store::MAX_PARTITION_UNFLUSHED_BYTES);
+			ensure!(
+				l0_sst_bytes < max_unflushed,
+				"storage.cold_store.l0_sst_bytes must stay below storage.cold_store.max_partition_unflushed_bytes"
+			);
+		}
+		if let Some(concurrency) = self.reclaim_concurrency {
+			ensure!(
+				concurrency <= tokio::sync::Semaphore::MAX_PERMITS,
+				"storage.cold_store.reclaim_concurrency must be at most {}",
+				tokio::sync::Semaphore::MAX_PERMITS
+			);
+		}
+		Ok(())
 	}
 }
 
@@ -833,6 +1968,16 @@ pub struct KvCommandConfig {
 	/// Idle close for volumes of short-lived commands, such as one Epoxy key per volume.
 	/// Closing also begins the volume's unload. Defaults to 2 seconds.
 	pub short_idle_close_ms: Option<u64>,
+	/// Delay in milliseconds before retrying an idle KV command volume release that could not run
+	/// because the volume was busy. Must be greater than 0. Defaults to 20.
+	pub sweep_interval_ms: Option<u64>,
+	/// Initial wait in milliseconds of the doubling backoff before reopening a KV command volume
+	/// whose previous open failed. Must be greater than 0 and at most `reopen_backoff_max_ms`.
+	/// Defaults to 100.
+	pub reopen_backoff_base_ms: Option<u64>,
+	/// Maximum wait in milliseconds of the doubling backoff before reopening a KV command volume
+	/// whose previous open failed. Must be at least `reopen_backoff_base_ms`. Defaults to 5000.
+	pub reopen_backoff_max_ms: Option<u64>,
 }
 
 impl KvCommandConfig {
@@ -855,6 +2000,60 @@ impl KvCommandConfig {
 
 	pub fn short_idle_close(&self) -> std::time::Duration {
 		std::time::Duration::from_millis(self.short_idle_close_ms.unwrap_or(2_000))
+	}
+
+	pub fn sweep_interval_ms(&self) -> u64 {
+		self.sweep_interval_ms.unwrap_or(20)
+	}
+
+	pub fn reopen_backoff_base_ms(&self) -> u64 {
+		self.reopen_backoff_base_ms.unwrap_or(100)
+	}
+
+	pub fn reopen_backoff_max_ms(&self) -> u64 {
+		self.reopen_backoff_max_ms.unwrap_or(5_000)
+	}
+
+	fn validate(&self) -> Result<()> {
+		ensure_positive_opt(
+			"storage.kv_commands",
+			&[
+				("request_capacity", self.request_capacity),
+				("max_open_volumes", self.max_open_volumes),
+				("max_worker_open_volumes", self.max_worker_open_volumes),
+				("max_inflight_commands", self.max_inflight_commands),
+				("max_command_bytes", self.max_command_bytes),
+				(
+					"max_inflight_command_bytes",
+					self.max_inflight_command_bytes,
+				),
+				("max_eviction_closes", self.max_eviction_closes),
+			],
+		)?;
+		ensure_positive_opt(
+			"storage.kv_commands",
+			&[
+				(
+					"max_worker_open_volume_bytes",
+					self.max_worker_open_volume_bytes,
+				),
+				("volume_idle_close_ms", self.volume_idle_close_ms),
+				("short_idle_close_ms", self.short_idle_close_ms),
+				("sweep_interval_ms", self.sweep_interval_ms),
+				("reopen_backoff_base_ms", self.reopen_backoff_base_ms),
+				("reopen_backoff_max_ms", self.reopen_backoff_max_ms),
+			],
+		)?;
+		ensure_min_le_max(
+			"storage.kv_commands",
+			&[(
+				"reopen_backoff_base_ms",
+				self.reopen_backoff_base_ms(),
+				"reopen_backoff_max_ms",
+				self.reopen_backoff_max_ms(),
+			)],
+		)?;
+		Ok(())
 	}
 }
 
@@ -927,26 +2126,30 @@ impl FilesystemConfig {
 	}
 
 	pub fn validate(&self) -> Result<()> {
-		if [
-			self.max_memory_bytes,
-			self.max_operation_bytes,
-			self.max_snapshots,
-			self.max_conflict_window_bytes,
-			self.max_value_bytes,
-			self.max_pending_commits,
-			self.max_transaction_bytes,
-			self.max_unapplied_bytes,
-			self.max_rollback_bytes,
-			self.max_rollback_rows,
-		]
-		.contains(&0)
-			|| self.max_transaction_age_ms == 0
-			|| self.note_ttl_ms == 0
-			|| self.max_snapshot_age_ms == 0
-			|| self.request_timeout_ms == 0
-		{
-			bail!("filesystem memory, operation and snapshot limits must be positive");
-		}
+		ensure_positive(
+			"storage.filesystem",
+			&[
+				("max_memory_bytes", self.max_memory_bytes),
+				("max_operation_bytes", self.max_operation_bytes),
+				("max_snapshots", self.max_snapshots),
+				("max_conflict_window_bytes", self.max_conflict_window_bytes),
+				("max_value_bytes", self.max_value_bytes),
+				("max_pending_commits", self.max_pending_commits),
+				("max_transaction_bytes", self.max_transaction_bytes),
+				("max_unapplied_bytes", self.max_unapplied_bytes),
+				("max_rollback_bytes", self.max_rollback_bytes),
+				("max_rollback_rows", self.max_rollback_rows),
+			],
+		)?;
+		ensure_positive(
+			"storage.filesystem",
+			&[
+				("max_transaction_age_ms", self.max_transaction_age_ms),
+				("note_ttl_ms", self.note_ttl_ms),
+				("max_snapshot_age_ms", self.max_snapshot_age_ms),
+				("request_timeout_ms", self.request_timeout_ms),
+			],
+		)?;
 		Ok(())
 	}
 }
@@ -978,13 +2181,19 @@ pub struct RetentionPolicy {
 }
 impl CheckpointConfig {
 	pub fn validate(&self) -> Result<()> {
-		if !(1..=65536).contains(&self.max_named_checkpoints_per_volume)
-			|| self
-				.retention
-				.as_ref()
-				.is_some_and(|p| p.count > 1024 || (p.count > 0 && p.interval_ms == 0))
-		{
-			bail!("invalid checkpoint count or retention interval");
+		ensure!(
+			(1..=65536).contains(&self.max_named_checkpoints_per_volume),
+			"storage.checkpoints.max_named_checkpoints_per_volume must be in 1..=65536"
+		);
+		if let Some(policy) = &self.retention {
+			ensure!(
+				policy.count <= 1024,
+				"storage.checkpoints.retention.count must be at most 1024"
+			);
+			ensure!(
+				policy.count == 0 || policy.interval_ms > 0,
+				"storage.checkpoints.retention.interval_ms must be greater than 0 when retention.count is nonzero"
+			);
 		}
 		Ok(())
 	}
@@ -1011,12 +2220,17 @@ impl Default for ForkConfig {
 }
 impl ForkConfig {
 	pub fn validate(&self) -> Result<()> {
-		if self.check_grace_ms == 0
-			|| self.max_concurrent_materializations == 0
-			|| self.materialize_batch_chunks == 0
-		{
-			bail!("fork cleanup age and materialization bounds must be positive");
-		}
+		ensure_positive("storage.forks", &[("check_grace_ms", self.check_grace_ms)])?;
+		ensure_positive(
+			"storage.forks",
+			&[
+				(
+					"max_concurrent_materializations",
+					self.max_concurrent_materializations,
+				),
+				("materialize_batch_chunks", self.materialize_batch_chunks),
+			],
+		)?;
 		Ok(())
 	}
 }
@@ -1049,11 +2263,14 @@ impl EventsConfig {
 	}
 
 	pub fn validate(&self) -> Result<()> {
-		if self.shards() == 0 || self.poll_interval_ms() == 0 || self.retained_rows() == 0 {
-			bail!(
-				"events.shards, events.poll_interval_ms and events.retained_rows must be positive"
-			);
-		}
+		ensure_positive("storage.events", &[("shards", self.shards())])?;
+		ensure_positive(
+			"storage.events",
+			&[
+				("poll_interval_ms", self.poll_interval_ms()),
+				("retained_rows", self.retained_rows()),
+			],
+		)?;
 		Ok(())
 	}
 }
@@ -1152,40 +2369,40 @@ impl GroupsConfig {
 
 	pub fn validate(&self) -> Result<()> {
 		if self.max_lineage_depth() == 0 {
-			bail!("groups.max_lineage_depth must be at least 1");
+			bail!("storage.groups.max_lineage_depth must be at least 1");
 		}
 		if self.max_open_waiters_per_volume() == 0 {
-			bail!("groups.max_open_waiters_per_volume must be at least 1");
+			bail!("storage.groups.max_open_waiters_per_volume must be at least 1");
 		}
 		// A read asks for at least one fork, so a cap of zero would hold every pin forever.
 		if self.max_wanted_forks() == 0 {
-			bail!("groups.max_wanted_forks must be at least 1");
+			bail!("storage.groups.max_wanted_forks must be at least 1");
 		}
 		// Every group record read waits for a slot, so a cap of zero would read nothing.
 		if self.max_reads_in_flight() == 0 {
-			bail!("groups.max_reads_in_flight must be at least 1");
+			bail!("storage.groups.max_reads_in_flight must be at least 1");
 		}
 		// The open that follows an absent walk reads the mark, so a cap of zero would walk the
 		// lineage again on every open of a volume that does not exist at the fork.
 		if self.max_absent_lazy_forks() == 0 {
-			bail!("groups.max_absent_lazy_forks must be at least 1");
+			bail!("storage.groups.max_absent_lazy_forks must be at least 1");
 		}
 		// Every open of a grouped volume with no record needs a job, so zero would refuse them all.
 		if self.max_lazy_fork_jobs() == 0 {
-			bail!("groups.max_lazy_fork_jobs must be at least 1");
+			bail!("storage.groups.max_lazy_fork_jobs must be at least 1");
 		}
 		// A lazy fork behind an unproven parent tail parks; with no room it could only ask
 		// again on a timer.
 		if self.max_parked_lazy_fork_jobs() == 0 {
-			bail!("groups.max_parked_lazy_fork_jobs must be at least 1");
+			bail!("storage.groups.max_parked_lazy_fork_jobs must be at least 1");
 		}
 		// An archived group's loaded volumes wait for a fence, so zero would never close them.
 		if self.max_archive_fences() == 0 {
-			bail!("groups.max_archive_fences must be at least 1");
+			bail!("storage.groups.max_archive_fences must be at least 1");
 		}
 		// A read fills the cache before its answer is used, so zero would cache nothing.
 		if self.max_cached_records() == 0 {
-			bail!("groups.max_cached_records must be at least 1");
+			bail!("storage.groups.max_cached_records must be at least 1");
 		}
 		Ok(())
 	}

@@ -3,7 +3,7 @@
 //! An actor learns that its envoy no longer hosts its epoch only from whoever next needs the
 //! actor: a gateway request, or the alarm probe the actor state machine runs. Both open a UPS
 //! stream to the allocation's route; a failed open is the liveness check, and one read of the
-//! envoy's record decides whether the envoy reconnected elsewhere, is draining, or is gone.
+//! envoy's record decides whether the envoy reconnected elsewhere, is stopping, or is gone.
 use crate::commands::{EnvoyRead, is_volume_gone};
 use crate::keys::partition::{ActorVolume, EnvoyVolume};
 use crate::wire;
@@ -65,8 +65,9 @@ pub enum EnvoyCheck {
 	Newer(Route),
 	/// The envoy or its connection is gone. Reallocation stops the old epoch before replacing it.
 	Lost,
-	/// The envoy is draining.
-	Draining,
+	/// The envoy is stopping and drains the actors it holds, so the epoch ends with its stopped
+	/// report.
+	Stopping,
 }
 
 /// Reads the envoy's record once and judges it against `allocation`. Nothing is cached: each
@@ -97,14 +98,19 @@ pub async fn envoy_check(
 	let Some(envoy) = envoy else {
 		return Ok(EnvoyCheck::Lost);
 	};
-	if envoy.stopping {
-		return Ok(EnvoyCheck::Draining);
+	// A drained envoy was stopping too, but it holds no epoch any more, so nothing will report
+	// this one stopped.
+	if envoy.drained_unix_ms.is_some() {
+		return Ok(EnvoyCheck::Lost);
+	}
+	if envoy.stopping_unix_ms.is_some() {
+		return Ok(EnvoyCheck::Stopping);
 	}
 
 	let now = ctx.env().clock().observe()?.unix_ms;
 	// A threshold past the timestamp range never expires.
 	let lost_threshold_ms =
-		i64::try_from(ctx.config().pegboard().envoy_lost_threshold()).unwrap_or(i64::MAX);
+		i64::try_from(ctx.config().pegboard().node_lost_threshold()).unwrap_or(i64::MAX);
 	let heartbeat_expired = envoy.heartbeat_unix_ms.saturating_add(lost_threshold_ms) < now;
 	if !envoy.connected && heartbeat_expired {
 		return Ok(EnvoyCheck::Lost);
@@ -163,7 +169,7 @@ pub fn repair_route(
 	}));
 }
 
-/// Reports `epoch` for reallocation: lost when its envoy no longer hosts it, otherwise draining.
+/// Reports `epoch` for reallocation: lost when its envoy no longer hosts it, otherwise stopping.
 /// `group` is the group of the envoy's namespace, which holds the actor's state volume.
 /// The state machine stops a lost epoch and waits for the envoy's stopped report, or its proven
 /// absence, before starting the next, so a wrong report costs a restart, never a second writer.

@@ -15,7 +15,6 @@ use self::{
 	state::{MaintainerState, Operation},
 	types::*,
 };
-use crate::tablet_maintainer_machine::types::MAX_COLD_BYTES;
 use rivet_data::generated::depot_kv_command_v1::KvCommandResponse;
 use rivet_data::generated::depot_storage_worker_protocol_v1::{
 	RejectResponse, StorageWorkerResponse,
@@ -262,6 +261,7 @@ impl EphemeralStateMachine for TabletMaintainerMachine {
 			MaintainerTimer::Poll => "poll",
 			MaintainerTimer::TrimRetry(..) => "trim_retry",
 			MaintainerTimer::MemberRepairRetry(..) => "member_repair_retry",
+			MaintainerTimer::ColdVoterRepair => "cold_voter_repair",
 			MaintainerTimer::MaintainerLogDue => "maintainer_log_due",
 			MaintainerTimer::MemtableBudgetShed => "memtable_budget_shed",
 			MaintainerTimer::InexpressibleHoldDeadline => "inexpressible_hold_deadline",
@@ -685,6 +685,9 @@ impl EphemeralStateMachine for TabletMaintainerMachine {
 			RuntimeEvent::Timer(MaintainerTimer::MemberRepairRetry(key, worker)) => {
 				state::member_repair::retry(state, key, worker, effects)
 			}
+			RuntimeEvent::Timer(MaintainerTimer::ColdVoterRepair) => {
+				state::member_repair::cold_voter_timer_due(state, effects)
+			}
 			RuntimeEvent::Timer(MaintainerTimer::CreationExpired(key)) => {
 				state::lifecycle::creation_expired(state, key, effects);
 			}
@@ -973,7 +976,34 @@ impl EphemeralStateMachine for TabletMaintainerMachine {
 			}) {
 			anyhow::bail!("unacknowledged cold open of {key:?} outlived its pending open");
 		}
+		if let Some((key, _)) = state.loaded_volumes.iter().find(|(_, volume)| {
+			volume.abandoned_create
+				&& (volume.creation.is_some() || volume.unacknowledged_cold_open.is_some())
+		}) {
+			anyhow::bail!("abandoned create of {key:?} still carries creation or cold-open state");
+		}
+		if !lifetime_ending
+			&& let Some(key) = state
+				.operations
+				.index()
+				.forget_orphans
+				.keys()
+				.find(|key| state.pending.contains_key(&key.0.volume_key))
+		{
+			anyhow::bail!("orphan forget of {key:?} in flight alongside pending open of its key");
+		}
+		if state.phase == state::MaintainerPhase::Serving
+			&& let Some((key, _)) = state.loaded_volumes.iter().find(|(key, volume)| {
+				let id = state.volume_keys.find(key);
+				volume.members.is_empty()
+					&& !state::empty_volume_held(state, key, volume)
+					&& !id.is_some_and(|id| state.held_volumes.parked.contains_key(&id))
+					&& id.is_none_or(|id| state.idle_checks.queue.scheduled_at(&id).is_none())
+			}) {
+			anyhow::bail!("empty unheld volume {key:?} has no idle check queued");
+		}
 		state::poll::validate(state)?;
+		state::member_repair::validate(state)?;
 		state::maintainer_log::validate(state)?;
 		state::unload::validate(state)?;
 		state::filesystem::validate(state)?;
@@ -1022,7 +1052,7 @@ impl EphemeralStateMachine for TabletMaintainerMachine {
 			"request cap exceeded"
 		);
 		anyhow::ensure!(
-			state::cold::bytes(state) <= MAX_COLD_BYTES,
+			state::cold::bytes(state) <= state.config.tuning().max_cold_bytes,
 			"cold byte cap exceeded"
 		);
 		anyhow::ensure!(
@@ -1102,7 +1132,7 @@ pub(crate) fn drives(
 	state::promotion::drive(state, effects);
 	state::poll::drive(state, effects);
 	// Give the current copy round a reservation before starting more cold reads.
-	state::catch_up::drive(state, effects);
+	state::catch_up::drive_with_logs(state, effects, matches!(scope, DriveScope::Incremental));
 	// A full pass registers and marks every loaded volume after the lifecycle drives
 	// settled ownership, exactly where the incremental marks take effect.
 	match scope {
@@ -1130,7 +1160,7 @@ pub(crate) fn drives(
 		#[cfg(debug_assertions)]
 		DriveScope::Full => state::store::drive_admission(state, effects, true),
 	}
-	state::catch_up::drive(state, effects);
+	state::catch_up::drive_with_logs(state, effects, matches!(scope, DriveScope::Incremental));
 	// A fork pin the filesystem drive or a group acquire logs for a grouped volume is
 	// appended in this pass, so the volume's apply and the acquire's retry wait only for the
 	// quorum and not for the next event.
@@ -1138,6 +1168,7 @@ pub(crate) fn drives(
 	// Any drive may have rescheduled a volume's checks, so the timers follow their queue
 	// heads last.
 	state::poll::arm_head(state, effects);
+	state::member_repair::arm_cold_voters(state, effects);
 	state::filesystem::arm_retention(state, effects);
 	state::unload::arm_idle(state, effects);
 	state::holders::finish_event(state, effects);
@@ -1331,43 +1362,139 @@ fn replica_response(
 			// A forgotten replica is removed from the members only when it is the one this
 			// maintainer observes there, so an answer that arrives after a load created a newer
 			// replica on that member keeps the newer one. An absent replica names none.
-			let (answered, forgotten_incarnation) = match &result {
+			match result {
 				Ok(StorageWorkerResponse::ReplicaStateResponse(response)) => {
-					(true, Some(response.state.replica_incarnation))
+					crate::metrics::TABLET_ORPHAN_FORGETS
+						.with_label_values(&["forgotten"])
+						.inc();
+					let same_replica = state
+						.loaded_volumes
+						.get(&key)
+						.and_then(|volume| volume.members.get(&worker))
+						.is_some_and(|member| {
+							member.replica_incarnation == response.state.replica_incarnation
+						});
+					if same_replica {
+						state::member_removed(state, &key, &worker, Some("orphan_forget"), effects);
+					} else {
+						state::try_release_empty_volume(state, &key, "orphan_forget", effects);
+					}
+					state::opening::collect_orphans(
+						state,
+						"forget",
+						state::opening::OrphanScan::Volumes(vec![key]),
+						effects,
+					);
 				}
 				Ok(StorageWorkerResponse::RejectResponse(RejectResponse::VolumeNotLoaded)) => {
-					(true, None)
+					crate::metrics::TABLET_ORPHAN_FORGETS
+						.with_label_values(&["not_loaded"])
+						.inc();
+					state::member_removed(state, &key, &worker, Some("orphan_forget"), effects);
+					state::opening::collect_orphans(
+						state,
+						"forget",
+						state::opening::OrphanScan::Volumes(vec![key]),
+						effects,
+					);
 				}
-				Ok(_) | Err(_) => (false, None),
-			};
-			if answered {
-				if let Some(volume) = state.loaded_volumes.get_mut(&key) {
-					let same_replica = match forgotten_incarnation {
-						Some(incarnation) => volume
-							.members
-							.get(&worker)
-							.is_some_and(|member| member.replica_incarnation == incarnation),
-						None => true,
+				Ok(StorageWorkerResponse::RejectResponse(RejectResponse::AppendedMismatch(
+					refusal,
+				))) => {
+					let label = if refusal.state.lost_entries {
+						"lost_entries"
+					} else if refusal.state.appended == refusal.state.cold {
+						"claim_changed"
+					} else {
+						"mismatch"
 					};
-					if same_replica {
-						volume.members.remove(&worker);
+					crate::metrics::TABLET_ORPHAN_FORGETS
+						.with_label_values(&[label])
+						.inc();
+					tracing::warn!(
+						tablet_id = %uuid::Uuid::from_bytes(state.tablet.id),
+						volume = ?key,
+						member = %worker,
+						reason = label,
+						appended_seq = refusal.state.appended.volume_seq,
+						cold_seq = refusal.state.cold.volume_seq,
+						lost_entries = refusal.state.lost_entries,
+						"conditional orphan forget refused; observing updated replica state"
+					);
+					state.orphan_backlog.remove(&key);
+					if state.members().contains(&worker) {
+						state::cold::observe(state, &key, worker, refusal.state);
+						if let Some(volume) = state.loaded_volumes.get_mut(&key) {
+							volume.last_activity = state.now_boot_ms;
+						}
+						state::unload::track_idle(state, &key);
+					} else {
+						state::try_release_empty_volume(
+							state,
+							&key,
+							"orphan_forget_removed",
+							effects,
+						);
 					}
-					if volume.members.is_empty() {
-						state::filesystem::forget(state, &key, effects);
-						state.remove_loaded_volume(&key);
+					// Drain any other deferred orphans now that a forget slot opened, without
+					// re-queuing this volume into the 1s retry loop.
+					state::opening::collect_orphans(
+						state,
+						"forget",
+						state::opening::OrphanScan::Volumes(Vec::new()),
+						effects,
+					);
+				}
+				Ok(StorageWorkerResponse::RejectResponse(
+					RejectResponse::VolumeLogReplicaDeleted(refusal),
+				)) => {
+					crate::metrics::TABLET_ORPHAN_FORGETS
+						.with_label_values(&["deleted"])
+						.inc();
+					state.orphan_backlog.remove(&key);
+					if state.members().contains(&worker) {
+						state::cold::observe(state, &key, worker, refusal.state);
+					} else {
+						state::try_release_empty_volume(
+							state,
+							&key,
+							"orphan_forget_removed",
+							effects,
+						);
+					}
+					state::opening::collect_orphans(
+						state,
+						"forget",
+						state::opening::OrphanScan::Volumes(Vec::new()),
+						effects,
+					);
+				}
+				Ok(_) | Err(_) => {
+					crate::metrics::TABLET_ORPHAN_FORGETS
+						.with_label_values(&["failed"])
+						.inc();
+					if state.members().contains(&worker) {
+						// The retry examines only the volumes waiting in the backlog.
+						state.orphan_backlog.insert(key);
+						effects.arm_timer_after(
+							MaintainerTimer::OrphanSweep,
+							state.config.tuning().retry_ms,
+						);
+					} else {
+						state::try_release_empty_volume(
+							state,
+							&key,
+							"orphan_forget_removed",
+							effects,
+						);
+						state::opening::collect_orphans(
+							state,
+							"forget",
+							state::opening::OrphanScan::Volumes(Vec::new()),
+							effects,
+						);
 					}
 				}
-				state::opening::collect_orphans(
-					state,
-					"forget",
-					state::opening::OrphanScan::Volumes(vec![key]),
-					effects,
-				);
-			} else {
-				// The retry examines only the volumes waiting in the backlog.
-				state.orphan_backlog.insert(key);
-				effects
-					.arm_timer_after(MaintainerTimer::OrphanSweep, state.config.tuning().retry_ms);
 			}
 		}
 		Operation::PendingWork { .. }

@@ -111,6 +111,18 @@ impl Drop for ConfigRuntime {
 		self.executor.cancel();
 	}
 }
+/// The runner bounds that `runtime.cluster_config_*` select. `ConfigRuntime::start` validates
+/// them, and config validation already rejects zero.
+pub fn settings(config: &Config) -> Settings {
+	let runtime = &config.runtime;
+	Settings {
+		io_timeout_ms: runtime.cluster_config_io_timeout_ms(),
+		retry_delay_ms: runtime.cluster_config_retry_ms(),
+		refresh_interval_ms: runtime.cluster_config_refresh_interval_ms(),
+		operation_timeout_ms: runtime.cluster_config_operation_timeout_ms(),
+	}
+}
+
 /// Bootstrap and CLI operations share the same core but own bounded, short-lived runners.
 pub(crate) async fn run_once(
 	env: Arc<dyn Env>,
@@ -118,7 +130,8 @@ pub(crate) async fn run_once(
 	current: &Config,
 	purpose: Purpose,
 ) -> Result<()> {
-	let runtime = ConfigRuntime::start(env, store, current.clone(), purpose, Settings::default())?;
+	let settings = settings(current);
+	let runtime = ConfigRuntime::start(env, store, current.clone(), purpose, settings)?;
 	let result = runtime.completed().await;
 	let closed = runtime.close().await;
 	result.and(closed)

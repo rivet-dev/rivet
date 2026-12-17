@@ -64,6 +64,11 @@ pub struct VolumeClientConfig {
 	/// Codec for mutation payloads before they are logged. Each entry records its codec, so a
 	/// change applies to new writes and every older entry stays readable. Defaults to LZ4.
 	pub payload_codec: rivet_data::generated::depot_log_shard_v1::PayloadCodec,
+	/// First wait of a replica repair's doubling backoff, in milliseconds. Each failed attempt
+	/// doubles it, at most six times, and `repair_backoff_max_ms` caps the result. Defaults to 50.
+	pub repair_backoff_base_ms: u64,
+	/// Longest wait of a replica repair's doubling backoff, in milliseconds. Defaults to 3000.
+	pub repair_backoff_max_ms: u64,
 }
 
 impl Default for VolumeClientConfig {
@@ -83,6 +88,8 @@ impl Default for VolumeClientConfig {
 			compact_after_quiet_ms: 60_000,
 			max_initial_bytes: 256 * 1024,
 			payload_codec: rivet_data::generated::depot_log_shard_v1::PayloadCodec::Lz4,
+			repair_backoff_base_ms: rivet_config_defaults::volume_client::REPAIR_BACKOFF_BASE_MS,
+			repair_backoff_max_ms: rivet_config_defaults::volume_client::REPAIR_BACKOFF_MAX_MS,
 		}
 	}
 }

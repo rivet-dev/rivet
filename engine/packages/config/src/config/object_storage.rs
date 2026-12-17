@@ -1,3 +1,6 @@
+use std::time::Duration;
+
+use anyhow::{Result, ensure};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
@@ -29,6 +32,26 @@ pub struct ObjectStorageConfig {
 	/// which extends `write_first_attempt_ms` by the body's size. Default 8 MiB/s.
 	#[serde(default)]
 	pub write_first_attempt_bytes_per_second: Option<u64>,
+	/// Milliseconds the object-store client allows one request attempt, from connecting until
+	/// the response body ends. Must be greater than 0 when set. Unset keeps the client library's
+	/// default of 30000 ms (30 s) and any value its environment variables set.
+	#[serde(default)]
+	pub request_timeout_ms: Option<u64>,
+	/// Milliseconds the object-store client allows one connection attempt. Must be greater than 0
+	/// when set. Unset keeps the client library's default of 5000 ms (5 s) and any value its
+	/// environment variables set.
+	#[serde(default)]
+	pub connect_timeout_ms: Option<u64>,
+	/// Times the object-store client retries a failed request. Must be at least 1 when set,
+	/// because a small request cut off by its short first attempt relies on a retry. Unset keeps
+	/// the client library's default of 10.
+	#[serde(default)]
+	pub max_retries: Option<usize>,
+	/// Milliseconds after a request's first attempt past which the object-store client starts
+	/// no further retry. Must be greater than 0 when set. Unset keeps the client library's
+	/// default of 180000 ms (3 minutes).
+	#[serde(default)]
+	pub retry_timeout_ms: Option<u64>,
 }
 
 impl ObjectStorageConfig {
@@ -49,6 +72,46 @@ impl ObjectStorageConfig {
 		self.write_first_attempt_bytes_per_second
 			.filter(|rate| *rate > 0)
 			.unwrap_or(8 * 1024 * 1024)
+	}
+
+	/// The configured per-attempt request timeout, or `None` to keep the client's own.
+	pub fn request_timeout(&self) -> Option<Duration> {
+		self.request_timeout_ms.map(Duration::from_millis)
+	}
+
+	/// The configured connect timeout, or `None` to keep the client's own.
+	pub fn connect_timeout(&self) -> Option<Duration> {
+		self.connect_timeout_ms.map(Duration::from_millis)
+	}
+
+	/// The configured retry count, or `None` to keep the client's own.
+	pub fn max_retries(&self) -> Option<usize> {
+		self.max_retries
+	}
+
+	/// The configured retry window, or `None` to keep the client's own.
+	pub fn retry_timeout(&self) -> Option<Duration> {
+		self.retry_timeout_ms.map(Duration::from_millis)
+	}
+
+	pub fn validate(&self) -> Result<()> {
+		ensure!(
+			self.request_timeout_ms != Some(0),
+			"object_storage.request_timeout_ms must be greater than 0"
+		);
+		ensure!(
+			self.connect_timeout_ms != Some(0),
+			"object_storage.connect_timeout_ms must be greater than 0"
+		);
+		ensure!(
+			self.max_retries != Some(0),
+			"object_storage.max_retries must be greater than 0"
+		);
+		ensure!(
+			self.retry_timeout_ms != Some(0),
+			"object_storage.retry_timeout_ms must be greater than 0"
+		);
+		Ok(())
 	}
 }
 

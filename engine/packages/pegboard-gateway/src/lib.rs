@@ -16,9 +16,11 @@ mod route_handles;
 mod routes;
 mod start_wait;
 pub mod start_waits;
+pub mod websocket_drain;
 mod websocket_tunnel;
 
 pub use retry_budget::{Refusal, Retries, RetryBudget, legacy_actor_moving_error};
+pub use websocket_drain::{WebSocketDrainHandle, WebSocketDrainShutdown, WebSocketDrains};
 
 /// The process's start waits, shared by every gateway request. Building them starts nothing:
 /// each wait subscribes for its notices when a request creates it, and the waiting requests
@@ -56,6 +58,17 @@ pub fn router_with_retry_budget(
 	waits: &std::sync::Arc<start_waits::StartWaits>,
 	budget: std::sync::Arc<RetryBudget>,
 ) -> Router {
+	let ws_drains = WebSocketDrains::from_config(ctx);
+	router_with_services(ctx, waits, budget, ws_drains)
+}
+
+/// Constructed by guard with shared retry budget and WebSocket shutdown drain coordinator.
+pub fn router_with_services(
+	ctx: &EngineContext,
+	waits: &std::sync::Arc<start_waits::StartWaits>,
+	budget: std::sync::Arc<RetryBudget>,
+	ws_drains: WebSocketDrains,
+) -> Router {
 	Router::new()
 		// Nesting to allow us to extract the raw user path
 		.nest(
@@ -70,6 +83,7 @@ pub fn router_with_retry_budget(
 		.layer(axum::Extension(waits.clone()))
 		// Retries of refused requests across this process share one budget.
 		.layer(axum::Extension(budget))
+		.layer(axum::Extension(ws_drains))
 		// Requests that resolve in `default` without naming a namespace share one warning
 		// interval across this process.
 		.layer(axum::Extension(std::sync::Arc::new(

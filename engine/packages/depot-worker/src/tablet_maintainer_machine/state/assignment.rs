@@ -69,10 +69,59 @@ pub(crate) fn update(state: &mut MaintainerState, tablet: Tablet, effects: &mut 
 	catch_up::cancel_report(state, effects);
 	super::stop::cancel(state, effects);
 	let previous = state.members();
-	let replaced = membership::destinations(&tablet.replica_set) != previous;
+	let next_members = membership::destinations(&tablet.replica_set);
+	let replaced = next_members != previous;
+	if replaced {
+		// Preserve any voter-quorum commit proof before replacing the replica set and
+		// pruning observations of removed workers (such as an aborted learner or a
+		// member that completed leaving in Joint -> Stable).
+		let affected: Vec<depot_types::VolumeLogKey> = state
+			.loaded_volumes
+			.iter()
+			.filter(|(_, volume)| {
+				volume
+					.members
+					.keys()
+					.any(|worker| !next_members.contains(worker))
+			})
+			.map(|(key, _)| key.clone())
+			.collect();
+		for key in &affected {
+			super::filesystem::raise_committed_floor(state, key);
+		}
+	}
 	state.tablet = tablet;
-	if replaced && state.phase == MaintainerPhase::Serving {
-		super::unload::members_changed(state, &previous, effects);
+	if replaced {
+		let members = state.members();
+		if state.phase == MaintainerPhase::Serving {
+			super::unload::members_changed(state, &previous, effects);
+		}
+		let pruned: Vec<depot_types::VolumeLogKey> = state
+			.loaded_volumes
+			.iter_mut()
+			.filter_map(|(key, volume)| {
+				let before = volume.members.len();
+				volume.members.retain(|worker, _| members.contains(worker));
+				if volume.members.len() < before {
+					Some(key.clone())
+				} else {
+					None
+				}
+			})
+			.collect();
+		for key in pruned {
+			if !state
+				.loaded_volumes
+				.get(&key)
+				.is_some_and(super::LoadedVolume::is_deleted)
+			{
+				state.deletion_candidates.remove(&key);
+			}
+			super::holders::claim_observed(state, &key);
+			if state.phase == MaintainerPhase::Serving {
+				super::try_release_empty_volume(state, &key, "assignment_prune", effects);
+			}
+		}
 	}
 	if state.phase == MaintainerPhase::Serving {
 		super::filesystem::mark_all(state);
@@ -88,6 +137,7 @@ pub(crate) fn update(state: &mut MaintainerState, tablet: Tablet, effects: &mut 
 	// New members have never been observed, so every volume returns to the base interval.
 	super::poll::reset_all(state);
 	super::promotion::reset(state, effects);
+	super::member_repair::assignment_updated(state, effects);
 	state.catch_up = catch_up::CatchUpCycle::Idle;
 	state.membership_goals.clear();
 	state.membership_checks = Default::default();

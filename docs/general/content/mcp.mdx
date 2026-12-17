@@ -15,14 +15,14 @@ The hosted endpoint is `https://mcp.rivet.dev/mcp`. When a hosted client connect
 
 ### Connect to a self-hosted control plane
 
-The hosted endpoint reaches only Rivet Cloud, and the Local tab sends no token, so neither works with a self-hosted control plane that has `auth.admin_token` set. Run the MCP server yourself with the `direct` target, and pass an [endpoint URL](/docs/endpoints) with your namespace and token:
+The hosted endpoint reaches only Rivet Cloud, and the Local tab sends no token, so neither works with a self-hosted control plane that has `auth.admin_token` set. Run the MCP server yourself and pass an [endpoint URL](/docs/endpoints) with your namespace and token:
 
 ```json
 {
   "mcpServers": {
     "rivet": {
       "command": "npx",
-      "args": ["-y", "@rivet-dev/mcp", "--target", "direct"],
+      "args": ["-y", "@rivet-dev/mcp"],
       "env": {
         "RIVET_ENDPOINT": "https://my-namespace:<token>@rivet.example.com"
       }
@@ -33,8 +33,8 @@ The hosted endpoint reaches only Rivet Cloud, and the Local tab sends no token, 
 
 - Use your namespace slug and admin token. Keep the URL in `env`, not in `args`, so the token stays out of process listings.
 - The server must reach the control plane from where your client runs. For a private control plane, port-forward and use the forwarded address, such as `http://my-namespace:<token>@127.0.0.1:6420`.
-- A `direct` connection is read-only. Add `--allow-write` to `args` to let it call actions and change Actors.
-- Use `--target local` only for a control plane on your own machine with no authentication. It sends no token and allows writes.
+- The connection is read-only. Add `--allow-write` to `args` to let it call actions and change Actors.
+- Instead of putting them in the URL, you can set the namespace and token with `RIVET_NAMESPACE` and `RIVET_TOKEN`. Values in the URL take precedence.
 
 ## Control access
 

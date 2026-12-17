@@ -19,10 +19,7 @@ use super::{MaintainerState, Operation, filesystem::LatestBarrier};
 use crate::tablet_maintainer_machine::{
 	Effects,
 	effect::MaintainerEffect,
-	types::{
-		CLOSE_NOTICE_WAIT_MS, FORK_PIN_ROW_VERSION, GROUP_READ_MAX_CHILDREN, GroupChildren,
-		MaintainerTimer, OpId,
-	},
+	types::{FORK_PIN_ROW_VERSION, GROUP_READ_MAX_CHILDREN, GroupChildren, MaintainerTimer, OpId},
 };
 use depot_fs_core::{FsForkGroup, FsForkSelector, FsForkSpec, keys::slatedb::Scope};
 use depot_types::VolumeLogKey;
@@ -34,10 +31,6 @@ use rivet_data::generated::{
 use rivet_keys::keys::codec::GroupId;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
-
-/// The longest a failed group read waits before it is tried again. Each failure in a row
-/// doubles the wait from the tuning's `retry_ms` up to this.
-const GROUP_READ_MAX_BACKOFF_MS: u64 = 30_000;
 
 /// How many reads `drive` starts from the first lane before it starts one from the background
 /// lane, while both lanes hold entries. Background reads go after the reads that hold applies
@@ -1502,14 +1495,19 @@ pub(crate) fn read_completed(
 			// starts at that window rather than at the longer retry for an unreachable volume:
 			// opens of the group's absent volumes wait for this read.
 			let retry_ms = if lagging_without_record {
-				CLOSE_NOTICE_WAIT_MS.min(state.config.tuning().retry_ms)
+				state
+					.config
+					.tuning()
+					.close_notice_wait_ms
+					.min(state.config.tuning().retry_ms)
 			} else {
 				state.config.tuning().retry_ms
 			};
+			let max_backoff_ms = state.config.tuning().group_read_max_backoff_ms;
 			let backoff_ms = |failures: u32| {
 				retry_ms
 					.saturating_mul(1u64 << failures.saturating_sub(1).min(16))
-					.min(GROUP_READ_MAX_BACKOFF_MS.max(retry_ms))
+					.min(max_backoff_ms.max(retry_ms))
 			};
 			let delay_ms = backoff_ms(entry.failed_reads);
 			let reached_cap =
@@ -1517,7 +1515,7 @@ pub(crate) fn read_completed(
 			// A lagging answer is expected for one close-notice window, so only one that keeps
 			// lagging up to the cap warns.
 			let warn_first = entry.failed_reads == 1 && !lagging_without_record;
-			if warn_first || (reached_cap && delay_ms >= GROUP_READ_MAX_BACKOFF_MS) {
+			if warn_first || (reached_cap && delay_ms >= max_backoff_ms) {
 				tracing::warn!(
 					%error,
 					group = ?uuid::Uuid::from_bytes(group),

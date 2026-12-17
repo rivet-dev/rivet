@@ -26,6 +26,18 @@ pub struct IngressDrain(Arc<Inner>);
 pub struct IngressGuard(Arc<Inner>);
 
 impl IngressDrain {
+	/// Returns the number of currently active admitted owners.
+	pub fn active(&self) -> usize {
+		self.0.state.lock().expect("ingress state poisoned").active
+	}
+
+	/// Stops new owners from entering and returns how many owners are currently active.
+	pub fn close(&self) -> usize {
+		let mut state = self.0.state.lock().expect("ingress state poisoned");
+		state.closed = true;
+		state.active
+	}
+
 	pub fn enter(&self) -> Option<IngressGuard> {
 		let mut state = self.0.state.lock().expect("ingress state poisoned");
 		if state.closed {

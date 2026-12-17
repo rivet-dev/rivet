@@ -396,6 +396,18 @@ pub struct LogShardConfig {
 	/// comes back. Keep it above the transport timeout (`volume_request_timeout_ms`, 5 s by
 	/// default); below it, notices still arrive but every slow one is resent.
 	pub notice_timeout_ms: u64,
+	/// Backoff after the first failed notice to a maintainer worker. Each further consecutive
+	/// failure doubles it, up to `notice_retry_max_ms`. Must be positive.
+	pub notice_retry_base_ms: u64,
+	/// Longest backoff between notices to a maintainer worker that keeps failing, so a worker
+	/// that is gone costs one request per this interval until the routing view drops it. Must
+	/// be at least `notice_retry_base_ms`.
+	pub notice_retry_max_ms: u64,
+	/// How long a disk write must run before its bytes over its duration bound the disk's
+	/// rate. A write's bytes over its time never exceed the disk's rate, but for a short write
+	/// the time is mostly sync latency, so only a write this slow is evidence. A healthy disk
+	/// writes even a full 16 MiB write faster than the default. Must be positive.
+	pub slow_write_ms: u64,
 	/// Longest time a submitted request other than an append may wait in the inbox before the
 	/// core sees it. A request that waited longer is refused `Overloaded` before any work, so a
 	/// busy runner sheds load instead of letting queueing pass the volume client's quorum
@@ -457,10 +469,14 @@ impl Default for LogShardConfig {
 			release_idle_payloads_after_ms: 5_000,
 			max_disk_reads: 256,
 			disk_read_concurrency: 8,
-			append_notice_delay_ms: 100,
-			max_notice_entry_bytes: 64 * 1024,
-			max_notice_request_entry_bytes: 1024 * 1024,
-			notice_timeout_ms: 10_000,
+			append_notice_delay_ms: rivet_config_defaults::log_shard::APPEND_NOTICE_DELAY_MS,
+			max_notice_entry_bytes: rivet_config_defaults::log_shard::MAX_NOTICE_ENTRY_BYTES,
+			max_notice_request_entry_bytes:
+				rivet_config_defaults::log_shard::MAX_NOTICE_REQUEST_ENTRY_BYTES,
+			notice_timeout_ms: rivet_config_defaults::log_shard::NOTICE_TIMEOUT_MS,
+			notice_retry_base_ms: rivet_config_defaults::log_shard::NOTICE_RETRY_BASE_MS,
+			notice_retry_max_ms: rivet_config_defaults::log_shard::NOTICE_RETRY_MAX_MS,
+			slow_write_ms: rivet_config_defaults::log_shard::SLOW_WRITE_MS,
 			max_admission_wait_ms: 1_000,
 			max_append_admission_wait_ms: 1_800,
 			overload_retry_after_ms: 100,

@@ -19,7 +19,10 @@ use super::{
 };
 use crate::tablet_maintainer_machine::{Effects, effect::MaintainerEffect, types::MaintainerTimer};
 use depot_types::VolumeLogKey;
-use rivet_data::generated::shared_depot_types_v1::VolumeHolder;
+use rivet_data::generated::{
+	shared_depot_fs_v2::FsVolumeStatus,
+	shared_depot_types_v1::{VolumeHolder, VolumeLogReplicaStatus},
+};
 use rivet_state_machine::IndexedDeadlineQueue;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -118,6 +121,88 @@ pub(crate) fn parked(state: &MaintainerState, key: &VolumeLogKey, volume: &Loade
 		(Some(parked), Some(holder)) => parked.holder == HolderKey::of(&holder),
 		(Some(_), None) | (None, Some(_)) | (None, None) => false,
 	}
+}
+
+/// Whether `key` is a proved cold-only minority that may skip holder parking and wait for its
+/// idle deadline for conditional orphan cleanup instead.
+///
+/// Requires `orphans_provable` (`Stable` with all current members listed), fewer than a quorum of
+/// members, a live `stored_row` for this exact incarnation covering `committed_prefix`, and every
+/// observed member intact at exactly `row.cold` with no entries or known commits above it.
+pub(crate) fn can_skip_minority_cold_park(
+	state: &MaintainerState,
+	key: &VolumeLogKey,
+	volume: &LoadedVolume,
+) -> bool {
+	if !super::opening::orphans_provable(state)
+		|| super::membership::quorum(&state.tablet.replica_set, |worker| {
+			volume.members.contains_key(worker)
+		}) || volume.members.is_empty()
+		|| volume.creation.is_some()
+		|| volume.unacknowledged_cold_open.is_some()
+		|| volume.is_deleted()
+		|| state.pending.contains_key(&key.0.volume_key)
+		|| state.unloading.contains_key(key)
+		|| state.deleting.contains_key(key)
+		|| state.deletion_candidates.contains(key)
+		|| super::deletion::holds_key(state, &key.0.volume_key)
+		|| super::filesystem::is_record_missing(state, key)
+		|| state
+			.loaded_volumes
+			.range(super::incarnations(&key.0.volume_key))
+			.any(|(other, candidate)| {
+				candidate
+					.row(other)
+					.is_some_and(|row| row.status == FsVolumeStatus::Deleted)
+			}) {
+		return false;
+	}
+	let row = match &volume.stored_row {
+		super::StoredRow::Present(row) => row,
+		super::StoredRow::Unknown | super::StoredRow::Absent | super::StoredRow::Lost => {
+			return false;
+		}
+	};
+	if row.status != FsVolumeStatus::Live || row.volume_incarnation != key.0.volume_incarnation {
+		return false;
+	}
+	let committed = super::filesystem::committed_prefix(state, key);
+	if row.cold.volume_seq < committed.volume_seq || row.cold.client_epoch < committed.client_epoch
+	{
+		return false;
+	}
+	volume.members.values().all(|replica| {
+		replica.status != VolumeLogReplicaStatus::Deleted
+			&& !replica.lost_entries
+			&& replica.appended == replica.cold
+			&& replica.cold == row.cold
+			&& replica.known_committed_volume_seq <= row.cold.volume_seq
+	})
+}
+
+/// Whether `key` is a cold-only minority whose `stored_row` is unknown (for example after a
+/// maintainer handoff) so it stays parked under its live holder instead of reading the cold store.
+pub(crate) fn is_post_handoff_cold_minority_without_row(
+	state: &MaintainerState,
+	volume: &LoadedVolume,
+) -> bool {
+	let unknown_stored_row = match &volume.stored_row {
+		super::StoredRow::Unknown => true,
+		super::StoredRow::Absent | super::StoredRow::Present(_) | super::StoredRow::Lost => false,
+	};
+	super::opening::orphans_provable(state)
+		&& !super::membership::quorum(&state.tablet.replica_set, |worker| {
+			volume.members.contains_key(worker)
+		}) && !volume.members.is_empty()
+		&& unknown_stored_row
+		&& volume.creation.is_none()
+		&& volume.unacknowledged_cold_open.is_none()
+		&& !volume.is_deleted()
+		&& volume.members.values().all(|replica| {
+			replica.status != VolumeLogReplicaStatus::Deleted
+				&& !replica.lost_entries
+				&& replica.appended == replica.cold
+		})
 }
 
 /// Moves a parked volume to the process a newer observed claim names: out of the old

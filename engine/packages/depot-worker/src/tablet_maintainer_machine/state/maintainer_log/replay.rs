@@ -388,15 +388,16 @@ pub(crate) fn durable_cold(state: &MaintainerState, key: &VolumeLogKey) -> u64 {
 			state
 				.loaded_volumes
 				.get(key)
-				.and_then(|loaded| loaded.stored_row.as_ref())
+				.and_then(|loaded| loaded.stored_row.as_record())
 				.map_or(0, |row| row.cold.volume_seq)
 		};
 	}
 	match state.loaded_volumes.get(key) {
-		Some(loaded) => loaded
-			.stored_row
-			.as_ref()
-			.map_or(0, |row| row.cold.volume_seq),
+		Some(loaded) => match &loaded.stored_row {
+			super::super::StoredRow::Present(row) => row.cold.volume_seq,
+			super::super::StoredRow::Lost => u64::MAX,
+			super::super::StoredRow::Unknown | super::super::StoredRow::Absent => 0,
+		},
 		None => u64::MAX,
 	}
 }

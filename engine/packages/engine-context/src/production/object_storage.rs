@@ -37,8 +37,10 @@ pub struct ObjectStores {
 /// and apply durable dynamic config.
 pub fn create_object_stores(config: &Config) -> Result<ObjectStores> {
 	let storage = config.object_storage();
+	storage.validate()?;
 	let policy = RequestPolicy::Retrying {
 		first_attempts: first_attempt_deadlines(storage),
+		overrides: ClientOverrides::from_config(storage),
 	};
 	// Every production request is timed at this adapter boundary.
 	let primary = depot_worker::object_store_metrics::InstrumentedObjectStore::wrap(
@@ -96,6 +98,57 @@ pub fn create_diagnostic_object_stores(config: &Config) -> Result<ObjectStores> 
 	})
 }
 
+/// Client settings the operator set for the engine's retrying stores. Each unset value leaves
+/// the client's own default, including any value its environment variables set, untouched.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct ClientOverrides {
+	request_timeout: Option<Duration>,
+	connect_timeout: Option<Duration>,
+	max_retries: Option<usize>,
+	retry_timeout: Option<Duration>,
+}
+
+impl ClientOverrides {
+	fn from_config(storage: &ObjectStorageConfig) -> Self {
+		Self {
+			request_timeout: storage.request_timeout(),
+			connect_timeout: storage.connect_timeout(),
+			max_retries: storage.max_retries(),
+			retry_timeout: storage.retry_timeout(),
+		}
+	}
+
+	/// The client settings to apply and the retry configuration to replace the builder's
+	/// default with, or `None` when no retry value is set.
+	fn client_settings(self) -> (Vec<(ClientConfigKey, String)>, Option<RetryConfig>) {
+		let mut settings = Vec::new();
+		if let Some(timeout) = self.request_timeout {
+			settings.push((ClientConfigKey::Timeout, duration_setting(timeout)));
+		}
+		if let Some(timeout) = self.connect_timeout {
+			settings.push((ClientConfigKey::ConnectTimeout, duration_setting(timeout)));
+		}
+
+		let retry = match (self.max_retries, self.retry_timeout) {
+			(None, None) => None,
+			(max_retries, retry_timeout) => {
+				let defaults = RetryConfig::default();
+				Some(RetryConfig {
+					max_retries: max_retries.unwrap_or(defaults.max_retries),
+					retry_timeout: retry_timeout.unwrap_or(defaults.retry_timeout),
+					..defaults
+				})
+			}
+		};
+		(settings, retry)
+	}
+}
+
+/// A duration as the object-store client's configuration parser reads it.
+fn duration_setting(duration: Duration) -> String {
+	format!("{}ms", duration.as_millis())
+}
+
 fn first_attempt_deadlines(storage: &ObjectStorageConfig) -> FirstAttemptDeadlines {
 	FirstAttemptDeadlines {
 		read: storage.read_first_attempt_ms().map(Duration::from_millis),
@@ -125,8 +178,10 @@ pub fn create_canary_object_store(
 enum RequestPolicy {
 	/// `object_store`'s own retry loop and client timeouts, as the engine runs them, with a
 	/// short first attempt for small requests that the retry loop retries on a cut-off.
+	/// `overrides` replaces only the client settings the operator set.
 	Retrying {
 		first_attempts: FirstAttemptDeadlines,
+		overrides: ClientOverrides,
 	},
 	/// One attempt, with connect and request timeouts of `timeout`.
 	SingleAttempt { timeout: Duration },
@@ -134,13 +189,13 @@ enum RequestPolicy {
 
 impl RequestPolicy {
 	/// Client settings to apply, as `(key, value)` pairs, and the retry configuration to
-	/// replace the builder's default with. `Retrying` changes nothing, so environment
-	/// configuration read by `from_env` stays in effect.
-	fn client_settings(self) -> Option<(Vec<(ClientConfigKey, String)>, RetryConfig)> {
+	/// replace the builder's default with. `Retrying` changes only what the operator set, so
+	/// environment configuration read by `from_env` otherwise stays in effect.
+	fn client_settings(self) -> (Vec<(ClientConfigKey, String)>, Option<RetryConfig>) {
 		match self {
-			RequestPolicy::Retrying { .. } => None,
+			RequestPolicy::Retrying { overrides, .. } => overrides.client_settings(),
 			RequestPolicy::SingleAttempt { timeout } => {
-				let timeout = format!("{}ms", timeout.as_millis());
+				let timeout = duration_setting(timeout);
 				let settings = vec![
 					(ClientConfigKey::Timeout, timeout.clone()),
 					(ClientConfigKey::ConnectTimeout, timeout),
@@ -149,7 +204,7 @@ impl RequestPolicy {
 					max_retries: 0,
 					..RetryConfig::default()
 				};
-				Some((settings, retry))
+				(settings, Some(retry))
 			}
 		}
 	}
@@ -158,7 +213,7 @@ impl RequestPolicy {
 	/// it never cuts an attempt short.
 	fn connector(self) -> InstrumentedHttpConnector {
 		match self {
-			RequestPolicy::Retrying { first_attempts } => {
+			RequestPolicy::Retrying { first_attempts, .. } => {
 				InstrumentedHttpConnector::with_short_first_attempts(first_attempts)
 			}
 			RequestPolicy::SingleAttempt { .. } => InstrumentedHttpConnector::default(),
@@ -196,7 +251,7 @@ fn build_object_store(
 	config: &ObjectStoreBackend,
 	policy: RequestPolicy,
 ) -> Result<Arc<dyn ObjectStore>> {
-	let client_settings = policy.client_settings();
+	let (client_settings, retry) = policy.client_settings();
 	match config {
 		ObjectStoreBackend::InMemory => Ok(Arc::new(InMemory::new())),
 		ObjectStoreBackend::FileSystem(local) => Ok(LocalObjectStore::open(&local.path)?),
@@ -207,10 +262,10 @@ fn build_object_store(
 			if let Some(key) = &gcs.service_account_key {
 				builder = builder.with_service_account_key(key.read());
 			}
-			if let Some((settings, retry)) = client_settings {
-				for (key, value) in settings {
-					builder = builder.with_config(GoogleConfigKey::Client(key), value);
-				}
+			for (key, value) in client_settings {
+				builder = builder.with_config(GoogleConfigKey::Client(key), value);
+			}
+			if let Some(retry) = retry {
 				builder = builder.with_retry(retry);
 			}
 			let store = builder.build()?.with_generation_etags();
@@ -228,10 +283,10 @@ fn build_object_store(
 			if let Some(access_key) = &azure.access_key {
 				builder = builder.with_access_key(access_key.read());
 			}
-			if let Some((settings, retry)) = client_settings {
-				for (key, value) in settings {
-					builder = builder.with_config(AzureConfigKey::Client(key), value);
-				}
+			for (key, value) in client_settings {
+				builder = builder.with_config(AzureConfigKey::Client(key), value);
+			}
+			if let Some(retry) = retry {
 				builder = builder.with_retry(retry);
 			}
 			let store = builder.build()?;
@@ -257,10 +312,10 @@ fn build_object_store(
 			if let Some(secret_access_key) = &s3.secret_access_key {
 				builder = builder.with_secret_access_key(secret_access_key.read());
 			}
-			if let Some((settings, retry)) = client_settings {
-				for (key, value) in settings {
-					builder = builder.with_config(AmazonS3ConfigKey::Client(key), value);
-				}
+			for (key, value) in client_settings {
+				builder = builder.with_config(AmazonS3ConfigKey::Client(key), value);
+			}
+			if let Some(retry) = retry {
 				builder = builder.with_retry(retry);
 			}
 			validate_s3_endpoint(&builder)?;

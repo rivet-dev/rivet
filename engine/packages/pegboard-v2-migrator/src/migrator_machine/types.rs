@@ -55,6 +55,17 @@ pub struct Settings {
 	pub max_copy_bytes_per_sec: u64,
 	/// Candidates asked of V2 per listing request, 1 to 500.
 	pub candidates_page_limit: u32,
+	/// Timeout of one effect other than a copy.
+	pub io_timeout_ms: u64,
+	/// Timeout of one copy, long enough for the largest admitted actor at a modest rate.
+	pub copy_timeout_ms: u64,
+	/// Backoff after a first failure, doubled per further failure up to `retry_max_ms`.
+	pub retry_base_ms: u64,
+	/// Longest backoff, and the cap on a storage refusal's retry hint. At least `retry_base_ms`.
+	pub retry_max_ms: u64,
+	/// Operator-requested actors in flight at once, beyond `max_in_flight`. A script that migrates
+	/// one actor at a time and waits for each uses one.
+	pub max_requested_in_flight: u32,
 	/// V2 datacenters to list, ascending.
 	pub datacenter_labels: Vec<u16>,
 	/// The namespace the actors land in and this datacenter's label, which keyed ids derive
@@ -73,6 +84,7 @@ pub struct Settings {
 
 impl Settings {
 	pub fn disabled() -> Self {
+		use rivet_config::config::migrate_from_v2 as cfg;
 		Self {
 			enabled: false,
 			migrate_ratio_ppm: 0,
@@ -83,10 +95,15 @@ impl Settings {
 			pass_interval_ms: 60_000,
 			min_sleep_ms: 0,
 			wake_horizon_ms: 0,
-			confirm_delay_ms: 20_000,
+			confirm_delay_ms: cfg::DEFAULT_CONFIRM_DELAY_MS,
 			max_copy_bytes: u64::MAX,
 			max_copy_bytes_per_sec: u64::MAX,
-			candidates_page_limit: 200,
+			candidates_page_limit: cfg::DEFAULT_CANDIDATES_PAGE_LIMIT,
+			io_timeout_ms: cfg::DEFAULT_IO_TIMEOUT_MS,
+			copy_timeout_ms: cfg::DEFAULT_COPY_TIMEOUT_MS,
+			retry_base_ms: cfg::DEFAULT_RETRY_BASE_MS,
+			retry_max_ms: cfg::DEFAULT_RETRY_MAX_MS,
+			max_requested_in_flight: cfg::DEFAULT_MAX_REQUESTED_IN_FLIGHT,
 			datacenter_labels: Vec::new(),
 			target_namespace: String::new(),
 			v3_datacenter_label: 0,
@@ -360,7 +377,7 @@ pub enum Unavailable {
 	Loading,
 	/// `migrate_from_v2` lists no V2 API for the actor's datacenter.
 	DatacenterNotConfigured,
-	/// Operator requests already hold every slot of their own allowance (`MAX_REQUESTED_IN_FLIGHT`).
+	/// Operator requests already hold every slot of their own allowance (`Settings::max_requested_in_flight`).
 	AtCapacity,
 	/// Another operator request is being answered.
 	RequestPending,

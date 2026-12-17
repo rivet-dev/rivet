@@ -11,7 +11,7 @@ use rivet_config::config::depot::DepotConfig;
 use rivet_env::{
 	Env,
 	fs::Fs,
-	host::{DiskIo, Host},
+	host::{DiskIo, Host, NetworkSockets},
 };
 use std::{
 	collections::{BTreeMap, BTreeSet},
@@ -19,12 +19,6 @@ use std::{
 	sync::Arc,
 };
 use tokio_util::sync::CancellationToken;
-
-/// How often free bytes of each data directory are re-read.
-pub const FREE_SPACE_REFRESH_MS: u64 = 30_000;
-
-/// How often per-device I/O counters are re-read.
-pub const DISK_IO_REFRESH_MS: u64 = 10_000;
 
 /// What a data directory holds. Its label names the role, never the path.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -55,6 +49,12 @@ pub struct Settings {
 	pub directories: Vec<DataDirectory>,
 	/// Sequential bytes of the disk probe, or `None` to skip it.
 	pub probe_bytes: Option<u64>,
+	/// How often free bytes of each data directory are re-read, in milliseconds.
+	pub free_space_refresh_ms: u64,
+	/// How often per-device I/O counters are re-read, in milliseconds.
+	pub disk_io_refresh_ms: u64,
+	/// Milliseconds between re-reads of host TCP socket states and local ephemeral port range.
+	pub network_sockets_refresh_ms: u64,
 }
 
 /// The local directories a storage worker writes, resolved as the disk budget resolves them.
@@ -104,9 +104,15 @@ pub async fn run(
 	let refresh = async {
 		rivet_env::select_biased!("cancellation stops refreshes",
 			_ = cancel.cancelled() => {},
-			_ = futures_util::future::join(
-				refresh_free_space(&env, &fs, &settings.directories),
-				refresh_disk_io(&env, &host, &devices),
+			_ = futures_util::future::join3(
+				refresh_free_space(
+					&env,
+					&fs,
+					&settings.directories,
+					settings.free_space_refresh_ms,
+				),
+				refresh_disk_io(&env, &host, &devices, settings.disk_io_refresh_ms),
+				refresh_network_sockets(&env, &host, settings.network_sockets_refresh_ms),
 			) => {},
 		);
 	};
@@ -262,11 +268,16 @@ fn publish_probe(role: &str, result: &probe::ProbeResult) {
 	}
 }
 
-async fn refresh_free_space(env: &Arc<dyn Env>, fs: &Fs, directories: &[DataDirectory]) {
+async fn refresh_free_space(
+	env: &Arc<dyn Env>,
+	fs: &Fs,
+	directories: &[DataDirectory],
+	period_ms: u64,
+) {
 	if directories.is_empty() {
 		return;
 	}
-	let mut interval = rivet_env::interval(env.clock(), FREE_SPACE_REFRESH_MS);
+	let mut interval = rivet_env::interval(env.clock(), period_ms);
 	// The first tick is immediate and startup already published free space.
 	loop {
 		if let Err(error) = interval.tick().await {
@@ -286,12 +297,17 @@ async fn refresh_free_space(env: &Arc<dyn Env>, fs: &Fs, directories: &[DataDire
 	}
 }
 
-async fn refresh_disk_io(env: &Arc<dyn Env>, host: &Host, devices: &BTreeSet<String>) {
+async fn refresh_disk_io(
+	env: &Arc<dyn Env>,
+	host: &Host,
+	devices: &BTreeSet<String>,
+	period_ms: u64,
+) {
 	if devices.is_empty() {
 		return;
 	}
 	let mut previous = BTreeMap::<String, DiskIo>::new();
-	let mut interval = rivet_env::interval(env.clock(), DISK_IO_REFRESH_MS);
+	let mut interval = rivet_env::interval(env.clock(), period_ms);
 	loop {
 		if let Err(error) = interval.tick().await {
 			tracing::warn!(%error, "clock failed; stopping disk I/O refresh");
@@ -320,6 +336,57 @@ async fn refresh_disk_io(env: &Arc<dyn Env>, host: &Host, devices: &BTreeSet<Str
 				.with_label_values(&labels)
 				.inc_by(advance(last.busy_ms, current.busy_ms) as f64 / 1000.0);
 		}
+	}
+}
+
+async fn refresh_network_sockets(env: &Arc<dyn Env>, host: &Host, refresh_ms: u64) {
+	let mut interval = rivet_env::interval(env.clock(), refresh_ms.max(1));
+	loop {
+		if let Err(error) = interval.tick().await {
+			tracing::warn!(%error, "clock failed; stopping network socket refresh");
+			return;
+		}
+		match host.network_sockets().await {
+			Ok(sockets) => publish_network_sockets(sockets),
+			Err(error) if error.kind() == std::io::ErrorKind::Unsupported => return,
+			Err(error) => {
+				tracing::debug!(%error, "cannot read host TCP socket statistics");
+			}
+		}
+	}
+}
+
+fn publish_network_sockets(sockets: NetworkSockets) {
+	metrics::TCP_EPHEMERAL_PORT_RANGE_SIZE.set(saturating_i64(sockets.ephemeral_port_range_size));
+	for (state, total, ephemeral) in [
+		(
+			"established",
+			sockets.tcp_established,
+			sockets.ephemeral_tcp_established,
+		),
+		(
+			"time_wait",
+			sockets.tcp_time_wait,
+			sockets.ephemeral_tcp_time_wait,
+		),
+		(
+			"syn_sent",
+			sockets.tcp_syn_sent,
+			sockets.ephemeral_tcp_syn_sent,
+		),
+		(
+			"close_wait",
+			sockets.tcp_close_wait,
+			sockets.ephemeral_tcp_close_wait,
+		),
+		("other", sockets.tcp_other, sockets.ephemeral_tcp_other),
+	] {
+		metrics::TCP_SOCKETS
+			.with_label_values(&[state])
+			.set(saturating_i64(total));
+		metrics::TCP_EPHEMERAL_SOCKETS
+			.with_label_values(&[state])
+			.set(saturating_i64(ephemeral));
 	}
 }
 

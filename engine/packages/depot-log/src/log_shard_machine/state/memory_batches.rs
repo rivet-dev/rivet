@@ -38,12 +38,6 @@ pub struct MemoryBatches {
 	pub(crate) write_bytes_per_sec: Option<u64>,
 }
 
-/// How long a write must run before its bytes over its duration bound the disk's rate. A
-/// write's bytes over its time never exceed the disk's rate, but for a short write the time
-/// is mostly sync latency, so only a write this slow is evidence. A healthy disk writes even
-/// a full 16 MiB write faster than this.
-pub(crate) const SLOW_WRITE_EVIDENCE_MS: u64 = 100;
-
 /// The largest filling batch the shard lets build up. Before the first completed write,
 /// permit one framed batch rather than the full multi-batch write. Afterward, limit it to
 /// what the disk writes within `max_append_admission_wait_ms`, using the lower of the
@@ -59,7 +53,7 @@ pub(crate) fn drain_limit_bytes(state: &LogShardState, now_boot_ms: u64) -> u64 
 		.as_ref()
 		.and_then(|writing| {
 			let elapsed_ms = now_boot_ms.saturating_sub(writing.started_boot_ms);
-			if elapsed_ms < SLOW_WRITE_EVIDENCE_MS {
+			if elapsed_ms < state.config.slow_write_ms {
 				None
 			} else {
 				Some(writing.bytes.saturating_mul(1000) / elapsed_ms)

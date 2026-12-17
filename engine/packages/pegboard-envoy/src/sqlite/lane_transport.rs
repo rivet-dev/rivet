@@ -86,7 +86,15 @@ impl LaneTransport {
 		} else {
 			DepotPageOperation::Commit
 		};
-		let reply = super::execute_pages(&self.env, guard.as_ref(), stage, database, message).await;
+		let reply = super::execute_pages(
+			&self.env,
+			guard.as_ref(),
+			lane.refusal,
+			stage,
+			database,
+			message,
+		)
+		.await;
 		if let Err(error) = &reply
 			&& let Some(FilesystemError::Log(error)) = error.downcast_ref::<FilesystemError>()
 			&& error.disposition() == ErrorDisposition::OutcomeUnknown

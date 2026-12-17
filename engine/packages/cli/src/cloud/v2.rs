@@ -185,7 +185,6 @@ pub struct SecretRef {
 #[derive(Deserialize)]
 pub struct RunnerPool {
 	pub build_id: Option<String>,
-	pub cidr_allowlist: Vec<String>,
 	#[serde(default)]
 	pub env: BTreeMap<String, EnvValue>,
 	pub endpoints: Endpoints,
@@ -411,14 +410,10 @@ pub async fn put_runner_pool(
 	region: &str,
 	pool: &str,
 	build_id: &str,
-	cidr_allowlist: &[String],
 	env: Option<&BTreeMap<String, EnvValue>>,
 ) -> Result<PoolUpsert> {
 	let path = runner_pool_path(cluster, region, pool);
-	let mut body = json!({
-		"build_id": build_id,
-		"cidr_allowlist": cidr_allowlist,
-	});
+	let mut body = json!({ "build_id": build_id });
 	if let Some(env) = env {
 		body["env"] = serde_json::to_value(env).context("encode the pool's env")?;
 	}

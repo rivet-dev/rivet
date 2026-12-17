@@ -98,7 +98,10 @@ pub(crate) fn replay(
 		record = state
 			.loaded_volumes
 			.get(&pin_key)
-			.filter(|volume| volume.stored_row.is_none())
+			.filter(|volume| match &volume.stored_row {
+				super::StoredRow::Unknown | super::StoredRow::Absent => true,
+				super::StoredRow::Present(_) | super::StoredRow::Lost => false,
+			})
 			.and_then(|volume| volume.row(&pin_key))
 			.filter(|row| row.cold.volume_seq == 0);
 	}

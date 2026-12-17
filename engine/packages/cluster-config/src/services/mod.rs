@@ -1,7 +1,7 @@
 //! Always-scoped config follower. S3 is authoritative and periodic refresh picks up changes.
 use crate::{
-	cluster_config_machine::types::{Purpose, Settings},
-	runtime::ConfigRuntime,
+	cluster_config_machine::types::Purpose,
+	runtime::{self, ConfigRuntime},
 };
 use anyhow::Result;
 use rivet_config::Config;
@@ -9,12 +9,13 @@ use rivet_config::Config;
 /// Follows the stored cluster config by periodic refresh until process shutdown.
 #[tracing::instrument(skip_all)]
 pub async fn start(config: Config, ctx: rivet_engine_context::EngineContext) -> Result<()> {
+	let settings = runtime::settings(&config);
 	let runtime = ConfigRuntime::start(
 		ctx.env().clone(),
 		ctx.object_stores().primary.clone(),
 		config,
 		Purpose::Follow,
-		Settings::default(),
+		settings,
 	)?;
 	let result = async {
         let mut snapshots = runtime.subscribe();

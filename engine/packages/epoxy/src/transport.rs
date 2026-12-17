@@ -9,6 +9,7 @@ use crate::{
 use anyhow::{Context, Result, ensure};
 use epoxy_protocol::{OLDEST_PROTOCOL_VERSION, PROTOCOL_VERSION, protocol, versioned};
 use futures_util::{StreamExt, stream::FuturesUnordered};
+use rivet_config::config::Epoxy;
 use rivet_data::generated::epoxy_control_state_v1;
 use std::{collections::BTreeMap, sync::Arc, time::Duration};
 use tokio::sync::RwLock;
@@ -52,6 +53,19 @@ impl HttpTransport {
 		self.config.as_ref().map_or(PROTOCOL_VERSION, |config| {
 			config.protocols().epoxy.version().min(PROTOCOL_VERSION)
 		})
+	}
+
+	/// The configured `epoxy` section, or its defaults for a transport built without config.
+	fn epoxy_config(&self) -> Epoxy {
+		self.config
+			.as_ref()
+			.map(|config| config.epoxy().clone())
+			.unwrap_or_default()
+	}
+
+	/// Deadline of one request to a peer replica, from `epoxy.request_timeout_ms`.
+	pub(crate) fn request_timeout(&self) -> Duration {
+		self.epoxy_config().request_timeout()
 	}
 
 	fn epoxy_topology(&self) -> Result<epoxy_control_state_v1::EpoxyTopology> {
@@ -127,7 +141,7 @@ impl HttpTransport {
 				rivet_env::capabilities::http::Method::GET,
 				url,
 				Vec::new(),
-				Duration::from_secs(5),
+				self.epoxy_config().version_probe_timeout(),
 			)
 			.await?;
 		let value: ProtocolVersionResponse = serde_json::from_slice(&response)?;
@@ -199,7 +213,7 @@ impl ReplicaTransport for HttpTransport {
 						rivet_env::capabilities::http::Method::POST,
 						url,
 						payload,
-						crate::consts::REQUEST_TIMEOUT,
+						self.request_timeout(),
 					)
 					.await?;
 				versioned::decode_response(&response, version)

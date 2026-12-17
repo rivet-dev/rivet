@@ -42,6 +42,33 @@ pub struct DiskIo {
 	pub busy_ms: u64,
 }
 
+/// Snapshot of host TCP socket states and ephemeral local port capacity from Linux `/proc`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct NetworkSockets {
+	/// Total ports in `/proc/sys/net/ipv4/ip_local_port_range` (inclusive `high - low + 1`).
+	pub ephemeral_port_range_size: u64,
+	/// All TCP sockets (IPv4 + IPv6) currently in `ESTABLISHED`.
+	pub tcp_established: u64,
+	/// All TCP sockets (IPv4 + IPv6) currently in `TIME_WAIT`.
+	pub tcp_time_wait: u64,
+	/// All TCP sockets (IPv4 + IPv6) currently in `SYN_SENT`.
+	pub tcp_syn_sent: u64,
+	/// All TCP sockets (IPv4 + IPv6) currently in `CLOSE_WAIT`.
+	pub tcp_close_wait: u64,
+	/// All TCP sockets (IPv4 + IPv6) in any other state (`LISTEN`, `FIN_WAIT*`, etc.).
+	pub tcp_other: u64,
+	/// TCP sockets (IPv4 + IPv6) bound to a local port in `ip_local_port_range` in `ESTABLISHED`.
+	pub ephemeral_tcp_established: u64,
+	/// TCP sockets (IPv4 + IPv6) bound to a local port in `ip_local_port_range` in `TIME_WAIT`.
+	pub ephemeral_tcp_time_wait: u64,
+	/// TCP sockets (IPv4 + IPv6) bound to a local port in `ip_local_port_range` in `SYN_SENT`.
+	pub ephemeral_tcp_syn_sent: u64,
+	/// TCP sockets (IPv4 + IPv6) bound to a local port in `ip_local_port_range` in `CLOSE_WAIT`.
+	pub ephemeral_tcp_close_wait: u64,
+	/// TCP sockets (IPv4 + IPv6) bound to a local port in `ip_local_port_range` in any other state.
+	pub ephemeral_tcp_other: u64,
+}
+
 /// Backend implemented by the production host and simulations.
 pub trait HostBackend: Send + Sync {
 	fn cpu(&self) -> FsFuture<'_, CpuInfo>;
@@ -53,6 +80,16 @@ pub trait HostBackend: Send + Sync {
 
 	/// Reads the counters of a device named by [`BlockDevice::name`].
 	fn disk_io<'a>(&'a self, device: &'a str) -> FsFuture<'a, DiskIo>;
+
+	/// Reads the host's configured ephemeral port range size and TCP socket counts by state.
+	fn network_sockets(&self) -> FsFuture<'_, NetworkSockets> {
+		Box::pin(async {
+			Err(io::Error::new(
+				io::ErrorKind::Unsupported,
+				"network socket stats unavailable",
+			))
+		})
+	}
 }
 
 /// Cloneable, injected host. An unavailable backend returns Unsupported rather than
@@ -85,5 +122,9 @@ impl Host {
 
 	pub async fn disk_io(&self, device: &str) -> io::Result<DiskIo> {
 		self.backend()?.disk_io(device).await
+	}
+
+	pub async fn network_sockets(&self) -> io::Result<NetworkSockets> {
+		self.backend()?.network_sockets().await
 	}
 }

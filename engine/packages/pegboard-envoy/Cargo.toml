@@ -28,6 +28,7 @@ http-body-util.workspace = true
 http.workspace = true
 hyper.workspace = true
 pegboard.workspace = true
+rivet-config.workspace = true
 rivet-data.workspace = true
 rivet-engine-context.workspace = true
 rivet-env.workspace = true

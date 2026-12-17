@@ -59,6 +59,12 @@ pub(crate) struct VolumeBarrier {
 	generation: u64,
 }
 
+impl VolumeBarrier {
+	pub(crate) fn generation(&self) -> u64 {
+		self.generation
+	}
+}
+
 /// Progress of the volume barriers of one key. The entry exists only while `requested`
 /// is above `observed`, so a missing entry means every barrier of the key finished.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -206,12 +212,14 @@ fn settle_volume(state: &mut MaintainerState, key: &VolumeLogKey) {
 		return;
 	}
 	barriers.reading = None;
-	barriers.observed = reads.generation;
+	let generation = reads.generation;
+	barriers.observed = generation;
 	if barriers.requested > barriers.observed {
 		polls.volume_queue.insert(key.clone());
 	} else {
 		polls.volume_barriers.remove(key);
 	}
+	super::member_repair::cold_voter_barrier_settled(state, key, generation);
 }
 
 /// Sends volume barrier reads within the shared status window: each chunk of queued
@@ -274,6 +282,7 @@ fn drive_volume_barriers(
 				// The barrier finishes with nothing to read, so whoever waits on it, such as a
 				// parked unload, is marked as a finished read would mark it.
 				state.status_polls.volume_barriers.remove(&key);
+				super::member_repair::untrack_cold_voter(state, &key);
 				super::catch_up::mark(state, &key);
 				super::unload::mark(state, &key);
 			}
@@ -867,18 +876,68 @@ fn observe_reply(
 					super::startup::observe(state, generation, &key, &worker, &reply.state)
 				}
 				RejectResponse::VolumeNotLoaded => {
-					super::startup::absent(state, generation, &key, &worker)
+					super::startup::absent(state, generation, &key, &worker);
+					super::stop::absent(state, generation, &key, &worker);
 				}
 				_ => {}
 			}
-		}
-		// A quorum-confirmed close intentionally leaves no replica on the learner.
-		// Its expected absence must not invalidate discovery for every live volume.
-		// NotServing still needs fresh disk/phase evidence even for a closed key.
-		if matches!(reason, RejectResponse::NotServing)
-			|| (matches!(reason, RejectResponse::VolumeNotLoaded)
-				&& super::unload::closed_through(state, &key).is_none())
+		} else if barrier == Some(PollBarrier::Volumes)
+			&& let Some(generation) = state
+				.status_polls
+				.volume_barriers
+				.get(&key)
+				.and_then(|barriers| barriers.reading.as_ref())
+				.map(|reads| reads.generation)
 		{
+			match &reason {
+				RejectResponse::BelowCold(reply) => {
+					super::member_repair::cold_voter_observed(
+						state,
+						generation,
+						&key,
+						&worker,
+						&reply.state,
+					);
+				}
+				RejectResponse::VolumeLogReplicaDeleted(reply) => {
+					super::member_repair::cold_voter_observed(
+						state,
+						generation,
+						&key,
+						&worker,
+						&reply.state,
+					);
+				}
+				RejectResponse::VolumeNotLoaded
+				| RejectResponse::StaleClientEpoch(_)
+				| RejectResponse::ClientConflict(_)
+				| RejectResponse::NotClaimed(_)
+				| RejectResponse::VolumeSeqGap(_)
+				| RejectResponse::Diverged(_)
+				| RejectResponse::AppendedMismatch(_)
+				| RejectResponse::VolumeLogReplicaIncarnationMismatch(_)
+				| RejectResponse::StaleTabletReplicaSet(_)
+				| RejectResponse::StaleTabletGrantEpoch(_)
+				| RejectResponse::Overloaded(_)
+				| RejectResponse::NotServing
+				| RejectResponse::RequestTooLarge(_)
+				| RejectResponse::TooManyLoadedVolumes(_)
+				| RejectResponse::DiskIncarnationMismatch(_)
+				| RejectResponse::DiskFull(_)
+				| RejectResponse::UnsupportedPayloadVersion(_) => {}
+			}
+		}
+		// Refresh learner discovery when the shard cannot serve, or when a replica we already
+		// observed on the learner unexpectedly disappears without a close certificate. A volume
+		// the learner has not loaded yet (or already forgot) naturally answers VolumeNotLoaded
+		// and must not invalidate discovery or re-list the whole tablet.
+		let unexpected_learner_loss = matches!(reason, RejectResponse::VolumeNotLoaded)
+			&& super::unload::closed_through(state, &key).is_none()
+			&& state
+				.loaded_volumes
+				.get(&key)
+				.is_some_and(|volume| volume.members.contains_key(&worker));
+		if matches!(reason, RejectResponse::NotServing) || unexpected_learner_loss {
 			super::catch_up::refresh_learner(state, &worker, effects);
 		}
 		observed(
@@ -925,10 +984,7 @@ fn observed(
 	}
 	let observed = match reason {
 		RejectResponse::VolumeNotLoaded => {
-			if let Some(volume) = state.loaded_volumes.get_mut(&key)
-				&& volume.members.remove(&worker).is_some()
-			{
-				super::catch_up::mark(state, &key);
+			if super::member_removed(state, &key, &worker, Some("poll_absent"), effects) {
 				reset(state, &key);
 			}
 			super::member_repair::absent(state, &key, &worker, effects);

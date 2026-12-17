@@ -451,11 +451,15 @@ pub(crate) fn admit(
 		MaintainerTimer::DeleteRequest(key.clone()),
 		state.config.tuning().operation_timeout_ms,
 	);
-	let known_floor = state
-		.loaded_volumes
-		.get(&key)
-		.is_some_and(|volume| volume.creation.is_some() || volume.stored_row.is_some())
-		|| state.operations.index().pass_rows.contains_key(&key);
+	let known_floor = state.loaded_volumes.get(&key).is_some_and(|volume| {
+		volume.creation.is_some()
+			|| match &volume.stored_row {
+				super::StoredRow::Present(_) => true,
+				super::StoredRow::Unknown | super::StoredRow::Absent | super::StoredRow::Lost => {
+					false
+				}
+			}
+	}) || state.operations.index().pass_rows.contains_key(&key);
 	// A grouped incarnation already deleted without a stamp needs its pin mark, which only its
 	// row lookup reads.
 	let ready = |row: &FsVolumeRecord| {
@@ -573,7 +577,8 @@ fn resolve_row(
 		Ok(Some(mut row)) => {
 			// A previous owner may have written farther than any surviving trim witness.
 			if let Some(volume) = state.loaded_volumes.get_mut(&key) {
-				volume.stored_row = Some(row.clone().into());
+				state.filesystem.record_missing.remove(&key);
+				volume.stored_row = super::StoredRow::Present(row.clone().into());
 				if let Some(current) = volume.row(&key) {
 					row.cold = current.cold;
 				}
@@ -584,6 +589,14 @@ fn resolve_row(
 			activate(state, key, row, pin_mark, entropy, fx);
 		}
 		Ok(None) if observed.is_some() => {
+			if let Some(volume) = state.loaded_volumes.get_mut(&key) {
+				match &volume.stored_row {
+					super::StoredRow::Unknown => volume.stored_row = super::StoredRow::Absent,
+					super::StoredRow::Absent
+					| super::StoredRow::Present(_)
+					| super::StoredRow::Lost => {}
+				}
+			}
 			activate(
 				state,
 				key,
@@ -594,6 +607,14 @@ fn resolve_row(
 			);
 		}
 		Ok(None) if loaded_row(state, &key).is_some() => {
+			if let Some(volume) = state.loaded_volumes.get_mut(&key) {
+				match &volume.stored_row {
+					super::StoredRow::Unknown => volume.stored_row = super::StoredRow::Absent,
+					super::StoredRow::Absent
+					| super::StoredRow::Present(_)
+					| super::StoredRow::Lost => {}
+				}
+			}
 			// A create can have reached disk quorum before its background cold row exists.
 			let mut row = loaded_row(state, &key).expect("loaded row checked");
 			// A restore retired this incarnation and wrote its record Deleted; a pending sweep
@@ -690,14 +711,21 @@ fn activate(
 			// a longer log on a replica outside that drain's claim quorum was never committed
 			// and is not applied. The filesystem also never registers a persisted Deleted
 			// record, so a tail drain over one could not apply.
-			let stored_deleted = volume
-				.stored_row
-				.as_ref()
-				.is_some_and(|stored| stored.status == FsVolumeStatus::Deleted);
+			let stored_deleted = match &volume.stored_row {
+				super::StoredRow::Present(stored) => stored.status == FsVolumeStatus::Deleted,
+				super::StoredRow::Unknown | super::StoredRow::Absent | super::StoredRow::Lost => {
+					false
+				}
+			};
 			// Without a stored record, a tombstone whose cold position moved was recorded and
-			// then swept: its delete reached its last step, so no tail is left to apply.
-			let swept = volume.stored_row.is_none() && row.cold.volume_seq > 0;
-			if known_deleted && !stored_deleted && !swept {
+			// then swept: its delete reached its last step, so no tail is left to apply. A
+			// quarantined incarnation also has no record to apply a tail into.
+			let swept_or_lost = match &volume.stored_row {
+				super::StoredRow::Unknown | super::StoredRow::Absent => row.cold.volume_seq > 0,
+				super::StoredRow::Lost => true,
+				super::StoredRow::Present(_) => false,
+			};
+			if known_deleted && !stored_deleted && !swept_or_lost {
 				match tombstone_tail(state, &key, &row.cold) {
 					TombstoneTail::Cold => None,
 					TombstoneTail::Above(through) => Some(through),
@@ -747,7 +775,8 @@ fn activate(
 			last_activity: state.now_boot_ms,
 			creation: None,
 			unacknowledged_cold_open: None,
-			stored_row: Some(row.clone().into()),
+			abandoned_create: false,
+			stored_row: super::StoredRow::Present(row.clone().into()),
 			status: Default::default(),
 		});
 	super::track_loaded(state, &key);
@@ -898,7 +927,8 @@ fn start_pinning(
 			last_activity: state.now_boot_ms,
 			creation: None,
 			unacknowledged_cold_open: None,
-			stored_row: Some(row.clone().into()),
+			abandoned_create: false,
+			stored_row: super::StoredRow::Present(row.clone().into()),
 			status: Default::default(),
 		});
 	super::track_loaded(state, &key);
@@ -1229,7 +1259,8 @@ pub(crate) fn observe_row(
 			last_activity: state.now_boot_ms,
 			creation: None,
 			unacknowledged_cold_open: None,
-			stored_row: Some(row.into()),
+			abandoned_create: false,
+			stored_row: super::StoredRow::Present(row.into()),
 			status: Default::default(),
 		},
 	);
@@ -1389,7 +1420,11 @@ pub(crate) fn drive(state: &mut MaintainerState, entropy: Entropy, fx: &mut Effe
 	// Any one durable tombstone wins over missing members and stale Live observations.
 	let mut taken_up = Vec::new();
 	state.deletion_candidates.retain(|key| {
-		let pending = state.loaded_volumes.contains_key(key) && !state.deleting.contains_key(key);
+		let pending = state
+			.loaded_volumes
+			.get(key)
+			.is_some_and(super::LoadedVolume::is_deleted)
+			&& !state.deleting.contains_key(key);
 		if !pending {
 			taken_up.push(key.0.volume_key.clone());
 		}
@@ -1413,10 +1448,14 @@ pub(crate) fn drive(state: &mut MaintainerState, entropy: Entropy, fx: &mut Effe
 				(
 					key.clone(),
 					row,
-					volume
-						.stored_row
-						.as_ref()
-						.is_some_and(|stored| stored.status == FsVolumeStatus::Deleted),
+					match &volume.stored_row {
+						super::StoredRow::Present(stored) => {
+							stored.status == FsVolumeStatus::Deleted
+						}
+						super::StoredRow::Unknown
+						| super::StoredRow::Absent
+						| super::StoredRow::Lost => false,
+					},
 				)
 			})
 		})
@@ -1825,6 +1864,7 @@ pub(crate) fn replica(
 	}
 	progress.members.insert(worker.clone(), next);
 	if let Some(observed) = observed
+		&& state.members().contains(&worker)
 		&& let Some(volume) = state.loaded_volumes.get_mut(&key)
 	{
 		volume.members.insert(worker, observed);

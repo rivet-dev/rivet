@@ -157,7 +157,7 @@ impl Executor<TopologyStateMachine> for TopologyExecutor {
 					schema = rivet_data::families::VersionFamily(incompatibility.family).schema(),
 					selected = incompatibility.selected,
 					own_range = ?incompatibility.own_range,
-					"other storage workers write a version this binary cannot read; fencing. Roll forward to a binary that reads it, since versions only move forward"
+					"live storage workers write a version this binary cannot read; fencing. Roll forward to a binary that reads it, since versions only move forward, and roll stateless workers before storage workers"
 				);
 				return;
 			}

@@ -767,19 +767,6 @@ pub fn convert_command_wrapper_v8_to_v9(x: v8::CommandWrapper) -> Result<v9::Com
 	})
 }
 
-pub fn convert_actor_command_key_data_v8_to_v9(
-	x: v8::ActorCommandKeyData,
-) -> Result<v9::ActorCommandKeyData> {
-	Ok(match x {
-		v8::ActorCommandKeyData::CommandStartActor(v) => {
-			v9::ActorCommandKeyData::CommandStartActor(convert_command_start_actor_v8_to_v9(v)?)
-		}
-		v8::ActorCommandKeyData::CommandStopActor(v) => {
-			v9::ActorCommandKeyData::CommandStopActor(convert_command_stop_actor_v8_to_v9(v)?)
-		}
-	})
-}
-
 pub fn convert_message_id_v8_to_v9(x: v8::MessageId) -> Result<v9::MessageId> {
 	Ok(v9::MessageId {
 		gateway_id: x.gateway_id,
@@ -1405,69 +1392,6 @@ pub fn convert_to_envoy_v8_to_v9(x: v8::ToEnvoy) -> Result<v9::ToEnvoy> {
 			v9::ToEnvoy::ToEnvoySqliteExecuteBatchResponse(
 				convert_to_envoy_sqlite_execute_batch_response_v8_to_v9(v)?,
 			)
-		}
-	})
-}
-
-pub fn convert_to_envoy_conn_ping_v8_to_v9(x: v8::ToEnvoyConnPing) -> Result<v9::ToEnvoyConnPing> {
-	Ok(v9::ToEnvoyConnPing {
-		gateway_id: x.gateway_id,
-		request_id: x.request_id,
-		ts: x.ts,
-	})
-}
-
-pub fn convert_to_envoy_conn_v8_to_v9(x: v8::ToEnvoyConn) -> Result<v9::ToEnvoyConn> {
-	Ok(match x {
-		v8::ToEnvoyConn::ToEnvoyConnPing(v) => {
-			v9::ToEnvoyConn::ToEnvoyConnPing(convert_to_envoy_conn_ping_v8_to_v9(v)?)
-		}
-		v8::ToEnvoyConn::ToEnvoyConnClose => v9::ToEnvoyConn::ToEnvoyConnClose,
-		v8::ToEnvoyConn::ToEnvoyCommands(v) => {
-			v9::ToEnvoyConn::ToEnvoyCommands(convert_to_envoy_commands_v8_to_v9(v)?)
-		}
-		v8::ToEnvoyConn::ToEnvoyAckEvents(v) => {
-			v9::ToEnvoyConn::ToEnvoyAckEvents(convert_to_envoy_ack_events_v8_to_v9(v)?)
-		}
-		v8::ToEnvoyConn::ToEnvoyTunnelMessage(v) => {
-			v9::ToEnvoyConn::ToEnvoyTunnelMessage(convert_to_envoy_tunnel_message_v8_to_v9(v)?)
-		}
-	})
-}
-
-pub fn convert_to_gateway_pong_v8_to_v9(x: v8::ToGatewayPong) -> Result<v9::ToGatewayPong> {
-	Ok(v9::ToGatewayPong {
-		request_id: x.request_id,
-		ts: x.ts,
-	})
-}
-
-pub fn convert_to_gateway_v8_to_v9(x: v8::ToGateway) -> Result<v9::ToGateway> {
-	Ok(match x {
-		v8::ToGateway::ToGatewayPong(v) => {
-			v9::ToGateway::ToGatewayPong(convert_to_gateway_pong_v8_to_v9(v)?)
-		}
-		v8::ToGateway::ToRivetTunnelMessage(v) => {
-			v9::ToGateway::ToRivetTunnelMessage(convert_to_rivet_tunnel_message_v8_to_v9(v)?)
-		}
-	})
-}
-
-pub fn convert_to_outbound_actor_start_v8_to_v9(
-	x: v8::ToOutboundActorStart,
-) -> Result<v9::ToOutboundActorStart> {
-	Ok(v9::ToOutboundActorStart {
-		namespace_id: x.namespace_id,
-		pool_name: x.pool_name,
-		checkpoint: convert_actor_checkpoint_v8_to_v9(x.checkpoint)?,
-		actor_config: convert_actor_config_v8_to_v9(x.actor_config)?,
-	})
-}
-
-pub fn convert_to_outbound_v8_to_v9(x: v8::ToOutbound) -> Result<v9::ToOutbound> {
-	Ok(match x {
-		v8::ToOutbound::ToOutboundActorStart(v) => {
-			v9::ToOutbound::ToOutboundActorStart(convert_to_outbound_actor_start_v8_to_v9(v)?)
 		}
 	})
 }
@@ -2231,19 +2155,6 @@ pub fn convert_command_wrapper_v9_to_v8(x: v9::CommandWrapper) -> Result<v8::Com
 	})
 }
 
-pub fn convert_actor_command_key_data_v9_to_v8(
-	x: v9::ActorCommandKeyData,
-) -> Result<v8::ActorCommandKeyData> {
-	Ok(match x {
-		v9::ActorCommandKeyData::CommandStartActor(v) => {
-			v8::ActorCommandKeyData::CommandStartActor(convert_command_start_actor_v9_to_v8(v)?)
-		}
-		v9::ActorCommandKeyData::CommandStopActor(v) => {
-			v8::ActorCommandKeyData::CommandStopActor(convert_command_stop_actor_v9_to_v8(v)?)
-		}
-	})
-}
-
 pub fn convert_message_id_v9_to_v8(x: v9::MessageId) -> Result<v8::MessageId> {
 	Ok(v8::MessageId {
 		gateway_id: x.gateway_id,
@@ -2872,69 +2783,6 @@ pub fn convert_to_envoy_v9_to_v8(x: v9::ToEnvoy) -> Result<v8::ToEnvoy> {
 		// and skip the request, so this refusal only guards a sender that did not.
 		v9::ToEnvoy::ToEnvoySqliteProveTail(_) => {
 			anyhow::bail!("envoy protocol v8 cannot carry a SQLite tail proof request")
-		}
-	})
-}
-
-pub fn convert_to_envoy_conn_ping_v9_to_v8(x: v9::ToEnvoyConnPing) -> Result<v8::ToEnvoyConnPing> {
-	Ok(v8::ToEnvoyConnPing {
-		gateway_id: x.gateway_id,
-		request_id: x.request_id,
-		ts: x.ts,
-	})
-}
-
-pub fn convert_to_envoy_conn_v9_to_v8(x: v9::ToEnvoyConn) -> Result<v8::ToEnvoyConn> {
-	Ok(match x {
-		v9::ToEnvoyConn::ToEnvoyConnPing(v) => {
-			v8::ToEnvoyConn::ToEnvoyConnPing(convert_to_envoy_conn_ping_v9_to_v8(v)?)
-		}
-		v9::ToEnvoyConn::ToEnvoyConnClose => v8::ToEnvoyConn::ToEnvoyConnClose,
-		v9::ToEnvoyConn::ToEnvoyCommands(v) => {
-			v8::ToEnvoyConn::ToEnvoyCommands(convert_to_envoy_commands_v9_to_v8(v)?)
-		}
-		v9::ToEnvoyConn::ToEnvoyAckEvents(v) => {
-			v8::ToEnvoyConn::ToEnvoyAckEvents(convert_to_envoy_ack_events_v9_to_v8(v)?)
-		}
-		v9::ToEnvoyConn::ToEnvoyTunnelMessage(v) => {
-			v8::ToEnvoyConn::ToEnvoyTunnelMessage(convert_to_envoy_tunnel_message_v9_to_v8(v)?)
-		}
-	})
-}
-
-pub fn convert_to_gateway_pong_v9_to_v8(x: v9::ToGatewayPong) -> Result<v8::ToGatewayPong> {
-	Ok(v8::ToGatewayPong {
-		request_id: x.request_id,
-		ts: x.ts,
-	})
-}
-
-pub fn convert_to_gateway_v9_to_v8(x: v9::ToGateway) -> Result<v8::ToGateway> {
-	Ok(match x {
-		v9::ToGateway::ToGatewayPong(v) => {
-			v8::ToGateway::ToGatewayPong(convert_to_gateway_pong_v9_to_v8(v)?)
-		}
-		v9::ToGateway::ToRivetTunnelMessage(v) => {
-			v8::ToGateway::ToRivetTunnelMessage(convert_to_rivet_tunnel_message_v9_to_v8(v)?)
-		}
-	})
-}
-
-pub fn convert_to_outbound_actor_start_v9_to_v8(
-	x: v9::ToOutboundActorStart,
-) -> Result<v8::ToOutboundActorStart> {
-	Ok(v8::ToOutboundActorStart {
-		namespace_id: x.namespace_id,
-		pool_name: x.pool_name,
-		checkpoint: convert_actor_checkpoint_v9_to_v8(x.checkpoint)?,
-		actor_config: convert_actor_config_v9_to_v8(x.actor_config)?,
-	})
-}
-
-pub fn convert_to_outbound_v9_to_v8(x: v9::ToOutbound) -> Result<v8::ToOutbound> {
-	Ok(match x {
-		v9::ToOutbound::ToOutboundActorStart(v) => {
-			v8::ToOutbound::ToOutboundActorStart(convert_to_outbound_actor_start_v9_to_v8(v)?)
 		}
 	})
 }

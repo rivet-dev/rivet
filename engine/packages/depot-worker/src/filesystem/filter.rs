@@ -8,7 +8,7 @@
 //! per-log rule would drop the version a pin still returns.
 
 pub(crate) use super::compaction::supports_reclamation;
-pub use super::compaction::{CleanupBudget, Reclamation, ReclamationProbe};
+pub use super::compaction::{CleanupBudget, CleanupLimits, Reclamation, ReclamationProbe};
 use async_trait::async_trait;
 use depot_fs_core::keys::slatedb::{
 	Scope, decode_key, deleted_incarnation_prefix_len, fork_pin_prefix_len, row_stamp,

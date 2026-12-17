@@ -58,41 +58,10 @@ pub(crate) fn start(
 		depot_worker::command::volume_host::Config::from_depot(config).max_command_bytes,
 	)
 	.with_shared_timers(timers.clone());
-	let mut client_config = ClientConfig {
-		filesystem: config.filesystem.clone(),
+	let client_config = ClientConfig {
 		process_cache: Some(filesystem_cache),
-		..Default::default()
+		..client_config(config)
 	};
-	let overrides = &config.volume_client;
-	if let Some(value) = overrides.max_loaded_volumes {
-		client_config.max_loaded_volumes = value;
-	}
-	if let Some(value) = overrides.max_requests {
-		client_config.max_requests = value;
-	}
-	if let Some(value) = overrides.max_volume_key_bytes {
-		client_config.max_volume_key_bytes = value;
-	}
-	if let Some(value) = overrides.sweep_interval_ms {
-		client_config.sweep_interval_ms = value;
-	}
-	if let Some(value) = overrides.open_timeout_ms {
-		client_config.client.open_timeout_ms = value;
-	}
-	if let Some(value) = overrides.close_after_idle_ms {
-		client_config.close_after_idle_ms = value;
-	}
-	if let Some(codec) = overrides.payload_codec {
-		client_config.client.payload_codec = match codec {
-			rivet_config::config::VolumePayloadCodec::None => {
-				rivet_data::generated::depot_log_shard_v1::PayloadCodec::None
-			}
-			rivet_config::config::VolumePayloadCodec::Lz4 => {
-				rivet_data::generated::depot_log_shard_v1::PayloadCodec::Lz4
-			}
-		};
-	}
-	client_config.log_inflight_per_worker = config.log_client_inflight_per_worker();
 	let volumes = Volumes::start(
 		pubsub,
 		lifecycle,
@@ -135,6 +104,80 @@ pub(crate) fn start(
 		joined: Some(joined),
 		env,
 	})
+}
+
+/// Resolves the process volume client settings from `storage`. Each unset
+/// `storage.volume_client` field keeps the client's own default; the process cache budget is
+/// attached by the caller.
+fn client_config(config: &DepotConfig) -> ClientConfig {
+	let mut client_config = ClientConfig {
+		filesystem: config.filesystem.clone(),
+		..Default::default()
+	};
+	let overrides = &config.volume_client;
+	if let Some(value) = overrides.max_loaded_volumes {
+		client_config.max_loaded_volumes = value;
+	}
+	if let Some(value) = overrides.max_requests {
+		client_config.max_requests = value;
+	}
+	if let Some(value) = overrides.max_volume_key_bytes {
+		client_config.max_volume_key_bytes = value;
+	}
+	if let Some(value) = overrides.sweep_interval_ms {
+		client_config.sweep_interval_ms = value;
+	}
+	if let Some(value) = overrides.open_timeout_ms {
+		client_config.client.open_timeout_ms = value;
+	}
+	if let Some(value) = overrides.close_after_idle_ms {
+		client_config.close_after_idle_ms = value;
+	}
+	if let Some(value) = overrides.max_idle_releases {
+		client_config.max_idle_releases = value;
+	}
+	if let Some(value) = overrides.claim_timeout_ms {
+		client_config.client.claim_timeout_ms = value;
+	}
+	if let Some(value) = overrides.claim_attempts {
+		client_config.client.claim_attempts = value;
+	}
+	if let Some(value) = overrides.quorum_timeout_ms {
+		client_config.client.quorum_timeout_ms = value;
+	}
+	if let Some(value) = overrides.stall_timeout_ms {
+		client_config.client.stall_timeout_ms = value;
+	}
+	if let Some(value) = overrides.finish_recovery_timeout_ms {
+		client_config.client.finish_recovery_timeout_ms = value;
+	}
+	if let Some(value) = overrides.max_pending_writes {
+		client_config.client.max_pending_writes = value;
+	}
+	if let Some(value) = overrides.max_memory_bytes {
+		client_config.client.max_memory_bytes = value;
+	}
+	if let Some(value) = overrides.max_in_flight_appends {
+		client_config.client.max_in_flight = value;
+	}
+	if let Some(value) = overrides.repair_backoff_base_ms {
+		client_config.client.repair_backoff_base_ms = value;
+	}
+	if let Some(value) = overrides.repair_backoff_max_ms {
+		client_config.client.repair_backoff_max_ms = value;
+	}
+	if let Some(codec) = overrides.payload_codec {
+		client_config.client.payload_codec = match codec {
+			rivet_config::config::VolumePayloadCodec::None => {
+				rivet_data::generated::depot_log_shard_v1::PayloadCodec::None
+			}
+			rivet_config::config::VolumePayloadCodec::Lz4 => {
+				rivet_data::generated::depot_log_shard_v1::PayloadCodec::Lz4
+			}
+		};
+	}
+	client_config.log_inflight_per_worker = config.log_client_inflight_per_worker();
+	client_config
 }
 
 /// Runs the manifest watcher beside the volumes until a stop or a watcher failure, then shuts

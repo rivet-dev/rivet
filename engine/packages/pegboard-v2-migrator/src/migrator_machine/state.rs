@@ -41,7 +41,7 @@ pub struct State {
 	/// memory: the request ends with this tenure, and the operator sends it again.
 	pub requested: Option<Requested>,
 	/// Entries an operator requested, which this tenure admitted outside `max_in_flight` (see
-	/// `MAX_REQUESTED_IN_FLIGHT`). Memory only: after a failover the loaded entries are no longer
+	/// `Settings::max_requested_in_flight`). Memory only: after a failover the loaded entries are no longer
 	/// told apart, which only means they count against `max_in_flight` again.
 	pub requested_entries: std::collections::BTreeSet<Id>,
 }

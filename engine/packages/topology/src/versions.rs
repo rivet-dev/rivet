@@ -7,7 +7,8 @@
 //! Stateless workers are not counted, because discovery never lists them. Most receive
 //! replies encoded at their own advertised range, but a stateless engine that hosts a volume
 //! decodes that volume's filesystem entries itself, so a newer entry version is safe only once
-//! every stateless worker reads it too: roll stateless workers before storage workers.
+//! every stateless worker reads it too: roll stateless workers before storage workers. A
+//! stateless worker that starts older than the live storage workers is fenced.
 
 use rivet_error::RivetError;
 use serde::{Deserialize, Serialize};

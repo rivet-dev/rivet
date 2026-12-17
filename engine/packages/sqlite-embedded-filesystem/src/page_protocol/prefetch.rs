@@ -165,7 +165,7 @@ impl Database {
 				Default::default(),
 				self.prefetcher.size_pages(),
 				0,
-				Default::default(),
+				self.prefetch_config,
 			);
 			self.pending_lookups.clear();
 		}
@@ -181,7 +181,7 @@ impl Database {
 				Default::default(),
 				self.root.size_pages,
 				0,
-				Default::default(),
+				self.prefetch_config,
 			),
 		)
 	}

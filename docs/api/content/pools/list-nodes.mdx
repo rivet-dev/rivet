@@ -57,7 +57,8 @@ A page of live nodes.
 | `nodes[].create_ts` | `integer` | When the node connected, in Unix milliseconds. |
 | `nodes[].last_ping_ts` | `integer` | When the node last sent a heartbeat, in Unix milliseconds. |
 | `nodes[].connected` | `boolean` | Whether the node is connected. |
-| `nodes[].stopping` | `boolean` | Whether the node is shutting down. |
+| `nodes[].stopping` | `boolean` | Whether the node is shutting down. Use `stopping_ts`. Deprecated. |
+| `nodes[].stopping_ts` | `integer \| null` | When the node began shutting down, in Unix milliseconds. `null` while it is not shutting down. |
 | `pagination` | `object` |  |
 | `pagination.cursor` | `string \| null` | Cursor for the next page, or `null` when there are no more results. |
 
@@ -73,7 +74,7 @@ A page of live nodes.
       "create_ts": 1700000000000,
       "last_ping_ts": 1700000000000,
       "connected": false,
-      "stopping": false
+      "stopping_ts": null
     }
   ],
   "pagination": {

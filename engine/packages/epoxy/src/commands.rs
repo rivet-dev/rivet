@@ -3,14 +3,30 @@ use anyhow::{Result, ensure};
 use depot_protocol::command::{Command, CommandTag};
 use depot_worker::command::{CommandRegistry, KvHandle, ReadHandle};
 use epoxy_protocol::{protocol, versioned};
+use rivet_config::config::Epoxy;
 use std::time::Duration;
+
+/// Registers Epoxy's commands with the default `epoxy.replica_command_concurrency`. See
+/// [`register_with_concurrency`].
+pub fn register(registry: &mut CommandRegistry, key_idle_close: Duration) -> Result<()> {
+	register_with_concurrency(
+		registry,
+		key_idle_close,
+		Epoxy::default().replica_command_concurrency(),
+	)
+}
 
 /// Registers Epoxy's commands. Key volumes close `key_idle_close` after their last command,
 /// which also begins their unload: a replica keeps no per-key state between rounds, and every
-/// round of one proposal runs well within that window.
-pub fn register(registry: &mut CommandRegistry, key_idle_close: Duration) -> Result<()> {
-	registry.register_with::<ReplicaCommand>(256, Some(key_idle_close), replica)?;
-	registry.register_read::<ReplicaRead>(256, Some(key_idle_close), replica_read)
+/// round of one proposal runs well within that window. Replica commands and replica reads
+/// each run at most `concurrency` at once.
+pub fn register_with_concurrency(
+	registry: &mut CommandRegistry,
+	key_idle_close: Duration,
+	concurrency: usize,
+) -> Result<()> {
+	registry.register_with::<ReplicaCommand>(concurrency, Some(key_idle_close), replica)?;
+	registry.register_read::<ReplicaRead>(concurrency, Some(key_idle_close), replica_read)
 }
 
 /// Transitions are fenced by their ballots, versions and configuration epochs. A resent

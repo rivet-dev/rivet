@@ -62,6 +62,7 @@ pub enum FenceReason {
 	/// A dependent called `Topology::fence` because safe service or cleanup failed.
 	DependentFailed,
 	/// Other live storage workers could write a family at a version this binary cannot read.
+	/// A stateless worker is checked at startup, so this fences one older than them.
 	IncompatibleVersion,
 	/// This storage worker started without `storage.zone` while another live one has a zone.
 	MissingZone,

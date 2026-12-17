@@ -14,6 +14,7 @@ parking_lot.workspace = true
 scc.workspace = true
 depot-types = { path = "../depot-types" }
 anyhow.workspace = true
+rivet-config-defaults.workspace = true
 rivet-data.workspace = true
 rivet-env.workspace = true
 rivet-topology.workspace = true

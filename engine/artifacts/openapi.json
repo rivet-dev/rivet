@@ -4003,7 +4003,8 @@
           "create_ts",
           "last_ping_ts",
           "connected",
-          "stopping"
+          "stopping",
+          "stopping_ts"
         ],
         "properties": {
           "key": {
@@ -4046,7 +4047,16 @@
           },
           "stopping": {
             "type": "boolean",
-            "description": "Whether the node is shutting down."
+            "description": "Whether the node is shutting down. Use `stopping_ts`.",
+            "deprecated": true
+          },
+          "stopping_ts": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "When the node began shutting down, in Unix milliseconds. `null` while it is not shutting down."
           }
         },
         "additionalProperties": false

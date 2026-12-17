@@ -60,7 +60,7 @@ impl EpoxyOperation for Input {
 pub async fn epoxy_kv_get(client: &Client, input: &Input) -> Result<Output> {
 	rivet_env::timeout(
 		client.env().clock().as_ref(),
-		std::time::Duration::from_secs(10),
+		client.kv_get_timeout,
 		async {
 			let consensus = client.consensus();
 			let value = match &input.mode {

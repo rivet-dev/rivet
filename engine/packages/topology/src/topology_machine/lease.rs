@@ -872,8 +872,8 @@ fn handle_list_storage_workers_response(
 		state.select_heartbeat_version();
 	}
 
-	// A storage worker that other live storage workers could outpace must stop serving
-	// before it reads or replicates data at a version it cannot decode.
+	// A worker that live storage workers could outpace must stop serving before it reads or
+	// replicates data at a version it cannot decode.
 	if !partial {
 		if let Some(incompatibility) = incompatible_version(state, now_boot_ms) {
 			out.execute(Effect::RecordIncompatibleVersion { incompatibility });
@@ -959,10 +959,12 @@ fn record_floor_age(state: &mut State, now_boot_ms: u64, out: &mut Effects) {
 	});
 }
 
-/// Checks a newly live storage registration against the other live storage workers in the
-/// latest listing. Observers, stateless workers and registering workers are never checked:
-/// the check runs only after the claim, so every writer listing later already counts this
-/// worker, and only within `ttl_ms` of it, while an older view may still be in use.
+/// Checks a newly live registration against the other live storage workers in the latest
+/// listing. Observers and registering workers are never checked. The check runs only after the
+/// claim and only within `ttl_ms` of it. For a storage worker, every writer listing later
+/// already counts it. For a stateless worker, which no writer counts, the window makes this a
+/// startup check: deploys roll stateless workers before storage workers, so a stateless worker
+/// always reads what storage workers select, and one older than them is fenced when it starts.
 fn incompatible_version(
 	state: &State,
 	now_boot_ms: u64,
@@ -975,12 +977,11 @@ fn incompatible_version(
 	else {
 		return None;
 	};
-	if worker_registration.role != crate::worker::WorkerRole::Storage {
-		return None;
-	}
-	// Past the window, every writer's storage view was listed after this worker registered,
-	// so each counts it and selects nothing it cannot read. Checking later would fence the
-	// last old worker of an ordinary rolling deploy, whose peers still select its versions.
+	// Past the window, every writer's storage view was listed after a storage worker
+	// registered, so each counts it and selects nothing it cannot read. Checking later would
+	// fence the last old worker of an ordinary rolling deploy, whose peers still select its
+	// versions. A stateless worker that started compatible stays so while deploys roll
+	// stateless workers first.
 	if now_boot_ms >= claimed_boot_ms.saturating_add(state.config.lease.ttl_ms) {
 		return None;
 	}

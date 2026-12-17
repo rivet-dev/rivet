@@ -18,6 +18,7 @@ pub mod pubsub;
 pub mod runtime;
 pub mod telemetry;
 pub mod topology;
+pub(crate) mod validation;
 
 pub use api_peer::*;
 pub use auth::*;
@@ -199,6 +200,9 @@ impl Root {
 
 		self.pubsub().validate()?;
 
+		self.object_storage().validate()?;
+		self.outbound().validate()?;
+
 		self.depot().validate()?;
 		if self.depot().log_directory.is_some()
 			&& matches!(self.object_storage().primary, ObjectStoreBackend::InMemory)
@@ -218,6 +222,7 @@ impl Root {
 			);
 		}
 		self.guard().validate()?;
+		self.api_peer().validate_settings()?;
 		self.pegboard().validate()?;
 		self.epoxy().validate()?;
 		self.runtime.validate()?;
@@ -272,6 +277,23 @@ impl Root {
 			bail!(
 				"force_shutdown_duration ({force:?}) must be greater than or equal to both \
 				worker_shutdown_duration ({worker:?}) and guard_shutdown_duration ({guard:?})"
+			);
+		}
+		let guard_ms = u64::try_from(guard.as_millis()).unwrap_or(u64::MAX);
+		if let Some(http_ms) = self.guard().http_drain_timeout_ms
+			&& http_ms > guard_ms
+		{
+			bail!(
+				"guard.http_drain_timeout_ms ({http_ms}ms) must not exceed \
+				runtime.guard_shutdown_duration ({guard:?})"
+			);
+		}
+		if let Some(ws_ms) = self.guard().websocket_drain_max_duration_ms
+			&& ws_ms > guard_ms
+		{
+			bail!(
+				"guard.websocket_drain_max_duration_ms ({ws_ms}ms) must not exceed \
+				runtime.guard_shutdown_duration ({guard:?})"
 			);
 		}
 

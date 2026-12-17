@@ -128,7 +128,7 @@ pub(super) async fn fanout(
 							rivet_env::capabilities::http::Method::GET,
 							url,
 							Vec::new(),
-							crate::consts::REQUEST_TIMEOUT,
+							state.transport.request_timeout(),
 						)
 						.await?;
 					Ok(serde_json::from_slice(&response)?)

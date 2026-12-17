@@ -22,7 +22,6 @@ use std::{
 		Arc,
 		atomic::{AtomicBool, Ordering},
 	},
-	time::Duration,
 };
 
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
@@ -32,23 +31,56 @@ use super::{
 	store::FilesystemStore,
 };
 
-const MAX_INPUT_BYTES: u64 = 128 * 1024 * 1024;
-const MIN_INTERVAL: Duration = Duration::from_mins(15);
 const PROBE_READ_AHEAD_BYTES: usize = 128 * 1024;
-const CLEANUP_CONCURRENCY: usize = 2;
+
+/// Reclaim limits of one storage worker, from `storage.cold_store`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CleanupLimits {
+	/// Reclaim probes, and separately reclaim merges, that run at once across the worker's
+	/// tablets. Capped at the most permits a semaphore holds.
+	pub concurrency: usize,
+	/// Least time between two full-segment reclaim rewrites of one tablet, which is also the
+	/// wait before a failed probe of a volume is tried again.
+	pub min_interval_ms: u64,
+	/// Largest set of compacted bytes one reclaim rewrite takes. A tablet with more compacted
+	/// bytes is never rewritten whole.
+	pub max_input_bytes: u64,
+}
+
+impl Default for CleanupLimits {
+	fn default() -> Self {
+		Self {
+			concurrency: rivet_config_defaults::cold_store::CLEANUP_CONCURRENCY,
+			min_interval_ms: rivet_config_defaults::cold_store::RECLAIM_MIN_INTERVAL_MS,
+			max_input_bytes: rivet_config_defaults::cold_store::RECLAIM_MAX_INPUT_BYTES,
+		}
+	}
+}
 
 /// Independent probe and merge limits shared by every tablet on a storage worker.
 #[derive(Clone, Debug)]
 pub struct CleanupBudget {
 	probes: Arc<Semaphore>,
 	merges: Arc<Semaphore>,
+	limits: CleanupLimits,
 }
 
 impl Default for CleanupBudget {
 	fn default() -> Self {
+		Self::new(CleanupLimits::default())
+	}
+}
+
+impl CleanupBudget {
+	pub fn new(limits: CleanupLimits) -> Self {
+		let limits = CleanupLimits {
+			concurrency: limits.concurrency.min(Semaphore::MAX_PERMITS),
+			..limits
+		};
 		Self {
-			probes: Arc::new(Semaphore::new(CLEANUP_CONCURRENCY)),
-			merges: Arc::new(Semaphore::new(CLEANUP_CONCURRENCY)),
+			probes: Arc::new(Semaphore::new(limits.concurrency)),
+			merges: Arc::new(Semaphore::new(limits.concurrency)),
+			limits,
 		}
 	}
 }
@@ -118,7 +150,7 @@ impl CompactionScheduler for Scheduler {
 		let Some(now) = self.clock.boot_ms().ok().filter(|now| {
 			ordinary.is_empty()
 				&& *now >= state.next_compaction_boot_ms
-				&& can_reclaim(manifest)
+				&& can_reclaim(manifest, self.reclamation.budget.limits.max_input_bytes)
 				&& !view
 					.compactions()
 					.is_some_and(|jobs| jobs.recent_compactions().any(|job| job.active()))
@@ -160,7 +192,7 @@ impl CompactionScheduler for Scheduler {
 				{
 					state.rewrite = Some(Rewrite::Proposed(specs[0].clone()));
 					state.next_compaction_boot_ms =
-						now.saturating_add(MIN_INTERVAL.as_millis() as u64);
+						now.saturating_add(self.reclamation.budget.limits.min_interval_ms);
 					return specs;
 				}
 			}
@@ -202,7 +234,7 @@ impl CompactionScheduler for Scheduler {
 	}
 }
 
-fn can_reclaim(manifest: &slatedb::VersionedManifest) -> bool {
+fn can_reclaim(manifest: &slatedb::VersionedManifest, max_input_bytes: u64) -> bool {
 	manifest.l0().is_empty()
 		&& manifest.segments().is_empty()
 		&& !manifest.compacted().is_empty()
@@ -210,7 +242,7 @@ fn can_reclaim(manifest: &slatedb::VersionedManifest) -> bool {
 			.compacted()
 			.iter()
 			.map(|run| run.estimate_size())
-			.try_fold(MAX_INPUT_BYTES, u64::checked_sub)
+			.try_fold(max_input_bytes, u64::checked_sub)
 			.is_some()
 }
 
@@ -405,7 +437,7 @@ impl Reclamation {
 					Ok(result) => result,
 					Err(error) => {
 						tracing::warn!(%error, "failed to inspect stranded Depot delete markers");
-						Inspection::Retry(now.saturating_add(MIN_INTERVAL.as_millis() as u64))
+						Inspection::Retry(now.saturating_add(self.budget.limits.min_interval_ms))
 					}
 				}
 			} else {
@@ -450,7 +482,9 @@ impl Reclamation {
 	) -> anyhow::Result<Inspection> {
 		let durable = admission.durable;
 		let manifest = store.db.manifest();
-		if manifest.last_l0_seq() != durable || !can_reclaim(&manifest) {
+		if manifest.last_l0_seq() != durable
+			|| !can_reclaim(&manifest, self.budget.limits.max_input_bytes)
+		{
 			return Ok(Inspection::Retry(0));
 		}
 		{

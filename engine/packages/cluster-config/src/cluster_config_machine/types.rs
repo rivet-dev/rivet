@@ -74,11 +74,12 @@ pub struct Settings {
 }
 impl Default for Settings {
 	fn default() -> Self {
+		let runtime = rivet_config::config::Runtime::default();
 		Self {
-			io_timeout_ms: 5_000,
-			retry_delay_ms: 1_000,
-			refresh_interval_ms: 60_000,
-			operation_timeout_ms: 30_000,
+			io_timeout_ms: runtime.cluster_config_io_timeout_ms(),
+			retry_delay_ms: runtime.cluster_config_retry_ms(),
+			refresh_interval_ms: runtime.cluster_config_refresh_interval_ms(),
+			operation_timeout_ms: runtime.cluster_config_operation_timeout_ms(),
 		}
 	}
 }

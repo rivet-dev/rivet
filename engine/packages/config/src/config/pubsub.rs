@@ -4,10 +4,20 @@ use anyhow::{Result, ensure};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
+use super::validation::{ensure_positive, ensure_positive_opt};
+
 /// Exact-subject worker requests and streams.
 #[derive(Debug, Serialize, Deserialize, Clone, Default, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct PubSub {
+	/// Per-class request caps. Every class has a defined cap; omitted values use the defaults.
+	pub classes: Option<RequestClasses>,
+	/// Peer connection sets. Unary requests travel on peer channels over request connections, and
+	/// long-lived streams use separate stream connections, so a stalled stream cannot hold up
+	/// requests.
+	#[serde(default)]
+	pub peer_transport: PeerTransport,
+
 	/// Default and maximum request budget, including resolution, transit, and queueing.
 	pub request_timeout_ms: Option<u64>,
 	pub max_message_bytes: Option<usize>,
@@ -16,17 +26,10 @@ pub struct PubSub {
 	/// Concurrent HTTP request header reads (default 2048). Held only until the header decodes,
 	/// then the request moves to its class or subject budget.
 	pub request_header_capacity: Option<usize>,
-	/// Per-class request caps. Every class has a defined cap; omitted values use the defaults.
-	pub classes: Option<RequestClasses>,
 	/// Maximum concurrently reserved request subjects with isolated capacity.
 	pub max_request_subjects: Option<usize>,
 	/// Buffered packets per stream direction; full buffers apply backpressure.
 	pub stream_buffer_capacity: Option<usize>,
-	/// Peer connection sets. Unary requests travel on peer channels over request connections, and
-	/// long-lived streams use separate stream connections, so a stalled stream cannot hold up
-	/// requests.
-	#[serde(default)]
-	pub peer_transport: PeerTransport,
 }
 
 /// Connections and flow-control windows per peer. Omitted values use the defaults.
@@ -45,8 +48,8 @@ pub struct PeerTransport {
 	pub server_connection_capacity: Option<usize>,
 	/// HTTP/2 connection window of a request connection (default 16 MiB).
 	pub request_connection_window_bytes: Option<u32>,
-	/// HTTP/2 stream window this worker grants a peer channel's replies (default 4 MiB). A
-	/// worker's server grants each incoming stream a fixed 4 MiB window.
+	/// HTTP/2 stream window this worker grants a peer channel's replies (default 4 MiB). The
+	/// window a worker's server grants each incoming stream is `server_stream_window_bytes`.
 	pub request_stream_window_bytes: Option<u32>,
 	/// HTTP/2 connection window of a stream connection (default 32 MiB).
 	pub stream_connection_window_bytes: Option<u32>,
@@ -69,6 +72,149 @@ pub struct PeerTransport {
 	pub channel_large_request_bytes: Option<usize>,
 	/// Most bytes a peer channel writes at once from its queue (default 256 KiB).
 	pub channel_max_write_bytes: Option<usize>,
+	/// Milliseconds a peer client waits for a TCP connection to a peer. Without it a blackholed
+	/// peer holds a connection attempt for the kernel's SYN retry budget. Must be greater than 0.
+	/// Defaults to 5000.
+	pub connect_timeout_ms: Option<u64>,
+	/// Milliseconds between HTTP/2 keepalive pings on idle peer connections, sent by both the
+	/// peer client and the peer server. Must be greater than 0. Defaults to 30000.
+	pub keep_alive_interval_ms: Option<u64>,
+	/// Milliseconds a keepalive ping may wait for its acknowledgement before the connection is
+	/// closed, on both the peer client and the peer server. Must be greater than 0. Defaults to
+	/// 10000.
+	pub keep_alive_timeout_ms: Option<u64>,
+	/// Maximum locally reset streams a peer client remembers, so DATA a peer sent before it saw
+	/// the reset is ignored instead of counted toward `max_local_error_reset_streams`. Must be
+	/// greater than 0. Defaults to 8192.
+	pub max_concurrent_reset_streams: Option<usize>,
+	/// Maximum remote stream resets the peer server tolerates on one connection before the
+	/// stream is accepted. Past this cap the HTTP/2 layer closes the connection and fails every
+	/// request on it. Must be greater than 0. Defaults to 65536.
+	pub max_pending_accept_reset_streams: Option<usize>,
+	/// Maximum stream resets a peer client or server may send for peer errors on one connection,
+	/// counted for the connection's whole life. Past this cap the HTTP/2 layer closes the
+	/// connection. Must be greater than 0. Defaults to 65536.
+	pub max_local_error_reset_streams: Option<usize>,
+	/// HTTP/2 flow-control connection window in bytes that the peer server grants each incoming
+	/// connection. The HTTP/2 layer closes a connection once unread small DATA frames exceed half
+	/// of this window. Must be in 1..=2147483647 (2^31 - 1). Defaults to 33554432 (32 MiB).
+	pub server_connection_window_bytes: Option<u32>,
+	/// HTTP/2 flow-control stream window in bytes that the peer server grants each incoming
+	/// stream. Must be in 1..=2147483647 (2^31 - 1). Defaults to 4194304 (4 MiB).
+	pub server_stream_window_bytes: Option<u32>,
+}
+
+/// The largest HTTP/2 flow-control window, `2^31 - 1` bytes. h2 panics on a larger one.
+const MAX_WINDOW_BYTES: u32 = (1 << 31) - 1;
+
+impl PeerTransport {
+	/// Configured TCP connections the internal HTTP listener may serve at once, or `None` to keep
+	/// the peer server's default (8192).
+	pub fn server_connection_capacity(&self) -> Option<usize> {
+		self.server_connection_capacity
+	}
+
+	pub fn connect_timeout(&self) -> Option<Duration> {
+		self.connect_timeout_ms.map(Duration::from_millis)
+	}
+
+	pub fn keep_alive_interval(&self) -> Option<Duration> {
+		self.keep_alive_interval_ms.map(Duration::from_millis)
+	}
+
+	pub fn keep_alive_timeout(&self) -> Option<Duration> {
+		self.keep_alive_timeout_ms.map(Duration::from_millis)
+	}
+
+	pub fn max_concurrent_reset_streams(&self) -> Option<usize> {
+		self.max_concurrent_reset_streams
+	}
+
+	pub fn max_pending_accept_reset_streams(&self) -> Option<usize> {
+		self.max_pending_accept_reset_streams
+	}
+
+	pub fn max_local_error_reset_streams(&self) -> Option<usize> {
+		self.max_local_error_reset_streams
+	}
+
+	pub fn server_connection_window_bytes(&self) -> Option<u32> {
+		self.server_connection_window_bytes
+	}
+
+	pub fn server_stream_window_bytes(&self) -> Option<u32> {
+		self.server_stream_window_bytes
+	}
+
+	fn validate(&self) -> Result<()> {
+		ensure_positive_opt(
+			"pubsub.peer_transport",
+			&[
+				("stream_connections", self.stream_connections),
+				(
+					"max_concurrent_reset_streams",
+					self.max_concurrent_reset_streams,
+				),
+				(
+					"max_pending_accept_reset_streams",
+					self.max_pending_accept_reset_streams,
+				),
+				(
+					"max_local_error_reset_streams",
+					self.max_local_error_reset_streams,
+				),
+			],
+		)?;
+		ensure_positive_opt(
+			"pubsub.peer_transport",
+			&[
+				("connect_timeout_ms", self.connect_timeout_ms),
+				("keep_alive_interval_ms", self.keep_alive_interval_ms),
+				("keep_alive_timeout_ms", self.keep_alive_timeout_ms),
+			],
+		)?;
+		if let Some(capacity) = self.server_connection_capacity {
+			ensure!(
+				capacity > 0 && capacity <= tokio::sync::Semaphore::MAX_PERMITS,
+				"pubsub.peer_transport.server_connection_capacity must be between 1 and {}",
+				tokio::sync::Semaphore::MAX_PERMITS
+			);
+		}
+		for (name, window) in [
+			(
+				"request_connection_window_bytes",
+				self.request_connection_window_bytes,
+			),
+			(
+				"request_stream_window_bytes",
+				self.request_stream_window_bytes,
+			),
+			(
+				"stream_connection_window_bytes",
+				self.stream_connection_window_bytes,
+			),
+			(
+				"stream_stream_window_bytes",
+				self.stream_stream_window_bytes,
+			),
+			(
+				"server_connection_window_bytes",
+				self.server_connection_window_bytes,
+			),
+			(
+				"server_stream_window_bytes",
+				self.server_stream_window_bytes,
+			),
+		] {
+			if let Some(bytes) = window {
+				ensure!(
+					(1..=MAX_WINDOW_BYTES).contains(&bytes),
+					"pubsub.peer_transport.{name} must be between 1 and {MAX_WINDOW_BYTES}"
+				);
+			}
+		}
+		Ok(())
+	}
 }
 
 /// Per-class request caps. storage classes travel on reserved subjects whose window is their
@@ -167,21 +313,51 @@ impl Default for ClassCapacities {
 }
 
 impl ClassCapacities {
-	fn values(&self) -> [usize; 13] {
+	fn named_values(&self) -> [(&'static str, usize); 13] {
 		[
-			self.depot_log_outgoing,
-			self.depot_volume_outgoing,
-			self.depot_kv_command_outgoing,
-			self.depot_coordinator_outgoing,
-			self.depot_stop_readiness_outgoing,
-			self.envoy_command.outgoing,
-			self.envoy_command.incoming,
-			self.gateway_http.outgoing,
-			self.gateway_http.incoming,
-			self.gateway_websocket.outgoing,
-			self.gateway_websocket.incoming,
-			self.actor_start_notice.outgoing,
-			self.actor_start_notice.incoming,
+			("storage_log.outgoing_capacity", self.depot_log_outgoing),
+			(
+				"storage_volume.outgoing_capacity",
+				self.depot_volume_outgoing,
+			),
+			(
+				"storage_kv_command.outgoing_capacity",
+				self.depot_kv_command_outgoing,
+			),
+			(
+				"storage_coordinator.outgoing_capacity",
+				self.depot_coordinator_outgoing,
+			),
+			(
+				"storage_stop_readiness.outgoing_capacity",
+				self.depot_stop_readiness_outgoing,
+			),
+			(
+				"node_command.outgoing_capacity",
+				self.envoy_command.outgoing,
+			),
+			(
+				"node_command.incoming_capacity",
+				self.envoy_command.incoming,
+			),
+			("gateway_http.outgoing_capacity", self.gateway_http.outgoing),
+			("gateway_http.incoming_capacity", self.gateway_http.incoming),
+			(
+				"gateway_websocket.outgoing_capacity",
+				self.gateway_websocket.outgoing,
+			),
+			(
+				"gateway_websocket.incoming_capacity",
+				self.gateway_websocket.incoming,
+			),
+			(
+				"actor_start_notice.outgoing_capacity",
+				self.actor_start_notice.outgoing,
+			),
+			(
+				"actor_start_notice.incoming_capacity",
+				self.actor_start_notice.incoming,
+			),
 		]
 	}
 }
@@ -269,13 +445,13 @@ impl Options {
 				&& self.request_header_capacity <= tokio::sync::Semaphore::MAX_PERMITS,
 			"invalid pubsub.request_header_capacity"
 		);
-		ensure!(
-			self.classes
-				.values()
-				.iter()
-				.all(|value| *value > 0 && *value <= tokio::sync::Semaphore::MAX_PERMITS),
-			"invalid pubsub.classes capacity"
-		);
+		for (name, value) in self.classes.named_values() {
+			ensure!(
+				value > 0 && value <= tokio::sync::Semaphore::MAX_PERMITS,
+				"pubsub.classes.{name} must be between 1 and {}",
+				tokio::sync::Semaphore::MAX_PERMITS
+			);
+		}
 		ensure!(
 			self.stream_buffer_capacity > 0
 				&& self.stream_buffer_capacity <= tokio::sync::Semaphore::MAX_PERMITS,
@@ -285,20 +461,31 @@ impl Options {
 			self.max_request_subjects > 0 && self.max_request_subjects <= 65_536,
 			"invalid pubsub.max_request_subjects"
 		);
-		ensure!(
-			self.channel.channels > 0
-				&& self.channel.outgoing_capacity > 0
-				&& self.channel.outgoing_capacity <= tokio::sync::Semaphore::MAX_PERMITS
-				&& self.channel.incoming_capacity > 0
-				&& self.channel.incoming_capacity <= tokio::sync::Semaphore::MAX_PERMITS
-				&& self.channel.queue_frames > 0
-				&& self.channel.queue_bytes > 0
-				&& self.channel.reply_queue_bytes > 0
-				&& self.channel.total_reply_queue_bytes > 0
-				&& self.channel.large_request_bytes > 0
-				&& self.channel.max_write_bytes > 0,
-			"invalid pubsub.peer_transport channel bounds"
-		);
+		ensure_positive(
+			"pubsub.peer_transport",
+			&[
+				("request_connections", self.channel.channels),
+				("channel_queue_frames", self.channel.queue_frames),
+				("channel_queue_bytes", self.channel.queue_bytes),
+				("channel_reply_queue_bytes", self.channel.reply_queue_bytes),
+				("reply_queue_bytes", self.channel.total_reply_queue_bytes),
+				(
+					"channel_large_request_bytes",
+					self.channel.large_request_bytes,
+				),
+				("channel_max_write_bytes", self.channel.max_write_bytes),
+			],
+		)?;
+		for (name, value) in [
+			("outgoing_channel_capacity", self.channel.outgoing_capacity),
+			("incoming_channel_capacity", self.channel.incoming_capacity),
+		] {
+			ensure!(
+				value > 0 && value <= tokio::sync::Semaphore::MAX_PERMITS,
+				"pubsub.peer_transport.{name} must be between 1 and {}",
+				tokio::sync::Semaphore::MAX_PERMITS
+			);
+		}
 		Ok(())
 	}
 }
@@ -372,18 +559,7 @@ impl PubSub {
 
 	pub fn validate(&self) -> Result<()> {
 		self.options().validate()?;
-		ensure!(
-			self.peer_transport
-				.server_connection_capacity
-				.unwrap_or(8192)
-				> 0 && self
-				.peer_transport
-				.server_connection_capacity
-				.unwrap_or(8192)
-				<= tokio::sync::Semaphore::MAX_PERMITS,
-			"invalid pubsub.peer_transport.server_connection_capacity"
-		);
-		Ok(())
+		self.peer_transport.validate()
 	}
 }
 

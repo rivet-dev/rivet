@@ -2705,11 +2705,9 @@ export class WorkflowContextImpl implements WorkflowContextInterface {
 		try {
 			while (runningBranches.size > 0) {
 				const canWake =
-					!propagatedError &&
-					!raceAbortController.signal.aborted &&
-					!this.evictionSignal.aborted;
+					!propagatedError && !raceAbortController.signal.aborted;
 
-				if (canWake) {
+				if (canWake && !this.evictionSignal.aborted) {
 					const now = Date.now();
 					for (const [branchName, yielded] of yieldedBranches) {
 						if ((yieldedDeadline(yielded) ?? Infinity) <= now) {
@@ -2734,9 +2732,12 @@ export class WorkflowContextImpl implements WorkflowContextInterface {
 					try {
 						await this.driver.setAlarm(this.workflowId, wakeAt);
 					} catch (error) {
+						// Any other error would roll back a workflow that only sleeps.
 						propagatedError = selectControlFlowError(
 							propagatedError,
-							error as Error,
+							this.evictionSignal.aborted
+								? new EvictedError()
+								: (error as Error),
 						);
 					}
 
@@ -2744,7 +2745,10 @@ export class WorkflowContextImpl implements WorkflowContextInterface {
 					continue;
 				}
 
-				await this.waitForRaceWake(wakeAt, runningBranches);
+				// An evicted race only saves its deadline, to wake the actor later.
+				await (this.evictionSignal.aborted
+					? Promise.race(runningBranches)
+					: this.waitForRaceWake(wakeAt, runningBranches));
 			}
 		} finally {
 			parentSignal.removeEventListener("abort", forwardCancellation);

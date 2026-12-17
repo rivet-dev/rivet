@@ -15,7 +15,8 @@ use rivet_data::generated::{
 	},
 	shared_depot_fs_v2::FsVolumeStatus,
 	shared_depot_types_v1::{
-		ClientIdentity, TabletPhase, VolumeBlocker, VolumeHolder, VolumeLogReplicaStatus,
+		ClientIdentity, TabletPhase, VolumeBlocker, VolumeHolder, VolumeLogPosition,
+		VolumeLogReplicaStatus,
 	},
 };
 use rivet_topology::worker::WorkerId;
@@ -43,6 +44,8 @@ pub(crate) struct Checks {
 	/// Each waiting request with the barrier generation that must finish before it is answered.
 	pending: BTreeMap<RequestId, (StopReadiness, u64)>,
 	observations: BTreeMap<VolumeLogKey, BTreeMap<WorkerId, VolumeLogReplicaState>>,
+	/// Authoritative `VolumeNotLoaded` answers in the current stop-readiness barrier round.
+	absent: BTreeMap<VolumeLogKey, BTreeSet<WorkerId>>,
 }
 
 /// Existing opens remain available; only drawing a fresh incarnation is quiesced.
@@ -344,8 +347,30 @@ pub(crate) fn admit(
 /// A barrier round began; observations from earlier rounds no longer count.
 pub(crate) fn started(state: &mut MaintainerState) {
 	state.stop_checks.observations.clear();
+	state.stop_checks.absent.clear();
 	state.stop_checks.startup.observations.clear();
 	state.stop_checks.startup.absent.clear();
+}
+
+pub(crate) fn absent(
+	state: &mut MaintainerState,
+	generation: u64,
+	key: &VolumeLogKey,
+	worker: &WorkerId,
+) {
+	if state
+		.stop_checks
+		.pending
+		.values()
+		.any(|(_, requested)| *requested <= generation)
+	{
+		state
+			.stop_checks
+			.absent
+			.entry(key.clone())
+			.or_default()
+			.insert(worker.clone());
+	}
 }
 
 pub(crate) fn observe(
@@ -399,6 +424,15 @@ pub(crate) fn completed(state: &mut MaintainerState, effects: &mut Effects) {
 				continue;
 			}
 			let observations = state.stop_checks.observations.get(key);
+			let absent = state.stop_checks.absent.get(key);
+			let committed_prefix = super::filesystem::committed_prefix(state, key);
+			let covers_stop_floor = |cold: &VolumeLogPosition| {
+				cold.volume_seq >= committed_prefix.volume_seq
+					&& cold.client_epoch >= committed_prefix.client_epoch
+			};
+			if minority_cold_covered(state, key, volume, observations, absent, &covers_stop_floor) {
+				continue;
+			}
 			let mut blocked = false;
 			for worker in &required {
 				let observed =
@@ -410,16 +444,29 @@ pub(crate) fn completed(state: &mut MaintainerState, effects: &mut Effects) {
 					continue;
 				}
 				blocked = true;
-				if volume.stored_row.is_none()
-					&& matches!(request.purpose, ReadinessPurpose::Stop)
-					&& observations.is_some_and(|answers| {
-						answers.iter().any(|(worker, replica)| {
-							state.disk_incarnation(worker).is_some()
-								&& super::membership::voter(&state.tablet.replica_set, worker)
-								&& !replica.lost_entries && replica.status
-								!= VolumeLogReplicaStatus::Deleted
-						})
-					}) {
+				let unknown_stored_row = match &volume.stored_row {
+					super::StoredRow::Unknown => true,
+					super::StoredRow::Absent
+					| super::StoredRow::Present(_)
+					| super::StoredRow::Lost => false,
+				};
+				if matches!(request.purpose, ReadinessPurpose::Stop)
+					&& ((unknown_stored_row
+						&& observations.is_some_and(|answers| {
+							answers.iter().any(|(worker, replica)| {
+								state.disk_incarnation(worker).is_some()
+									&& super::membership::voter(&state.tablet.replica_set, worker)
+									&& !replica.lost_entries && replica.status
+									!= VolumeLogReplicaStatus::Deleted
+							})
+						})) || needs_fresh_stop_record(
+						state,
+						key,
+						volume,
+						observations,
+						absent,
+						&covers_stop_floor,
+					)) {
 					records.insert(key.clone());
 				}
 				if observed.is_none()
@@ -501,14 +548,14 @@ pub(crate) fn completed(state: &mut MaintainerState, effects: &mut Effects) {
 			},
 		);
 	}
+	for key in records {
+		super::filesystem::load_stop_record(state, key);
+	}
 	// A closed writer may never reopen to repair a survivor. Move its already-applied
 	// data through ordinary throttled tiering so recovery can catch up, instead of
 	// holding the stop for the full batching age. Readiness still needs fresh proof.
 	for key in tiering {
 		super::filesystem::request_due_flush(state, &key, effects);
-	}
-	for key in records {
-		super::filesystem::load_stop_record(state, key);
 	}
 	// A closed client's cold-only quorum may never reopen to restore an absent survivor.
 	// Reload it without making it a voter; a later complete barrier must observe it before
@@ -518,6 +565,7 @@ pub(crate) fn completed(state: &mut MaintainerState, effects: &mut Effects) {
 	}
 	super::startup::completed(state, effects);
 	state.stop_checks.observations.clear();
+	state.stop_checks.absent.clear();
 	state.stop_checks.startup.observations.clear();
 	state.stop_checks.startup.absent.clear();
 }
@@ -534,7 +582,11 @@ pub(super) fn recover_replica(
 		return;
 	};
 	let observations = state.stop_checks.startup.observations.get(key);
-	let read_record = volume.stored_row.is_none()
+	let unknown_stored_row = match &volume.stored_row {
+		super::StoredRow::Unknown => true,
+		super::StoredRow::Absent | super::StoredRow::Present(_) | super::StoredRow::Lost => false,
+	};
+	let read_record = unknown_stored_row
 		&& observations.is_some_and(|answers| {
 			answers.iter().any(|(worker, replica)| {
 				state.disk_incarnation(worker).is_some()
@@ -578,8 +630,16 @@ pub(super) fn cold_reload_source(
 	if !for_voter_repair && state.tablet.replica_set.phase != TabletPhase::Stable {
 		return None;
 	}
+	if state.operations.index().forget_orphans.contains_key(key) {
+		return None;
+	}
 	let observations = observations?;
-	let row = volume.stored_row.as_deref()?;
+	let row = match &volume.stored_row {
+		super::StoredRow::Present(row) => row,
+		super::StoredRow::Unknown | super::StoredRow::Absent | super::StoredRow::Lost => {
+			return None;
+		}
+	};
 	let within_row = |replica: &VolumeLogReplicaState| {
 		replica.status != VolumeLogReplicaStatus::Deleted
 			&& replica.appended.volume_seq <= row.cold.volume_seq
@@ -645,7 +705,7 @@ pub(super) fn cold_reload_source(
 		fence = Some((client, observed_holder));
 	}
 	Some(super::member_repair::LoadSource {
-		cold: volume.stored_row.as_deref()?.cold.clone(),
+		cold: row.cold.clone(),
 		claimed_client: fence.map(|(client, _)| client.clone()),
 		claimed_holder: fence.and_then(|(_, holder)| holder.cloned()),
 	})
@@ -686,8 +746,11 @@ pub(super) fn covered_by_cold(
 		TabletPhase::Learning(_) => replica_set.members.contains(&worker),
 		TabletPhase::Joint(_) => false,
 	};
-	let Some(row) = volume.stored_row.as_deref() else {
-		return false;
+	let row = match &volume.stored_row {
+		super::StoredRow::Present(row) => row,
+		super::StoredRow::Unknown | super::StoredRow::Absent | super::StoredRow::Lost => {
+			return false;
+		}
 	};
 	if !current_voter
 		|| state
@@ -776,6 +839,156 @@ fn unload_released(
 	);
 }
 
+/// Whether a loaded volume is a non-voting cold-covered minority (zero members or fewer than
+/// a quorum with no `InSync` member, such as a lone `Repairing` survivor) that does not need to
+/// block startup or stop readiness.
+///
+/// An `InSync` lone survivor still goes through `cold_reload_source` (or `startup::minority_leftover`
+/// when only the joiner stores it). Every original voter must have freshly answered or reported the
+/// volume absent in this round, fewer than a quorum may store the volume, no lifecycle mutation or
+/// load may be in flight, a live stored row of this incarnation must cover `covers_floor_fn`, and
+/// every observed replica must stay within that row without `lost_entries`.
+///
+/// If all voters report the volume absent while the committed floor exceeds the stored cold row,
+/// this returns `false` and logs an error so proved committed data loss halts the roll (while
+/// `needs_fresh_stop_record` refreshes `stored_row` from the cold store so a stale cache never
+/// causes a false-positive stall).
+pub(super) fn minority_cold_covered(
+	state: &MaintainerState,
+	key: &VolumeLogKey,
+	volume: &super::LoadedVolume,
+	observations: Option<&BTreeMap<WorkerId, VolumeLogReplicaState>>,
+	absent: Option<&BTreeSet<WorkerId>>,
+	covers_floor_fn: impl Fn(&VolumeLogPosition) -> bool,
+) -> bool {
+	// Learning keeps the original voting configuration (`replica_set.members`) as the sole
+	// committing set, so full voter observation proves no hot commit above cold. Joint uses
+	// two overlapping majorities and stays excluded.
+	if !matches!(
+		state.tablet.replica_set.phase,
+		TabletPhase::Stable | TabletPhase::Learning(_)
+	) {
+		return false;
+	}
+	if volume.creation.is_some()
+		|| volume.unacknowledged_cold_open.is_some()
+		|| state.pending.contains_key(&key.0.volume_key)
+		|| state.operations.index().loads.contains_key(key)
+	{
+		return false;
+	}
+	let cold_observed = state.tablet.replica_set.members.iter().all(|member| {
+		let member = WorkerId::from_bytes(*member);
+		observations.is_some_and(|answers| answers.contains_key(&member))
+			|| absent.is_some_and(|set| set.contains(&member))
+	});
+	if !cold_observed {
+		return false;
+	}
+	let stores = |worker: &WorkerId| {
+		observations
+			.and_then(|answers| answers.get(worker))
+			.is_some_and(|replica| replica.status != VolumeLogReplicaStatus::Deleted)
+	};
+	if super::membership::quorum(&state.tablet.replica_set, stores) {
+		return false;
+	}
+	// A lone InSync survivor can reload absent peers via `cold_reload_source` (or pass via
+	// `startup::minority_leftover` when held only by the joiner). Only 0-member leftovers and
+	// non-voting (`Repairing`) minorities use this predicate.
+	if observations
+		.into_iter()
+		.flat_map(|answers| answers.values())
+		.any(|replica| replica.status == VolumeLogReplicaStatus::InSync)
+	{
+		return false;
+	}
+	let row = match &volume.stored_row {
+		super::StoredRow::Present(row) => row,
+		super::StoredRow::Unknown | super::StoredRow::Absent | super::StoredRow::Lost => {
+			return false;
+		}
+	};
+	if row.status != FsVolumeStatus::Live || row.volume_incarnation != key.0.volume_incarnation {
+		return false;
+	}
+	if !covers_floor_fn(&row.cold) {
+		return false;
+	}
+	observations
+		.into_iter()
+		.flat_map(|answers| answers.values())
+		.all(|replica| {
+			replica.status != VolumeLogReplicaStatus::Deleted
+				&& !replica.lost_entries
+				&& replica.appended.volume_seq <= row.cold.volume_seq
+				&& replica.known_committed_volume_seq <= row.cold.volume_seq
+		})
+}
+
+/// Whether readiness should refresh `stored_row` from the cold store before keeping a non-voting
+/// minority blocked. Prevents a stale cached `stored_row` (for example after an offload advanced
+/// cold) from holding readiness forever on a false-positive `committed_prefix > stored_row.cold`.
+pub(super) fn needs_fresh_stop_record(
+	state: &MaintainerState,
+	key: &VolumeLogKey,
+	volume: &super::LoadedVolume,
+	observations: Option<&BTreeMap<WorkerId, VolumeLogReplicaState>>,
+	absent: Option<&BTreeSet<WorkerId>>,
+	covers_floor_fn: impl Fn(&VolumeLogPosition) -> bool,
+) -> bool {
+	if !matches!(
+		state.tablet.replica_set.phase,
+		TabletPhase::Stable | TabletPhase::Learning(_)
+	) || volume.creation.is_some()
+		|| volume.unacknowledged_cold_open.is_some()
+		|| state.pending.contains_key(&key.0.volume_key)
+	{
+		return false;
+	}
+	let cold_observed = state.tablet.replica_set.members.iter().all(|member| {
+		let member = WorkerId::from_bytes(*member);
+		observations.is_some_and(|answers| answers.contains_key(&member))
+			|| absent.is_some_and(|set| set.contains(&member))
+	});
+	if !cold_observed {
+		return false;
+	}
+	let stores = |worker: &WorkerId| {
+		observations
+			.and_then(|answers| answers.get(worker))
+			.is_some_and(|replica| replica.status != VolumeLogReplicaStatus::Deleted)
+	};
+	if super::membership::quorum(&state.tablet.replica_set, stores) {
+		return false;
+	}
+	let answers_ok = observations
+		.into_iter()
+		.flat_map(|answers| answers.values())
+		.all(|replica| {
+			replica.status == VolumeLogReplicaStatus::Repairing && !replica.lost_entries
+		});
+	if !answers_ok {
+		return false;
+	}
+	match &volume.stored_row {
+		super::StoredRow::Unknown => true,
+		super::StoredRow::Absent | super::StoredRow::Lost => false,
+		super::StoredRow::Present(row) => {
+			row.status == FsVolumeStatus::Live
+				&& row.volume_incarnation == key.0.volume_incarnation
+				&& (!covers_floor_fn(&row.cold)
+					|| observations
+						.into_iter()
+						.flat_map(|answers| answers.values())
+						.any(|replica| {
+							replica.appended.volume_seq > row.cold.volume_seq
+								|| replica.known_committed_volume_seq > row.cold.volume_seq
+						}))
+		}
+	}
+}
+
 /// Assignment changes and fencing invalidate the whole observation round.
 pub(crate) fn cancel(state: &mut MaintainerState, effects: &mut Effects) {
 	super::startup::cancel(state, effects);
@@ -783,6 +996,7 @@ pub(crate) fn cancel(state: &mut MaintainerState, effects: &mut Effects) {
 		reply(effects, id, Response::NotServing);
 	}
 	state.stop_checks.observations.clear();
+	state.stop_checks.absent.clear();
 }
 
 pub(crate) fn pending(state: &MaintainerState) -> usize {

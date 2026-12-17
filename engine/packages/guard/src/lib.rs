@@ -46,14 +46,31 @@ pub async fn start(ctx: EngineContext) -> Result<()> {
 	};
 	let envoys = pegboard_envoy::service(&ctx);
 	let _shutdown = envoys.shutdown_owner();
+	let gateway_websockets = pegboard_gateway::WebSocketDrains::from_config(&ctx);
+	let _ws_shutdown = gateway_websockets.shutdown_owner();
 	let http_tasks = Arc::new(ctx.env().task_scope());
 
 	let result = ctx
 		.ingress()
-		.until_cancelled(serve(ctx.clone(), &envoys, Arc::downgrade(&http_tasks)))
+		.until_cancelled(serve(
+			ctx.clone(),
+			&envoys,
+			&gateway_websockets,
+			Arc::downgrade(&http_tasks),
+		))
 		.await;
 
+	// Signal immediate close before shutting down HTTP tasks so any stalled pre-upgrade HTTP
+	// handler releases its WebSocket admission guard immediately, then wait briefly for detached
+	// upgraded WebSockets to flush their close frames.
+	let early_exit = !matches!(result, Some(Ok(())));
+	if early_exit {
+		gateway_websockets.signal_immediate_drain();
+	}
 	http_tasks.shutdown().await;
+	if early_exit {
+		gateway_websockets.wait_immediate_drain().await;
+	}
 	// Error paths must also release and join accepted upgrades before storage closes.
 	envoys.drain_connections().await;
 
@@ -78,6 +95,7 @@ impl<F: Future<Output = ()> + Send + 'static> Executor<F> for HttpExecutor {
 async fn serve(
 	ctx: EngineContext,
 	envoys: &pegboard_envoy::Service,
+	gateway_websockets: &pegboard_gateway::WebSocketDrains,
 	http_tasks: Weak<TaskScope>,
 ) -> Result<()> {
 	// Shared state between all requests
@@ -97,8 +115,12 @@ async fn serve(
 			}))
 		}),
 	);
-	let gateway =
-		pegboard_gateway::router_with_retry_budget(&ctx, &start_waits, retry_budget.clone());
+	let gateway = pegboard_gateway::router_with_services(
+		&ctx,
+		&start_waits,
+		retry_budget.clone(),
+		gateway_websockets.clone(),
+	);
 	let envoy = pegboard_envoy::router(&ctx, envoys);
 	let api = rivet_api_public_shim::router_with_retry_budget(&ctx, &start_waits, retry_budget);
 	let router = Router::new()
@@ -158,20 +180,63 @@ async fn serve(
 		"guard stopped accepting; draining connections"
 	);
 
-	// The listener dropped its handle to the connection watcher when it stopped.
+	// The listener dropped its handle to the connection watcher when it stopped. Drain
+	// non-upgraded HTTP connections and staggered gateway WebSockets concurrently so both share
+	// the shutdown window instead of stacking sequentially.
+	let clock = ctx.env().clock();
+	let guard_budget_ms = u64::try_from(ctx.config().runtime.guard_shutdown_duration().as_millis())
+		.unwrap_or(u64::MAX);
+	tokio::join!(
+		drain_http_connections(
+			graceful,
+			clock.as_ref(),
+			guard_config.http_drain_timeout_ms().min(guard_budget_ms),
+		),
+		gateway_websockets.drain(),
+	);
+	// Envoy connections drain after serve returns.
+
+	Ok(())
+}
+
+/// Drains non-upgraded HTTP connections after the listener stops accepting, bounded by
+/// `timeout_ms` so a single stalled or idle client connection cannot hang shutdown until the
+/// process termination grace expires.
+async fn drain_http_connections(
+	graceful: Arc<hyper_util::server::graceful::GracefulShutdown>,
+	clock: &dyn rivet_env::Clock,
+	timeout_ms: u64,
+) {
 	match Arc::try_unwrap(graceful) {
-		Ok(graceful) => graceful.shutdown().await,
+		Ok(graceful) => {
+			let timeout = std::time::Duration::from_millis(timeout_ms);
+			match rivet_env::timeout(clock, timeout, graceful.shutdown()).await {
+				Ok(()) => {
+					tracing::info!(
+						open_connections = metrics::OPEN_CONNECTIONS.get(),
+						"guard drained its HTTP connections"
+					);
+				}
+				Err(rivet_env::TimeoutError::Elapsed) => {
+					tracing::warn!(
+						open_connections = metrics::OPEN_CONNECTIONS.get(),
+						timeout_ms,
+						"guard HTTP graceful shutdown timed out; continuing shutdown"
+					);
+				}
+				Err(rivet_env::TimeoutError::Clock(error)) => {
+					tracing::warn!(
+						?error,
+						open_connections = metrics::OPEN_CONNECTIONS.get(),
+						"guard HTTP graceful shutdown clock failed; continuing shutdown"
+					);
+				}
+			}
+		}
 		Err(_) => {
 			tracing::warn!("guard connections still referenced at shutdown; not draining them")
 		}
 	}
-	// Upgraded connections belong to their routers, which drain them after this returns.
-	tracing::info!(
-		open_connections = metrics::OPEN_CONNECTIONS.get(),
-		"guard drained its HTTP connections"
-	);
-
-	Ok(())
 }
 
 /// Records `service` in each request's `RequestContext` before `router` handles it, so guard's

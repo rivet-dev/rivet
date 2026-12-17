@@ -237,10 +237,27 @@ pub fn log_shard_config(
 		disk_read_concurrency: config
 			.disk_read_concurrency
 			.unwrap_or(defaults.disk_read_concurrency),
-		append_notice_delay_ms: defaults.append_notice_delay_ms,
-		max_notice_entry_bytes: defaults.max_notice_entry_bytes,
-		max_notice_request_entry_bytes: defaults.max_notice_request_entry_bytes,
-		notice_timeout_ms: defaults.notice_timeout_ms,
+		append_notice_delay_ms: config
+			.append_notice_delay_ms
+			.unwrap_or(defaults.append_notice_delay_ms),
+		max_notice_entry_bytes: match config.max_notice_entry_bytes {
+			Some(bytes) => u32::try_from(bytes)
+				.context("storage.log_shard.max_notice_entry_bytes must fit in 32 bits")?,
+			None => defaults.max_notice_entry_bytes,
+		},
+		max_notice_request_entry_bytes: config
+			.max_notice_request_entry_bytes
+			.unwrap_or(defaults.max_notice_request_entry_bytes),
+		notice_timeout_ms: config
+			.notice_timeout_ms
+			.unwrap_or(defaults.notice_timeout_ms),
+		notice_retry_base_ms: config
+			.notice_retry_base_ms
+			.unwrap_or(defaults.notice_retry_base_ms),
+		notice_retry_max_ms: config
+			.notice_retry_max_ms
+			.unwrap_or(defaults.notice_retry_max_ms),
+		slow_write_ms: config.slow_write_ms.unwrap_or(defaults.slow_write_ms),
 		// What this binary advertises in its topology registration.
 		read_versions: defaults.read_versions,
 		max_admission_wait_ms,

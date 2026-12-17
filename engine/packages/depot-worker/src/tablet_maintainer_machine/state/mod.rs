@@ -51,9 +51,6 @@ pub(crate) mod materialize;
 pub(crate) mod pending_work;
 
 use super::{Effects, effect::MaintainerEffect, types::*};
-use crate::tablet_maintainer_machine::types::{
-	COLD_OPEN_TIMEOUT_MS, CREATION_RETRY_MS, MAX_COLD_BYTES, SPLIT_STORAGE_TIMEOUT_MS,
-};
 use depot_types::VolumeLogKey;
 use rivet_data::generated::{
 	depot_log_shard_v1::VolumeLogReplicaState,
@@ -93,16 +90,82 @@ pub struct LoadedVolume {
 	/// The initial row drawn by this lifetime allows a failed create to finish the
 	/// same incarnation, even before any member has replied.
 	pub creation: Option<Box<Creation>>,
-	/// An unloaded row starting a new load attempt, from a cold lookup or a
-	/// confirmed unload quorum. Until an open reply or recovery admits a client,
-	/// retries may create empty voting replicas
-	/// at this cold position. Once acknowledged, missing replicas require repair.
+	/// The row an open of an unloaded volume is loading, from a cold lookup or a confirmed
+	/// unload quorum. While it is set, no client has been admitted since the row, so the open
+	/// may load missing members as empty voting replicas at this cold position, and member
+	/// repair, readiness and minority cleanup leave the replicas to the open.
+	///
+	/// It lives only while an open of this volume's name is in `pending`. Every exit of that
+	/// open ends it into `stored_row`, whether the open was answered on a quorum, refused or
+	/// expired, and a recovery of the volume ends it as well (see `lifecycle::end_cold_opens`
+	/// and `end_unacknowledged_cold_open`). From then on a missing replica is loaded
+	/// `Repairing` and needs repair or an open's caught-up proof to vote. `debug_validate`
+	/// checks that it never outlives its pending open.
 	pub unacknowledged_cold_open: Option<Box<FsVolumeRecord>>,
-	/// Last row read from or flushed to the cold store, including a partial unload.
-	pub stored_row: Option<record::SharedRecord>,
+	/// This lifetime drew the incarnation for a create that was never acknowledged and gave
+	/// up on it: the creation expired idle, or an unload found it short of a quorum. No open
+	/// adopts a marked incarnation, so a retry of the create draws a new one, and orphan
+	/// cleanup forgets its replicas unconditionally.
+	///
+	/// The unconditional forget is what makes the mark necessary. A failed create whose loads
+	/// carried the opener's initial writes leaves replicas above their cold position, which a
+	/// forget conditional on that position can never remove, so the incarnation would hold a
+	/// loaded-volume slot and its shard slots for the rest of the lifetime. No client can
+	/// write under it: its caller was never answered and no open selects it again. Every
+	/// other orphan forget stays conditional. The mark lives only in memory; a successor
+	/// lifetime sees such replicas as an ordinary listed minority.
+	pub abandoned_create: bool,
+	/// What this maintainer lifetime knows about this incarnation's record in the cold store.
+	pub stored_row: StoredRow,
 	/// When this volume's members are next polled for status, and how long the poll
 	/// after that waits.
 	pub status: poll::StatusSchedule,
+}
+
+/// What this maintainer lifetime knows about a loaded volume incarnation's record in the cold store.
+///
+/// Transitions are driven by cold-store lookups, cold writes, and quarantine repair:
+/// - Volumes discovered from shard listing start `Unknown`.
+/// - Newly created incarnations drawn by this lifetime start `Absent` because no cold record has
+///   ever been written for their incarnation id.
+/// - Cold-store lookups returning a record and completed cold flushes or passes move to `Present`.
+/// - Cold-store lookups returning absent without pending maintainer-log replay move `Unknown` to
+///   `Absent`, or to `Lost` when replica state proves a cold record was written and lost.
+/// - `Lost` is synchronized 1:1 with `Filesystem::record_missing` while the lifetime is active:
+///   `filesystem::mark_record_missing` enters `Lost`, `filesystem::rebuild_record` leaves `Lost`
+///   for `Absent` until the rebuilt record flushes, and a completed cold write (such as a delete
+///   tombstone) clears `record_missing` and moves to `Present`.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum StoredRow {
+	/// Not yet read from or written to the cold store in this maintainer lifetime.
+	Unknown,
+	/// Confirmed absent from the cold store in this lifetime, either by a cold lookup returning
+	/// no record or because this lifetime created the incarnation or rebuilt its lost record and
+	/// has not yet flushed it to cold.
+	Absent,
+	/// A record read from or written to the cold store for this incarnation (`Live` or `Deleted`).
+	Present(record::SharedRecord),
+	/// A cold-store lookup returned absent even though replica state proves a cold record was
+	/// written and lost. Quarantined in `Filesystem::record_missing`.
+	Lost,
+}
+
+impl StoredRow {
+	/// The cold record if this maintainer has read or written one.
+	pub fn as_record(&self) -> Option<&FsVolumeRecord> {
+		match self {
+			Self::Present(record) => Some(record),
+			Self::Unknown | Self::Absent | Self::Lost => None,
+		}
+	}
+
+	/// The shared cold record handle if present.
+	pub fn as_shared(&self) -> Option<&record::SharedRecord> {
+		match self {
+			Self::Present(record) => Some(record),
+			Self::Unknown | Self::Absent | Self::Lost => None,
+		}
+	}
 }
 
 /// Current-lifetime creation evidence survives caller retries until the row reaches cold storage.
@@ -181,12 +244,15 @@ impl LoadedVolume {
 		let Some(row) = self.unacknowledged_cold_open.take() else {
 			return false;
 		};
-		let stored_is_older = self
-			.stored_row
-			.as_ref()
-			.is_none_or(|stored| stored.cold.volume_seq < row.cold.volume_seq);
+		let stored_is_older = match &self.stored_row {
+			StoredRow::Present(stored) => stored.cold.volume_seq < row.cold.volume_seq,
+			StoredRow::Unknown | StoredRow::Absent => true,
+			// A quarantined incarnation never holds an unacknowledged cold open, and ending one
+			// must never clear `StoredRow::Lost` without updating `Filesystem::record_missing`.
+			StoredRow::Lost => false,
+		};
 		if stored_is_older {
-			self.stored_row = Some((*row).into());
+			self.stored_row = StoredRow::Present((*row).into());
 		}
 		true
 	}
@@ -221,7 +287,7 @@ impl LoadedVolume {
 		});
 		let metadata = self
 			.stored_row
-			.as_deref()
+			.as_record()
 			.or_else(|| self.creation.as_ref().map(|v| &v.row))
 			.or(self.unacknowledged_cold_open.as_deref());
 		// Without a row, the replicas' creation evidence still names the base chain, retention
@@ -283,23 +349,27 @@ impl LoadedVolume {
 				(None, None) => false,
 			},
 		});
-		if self
-			.stored_row
-			.as_ref()
-			.is_some_and(|row| row.status == FsVolumeStatus::Deleted)
-		{
-			return self.stored_row.as_deref().cloned();
+		match &self.stored_row {
+			StoredRow::Present(stored) if stored.status == FsVolumeStatus::Deleted => {
+				return Some(stored.to_record());
+			}
+			StoredRow::Present(_) | StoredRow::Unknown | StoredRow::Absent | StoredRow::Lost => {}
 		}
 		if deleted.is_some() {
 			return observed;
 		}
-		match (observed, self.stored_row.as_deref()) {
-			(Some(observed), Some(stored)) if stored.cold.volume_seq > observed.cold.volume_seq => {
-				Some(stored.clone())
+		match (observed, &self.stored_row) {
+			(Some(observed), StoredRow::Present(stored))
+				if stored.cold.volume_seq > observed.cold.volume_seq =>
+			{
+				Some(stored.to_record())
 			}
-			(Some(observed), _) => Some(observed),
-			(None, Some(stored)) => Some(stored.clone()),
-			(None, None) => self
+			(
+				Some(observed),
+				StoredRow::Present(_) | StoredRow::Unknown | StoredRow::Absent | StoredRow::Lost,
+			) => Some(observed),
+			(None, StoredRow::Present(stored)) => Some(stored.to_record()),
+			(None, StoredRow::Unknown | StoredRow::Absent | StoredRow::Lost) => self
 				.creation
 				.as_ref()
 				.map(|creation| creation.row.clone())
@@ -310,7 +380,11 @@ impl LoadedVolume {
 	/// Whether `row` would report `Deleted`, without building the row.
 	pub fn is_deleted(&self) -> bool {
 		let deleted = |row: &FsVolumeRecord| row.status == FsVolumeStatus::Deleted;
-		if self.stored_row.as_deref().is_some_and(deleted)
+		let stored_deleted = match &self.stored_row {
+			StoredRow::Present(row) => deleted(row),
+			StoredRow::Unknown | StoredRow::Absent | StoredRow::Lost => false,
+		};
+		if stored_deleted
 			|| self
 				.members
 				.values()
@@ -324,7 +398,11 @@ impl LoadedVolume {
 			.members
 			.values()
 			.any(|replica| replica.status == VolumeLogReplicaStatus::InSync);
-		if observed || self.stored_row.is_some() {
+		let has_stored = match &self.stored_row {
+			StoredRow::Present(_) => true,
+			StoredRow::Unknown | StoredRow::Absent | StoredRow::Lost => false,
+		};
+		if observed || has_stored {
 			return false;
 		}
 		match &self.creation {
@@ -808,8 +886,9 @@ pub struct MaintainerState {
 	/// reported, or `None` while they are below it. While full, every store write waits for a
 	/// memtable upload.
 	pub(crate) memtable_budget_full_since: Option<u64>,
-	/// Whether the memtable budget has stayed full for `MEMTABLE_FULL_SHED_AFTER_MS`, so
-	/// reads that would wait for an apply or queued store work are refused.
+	/// Whether the memtable budget has stayed full for
+	/// `MaintainerTuning::memtable_full_shed_after_ms`, so reads that would wait for an apply
+	/// or queued store work are refused.
 	pub(crate) memtable_budget_shedding: bool,
 	/// Ordered reads admitted during this event while shedding. Each is refused after the
 	/// event's store admission unless it already started.
@@ -956,7 +1035,7 @@ impl MaintainerState {
 				&& config.tuning().max_flush_records > 0
 				&& config.tuning().max_forgets_in_flight > 0
 				&& config.max_forget_batch_volumes > 0
-				&& CREATION_RETRY_MS > config.tuning().operation_timeout_ms
+				&& config.tuning().creation_retry_ms > config.tuning().operation_timeout_ms
 				&& config.tuning().max_initial_bytes <= config.tuning().max_pending_initial_bytes
 				&& config.tuning().retry_ms > 0
 				&& config.max_cold_reads > 0
@@ -968,7 +1047,7 @@ impl MaintainerState {
 				&& config.max_concurrent_materializations > 0
 				&& config.materialize_batch_chunks > 0
 				&& config.tuning().max_cold_read_bytes > 0
-				&& MAX_COLD_BYTES
+				&& config.tuning().max_cold_bytes
 					>= 2 * (u64::from(config.tuning().max_cold_read_bytes)
 						+ u64::from(config.tuning().max_volume_key_bytes)
 						+ 64) && config.tuning().max_status_requests > 0
@@ -976,6 +1055,28 @@ impl MaintainerState {
 				&& config.tuning().status_poll_ms > 0
 				&& config.tuning().max_status_batch_volumes > 0,
 			"invalid maintainer limits"
+		);
+		// The same intervals and budgets `storage.maintainer_*` validation requires to be
+		// positive, so a tuning built directly gets the guard a configured one does.
+		let tuning = config.tuning();
+		anyhow::ensure!(
+			tuning.repair_open_wait_ms > 0
+				&& tuning.holder_check_after_ms > 0
+				&& tuning.inexpressible_hold_ms > 0
+				&& tuning.repair_timeout_ms > 0
+				&& tuning.member_repair_max_backoff_ms >= tuning.retry_ms
+				&& tuning.max_log_bytes > 0
+				&& tuning.close_notice_wait_ms > 0
+				&& tuning.open_apply_lag_bytes > 0
+				&& tuning.cold_open_timeout_ms > 0
+				&& tuning.split_storage_timeout_ms > 0
+				&& tuning.materialize_max_backoff_ms >= tuning.retry_ms
+				&& tuning.group_read_max_backoff_ms >= tuning.retry_ms
+				&& tuning.stop_holder_wait_ms > 0
+				&& tuning.memtable_full_shed_after_ms > 0
+				&& tuning.startup_readiness_warn_after_ms > 0
+				&& tuning.startup_readiness_warn_interval_ms > 0,
+			"maintainer intervals, deadlines and budgets must be positive and backoff ceilings must cover retry_ms"
 		);
 		if let Some(split) = &tablet.split {
 			anyhow::ensure!(
@@ -1097,7 +1198,7 @@ impl MaintainerState {
 			}
 			Operation::Alarm(alarms::Attempt::Waiting(_)) => self.config.alarms.retry_min_ms,
 			Operation::Alarm(_) => self.config.alarms.io_timeout_ms,
-			Operation::OpenCold => COLD_OPEN_TIMEOUT_MS,
+			Operation::OpenCold => self.config.tuning().cold_open_timeout_ms,
 			Operation::WriteToCold { .. }
 			| Operation::ReadRow { .. }
 			| Operation::ReadOpenKeys { .. }
@@ -1119,7 +1220,7 @@ impl MaintainerState {
 			| Operation::ForkPinPass { .. }
 			| Operation::ReplayOp { .. } => self.config.tuning().cold_io_timeout_ms,
 			Operation::PrepareSplit { .. } | Operation::DeleteRetired { .. } => {
-				SPLIT_STORAGE_TIMEOUT_MS
+				self.config.tuning().split_storage_timeout_ms
 			}
 			Operation::MaterializePeer { .. }
 			| Operation::ForkCleanupPeer { .. }
@@ -1191,8 +1292,13 @@ impl MaintainerState {
 		self.release_initial_entries(key);
 		catch_up::untrack(self, key);
 		poll::untrack(self, key);
+		member_repair::untrack_cold_voter(self, key);
 		self.pending_closes.remove(key);
 		self.rows_written.remove(key);
+		self.pending_rows.remove(key);
+		self.trim_ready.retain(|(k, _)| k != key);
+		self.trim_backoff.retain(|(k, _)| k != key);
+		self.pending_trims.remove(key);
 		self.filesystem.committed_floors.remove(key);
 		self.filesystem.waiting_opens.remove(key);
 		self.filesystem.record_missing.remove(key);
@@ -1244,6 +1350,32 @@ impl MaintainerState {
 			let id = self.volume_keys.intern(&key);
 			self.filesystem.retention.schedule(id, self.now_boot_ms);
 		}
+	}
+
+	/// Returns whether an unload is currently tracked for `key`, for tests.
+	#[doc(hidden)]
+	pub fn is_unloading(&self, key: &VolumeLogKey) -> bool {
+		self.unloading.contains_key(key)
+	}
+
+	/// Returns whether a deletion is currently tracked for `key`, for tests.
+	#[doc(hidden)]
+	pub fn is_deleting(&self, key: &VolumeLogKey) -> bool {
+		self.deleting.contains_key(key)
+	}
+
+	/// Returns whether `key` is queued in the orphan-forget retry backlog, for tests.
+	#[doc(hidden)]
+	pub fn is_orphan_backlogged(&self, key: &VolumeLogKey) -> bool {
+		self.orphan_backlog.contains(key)
+	}
+
+	/// Returns whether `key` is scheduled in the idle-check queue, for tests.
+	#[doc(hidden)]
+	pub fn is_idle_tracked(&self, key: &VolumeLogKey) -> bool {
+		self.volume_keys
+			.find(key)
+			.is_some_and(|id| self.idle_checks.queue.scheduled_at(&id).is_some())
 	}
 
 	pub(crate) fn members(&self) -> Vec<WorkerId> {
@@ -1842,6 +1974,141 @@ pub(crate) fn in_tablet(state: &MaintainerState, key: &depot_types::VolumeKey) -
 		.tablet
 		.hash_range
 		.contains(depot_types::partition_key_hash(key))
+}
+
+/// Whether work in flight, lifecycle ownership, or quarantine currently holds an empty
+/// loaded volume in memory.
+pub(crate) fn empty_volume_held(
+	state: &MaintainerState,
+	key: &VolumeLogKey,
+	volume: &LoadedVolume,
+) -> bool {
+	volume.creation.is_some()
+		|| volume.unacknowledged_cold_open.is_some()
+		|| volume.is_deleted()
+		|| state.pending.contains_key(&key.0.volume_key)
+		|| state.operations.index().forget_orphans.contains_key(key)
+		|| state.unloading.contains_key(key)
+		|| state.deleting.contains_key(key)
+		|| state.deletion_candidates.contains(key)
+		|| state.operations.index().delete_replicas.contains_key(key)
+		|| operator_repair::claims::holds(state, key)
+		|| unload::store_busy(state, key)
+		|| filesystem::is_record_missing(state, key)
+		|| member_repair::loading(state, key)
+		|| repair::holds_key(state, &key.0.volume_key)
+		|| catch_up::holds_key(state, &key.0.volume_key)
+		|| forks::holds_key(state, &key.0.volume_key)
+		|| state.pending_rows.contains(key)
+		|| state.store_queue.has_incarnation_work(key)
+}
+
+/// Ensures a non-quarantined volume stays in the idle check queue without arming an
+/// already-due timer immediately.
+fn ensure_idle_tracked(state: &mut MaintainerState, key: &VolumeLogKey) {
+	let Some(volume) = state.loaded_volumes.get(key) else {
+		return;
+	};
+	if filesystem::is_record_missing(state, key) {
+		return;
+	}
+	if volume.idle(state.now_boot_ms, state.config.idle_unload_after_ms) {
+		unload::postpone_idle(state, key);
+	} else {
+		unload::track_idle(state, key);
+	}
+}
+
+/// Releases an empty loaded volume when nothing holds it and its stored cold row covers
+/// every committed position this maintainer has observed.
+///
+/// Must not be called from `drives()` stages: it only removes the entry (or ensures an idle
+/// check is queued as a backstop) and never arms retry timers or sends replica requests.
+pub(crate) fn try_release_empty_volume(
+	state: &mut MaintainerState,
+	key: &VolumeLogKey,
+	site: &'static str,
+	effects: &mut Effects,
+) -> bool {
+	let Some(volume) = state.loaded_volumes.get(key) else {
+		return false;
+	};
+	if !volume.members.is_empty() {
+		return false;
+	}
+	if empty_volume_held(state, key, volume) {
+		ensure_idle_tracked(state, key);
+		return false;
+	}
+	let committed = filesystem::committed_prefix(state, key);
+	let covered = committed.volume_seq == 0
+		|| match &volume.stored_row {
+			StoredRow::Present(row) => {
+				row.status == FsVolumeStatus::Live
+					&& row.volume_incarnation == key.0.volume_incarnation
+					&& row.cold.volume_seq >= committed.volume_seq
+					&& row.cold.client_epoch >= committed.client_epoch
+			}
+			StoredRow::Unknown | StoredRow::Absent | StoredRow::Lost => false,
+		};
+	if !covered {
+		crate::metrics::TABLET_LEFTOVER_KEPT
+			.with_label_values(&["committed_above_row"])
+			.inc();
+		tracing::error!(
+			tablet_id = %uuid::Uuid::from_bytes(state.tablet.id),
+			volume = ?key,
+			committed_seq = committed.volume_seq,
+			stored_cold_seq = volume.stored_row.as_record().map(|row| row.cold.volume_seq),
+			site,
+			"keeping empty loaded volume whose committed floor exceeds its stored cold row"
+		);
+		ensure_idle_tracked(state, key);
+		return false;
+	}
+	filesystem::forget(state, key, effects);
+	state.remove_loaded_volume(key);
+	crate::metrics::TABLET_EMPTY_VOLUME_RELEASES
+		.with_label_values(&[site])
+		.inc();
+	true
+}
+
+/// Removes one member observation from a loaded volume, raising its durable commit floor
+/// before the member's evidence disappears. Returns whether the member was present.
+pub(crate) fn member_removed(
+	state: &mut MaintainerState,
+	key: &VolumeLogKey,
+	worker: &WorkerId,
+	release_site: Option<&'static str>,
+	effects: &mut Effects,
+) -> bool {
+	if !state
+		.loaded_volumes
+		.get(key)
+		.is_some_and(|volume| volume.members.contains_key(worker))
+	{
+		if let Some(site) = release_site {
+			try_release_empty_volume(state, key, site, effects);
+		}
+		return false;
+	}
+	// Preserve any commit proof this member contributed before dropping its state.
+	filesystem::raise_committed_floor(state, key);
+	let removed = state
+		.loaded_volumes
+		.get_mut(key)
+		.and_then(|volume| volume.members.remove(worker))
+		.is_some();
+	if removed {
+		catch_up::mark(state, key);
+		holders::claim_observed(state, key);
+		member_repair::observe_cold_voter(state, key);
+	}
+	if let Some(site) = release_site {
+		try_release_empty_volume(state, key, site, effects);
+	}
+	removed
 }
 
 /// The fence call site's file relative to the maintainer module: a bounded label set fixed by

@@ -30,8 +30,8 @@ Examples:
   rivet api '/v2/clusters/{cluster}/builds/<build-id>' -X DELETE
   rivet api '/projects/{project}/namespaces' -X GET -f 'org={org}' -F limit=10
   rivet api '/v2/clusters/{cluster}/regions/<region>/runner-pools/default' -X PUT \\
-    -f build_id=<build-id> -f 'cidr_allowlist[]'
-  echo '{\"build_id\":\"<build-id>\",\"cidr_allowlist\":[]}' | rivet api <path> -X PUT --input -
+    -f build_id=<build-id>
+  echo '{\"build_id\":\"<build-id>\"}' | rivet api <path> -X PUT --input -
 
 The response body is written to stdout. A failed request exits with status 1
 after printing the body.";

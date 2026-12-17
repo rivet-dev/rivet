@@ -11,6 +11,7 @@ anyhow.workspace = true
 bytes.workspace = true
 depot-types.workspace = true
 foundationdb-tuple.workspace = true
+rivet-config-defaults.workspace = true
 rivet-data.workspace = true
 rivet-keys.workspace = true
 serde.workspace = true

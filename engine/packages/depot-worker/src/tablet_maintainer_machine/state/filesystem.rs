@@ -5,10 +5,7 @@
 use super::{
 	MaintainerPhase, MaintainerState, Operation, fence, store::StoreWork, volume_keys::KeyId,
 };
-use crate::tablet_maintainer_machine::types::{
-	CLOSE_NOTICE_WAIT_MS, COLD_BATCH_DELAY_MS, MAX_COLD_BYTES, OPEN_APPLY_LAG_BYTES,
-	OPEN_APPLY_LAG_ENTRIES, OPEN_APPLY_STALL_MS,
-};
+use crate::tablet_maintainer_machine::types::OPEN_APPLY_LAG_ENTRIES;
 use crate::tablet_maintainer_machine::{
 	Effects,
 	effect::MaintainerEffect,
@@ -390,7 +387,13 @@ fn needs_record_for_trim(state: &MaintainerState, key: &VolumeLogKey) -> bool {
 		&& state.loaded_volumes.get(key).is_some_and(|volume| {
 			// A delayed status can put an absent peer back in the cache. Reading
 			// the durable trim position needs no new proof of peer absence.
-			volume.stored_row.is_none()
+			let needs_read = match &volume.stored_row {
+				super::StoredRow::Unknown => true,
+				super::StoredRow::Absent
+				| super::StoredRow::Present(_)
+				| super::StoredRow::Lost => false,
+			};
+			needs_read
 				&& volume.members.iter().any(|(worker, replica)| {
 					set.members.contains(worker.as_bytes())
 						&& replica.status == VolumeLogReplicaStatus::InSync
@@ -415,22 +418,33 @@ fn needs_record_for_trim(state: &MaintainerState, key: &VolumeLogKey) -> bool {
 /// open ends was rejected: the full pass offers every loaded volume, and this function is the
 /// one rule both passes apply.
 fn nothing_to_apply_without_quorum(loaded: &super::LoadedVolume) -> bool {
-	loaded.stored_row.as_ref().is_none_or(|row| {
-		loaded
+	match &loaded.stored_row {
+		super::StoredRow::Present(row) => loaded
 			.members
 			.values()
-			.all(|replica| replica.appended.volume_seq <= row.cold.volume_seq)
-	})
+			.all(|replica| replica.appended.volume_seq <= row.cold.volume_seq),
+		super::StoredRow::Unknown | super::StoredRow::Absent | super::StoredRow::Lost => true,
+	}
 }
 
 fn load_for(state: &mut MaintainerState, key: VolumeLogKey, purpose: LoadPurpose) {
-	if state.filesystem.volumes.contains_key(&key) {
+	if state.filesystem.volumes.contains_key(&key)
+		&& (purpose == LoadPurpose::Register
+			|| state.unloading.contains_key(&key)
+			|| state
+				.loaded_volumes
+				.get(&key)
+				.is_none_or(|volume| match &volume.stored_row {
+					super::StoredRow::Present(_) => false,
+					super::StoredRow::Unknown
+					| super::StoredRow::Absent
+					| super::StoredRow::Lost => true,
+				})) {
 		return;
 	}
 	if state.phase != MaintainerPhase::Serving
 		|| retiring(state, &key)
 		|| !state.loaded_volumes.contains_key(&key)
-		|| state.filesystem.volumes.contains_key(&key)
 		|| state.filesystem.awaiting_replay.contains(&key)
 		|| state.filesystem.record_missing.contains(&key)
 	{
@@ -471,6 +485,9 @@ fn load_for(state: &mut MaintainerState, key: VolumeLogKey, purpose: LoadPurpose
 	}
 	if state.store_queue.contains(&StoreWork::FilesystemLoad {
 		key: key.clone(),
+		purpose,
+	}) || state.store_queue.contains(&StoreWork::FilesystemLoad {
+		key: key.clone(),
 		purpose: LoadPurpose::Register,
 	}) || state.operations.index().filesystem_loads.contains_key(&key)
 	{
@@ -499,6 +516,7 @@ pub(crate) fn member_observed(state: &mut MaintainerState, key: &VolumeLogKey) {
 	super::holders::claim_observed(state, key);
 	offer(state, key);
 	mark_candidate(state, key);
+	super::member_repair::observe_cold_voter(state, key);
 }
 
 /// Keeps the position `key`'s members now prove committed under their writer's own claim,
@@ -527,23 +545,25 @@ pub(crate) fn raise_committed_floor(state: &mut MaintainerState, key: &VolumeLog
 }
 
 /// Whether `key`'s apply lags what its members prove committed by more than an opener
-/// should replay itself: `OPEN_APPLY_LAG_ENTRIES` entries, or `OPEN_APPLY_LAG_BYTES` at the
-/// mean entry size of its last apply. Either one is about a page or more of the opener's
-/// replay for every round trip it can afford before its open deadline.
+/// should replay itself: `OPEN_APPLY_LAG_ENTRIES` entries, or
+/// `MaintainerTuning::open_apply_lag_bytes` at the mean entry size of its last apply. Either
+/// one is about a page or more of the opener's replay for every round trip it can afford
+/// before its open deadline.
 fn far_behind(state: &MaintainerState, key: &VolumeLogKey) -> bool {
 	let Some(volume) = state.filesystem.volumes.get(key) else {
 		return false;
 	};
 	let lag = known_committed(state, key).saturating_sub(volume.applied.volume_seq);
 	lag > OPEN_APPLY_LAG_ENTRIES
-		|| lag.saturating_mul(u64::from(volume.entry_bytes)) > OPEN_APPLY_LAG_BYTES
+		|| lag.saturating_mul(u64::from(volume.entry_bytes))
+			> state.config.tuning().open_apply_lag_bytes
 }
 
 /// Whether an open of `volume_key` must wait for the maintainer's apply. It must while the
 /// volume's apply is far behind what its members prove committed (see `far_behind`) and
-/// has advanced within `OPEN_APPLY_STALL_MS`: the opener would otherwise replay all of it
-/// within its open deadline, and its claim, which never commits if that deadline passes,
-/// gains nothing. The volume's apply then goes first. An apply that stopped advancing lets
+/// has advanced within `MaintainerTuning::open_apply_stall_ms`: the opener would otherwise
+/// replay all of it within its open deadline, and its claim, which never commits if that
+/// deadline passes, gains nothing. The volume's apply then goes first. An apply that stopped advancing lets
 /// opens through, so they replay the entries themselves as before. The incarnation is the
 /// one an open selects: the newest by incarnation epoch.
 pub(crate) fn open_waits_for_apply(
@@ -585,7 +605,9 @@ pub(crate) fn open_waits_for_apply(
 		wait.applied_seq = applied_seq;
 		wait.advanced_boot_ms = now_boot_ms;
 	}
-	if now_boot_ms.saturating_sub(wait.advanced_boot_ms) >= OPEN_APPLY_STALL_MS {
+	if now_boot_ms.saturating_sub(wait.advanced_boot_ms)
+		>= state.config.tuning().open_apply_stall_ms
+	{
 		return false;
 	}
 	mark_candidate(state, &key);
@@ -614,9 +636,12 @@ pub(crate) fn record_lost(state: &MaintainerState, key: &VolumeLogKey) -> bool {
 	let Some(volume) = state.loaded_volumes.get(key) else {
 		return false;
 	};
-	let metadata = volume.stored_row.is_some()
-		|| volume.creation.is_some()
-		|| volume.unacknowledged_cold_open.is_some();
+	let has_stored_row = match &volume.stored_row {
+		super::StoredRow::Present(_) => true,
+		super::StoredRow::Unknown | super::StoredRow::Absent | super::StoredRow::Lost => false,
+	};
+	let metadata =
+		has_stored_row || volume.creation.is_some() || volume.unacknowledged_cold_open.is_some();
 	let above_cold = volume
 		.members
 		.values()
@@ -637,8 +662,14 @@ pub(crate) fn mark_record_missing(
 	key: &VolumeLogKey,
 	fx: &mut Effects,
 ) {
+	if !state.loaded_volumes.contains_key(key) {
+		return;
+	}
 	if !state.filesystem.record_missing.insert(key.clone()) {
 		return;
+	}
+	if let Some(volume) = state.loaded_volumes.get_mut(key) {
+		volume.stored_row = super::StoredRow::Lost;
 	}
 	let observed = state
 		.loaded_volumes
@@ -721,6 +752,11 @@ pub(crate) fn rebuild_record(
 	if !state.filesystem.record_missing.remove(&key) {
 		return;
 	}
+	if let Some(volume) = state.loaded_volumes.get_mut(&key) {
+		// The rebuilt record is queued for the next ordinary cold pass and is not in
+		// SlateDB yet, so `stored_row` leaves `Lost` for `Absent` until that pass flushes it.
+		volume.stored_row = super::StoredRow::Absent;
+	}
 	super::catch_up::mark(state, &key);
 	register(state, key.clone(), record, false);
 	if state.filesystem.volumes.contains_key(&key) {
@@ -795,12 +831,59 @@ pub(crate) fn loaded(
 		// can be retried after startup has released its readiness goal.
 		if matches!(&result, Ok(None)) && record_lost(state, &key) {
 			mark_record_missing(state, &key, fx);
+		} else if matches!(&result, Ok(None)) {
+			if !super::maintainer_log::replay::pending_for(state, &key.0.volume_key)
+				&& let Some(volume) = state.loaded_volumes.get_mut(&key)
+			{
+				match &volume.stored_row {
+					super::StoredRow::Unknown => volume.stored_row = super::StoredRow::Absent,
+					super::StoredRow::Absent
+					| super::StoredRow::Present(_)
+					| super::StoredRow::Lost => {}
+				}
+			}
+			if state.loaded_volumes.get(&key).is_some_and(|volume| {
+				super::opening::is_proven_uncommitted_minority(state, &key, volume)
+			}) {
+				// Cold store confirmed no record exists and every voter answered listing with fewer
+				// than a quorum and zero cold/committed state: mark it abandoned so no open adopts
+				// it and orphan cleanup forgets its uncommitted minority replica(s) immediately.
+				if state.unloading.contains_key(&key) {
+					super::unload::cancel(state, &key, fx);
+				}
+				if let Some(id) = state.volume_keys.find(&key) {
+					super::holders::unpark(&mut state.held_volumes, id);
+				}
+				state.release_initial_entries(&key);
+				if let Some(volume) = state.loaded_volumes.get_mut(&key) {
+					volume.abandoned_create = true;
+				}
+				super::opening::collect_orphans(
+					state,
+					"uncommitted_minority",
+					super::opening::OrphanScan::Volumes(vec![key.clone()]),
+					fx,
+				);
+				state.orphan_backlog.insert(key.clone());
+				fx.arm_timer_after(MaintainerTimer::OrphanSweep, state.config.tuning().retry_ms);
+			} else if state
+				.loaded_volumes
+				.get(&key)
+				.is_some_and(|volume| volume.members.is_empty())
+			{
+				// An empty volume whose committed floor is zero has no remaining hot replicas and no
+				// cold record; release it instead of re-queueing StopProof lookups. A volume with a
+				// positive committed floor stays loaded because `try_release_empty_volume` requires
+				// cold coverage past its committed floor.
+				super::try_release_empty_volume(state, &key, "stop_proof", fx);
+			}
 		} else if result.is_err() && needs_record_for_trim(state, &key) {
 			fx.arm_timer_after(
-				MaintainerTimer::FilesystemRetry(key),
+				MaintainerTimer::FilesystemRetry(key.clone()),
 				state.config.tuning().retry_ms,
 			);
 		}
+		super::member_repair::cold_voter_row_load_failed(state, &key, result.is_err());
 		return;
 	}
 	// The lookup reads this incarnation's own record, so it never names another one.
@@ -868,16 +951,82 @@ pub(crate) fn loaded(
 		record.status = FsVolumeStatus::Live;
 	}
 	if record.status == FsVolumeStatus::Deleted {
+		let replay_pending = super::maintainer_log::replay::pending_for(state, &key.0.volume_key);
 		if let Some(volume) = state.loaded_volumes.get_mut(&key) {
-			volume.stored_row = Some(record.into());
+			if persisted {
+				state.filesystem.record_missing.remove(&key);
+				volume.stored_row = super::StoredRow::Present(record.into());
+			} else if !replay_pending {
+				match &volume.stored_row {
+					super::StoredRow::Unknown => volume.stored_row = super::StoredRow::Absent,
+					super::StoredRow::Absent
+					| super::StoredRow::Present(_)
+					| super::StoredRow::Lost => {}
+				}
+			}
 		}
 		super::deletion::observe_loaded(state, &key);
 		return;
 	}
 	if persisted {
 		if let Some(volume) = state.loaded_volumes.get_mut(&key) {
-			volume.stored_row = Some(record.clone().into());
+			let newer = match &volume.stored_row {
+				super::StoredRow::Present(existing) => {
+					record.cold.volume_seq >= existing.cold.volume_seq
+						&& record.cold.client_epoch >= existing.cold.client_epoch
+				}
+				super::StoredRow::Unknown | super::StoredRow::Absent => true,
+				super::StoredRow::Lost => false,
+			};
+			if newer {
+				volume.stored_row = super::StoredRow::Present(record.clone().into());
+			}
 		}
+	} else if !super::maintainer_log::replay::pending_for(state, &key.0.volume_key)
+		&& let Some(volume) = state.loaded_volumes.get_mut(&key)
+	{
+		match &volume.stored_row {
+			super::StoredRow::Unknown => volume.stored_row = super::StoredRow::Absent,
+			super::StoredRow::Absent | super::StoredRow::Present(_) | super::StoredRow::Lost => {}
+		}
+	}
+	if purpose == LoadPurpose::StopProof
+		&& !state.loaded_volumes[&key].members.is_empty()
+		&& !super::membership::quorum(&state.tablet.replica_set, |worker| {
+			state.loaded_volumes[&key].members.contains_key(worker)
+		}) {
+		let committed = committed_prefix(state, &key);
+		if record.cold.volume_seq < committed.volume_seq
+			|| record.cold.client_epoch < committed.client_epoch
+		{
+			crate::metrics::TABLET_LEFTOVER_KEPT
+				.with_label_values(&["committed_above_row"])
+				.inc();
+			tracing::error!(
+				tablet_id = %uuid::Uuid::from_bytes(state.tablet.id),
+				volume = ?key,
+				stored_cold_seq = record.cold.volume_seq,
+				committed_seq = committed.volume_seq,
+				"freshly read cold record still lags committed floor with fewer than a quorum of replicas; readiness stays blocked"
+			);
+		}
+	}
+	// A readiness refresh (`StopProof`) for an already-registered or empty volume only refreshes
+	// `stored_row` (and the registered filesystem floor when idle) without re-running registration.
+	if purpose == LoadPurpose::StopProof
+		&& (state.filesystem.volumes.contains_key(&key)
+			|| state.loaded_volumes[&key].members.is_empty())
+	{
+		if state.filesystem.volumes.contains_key(&key) && !super::unload::store_busy(state, &key) {
+			stored(state, &key, &record, fx);
+		}
+		super::catch_up::mark(state, &key);
+		super::cold::queue_lagging_trims(state, &key);
+		super::member_repair::cold_voter_row_loaded(state, &key);
+		if state.loaded_volumes[&key].members.is_empty() {
+			super::try_release_empty_volume(state, &key, "stop_proof", fx);
+		}
+		return;
 	}
 	super::catch_up::mark(state, &key);
 	// A deleting incarnation's rows ride its delete's pass, never a first record of its own.
@@ -887,6 +1036,7 @@ pub(crate) fn loaded(
 	if purpose == LoadPurpose::StopProof {
 		super::cold::queue_lagging_trims(state, &key);
 	}
+	super::member_repair::cold_voter_row_loaded(state, &key);
 	if state.filesystem.volumes.contains_key(&key) {
 		// A stored record whose `fork_pinned_through` lags a pin this load deleted is stored
 		// again by the next ordinary pass, so a later load does not rebuild a lower value.
@@ -1116,13 +1266,17 @@ fn keep_carried(state: &mut MaintainerState, key: &VolumeLogKey, mut carried: Ca
 	if carried.bytes > u64::from(state.config.tuning().max_cold_read_bytes) {
 		return false;
 	}
-	while super::cold::bytes(state).saturating_add(carried.bytes) > MAX_COLD_BYTES {
+	while super::cold::bytes(state).saturating_add(carried.bytes)
+		> state.config.tuning().max_cold_bytes
+	{
 		let Some((_, oldest)) = state.filesystem.carried_order.first().cloned() else {
 			break;
 		};
 		drop_carried(state, &oldest);
 	}
-	if super::cold::bytes(state).saturating_add(carried.bytes) > MAX_COLD_BYTES {
+	if super::cold::bytes(state).saturating_add(carried.bytes)
+		> state.config.tuning().max_cold_bytes
+	{
 		return false;
 	}
 	carried.inserted = match replaced {
@@ -1254,7 +1408,9 @@ pub(crate) fn drive(state: &mut MaintainerState, fx: &mut Effects) {
 	// marks them again: a member observation, an apply, or a retry timer.
 	let mut evaluated = Vec::new();
 	for key in ordered {
-		if reads + selected.len() >= max_reads || cold_bytes + read_budget > MAX_COLD_BYTES {
+		if reads + selected.len() >= max_reads
+			|| cold_bytes + read_budget > state.config.tuning().max_cold_bytes
+		{
 			break;
 		}
 		evaluated.push(key.clone());
@@ -1376,7 +1532,11 @@ pub(crate) fn read(
 		|| (page.state.status == VolumeLogReplicaStatus::Deleted
 			&& super::drain::applying(state, &key));
 	if !readable || page.state.replica_incarnation != proof.replica_incarnation {
+		let still_member = state.members().contains(&worker);
 		super::cold::observe(state, &key, worker, page.state);
+		if !still_member {
+			super::try_release_empty_volume(state, &key, "fs_read_removed", fx);
+		}
 		retry(state, key, fx);
 		return;
 	}
@@ -1625,7 +1785,9 @@ pub(crate) fn pushed(
 		drop_carried(state, key);
 		return false;
 	}
-	if super::cold::bytes(state).saturating_add(ready_bytes.saturating_mul(2)) > MAX_COLD_BYTES {
+	if super::cold::bytes(state).saturating_add(ready_bytes.saturating_mul(2))
+		> state.config.tuning().max_cold_bytes
+	{
 		// No room for the page now: offer again on every event until the budget has some,
 		// as the ordinary read does for its candidates.
 		if keep(state, merge_runs(ready, rest)) {
@@ -2264,14 +2426,14 @@ pub(crate) fn request_flush(state: &mut MaintainerState, key: &VolumeLogKey, fx:
 	}
 	state.filesystem.request_flush(key);
 	state.filesystem.prompt_flush_wanted = true;
-	schedule_flush_within(state, COLD_BATCH_DELAY_MS, fx);
+	schedule_flush_within(state, state.config.tuning().cold_batch_delay_ms, fx);
 }
 
 fn release_flush_delay(state: &MaintainerState) -> u64 {
 	state
 		.config
 		.memtable_flush_throttle_ms
-		.min(CLOSE_NOTICE_WAIT_MS)
+		.min(state.config.tuning().close_notice_wait_ms)
 }
 
 /// A released filesystem can join the next release batch as soon as it has something to
@@ -2309,7 +2471,7 @@ pub(crate) fn request_due_flush(state: &mut MaintainerState, key: &VolumeLogKey,
 pub(crate) fn request_log_pass(state: &mut MaintainerState, prompt: bool, fx: &mut Effects) {
 	if prompt {
 		state.filesystem.prompt_flush_wanted = true;
-		schedule_flush_within(state, COLD_BATCH_DELAY_MS, fx);
+		schedule_flush_within(state, state.config.tuning().cold_batch_delay_ms, fx);
 	} else {
 		schedule_flush_within(state, state.config.memtable_flush_throttle_ms, fx);
 	}
@@ -2704,7 +2866,8 @@ pub(crate) fn flushed(
 		if let Some(loaded) = state.loaded_volumes.get_mut(&key) {
 			super::release_volume_initial_entries(loaded, &mut state.initial_bytes_held);
 			loaded.creation = None;
-			loaded.stored_row = Some(flushed);
+			state.filesystem.record_missing.remove(&key);
+			loaded.stored_row = super::StoredRow::Present(flushed);
 			state
 				.rows_written
 				.insert(key.clone(), (record.cold.clone(), record.status));
@@ -2725,6 +2888,7 @@ pub(crate) fn flushed(
 		for worker in state.members() {
 			super::cold::trim(state, key.clone(), worker, fx);
 		}
+		super::member_repair::observe_cold_voter(state, &key);
 	}
 	let mut more = false;
 	let mut released = false;
@@ -2923,7 +3087,7 @@ pub(super) fn committed_prefix(state: &MaintainerState, key: &VolumeLogKey) -> V
 		for replica in volume.members.values() {
 			include(&replica.cold);
 		}
-		if let Some(row) = &volume.stored_row {
+		if let Some(row) = volume.stored_row.as_record() {
 			include(&row.cold);
 		}
 	}
@@ -3150,10 +3314,17 @@ pub(crate) fn validate(state: &MaintainerState) -> anyhow::Result<()> {
 			ApplyHold::RowsInexpressible => {}
 		}
 	}
+	let lifetime_ending = matches!(
+		state.phase,
+		MaintainerPhase::Fenced | MaintainerPhase::Draining | MaintainerPhase::Stopped
+	);
 	for key in &state.filesystem.record_missing {
 		anyhow::ensure!(
-			state.loaded_volumes.contains_key(key),
-			"a record-missing mark outlived its loaded volume"
+			state
+				.loaded_volumes
+				.get(key)
+				.is_some_and(|volume| { matches!(volume.stored_row, super::StoredRow::Lost) }),
+			"a record-missing mark outlived its loaded volume or disagreed with stored_row"
 		);
 		anyhow::ensure!(
 			!state.filesystem.volumes.contains_key(key),
@@ -3163,6 +3334,15 @@ pub(crate) fn validate(state: &MaintainerState) -> anyhow::Result<()> {
 			!state.unloading.contains_key(key),
 			"a record-missing incarnation is unloading"
 		);
+	}
+	if !lifetime_ending {
+		for (key, volume) in &state.loaded_volumes {
+			anyhow::ensure!(
+				matches!(volume.stored_row, super::StoredRow::Lost)
+					== state.filesystem.record_missing.contains(key),
+				"loaded volume {key:?} stored_row Lost disagrees with filesystem.record_missing"
+			);
+		}
 	}
 	for (_, id) in state.filesystem.retention.iter() {
 		anyhow::ensure!(
@@ -3517,7 +3697,8 @@ pub(crate) fn record_flushed(
 	});
 	stored(state, &key, record, fx);
 	if let Some(volume) = state.loaded_volumes.get_mut(&key) {
-		volume.stored_row = Some(record.clone().into());
+		state.filesystem.record_missing.remove(&key);
+		volume.stored_row = super::StoredRow::Present(record.clone().into());
 	}
 	// The stored row can make an unregistered volume eligible for filesystem apply.
 	offer(state, &key);
@@ -3527,6 +3708,7 @@ pub(crate) fn record_flushed(
 		for worker in state.members() {
 			super::cold::trim(state, key.clone(), worker, fx);
 		}
+		super::member_repair::observe_cold_voter(state, &key);
 	}
 }
 

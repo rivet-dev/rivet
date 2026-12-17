@@ -30,7 +30,11 @@ use crate::raw_rest_path::RawRestPath;
 use crate::retry_budget::RetryBudget;
 use crate::route_handles::{RouteHandle, RouteHandles};
 use crate::start_waits::StartWaits;
+use crate::websocket_drain::{
+	SERVICE_RESTART_CLOSE_CODE, SERVICE_RESTART_CLOSE_REASON, WebSocketDrains,
+};
 use crate::{ActorNotFound, GatewayError, QueryInvalidParams};
+use futures_util::SinkExt;
 use pegboard::legacy_volumes::ResolvedRead;
 use std::sync::Arc;
 
@@ -141,6 +145,7 @@ pub async fn gateway(
 	State(ctx): State<EngineContext>,
 	axum::Extension(waits): axum::Extension<Arc<StartWaits>>,
 	axum::Extension(budget): axum::Extension<Arc<RetryBudget>>,
+	axum::Extension(ws_drains): axum::Extension<WebSocketDrains>,
 	axum::Extension(fallbacks): axum::Extension<Arc<NamespaceFallbacks>>,
 	axum::Extension(handles): axum::Extension<Arc<RouteHandles>>,
 	request: Option<axum::Extension<RequestContext>>,
@@ -165,6 +170,13 @@ pub async fn gateway(
 			return reject(ws, error, ray_id);
 		}
 	};
+
+	if ws_drains.is_draining()
+		&& let Ok(ws) = ws
+	{
+		let protocols = forwarded_protocols(&ws);
+		return close_service_restart(ws, protocols);
+	}
 
 	// While a V2 namespace migrates into this one, actors this cluster does not hold are
 	// served by V2. Whether the request takes part is decided from the namespace it resolves
@@ -234,7 +246,9 @@ pub async fn gateway(
 				headers,
 				keyed,
 			};
-			return match proxy_to_v2(&ctx, migration, v2, request, ws, body, ray_id).await {
+			return match proxy_to_v2(&ctx, migration, v2, request, ws, body, ray_id, &ws_drains)
+				.await
+			{
 				Ok(response) => response,
 				Err(error) => {
 					// A V2 answer of not_found is counted by the route it resolves to; anything
@@ -346,6 +360,10 @@ pub async fn gateway(
 				anyhow::Ok((stream, message_id, open))
 			};
 
+			let Some(drain) = ws_drains.enter() else {
+				return close_service_restart(ws, protocols);
+			};
+
 			ws.protocols(protocols)
 				.read_buffer_size(ACTOR_WEBSOCKET_READ_BUFFER_BYTES)
 				.on_upgrade(move |mut socket| async move {
@@ -358,6 +376,7 @@ pub async fn gateway(
 						reopen,
 						clock,
 						keepalive_interval_ms,
+						drain,
 					)
 					.await
 					{
@@ -989,6 +1008,7 @@ pub async fn direct(
 	State(ctx): State<EngineContext>,
 	axum::Extension(waits): axum::Extension<Arc<StartWaits>>,
 	axum::Extension(budget): axum::Extension<Arc<RetryBudget>>,
+	axum::Extension(ws_drains): axum::Extension<WebSocketDrains>,
 	axum::Extension(fallbacks): axum::Extension<Arc<NamespaceFallbacks>>,
 	axum::Extension(handles): axum::Extension<Arc<RouteHandles>>,
 	request: Option<axum::Extension<RequestContext>>,
@@ -1026,6 +1046,7 @@ pub async fn direct(
 		State(ctx),
 		axum::Extension(waits),
 		axum::Extension(budget),
+		axum::Extension(ws_drains),
 		axum::Extension(fallbacks),
 		axum::Extension(handles),
 		request,
@@ -1423,6 +1444,7 @@ async fn proxy_to_v2(
 	ws: Result<WebSocketUpgrade, WebSocketUpgradeRejection>,
 	body: Body,
 	ray_id: Option<Id>,
+	ws_drains: &WebSocketDrains,
 ) -> Result<Response> {
 	let credentials = match &v2.auth {
 		V2Auth::Migration { client_token } => proxy::V2Credentials::Migration {
@@ -1480,16 +1502,30 @@ async fn proxy_to_v2(
 		}
 	};
 
-	let upstream = match proxy::websocket_connect(
-		ctx,
-		&namespace,
-		uri,
-		&request.headers,
-		&credentials,
-		migration.config.forward_host(),
-	)
-	.await
-	{
+	let Some(mut drain) = ws_drains.enter() else {
+		let protocols = forwarded_protocols(&ws);
+		return Ok(close_service_restart(ws, protocols));
+	};
+
+	let connect_clock = ctx.env().clock();
+	let connected = rivet_env::select_biased!(
+		"shutdown drain preempts a slow upstream V2 WebSocket connect so shutdown cannot stall",
+		_ = drain.wait_until_close(connect_clock.as_ref()) => None,
+		result = proxy::websocket_connect(
+			ctx,
+			&namespace,
+			uri,
+			&request.headers,
+			&credentials,
+			migration.config.forward_host(),
+		) => Some(result),
+	);
+	let Some(connect_result) = connected else {
+		drop(drain);
+		let protocols = forwarded_protocols(&ws);
+		return Ok(close_service_restart(ws, protocols));
+	};
+	let upstream = match connect_result {
 		Ok(upstream) => upstream,
 		Err(error) => {
 			tracing::warn!(
@@ -1543,8 +1579,15 @@ async fn proxy_to_v2(
 					reason: reason.into(),
 				})
 			};
-			if let Err(error) =
-				proxy::pump(socket, upstream, decide, clock, keepalive_interval_ms).await
+			if let Err(error) = proxy::pump(
+				socket,
+				upstream,
+				decide,
+				clock,
+				keepalive_interval_ms,
+				drain,
+			)
+			.await
 			{
 				tracing::debug!(?error, "V2 WebSocket proxy stopped");
 			}
@@ -1810,6 +1853,28 @@ fn check_reserved_params(raw_query: Option<&str>) -> Result<()> {
 		}
 	}
 	Ok(())
+}
+
+/// Accepts an incoming WebSocket upgrade during shutdown only to close it cleanly with RFC 6455
+/// 1012 (Service Restart) and reason `ws.going_away` so both raw WebSocket clients and RivetKit
+/// JS/TS clients reconnect cleanly to another instance.
+fn close_service_restart(ws: WebSocketUpgrade, protocols: Vec<String>) -> Response {
+	let mut response = ws
+		.protocols(protocols)
+		.on_upgrade(move |mut socket| async move {
+			let close = Message::Close(Some(CloseFrame {
+				code: SERVICE_RESTART_CLOSE_CODE,
+				reason: SERVICE_RESTART_CLOSE_REASON.into(),
+			}));
+			if let Err(error) = socket.send(close).await {
+				tracing::debug!(?error, "failed to send shutdown WebSocket close");
+			}
+			let _ = socket.close().await;
+		});
+	response.extensions_mut().insert(WebSocketRejected {
+		close_code: SERVICE_RESTART_CLOSE_CODE,
+	});
+	response
 }
 
 /// The close code for an open the client should retry later.

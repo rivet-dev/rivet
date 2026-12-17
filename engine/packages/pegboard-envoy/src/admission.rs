@@ -130,7 +130,7 @@ impl ActorHandleBudget {
 			.try_acquire_owned()
 			.map_err(|_| universalpubsub::errors::Overloaded.build())?;
 		let in_use = self.in_use();
-		if crate::queue::near_capacity(in_use, self.capacity)
+		if self.pressure.near_capacity(in_use, self.capacity)
 			&& self.pressure.claim_warning(now_boot_ms)
 		{
 			tracing::warn!(

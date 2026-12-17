@@ -55,7 +55,7 @@ impl Source {
 /// Fixed limits. The defaults are the decided values; tests may lower them.
 #[derive(Debug, Clone, Copy)]
 pub struct Config {
-	/// Pages one reply carries at most, requested pages aside: 4 MiB.
+	/// Most pages, requested and prefetched together, that one reply carries: 4 MiB.
 	pub reply_pages: usize,
 	/// Prefetched bytes in flight per actor.
 	pub actor_prefetch_bytes: usize,

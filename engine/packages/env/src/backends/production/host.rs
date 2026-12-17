@@ -2,12 +2,13 @@
 
 #![allow(
 	clippy::disallowed_methods,
+	clippy::disallowed_types,
 	reason = "production host adapter owns reads of kernel pseudo-files"
 )]
 
 use crate::{
 	fs::FsFuture,
-	host::{BlockDevice, CpuInfo, DiskIo, HostBackend, MemoryInfo},
+	host::{BlockDevice, CpuInfo, DiskIo, HostBackend, MemoryInfo, NetworkSockets},
 };
 use std::{
 	io,
@@ -75,6 +76,45 @@ impl HostBackend for ProductionHost {
 				)
 			})
 		}))
+	}
+
+	fn network_sockets(&self) -> FsFuture<'_, NetworkSockets> {
+		#[cfg(target_os = "linux")]
+		{
+			Box::pin(blocking(|| {
+				let port_range = std::fs::read_to_string("/proc/sys/net/ipv4/ip_local_port_range")?;
+				let (low, high) = parse_local_port_range_bounds(&port_range).ok_or_else(|| {
+					io::Error::other("invalid /proc/sys/net/ipv4/ip_local_port_range")
+				})?;
+				let mut counts = NetworkSockets {
+					ephemeral_port_range_size: u64::from(high) - u64::from(low) + 1,
+					..Default::default()
+				};
+				let tcp4 = std::fs::File::open("/proc/net/tcp")?;
+				accumulate_proc_net_tcp_reader(io::BufReader::new(tcp4), (low, high), &mut counts)?;
+				match std::fs::File::open("/proc/net/tcp6") {
+					Ok(tcp6) => {
+						accumulate_proc_net_tcp_reader(
+							io::BufReader::new(tcp6),
+							(low, high),
+							&mut counts,
+						)?;
+					}
+					Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+					Err(error) => return Err(error),
+				}
+				Ok(counts)
+			}))
+		}
+		#[cfg(not(target_os = "linux"))]
+		{
+			Box::pin(async {
+				Err(io::Error::new(
+					io::ErrorKind::Unsupported,
+					"network socket stats are only available on Linux",
+				))
+			})
+		}
 	}
 }
 
@@ -295,4 +335,112 @@ pub(crate) fn parse_diskstats(text: &str, device: &str) -> Option<DiskIo> {
 			busy_ms: field(12)?,
 		})
 	})
+}
+
+/// Parses `/proc/sys/net/ipv4/ip_local_port_range` (`"<low> <high>"`) into inclusive
+/// `(low, high)` bounds.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) fn parse_local_port_range_bounds(text: &str) -> Option<(u16, u16)> {
+	let mut parts = text.split_whitespace();
+	let low: u16 = parts.next()?.parse().ok()?;
+	let high: u16 = parts.next()?.parse().ok()?;
+	if high < low {
+		return None;
+	}
+	Some((low, high))
+}
+
+/// Parses the local port from column 1 (`<hex_ip>:<hex_port>`) of `/proc/net/tcp{,6}`.
+fn parse_proc_net_local_port(local_address: &str) -> Option<u16> {
+	let (_, port_hex) = local_address.split_once(':')?;
+	u16::from_str_radix(port_hex, 16).ok()
+}
+
+/// Streams `/proc/net/tcp` or `/proc/net/tcp6` line by line without buffering the whole table.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn accumulate_proc_net_tcp_reader<R: io::BufRead>(
+	mut reader: R,
+	ephemeral_range: (u16, u16),
+	counts: &mut NetworkSockets,
+) -> io::Result<()> {
+	let mut line = String::new();
+	// Skip header line.
+	if reader.read_line(&mut line)? == 0 {
+		return Ok(());
+	}
+	loop {
+		line.clear();
+		if reader.read_line(&mut line)? == 0 {
+			break;
+		}
+		accumulate_proc_net_tcp_line(&line, ephemeral_range, counts);
+	}
+	Ok(())
+}
+
+/// Accumulates TCP socket counts by state from `/proc/net/tcp` or `/proc/net/tcp6`.
+/// Column 1 (`local_address`) is matched against `ephemeral_range` to separate sockets consuming
+/// local ephemeral ports from inbound server connections on fixed listening ports.
+/// Column 3 (`st`) holds the hex Linux `TCP_*` enum value: `01` ESTABLISHED, `02` SYN_SENT,
+/// `06` TIME_WAIT, `08` CLOSE_WAIT.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn accumulate_proc_net_tcp(
+	text: &str,
+	ephemeral_range: (u16, u16),
+	counts: &mut NetworkSockets,
+) {
+	for line in text.lines().skip(1) {
+		accumulate_proc_net_tcp_line(line, ephemeral_range, counts);
+	}
+}
+
+fn accumulate_proc_net_tcp_line(
+	line: &str,
+	ephemeral_range: (u16, u16),
+	counts: &mut NetworkSockets,
+) {
+	let mut parts = line.split_whitespace();
+	let _slot = parts.next();
+	let Some(local_address) = parts.next() else {
+		return;
+	};
+	let _rem_address = parts.next();
+	let Some(state) = parts.next() else {
+		return;
+	};
+	let is_ephemeral = parse_proc_net_local_port(local_address)
+		.is_some_and(|port| (ephemeral_range.0..=ephemeral_range.1).contains(&port));
+	match state {
+		"01" => {
+			counts.tcp_established += 1;
+			if is_ephemeral {
+				counts.ephemeral_tcp_established += 1;
+			}
+		}
+		"02" => {
+			counts.tcp_syn_sent += 1;
+			if is_ephemeral {
+				counts.ephemeral_tcp_syn_sent += 1;
+			}
+		}
+		"06" => {
+			counts.tcp_time_wait += 1;
+			if is_ephemeral {
+				counts.ephemeral_tcp_time_wait += 1;
+			}
+		}
+		"08" => {
+			counts.tcp_close_wait += 1;
+			if is_ephemeral {
+				counts.ephemeral_tcp_close_wait += 1;
+			}
+		}
+		_ if state.len() == 2 && state.bytes().all(|b| b.is_ascii_hexdigit()) => {
+			counts.tcp_other += 1;
+			if is_ephemeral {
+				counts.ephemeral_tcp_other += 1;
+			}
+		}
+		_ => {}
+	}
 }

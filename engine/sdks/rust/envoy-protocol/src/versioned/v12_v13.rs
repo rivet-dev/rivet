@@ -831,19 +831,6 @@ pub fn convert_command_wrapper_v12_to_v13(x: v12::CommandWrapper) -> Result<v13:
 	})
 }
 
-pub fn convert_actor_command_key_data_v12_to_v13(
-	x: v12::ActorCommandKeyData,
-) -> Result<v13::ActorCommandKeyData> {
-	Ok(match x {
-		v12::ActorCommandKeyData::CommandStartActor(v) => {
-			v13::ActorCommandKeyData::CommandStartActor(convert_command_start_actor_v12_to_v13(v)?)
-		}
-		v12::ActorCommandKeyData::CommandStopActor(v) => {
-			v13::ActorCommandKeyData::CommandStopActor(convert_command_stop_actor_v12_to_v13(v)?)
-		}
-	})
-}
-
 pub fn convert_message_id_v12_to_v13(x: v12::MessageId) -> Result<v13::MessageId> {
 	Ok(v13::MessageId {
 		gateway_id: x.gateway_id,
@@ -1519,71 +1506,6 @@ pub fn convert_to_envoy_v12_to_v13(x: v12::ToEnvoy) -> Result<v13::ToEnvoy> {
 		}
 		v12::ToEnvoy::ToEnvoyPreConnect(v) => {
 			v13::ToEnvoy::ToEnvoyPreConnect(convert_to_envoy_pre_connect_v12_to_v13(v)?)
-		}
-	})
-}
-
-pub fn convert_to_envoy_conn_ping_v12_to_v13(
-	x: v12::ToEnvoyConnPing,
-) -> Result<v13::ToEnvoyConnPing> {
-	Ok(v13::ToEnvoyConnPing {
-		gateway_id: x.gateway_id,
-		request_id: x.request_id,
-		ts: x.ts,
-	})
-}
-
-pub fn convert_to_envoy_conn_v12_to_v13(x: v12::ToEnvoyConn) -> Result<v13::ToEnvoyConn> {
-	Ok(match x {
-		v12::ToEnvoyConn::ToEnvoyConnPing(v) => {
-			v13::ToEnvoyConn::ToEnvoyConnPing(convert_to_envoy_conn_ping_v12_to_v13(v)?)
-		}
-		v12::ToEnvoyConn::ToEnvoyConnClose => v13::ToEnvoyConn::ToEnvoyConnClose,
-		v12::ToEnvoyConn::ToEnvoyCommands(v) => {
-			v13::ToEnvoyConn::ToEnvoyCommands(convert_to_envoy_commands_v12_to_v13(v)?)
-		}
-		v12::ToEnvoyConn::ToEnvoyAckEvents(v) => {
-			v13::ToEnvoyConn::ToEnvoyAckEvents(convert_to_envoy_ack_events_v12_to_v13(v)?)
-		}
-		v12::ToEnvoyConn::ToEnvoyTunnelMessage(v) => {
-			v13::ToEnvoyConn::ToEnvoyTunnelMessage(convert_to_envoy_tunnel_message_v12_to_v13(v)?)
-		}
-	})
-}
-
-pub fn convert_to_gateway_pong_v12_to_v13(x: v12::ToGatewayPong) -> Result<v13::ToGatewayPong> {
-	Ok(v13::ToGatewayPong {
-		request_id: x.request_id,
-		ts: x.ts,
-	})
-}
-
-pub fn convert_to_gateway_v12_to_v13(x: v12::ToGateway) -> Result<v13::ToGateway> {
-	Ok(match x {
-		v12::ToGateway::ToGatewayPong(v) => {
-			v13::ToGateway::ToGatewayPong(convert_to_gateway_pong_v12_to_v13(v)?)
-		}
-		v12::ToGateway::ToRivetTunnelMessage(v) => {
-			v13::ToGateway::ToRivetTunnelMessage(convert_to_rivet_tunnel_message_v12_to_v13(v)?)
-		}
-	})
-}
-
-pub fn convert_to_outbound_actor_start_v12_to_v13(
-	x: v12::ToOutboundActorStart,
-) -> Result<v13::ToOutboundActorStart> {
-	Ok(v13::ToOutboundActorStart {
-		namespace_id: x.namespace_id,
-		pool_name: x.pool_name,
-		checkpoint: convert_actor_checkpoint_v12_to_v13(x.checkpoint)?,
-		actor_config: convert_actor_config_v12_to_v13(x.actor_config)?,
-	})
-}
-
-pub fn convert_to_outbound_v12_to_v13(x: v12::ToOutbound) -> Result<v13::ToOutbound> {
-	Ok(match x {
-		v12::ToOutbound::ToOutboundActorStart(v) => {
-			v13::ToOutbound::ToOutboundActorStart(convert_to_outbound_actor_start_v12_to_v13(v)?)
 		}
 	})
 }
@@ -2405,19 +2327,6 @@ pub fn convert_command_wrapper_v13_to_v12(x: v13::CommandWrapper) -> Result<v12:
 	})
 }
 
-pub fn convert_actor_command_key_data_v13_to_v12(
-	x: v13::ActorCommandKeyData,
-) -> Result<v12::ActorCommandKeyData> {
-	Ok(match x {
-		v13::ActorCommandKeyData::CommandStartActor(v) => {
-			v12::ActorCommandKeyData::CommandStartActor(convert_command_start_actor_v13_to_v12(v)?)
-		}
-		v13::ActorCommandKeyData::CommandStopActor(v) => {
-			v12::ActorCommandKeyData::CommandStopActor(convert_command_stop_actor_v13_to_v12(v)?)
-		}
-	})
-}
-
 pub fn convert_message_id_v13_to_v12(x: v13::MessageId) -> Result<v12::MessageId> {
 	Ok(v12::MessageId {
 		gateway_id: x.gateway_id,
@@ -3112,71 +3021,6 @@ pub fn convert_to_envoy_v13_to_v12(x: v13::ToEnvoy) -> Result<v12::ToEnvoy> {
 		}
 		v13::ToEnvoy::ToEnvoyRouteBind(_) => {
 			bail!("ToEnvoyRouteBind requires envoy protocol v13")
-		}
-	})
-}
-
-pub fn convert_to_envoy_conn_ping_v13_to_v12(
-	x: v13::ToEnvoyConnPing,
-) -> Result<v12::ToEnvoyConnPing> {
-	Ok(v12::ToEnvoyConnPing {
-		gateway_id: x.gateway_id,
-		request_id: x.request_id,
-		ts: x.ts,
-	})
-}
-
-pub fn convert_to_envoy_conn_v13_to_v12(x: v13::ToEnvoyConn) -> Result<v12::ToEnvoyConn> {
-	Ok(match x {
-		v13::ToEnvoyConn::ToEnvoyConnPing(v) => {
-			v12::ToEnvoyConn::ToEnvoyConnPing(convert_to_envoy_conn_ping_v13_to_v12(v)?)
-		}
-		v13::ToEnvoyConn::ToEnvoyConnClose => v12::ToEnvoyConn::ToEnvoyConnClose,
-		v13::ToEnvoyConn::ToEnvoyCommands(v) => {
-			v12::ToEnvoyConn::ToEnvoyCommands(convert_to_envoy_commands_v13_to_v12(v)?)
-		}
-		v13::ToEnvoyConn::ToEnvoyAckEvents(v) => {
-			v12::ToEnvoyConn::ToEnvoyAckEvents(convert_to_envoy_ack_events_v13_to_v12(v)?)
-		}
-		v13::ToEnvoyConn::ToEnvoyTunnelMessage(v) => {
-			v12::ToEnvoyConn::ToEnvoyTunnelMessage(convert_to_envoy_tunnel_message_v13_to_v12(v)?)
-		}
-	})
-}
-
-pub fn convert_to_gateway_pong_v13_to_v12(x: v13::ToGatewayPong) -> Result<v12::ToGatewayPong> {
-	Ok(v12::ToGatewayPong {
-		request_id: x.request_id,
-		ts: x.ts,
-	})
-}
-
-pub fn convert_to_gateway_v13_to_v12(x: v13::ToGateway) -> Result<v12::ToGateway> {
-	Ok(match x {
-		v13::ToGateway::ToGatewayPong(v) => {
-			v12::ToGateway::ToGatewayPong(convert_to_gateway_pong_v13_to_v12(v)?)
-		}
-		v13::ToGateway::ToRivetTunnelMessage(v) => {
-			v12::ToGateway::ToRivetTunnelMessage(convert_to_rivet_tunnel_message_v13_to_v12(v)?)
-		}
-	})
-}
-
-pub fn convert_to_outbound_actor_start_v13_to_v12(
-	x: v13::ToOutboundActorStart,
-) -> Result<v12::ToOutboundActorStart> {
-	Ok(v12::ToOutboundActorStart {
-		namespace_id: x.namespace_id,
-		pool_name: x.pool_name,
-		checkpoint: convert_actor_checkpoint_v13_to_v12(x.checkpoint)?,
-		actor_config: convert_actor_config_v13_to_v12(x.actor_config)?,
-	})
-}
-
-pub fn convert_to_outbound_v13_to_v12(x: v13::ToOutbound) -> Result<v12::ToOutbound> {
-	Ok(match x {
-		v13::ToOutbound::ToOutboundActorStart(v) => {
-			v12::ToOutbound::ToOutboundActorStart(convert_to_outbound_actor_start_v13_to_v12(v)?)
 		}
 	})
 }

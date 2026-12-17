@@ -168,7 +168,8 @@ pub enum Effect {
 	/// **When**
 	///
 	/// A listing response shows that other live storage workers could select a family
-	/// version this live storage worker cannot read. Emitted just before the fence.
+	/// version this live storage or stateless worker cannot read. Emitted just before the
+	/// fence.
 	///
 	/// **Executor**
 	///

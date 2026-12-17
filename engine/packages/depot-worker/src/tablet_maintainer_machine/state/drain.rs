@@ -345,7 +345,7 @@ fn stored_cold(state: &MaintainerState, key: &VolumeLogKey) -> Option<VolumeLogP
 		.loaded_volumes
 		.get(key)?
 		.stored_row
-		.as_ref()
+		.as_record()
 		.map(|row| row.cold.clone())
 }
 
@@ -544,6 +544,7 @@ pub(crate) fn claimed(
 	}
 	drain.members.insert(worker.clone(), next);
 	if let Ok(Response::ReplicaStateResponse(response)) = result
+		&& state.members().contains(&worker)
 		&& let Some(volume) = state.loaded_volumes.get_mut(&key)
 	{
 		volume.members.insert(worker, response.state);

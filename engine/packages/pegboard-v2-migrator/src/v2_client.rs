@@ -59,6 +59,10 @@ pub struct V2Client {
 	namespace: String,
 	/// The namespace in this cluster the actors land in.
 	target_namespace: String,
+	/// `migrate_from_v2.export_response_timeout_ms`.
+	export_response_timeout: Duration,
+	/// `migrate_from_v2.export_idle_timeout_ms`.
+	export_idle_timeout: Duration,
 }
 
 impl V2Client {
@@ -81,6 +85,8 @@ impl V2Client {
 			token: settings.token.clone(),
 			namespace: settings.namespace.clone(),
 			target_namespace: settings.target_namespace().to_owned(),
+			export_response_timeout: Duration::from_millis(settings.export_response_timeout_ms()),
+			export_idle_timeout: Duration::from_millis(settings.export_idle_timeout_ms()),
 		})
 	}
 
@@ -95,6 +101,16 @@ impl V2Client {
 
 	pub fn datacenter_labels(&self) -> Vec<u16> {
 		self.api_urls.keys().copied().collect()
+	}
+
+	/// How long V2 may take to answer an export request with its response headers.
+	pub(crate) fn export_response_timeout(&self) -> Duration {
+		self.export_response_timeout
+	}
+
+	/// How long an export stream may stay silent before it counts as broken.
+	pub(crate) fn export_idle_timeout(&self) -> Duration {
+		self.export_idle_timeout
 	}
 
 	/// The URL of a migration route. `version` is the protocol version the route was added in,

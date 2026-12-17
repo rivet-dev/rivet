@@ -6,11 +6,15 @@
 //! forwarded as the client sent it while the migration only passes through, and V2 authorizes it.
 //! The V2 public API client lives in `pegboard::migrate_from_v2`.
 
+use crate::websocket_drain::{
+	SERVICE_RESTART_CLOSE_CODE, SERVICE_RESTART_CLOSE_REASON, UPSTREAM_SHUTDOWN_CLOSE_CODE,
+	UPSTREAM_SHUTDOWN_CLOSE_REASON, WebSocketDrainHandle,
+};
 use anyhow::{Context, Result};
 use axum::body::Body;
 use futures_util::{SinkExt, StreamExt};
 use hyper::{HeaderMap, Method, StatusCode, Uri, header};
-use rivet_config::config::MigrateFromV2;
+use rivet_config::config::{MigrateFromV2, migrate_from_v2::DEFAULT_PROXY_RESPONSE_TIMEOUT_MS};
 use rivet_engine_context::EngineContext;
 use rivet_env::capabilities::{
 	http::{ClientWebSocket, Request},
@@ -19,10 +23,6 @@ use rivet_env::capabilities::{
 use rivet_env::{Clock, ClockError};
 use rivet_guard_core::auth::{WS_PROTOCOL_TOKEN, X_RIVET_TOKEN, bearer_token};
 use std::{sync::Arc, time::Duration};
-
-/// How long a proxied request waits for V2's response headers. V2's gateway may wake the
-/// actor first, so this outlasts its own wake wait.
-pub const V2_RESPONSE_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// V2's error header, `<group>.<code>`.
 const X_RIVET_ERROR: &str = "x-rivet-error";
@@ -308,7 +308,7 @@ pub async fn http(
 	#[allow(clippy::disallowed_methods, reason = "metrics use real time")]
 	let started = std::time::Instant::now();
 	let clock = ctx.env().clock();
-	let deadline = rivet_env::deadline_after(clock.as_ref(), V2_RESPONSE_TIMEOUT)?;
+	let deadline = rivet_env::deadline_after(clock.as_ref(), response_timeout(ctx))?;
 	let response = rivet_env::timeout_at(
 		clock.as_ref(),
 		deadline,
@@ -332,6 +332,17 @@ pub async fn http(
 	Ok(HttpOutcome::Response(response))
 }
 
+/// How long a proxied request waits for V2's response headers or WebSocket accept, from the
+/// current dynamic config. A section a dynamic update removed while the request was in flight
+/// falls back to the default.
+fn response_timeout(ctx: &EngineContext) -> Duration {
+	let timeout_ms = ctx.config().dynamic_ref().migrate_from_v2().map_or(
+		DEFAULT_PROXY_RESPONSE_TIMEOUT_MS,
+		MigrateFromV2::proxy_response_timeout_ms,
+	);
+	Duration::from_millis(timeout_ms)
+}
+
 /// Opens the WebSocket to V2's gateway before the client's upgrade completes, so the client
 /// can be offered the subprotocol V2 chose.
 pub async fn websocket_connect(
@@ -348,7 +359,7 @@ pub async fn websocket_connect(
 	#[allow(clippy::disallowed_methods, reason = "metrics use real time")]
 	let started = std::time::Instant::now();
 	let clock = ctx.env().clock();
-	let deadline = rivet_env::deadline_after(clock.as_ref(), V2_RESPONSE_TIMEOUT)?;
+	let deadline = rivet_env::deadline_after(clock.as_ref(), response_timeout(ctx))?;
 	let socket = rivet_env::timeout_at(
 		clock.as_ref(),
 		deadline,
@@ -374,8 +385,10 @@ pub fn accepted_protocol(socket: &ClientWebSocket) -> Option<String> {
 		.map(ToOwned::to_owned)
 }
 
-/// Whichever socket made progress, or the keepalive interval.
+/// Whichever socket made progress, the keepalive interval, or this connection's staggered
+/// shutdown drain deadline.
 enum Input {
+	Drain(Result<(), ClockError>),
 	Client(Option<Result<Message, axum::Error>>),
 	Upstream(Option<Result<Message>>),
 	Keepalive(Result<u64, ClockError>),
@@ -396,6 +409,7 @@ pub async fn pump<F, Fut>(
 	on_not_found: F,
 	clock: Arc<dyn Clock>,
 	keepalive_interval_ms: u64,
+	mut drain: WebSocketDrainHandle,
 ) -> Result<()>
 where
 	F: FnOnce() -> Fut,
@@ -411,16 +425,49 @@ where
 
 	// The first tick completes at once and is skipped; the socket was just opened. Missed ticks
 	// are skipped too, so a connection that was busy for a while sends one ping, not a burst.
-	let mut keepalive = rivet_env::interval(clock, keepalive_interval_ms);
+	let mut keepalive = rivet_env::interval(clock.clone(), keepalive_interval_ms);
 	keepalive.tick().await.context("keepalive clock failed")?;
+	let close_timeout = drain.close_timeout();
+	let drain_wait = drain.wait_until_close(clock.as_ref());
+	tokio::pin!(drain_wait);
 
 	loop {
-		let input = rivet_env::select_biased!("V2 frames reach the client before more client input, and a keepalive ping never preempts either",
+		let input = rivet_env::select_biased!("shutdown drain closes the socket on its staggered deadline even under active traffic, V2 frames reach the client before more client input, and a keepalive ping never preempts either",
+			drained = &mut drain_wait => Input::Drain(drained),
 			message = stream.next() => Input::Upstream(message),
 			message = client_stream.next() => Input::Client(message),
 			tick = keepalive.tick() => Input::Keepalive(tick),
 		);
 		match input {
+			Input::Drain(result) => {
+				if let Err(error) = result {
+					tracing::debug!(?error, "shutdown drain clock failed; closing V2 WebSocket");
+				}
+				let client_close = async {
+					let close = Message::Close(Some(CloseFrame {
+						code: SERVICE_RESTART_CLOSE_CODE,
+						reason: SERVICE_RESTART_CLOSE_REASON.into(),
+					}));
+					let _ = client_sink.send(close).await;
+					let _ = client_sink.close().await;
+				};
+				let upstream_close = async {
+					let close = Message::Close(Some(CloseFrame {
+						code: UPSTREAM_SHUTDOWN_CLOSE_CODE,
+						reason: UPSTREAM_SHUTDOWN_CLOSE_REASON.into(),
+					}));
+					let _ = sink.send(close).await;
+					let _ = sink.close().await;
+				};
+				// Close both sides concurrently and bounded by close_timeout so a wedged
+				// client TCP socket cannot prevent sending the clean upstream close frame.
+				let _ = futures_util::future::join(
+					rivet_env::timeout(clock.as_ref(), close_timeout, client_close),
+					rivet_env::timeout(clock.as_ref(), close_timeout, upstream_close),
+				)
+				.await;
+				return Ok(());
+			}
 			Input::Upstream(Some(Ok(Message::Close(frame)))) => {
 				let replacement = match (&frame, on_not_found.take()) {
 					(Some(close), Some(decide)) if close_is_actor_not_found(close) => {

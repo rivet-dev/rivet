@@ -2,7 +2,7 @@ use serde::{Deserialize, Serialize};
 
 /// The default spacing of storage discovery listings. A caller refused until the fleet's read
 /// floor changes waits this long, so a listing has refreshed the floor by its retry.
-pub const DEFAULT_REFRESH_INTERVAL_MS: u64 = 10_000;
+pub use rivet_config_defaults::topology::DEFAULT_REFRESH_INTERVAL_MS;
 
 /// Millisecond budgets shared by all members. Store timestamps may be truncated
 /// to seconds; takeover waits beyond both the lease and the store uncertainty.
@@ -78,26 +78,27 @@ pub struct LeaseTiming {
 impl Default for LeaseTiming {
 	fn default() -> Self {
 		Self {
-			ttl_ms: 30_000,
-			renew_interval_ms: 3_000,
-			safety_margin_ms: 3_000,
-			zombie_grace_ms: 2_000,
-			io_timeout_ms: 1_000,
+			ttl_ms: rivet_config_defaults::topology::LEASE_TTL_MS,
+			renew_interval_ms: rivet_config_defaults::topology::LEASE_RENEW_INTERVAL_MS,
+			safety_margin_ms: rivet_config_defaults::topology::LEASE_SAFETY_MARGIN_MS,
+			zombie_grace_ms: rivet_config_defaults::topology::LEASE_ZOMBIE_GRACE_MS,
+			io_timeout_ms: rivet_config_defaults::topology::LEASE_IO_TIMEOUT_MS,
 			heartbeat_attempt_ms: default_heartbeat_attempt_ms(),
 			refresh_interval_ms: DEFAULT_REFRESH_INTERVAL_MS,
 			refresh_hint_interval_ms: default_refresh_hint_interval_ms(),
-			boot_timeout_ms: 60_000,
-			store_timestamp_uncertainty_ms: 1_000,
+			boot_timeout_ms: rivet_config_defaults::topology::LEASE_BOOT_TIMEOUT_MS,
+			store_timestamp_uncertainty_ms:
+				rivet_config_defaults::topology::LEASE_STORE_TIMESTAMP_UNCERTAINTY_MS,
 		}
 	}
 }
 
 fn default_refresh_hint_interval_ms() -> u64 {
-	1_000
+	rivet_config_defaults::topology::LEASE_REFRESH_HINT_INTERVAL_MS
 }
 
 fn default_heartbeat_attempt_ms() -> u64 {
-	3_000
+	rivet_config_defaults::topology::LEASE_HEARTBEAT_ATTEMPT_MS
 }
 
 impl LeaseTiming {
@@ -236,7 +237,7 @@ pub struct WatchConfig {
 impl Default for WatchConfig {
 	fn default() -> Self {
 		Self {
-			poll_interval_ms: 120_000,
+			poll_interval_ms: rivet_config_defaults::topology::WATCH_POLL_INTERVAL_MS,
 			capacity: 16_384,
 			poll_concurrency: 8,
 		}
@@ -248,11 +249,12 @@ impl Default for TopologyConfig {
 		Self {
 			lease: LeaseTiming::default(),
 			discovery_timeout_ms: default_discovery_timeout_ms(),
-			endpoint_capacity: 4096,
-			lookup_concurrency: 32,
-			lookup_ttl_ms: 2_000,
-			lookup_request_capacity: 128,
-			endpoint_timeout_invalidate_after_ms: 5_000,
+			endpoint_capacity: rivet_config_defaults::topology::ENDPOINT_CAPACITY,
+			lookup_concurrency: rivet_config_defaults::topology::LOOKUP_CONCURRENCY,
+			lookup_ttl_ms: rivet_config_defaults::topology::LOOKUP_TTL_MS,
+			lookup_request_capacity: rivet_config_defaults::topology::LOOKUP_REQUEST_CAPACITY,
+			endpoint_timeout_invalidate_after_ms:
+				rivet_config_defaults::topology::ENDPOINT_TIMEOUT_INVALIDATE_AFTER_MS,
 			endpoint_timeout_report_capacity: 64,
 			invalidation_request_capacity: 64,
 			worker_lease: Default::default(),
@@ -262,7 +264,7 @@ impl Default for TopologyConfig {
 }
 
 fn default_discovery_timeout_ms() -> u64 {
-	5_000
+	rivet_config_defaults::topology::DISCOVERY_TIMEOUT_MS
 }
 
 impl TopologyConfig {
@@ -277,8 +279,10 @@ impl TopologyConfig {
 			"endpoint capacity must be positive and fit metrics"
 		);
 		anyhow::ensure!(
-			(1..=64).contains(&self.lookup_concurrency),
-			"lookup concurrency must be 1..=64"
+			(1..=rivet_config_defaults::topology::MAX_LOOKUP_CONCURRENCY)
+				.contains(&self.lookup_concurrency),
+			"lookup concurrency must be 1..={}",
+			rivet_config_defaults::topology::MAX_LOOKUP_CONCURRENCY
 		);
 		anyhow::ensure!(self.lookup_ttl_ms > 0, "lookup TTL must be positive");
 		anyhow::ensure!(

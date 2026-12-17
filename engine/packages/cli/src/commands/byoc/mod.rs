@@ -3531,6 +3531,9 @@ const DEPLOY_INFO: &str = "rivet-byoc";
 
 /// The port actor nodes serve `/health` on when no deploy has set one.
 pub const DEFAULT_APP_PORT: u16 = 3000;
+/// Seconds before a node's first readiness check. Most apps listen within 2s, so the first check
+/// passes instead of failing and waiting a full 5s period for the next.
+pub const DEFAULT_READY_DELAY: u32 = 2;
 
 /// The app's route that returns `registry.routes.health()`: 200 while connected to the Engine.
 pub const HEALTH_PATH: &str = "/health";
@@ -3681,6 +3684,11 @@ pub struct DeployOpts {
 	/// ready while it returns 200. Defaults to the last deploy's, else 3000.
 	#[arg(long)]
 	port: Option<u16>,
+	/// Seconds to wait after a node starts before checking `/health`. Set it to about how long
+	/// your app takes to start listening, so rollouts don't log "Readiness probe failed ...
+	/// connection refused" while it boots. Defaults to the last deploy's, else 2.
+	#[arg(long, value_name = "SECONDS")]
+	ready_delay: Option<u32>,
 }
 
 /// What one deploy sets in the actor node chart's values. Settings left as `None` keep what the
@@ -3704,6 +3712,8 @@ pub struct NodeSettings {
 	pub max_scale: Option<u32>,
 	/// The port the app serves `/health` on.
 	pub port: u16,
+	/// Seconds after a node starts before its readiness probe first runs.
+	pub ready_delay: u32,
 }
 
 /// The actor node chart values of one deploy.
@@ -3784,6 +3794,8 @@ pub fn node_values(settings: &NodeSettings) -> Result<serde_json::Value> {
 		"httpGet": { "path": HEALTH_PATH, "port": settings.port },
 		"periodSeconds": 5,
 	});
+	// Written even when 0, so the next deploy keeps an explicit `--ready-delay 0`.
+	values["readinessProbe"]["initialDelaySeconds"] = json!(settings.ready_delay);
 
 	Ok(values)
 }
@@ -3997,6 +4009,16 @@ pub fn probe_port(port: Option<u16>, previous: &serde_json::Value) -> u16 {
 		.and_then(serde_json::Value::as_u64)
 		.and_then(|port| u16::try_from(port).ok());
 	port.or(previous_port).unwrap_or(DEFAULT_APP_PORT)
+}
+
+/// The delay before this deploy's readiness probe first runs: `--ready-delay`, else the last
+/// deploy's readiness probe, `previous`, else [`DEFAULT_READY_DELAY`].
+pub fn probe_delay(delay: Option<u32>, previous: &serde_json::Value) -> u32 {
+	let previous_delay = previous
+		.get("initialDelaySeconds")
+		.and_then(serde_json::Value::as_u64)
+		.and_then(|delay| u32::try_from(delay).ok());
+	delay.or(previous_delay).unwrap_or(DEFAULT_READY_DELAY)
 }
 
 /// The values of this deploy over the last deploy's, `previous` (`helm get values`). Maps merge
@@ -5538,6 +5560,7 @@ impl DeployOpts {
 		};
 		check_scale(self.min_scale, self.max_scale, &previous)?;
 		let port = probe_port(self.port, &previous["readinessProbe"]);
+		let ready_delay = probe_delay(self.ready_delay, &previous["readinessProbe"]);
 
 		// This deploy's settings; the image is filled in once built.
 		let secret_names: Vec<(String, String)> = secrets
@@ -5558,6 +5581,7 @@ impl DeployOpts {
 			min_scale: self.min_scale,
 			max_scale: self.max_scale,
 			port,
+			ready_delay,
 		};
 
 		// Every secret the nodes will read must exist, or their pods never start.

@@ -2,7 +2,6 @@
 //! recovery-only volume client, which owns every log recovery decision.
 
 use super::{MaintainerPhase, MaintainerState, Operation};
-use crate::tablet_maintainer_machine::types::REPAIR_TIMEOUT_MS;
 use crate::tablet_maintainer_machine::{Effects, effect::MaintainerEffect as Fx, types::*};
 use depot_types::VolumeLogKey;
 use depot_volume::volume_client_machine::types::RecoveryReport;
@@ -111,7 +110,10 @@ pub(crate) fn recover(
 		},
 		fx,
 	);
-	fx.arm_timer_after(MaintainerTimer::Operation(op_id), REPAIR_TIMEOUT_MS);
+	fx.arm_timer_after(
+		MaintainerTimer::Operation(op_id),
+		s.config.tuning().repair_timeout_ms,
+	);
 	// Required members can take longer than the optional-peer window to match. The
 	// operation's original deadline bounds this work.
 	fx.execute(Fx::RecoverVolumeRequest {
@@ -124,7 +126,7 @@ pub(crate) fn recover(
 				Some(if required_members.is_empty() {
 					250
 				} else {
-					REPAIR_TIMEOUT_MS
+					s.config.tuning().repair_timeout_ms
 				})
 			} else {
 				None
@@ -133,7 +135,7 @@ pub(crate) fn recover(
 			volume_log_key: key,
 			row,
 			replica_set: s.tablet.replica_set.clone(),
-			timeout_ms: REPAIR_TIMEOUT_MS,
+			timeout_ms: s.config.tuning().repair_timeout_ms,
 			claim_epoch,
 		},
 	});
@@ -289,6 +291,7 @@ pub(crate) fn completed(
 	}
 	released(s, key.clone(), fx);
 	super::unload::recovery_finished(s, &key, fx);
+	super::member_repair::observe_cold_voter(s, &key);
 }
 
 /// Every terminal path hands the key back to its waiting opener or its background unload.

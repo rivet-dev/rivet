@@ -335,6 +335,7 @@ pub struct TabletSupervisor {
 	commands: Option<crate::command::volume_host::Factory>,
 	worker: WorkerId,
 	deps: SupervisorDependencies,
+	timeouts: SupervisorTimeouts,
 	manifest: Arc<RwLock<Option<TabletManifest>>>,
 	running: BTreeMap<[u8; 16], RunningTablet>,
 	/// Grants this process never opens a tablet store at. The tablet store accepts each grant's
@@ -485,6 +486,26 @@ fn lease_wake_deadline_boot_ms(deadline: Option<u64>, now: u64) -> Option<u64> {
 /// How long a spent grant waits before a fresh-grant request names it again.
 const RECOVERY_RETRY_MS: u64 = 1000;
 
+/// Deadlines of the supervisor's own object-store and coordinator requests.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SupervisorTimeouts {
+	/// Deadline of one partition manifest read by the manifest watcher. A read that misses it
+	/// keeps the current view until the next read.
+	pub manifest_read_ms: u64,
+	/// Deadline of one fresh-grant request to the partition coordinator.
+	pub grant_recovery_ms: u64,
+}
+
+impl Default for SupervisorTimeouts {
+	fn default() -> Self {
+		let depot = rivet_config::config::DepotConfig::default();
+		Self {
+			manifest_read_ms: depot.manifest_read_timeout_ms(),
+			grant_recovery_ms: depot.volume_request_timeout_ms(),
+		}
+	}
+}
+
 /// Whether `request_fresh_grants` may ask for a fresh grant for `tablet`: this worker still
 /// owns it at a spent grant, and no maintainer of it runs or is still closing here.
 fn recoverable(
@@ -616,6 +637,7 @@ impl TabletSupervisor {
 			alarms: None,
 			worker,
 			deps,
+			timeouts: SupervisorTimeouts::default(),
 			manifest: Arc::new(RwLock::new(None)),
 			alarm_manifest: Arc::new(RwLock::new(None)),
 			running: BTreeMap::new(),
@@ -695,6 +717,11 @@ impl TabletSupervisor {
 			self.deps.maintainer_config.alarms.max_callbacks,
 		)?);
 		Ok(self)
+	}
+
+	pub fn with_timeouts(mut self, timeouts: SupervisorTimeouts) -> Self {
+		self.timeouts = timeouts;
+		self
 	}
 
 	/// Routing and readiness misses share the process owner's manifest wake channel.
@@ -1440,14 +1467,12 @@ impl TabletSupervisor {
 				.collect(),
 		};
 		let reporter = self.deps.split_reporter.clone();
+		let recovery_timeout = Duration::from_millis(self.timeouts.grant_recovery_ms);
 		let mut future = async move {
 			let tablets = request.grants.len();
-			let result = rivet_env::timeout(
-				clock.as_ref(),
-				Duration::from_secs(5),
-				reporter.recover(request),
-			)
-			.await;
+			let result =
+				rivet_env::timeout(clock.as_ref(), recovery_timeout, reporter.recover(request))
+					.await;
 			tracing::info!(tablets, ?result, "requested fresh tablet grants");
 		}
 		.boxed();
@@ -1769,7 +1794,17 @@ pub async fn watch_manifest(
 	refreshes: Vec<watch::Receiver<()>>,
 	interval: Duration,
 ) -> Result<()> {
-	watch_manifest_with_alarms(env, store, output, stop, refreshes, interval, None).await
+	watch_manifest_with_alarms(
+		env,
+		store,
+		output,
+		stop,
+		refreshes,
+		interval,
+		Duration::from_millis(SupervisorTimeouts::default().manifest_read_ms),
+		None,
+	)
+	.await
 }
 
 pub(crate) async fn watch_manifest_with_alarms(
@@ -1779,6 +1814,7 @@ pub(crate) async fn watch_manifest_with_alarms(
 	mut stop: watch::Receiver<bool>,
 	mut refreshes: Vec<watch::Receiver<()>>,
 	interval: Duration,
+	read_timeout: Duration,
 	alarms: Option<
 		Arc<RwLock<Option<rivet_data::generated::depot_tablet_manifest_v1::AlarmTabletManifest>>>,
 	>,
@@ -1807,7 +1843,7 @@ pub(crate) async fn watch_manifest_with_alarms(
 		let read = read_manifest(store.as_ref(), etag.as_deref());
 		let result = rivet_env::select_biased!("stop before dispatching or finishing a manifest read",
 			changed = stop.changed() => { if changed.is_err() || *stop.borrow() { return Ok(()); } continue; },
-			result = rivet_env::timeout(clock.as_ref(), Duration::from_secs(5), read) => result,
+			result = rivet_env::timeout(clock.as_ref(), read_timeout, read) => result,
 		);
 		if let Ok(ConditionalRead::Read(ReadResult::FoundAlarm {
 			envelope,
@@ -1872,9 +1908,19 @@ impl TabletSupervisor {
 	) -> BoxFuture<'static, Result<()>> {
 		let env = self.deps.env.clone();
 		let alarms = self.alarm_manifest.clone();
+		let read_timeout = Duration::from_millis(self.timeouts.manifest_read_ms);
 		async move {
-			watch_manifest_with_alarms(env, store, output, stop, refreshes, interval, Some(alarms))
-				.await
+			watch_manifest_with_alarms(
+				env,
+				store,
+				output,
+				stop,
+				refreshes,
+				interval,
+				read_timeout,
+				Some(alarms),
+			)
+			.await
 		}
 		.boxed()
 	}

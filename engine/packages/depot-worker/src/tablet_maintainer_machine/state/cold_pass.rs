@@ -302,7 +302,7 @@ fn select(
 		return Selected::Dropped;
 	};
 	// A deletion admitted during an older live pass keeps that pass's completed floor.
-	if let Some(stored) = &volume.stored_row
+	if let Some(stored) = volume.stored_row.as_record()
 		&& stored.cold.volume_seq > row.cold.volume_seq
 	{
 		row.cold = stored.cold.clone();
@@ -360,12 +360,14 @@ pub(crate) fn row_stored(state: &mut MaintainerState, key: VolumeLogKey, row: Fs
 	state.release_initial_entries(&key);
 	if let Some(volume) = state.loaded_volumes.get_mut(&key) {
 		volume.creation = None;
+		state.filesystem.record_missing.remove(&key);
 		state
 			.rows_written
 			.insert(key.clone(), (row.cold.clone(), row.status));
-		volume.stored_row = Some(row.into());
+		volume.stored_row = super::StoredRow::Present(row.into());
 	}
 	super::deletion::observe_loaded(state, &key);
 	// A stored row makes a volume whose creation was never acknowledged eligible.
 	super::filesystem::offer(state, &key);
+	super::member_repair::observe_cold_voter(state, &key);
 }

@@ -31,17 +31,25 @@ pub(super) fn goal(s: &VolumeClientState) -> Option<u64> {
 
 /// Remove every old operation before retrying. A waiting repair consumes no repair slot.
 pub(super) fn backoff(s: &mut VolumeClientState, worker: &WorkerId, fx: &mut Effects) {
-	let r = &s.replicas[worker];
-	let delay = (50u64 << r.repair_attempt.min(6)).min(3000);
+	let delay = backoff_ms(&s.config, s.replicas[worker].repair_attempt);
 	backoff_for(s, worker, delay, fx);
+}
+
+/// The replica's ordinary repair wait after `attempt` failed attempts: the base doubled at
+/// most six times, capped at the configured maximum. The doubling saturates, so a large
+/// configured base cannot overflow.
+pub(super) fn backoff_ms(config: &VolumeClientConfig, attempt: u32) -> u64 {
+	config
+		.repair_backoff_base_ms
+		.saturating_mul(1u64 << attempt.min(6))
+		.min(config.repair_backoff_max_ms)
 }
 
 /// The wait after an overload refusal: the shard's hint, capped, but never shorter than the
 /// replica's ordinary backoff, so refusals still spend the claim attempt budget no faster
 /// than other failures and an unjittered inbox-full hint does not set the pace.
 pub(super) fn refusal_delay(s: &VolumeClientState, worker: &WorkerId, hint_ms: u64) -> u64 {
-	let attempt = s.replicas[worker].repair_attempt;
-	let backoff = (50u64 << attempt.min(6)).min(3000);
+	let backoff = backoff_ms(&s.config, s.replicas[worker].repair_attempt);
 	hint_ms
 		.clamp(1, super::pipeline::MAX_REFUSAL_DELAY_MS)
 		.max(backoff)

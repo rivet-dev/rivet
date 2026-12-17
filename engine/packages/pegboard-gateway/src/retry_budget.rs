@@ -26,14 +26,42 @@ use std::time::Duration;
 /// Retry hint for a refused UPS stream open, which carries none of its own.
 const UPS_OVERLOADED_RETRY_AFTER_MS: u64 = 100;
 
-/// First backoff step; each later retry of the same request doubles it.
-const BACKOFF_INITIAL_MS: u64 = 25;
+/// How one request's retries back off, and how many overload refusals it may retry.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct RetryBackoff {
+	/// First backoff step; each later retry of the same request doubles it.
+	initial_ms: u64,
+	/// Longest backoff step between retries of one request.
+	max_ms: u64,
+	/// Retries one request may spend on overload refusals before the refusal goes to the client.
+	max_retries_per_request: u32,
+}
 
-/// Longest backoff step between retries of one request.
-const BACKOFF_MAX_MS: u64 = 1_000;
+impl Default for RetryBackoff {
+	fn default() -> Self {
+		Self::from_config(&rivet_config::config::Pegboard::default())
+	}
+}
 
-/// Retries one request may spend on overload refusals before the refusal goes to the client.
-const MAX_RETRIES_PER_REQUEST: u32 = 4;
+impl RetryBackoff {
+	/// Reads `pegboard.gateway_retry_backoff_base_ms`, `pegboard.gateway_retry_backoff_max_ms`
+	/// and `pegboard.gateway_retry_max_per_request`.
+	fn from_config(config: &rivet_config::config::Pegboard) -> Self {
+		Self {
+			initial_ms: config.gateway_retry_backoff_base_ms(),
+			max_ms: config.gateway_retry_backoff_max_ms(),
+			max_retries_per_request: config.gateway_retry_max_per_request(),
+		}
+	}
+
+	/// The backoff step before the request's `attempt`th retry. Route retries are uncapped, so
+	/// the step stops growing once it passes the maximum.
+	fn step_ms(&self, attempt: u32) -> u64 {
+		self.initial_ms
+			.saturating_mul(1u64 << attempt.min(63))
+			.min(self.max_ms)
+	}
+}
 
 /// Budget arithmetic runs in thousandths of a token so a 10% deposit is exact.
 const MILLI: u64 = 1_000;
@@ -199,6 +227,7 @@ pub struct RetryBudget {
 	milli_tokens: AtomicU64,
 	max_milli_tokens: u64,
 	deposit_milli_tokens: u64,
+	backoff: RetryBackoff,
 	/// Set while the budget is spent, so the warning fires once per exhaustion.
 	exhausted: AtomicBool,
 }
@@ -206,20 +235,24 @@ pub struct RetryBudget {
 impl RetryBudget {
 	pub fn from_config(ctx: &EngineContext) -> Self {
 		let config = ctx.config().pegboard();
-		Self::new(
-			config.gateway_retry_budget_percent(),
-			config.gateway_retry_budget_max_tokens(),
-		)
+		Self {
+			backoff: RetryBackoff::from_config(config),
+			..Self::new(
+				config.gateway_retry_budget_percent(),
+				config.gateway_retry_budget_max_tokens(),
+			)
+		}
 	}
 
 	/// A budget that starts full, refilled by `percent` hundredths of a token per request and
-	/// holding at most `max_tokens`.
+	/// holding at most `max_tokens`, with the default per-request backoff and retry cap.
 	pub fn new(percent: u32, max_tokens: u32) -> Self {
 		let max_milli_tokens = u64::from(max_tokens) * MILLI;
 		Self {
 			milli_tokens: AtomicU64::new(max_milli_tokens),
 			max_milli_tokens,
 			deposit_milli_tokens: u64::from(percent) * MILLI / 100,
+			backoff: RetryBackoff::default(),
 			exhausted: AtomicBool::new(false),
 		}
 	}
@@ -292,7 +325,7 @@ impl RetryBudget {
 			RefusalKind::Overloaded
 			| RefusalKind::ReadInterrupted
 			| RefusalKind::LegacyActorMoving => {
-				if attempt >= MAX_RETRIES_PER_REQUEST {
+				if attempt >= self.backoff.max_retries_per_request {
 					return denied("attempts");
 				}
 				refusal.retry_after_ms
@@ -300,11 +333,10 @@ impl RetryBudget {
 			RefusalKind::RouteUnresolved => 0,
 		};
 
-		// Route retries are uncapped, so the shift stops growing once it passes the maximum.
-		let backoff_ms = (BACKOFF_INITIAL_MS << attempt.min(16)).min(BACKOFF_MAX_MS);
+		let backoff_ms = self.backoff.step_ms(attempt);
 		let jittered_ms = env
 			.rng("gateway.retry")
-			.gen_range(backoff_ms / 2..backoff_ms + 1);
+			.gen_range(backoff_ms / 2..backoff_ms.saturating_add(1));
 		let wait_ms = jittered_ms.max(floor_ms);
 		let clock = env.clock();
 		let now_boot_ms = clock.observe()?.boot_ms;

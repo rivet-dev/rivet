@@ -1783,13 +1783,15 @@ where
 	crate::validation::namespace_name(name)?;
 	let now_boot_ms = ctx.env().clock().observe()?.boot_ms;
 	let ttl_ms = ctx.config().pegboard().namespace_status_ttl_ms();
+	let creating_ttl_ms = ctx.config().pegboard().namespace_creating_status_ttl_ms();
 
 	// A namespace this process never saw is read on the request, once.
 	let Some(cached) = ctx.cached_namespace(name).await else {
 		let state = read(ctx.clone(), name.to_owned()).await?;
 		return remember_found(ctx, name, state, now_boot_ms).await;
 	};
-	if now_boot_ms.saturating_sub(cached.read_at_boot_ms()) < cached_ttl_ms(cached.state(), ttl_ms)
+	if now_boot_ms.saturating_sub(cached.read_at_boot_ms())
+		< cached_ttl_ms(cached.state(), ttl_ms, creating_ttl_ms)
 	{
 		return Ok(cached);
 	}
@@ -1830,7 +1832,7 @@ async fn remember_found(
 /// `pegboard.namespace_status_refresh_max_concurrency` slots is taken. The read keeps the
 /// Depot command's own deadline; its result replaces the entry. A missing state or a failure
 /// keeps the cached one and holds off the next re-read for
-/// [`NAMESPACE_REFRESH_FAILURE_HOLD_OFF_MS`], so a failing or missing namespace volume sees one
+/// `pegboard.namespace_refresh_failure_cooldown_ms`, so a failing or missing namespace volume sees one
 /// read per hold-off from each process instead of one always in flight.
 fn refresh_in_background<R, Fut>(
 	ctx: &EngineContext,
@@ -1846,6 +1848,10 @@ fn refresh_in_background<R, Fut>(
 		.config()
 		.pegboard()
 		.namespace_status_refresh_max_concurrency();
+	let hold_off_ms = ctx
+		.config()
+		.pegboard()
+		.namespace_refresh_failure_cooldown_ms();
 	crate::metrics::NAMESPACE_STATUS_REFRESHES_CAPACITY
 		.set(i64::try_from(capacity).unwrap_or(i64::MAX));
 	let refresh = match ctx.begin_namespace_refresh(cached, capacity, now_boot_ms) {
@@ -1900,9 +1906,7 @@ fn refresh_in_background<R, Fut>(
 		if kept {
 			match refresh_ctx.env().clock().observe() {
 				Ok(clocks) => refresh.hold_off_until(
-					clocks
-						.boot_ms
-						.saturating_add(NAMESPACE_REFRESH_FAILURE_HOLD_OFF_MS),
+					clocks.boot_ms.saturating_add(hold_off_ms),
 				),
 				Err(error) => {
 					tracing::debug!(?error, namespace = %name, "clock failed; the namespace status re-read that kept the cached state is not held off");
@@ -1912,9 +1916,6 @@ fn refresh_in_background<R, Fut>(
 		drop(refresh);
 	});
 }
-
-/// How long a stale namespace waits for its next background re-read after one failed.
-const NAMESPACE_REFRESH_FAILURE_HOLD_OFF_MS: u64 = 1_000;
 
 /// Whether a stale cached `state` is read again on the request rather than in the background.
 /// Only `Creating` is: a root leaves it within milliseconds of its create, so the request soon
@@ -1944,17 +1945,14 @@ fn namespace_creating() -> anyhow::Error {
 	.build()
 }
 
-/// How long a cached `Creating` namespace answers before it is read again. A root leaves
-/// `Creating` once its group record is written, which takes milliseconds, so a request soon
-/// after the create sees it live; the bound keeps a root stuck in `Creating` from adding a read
-/// to every request on the routing path.
-const CREATING_STATUS_TTL_MS: u64 = 250;
-
 /// How long a cached namespace state answers before it is read again: the short
-/// `CREATING_STATUS_TTL_MS` while it is `Creating`, else `ttl_ms`, whichever is shorter.
-fn cached_ttl_ms(state: &ns::NamespaceState, ttl_ms: u64) -> u64 {
+/// `creating_ttl_ms` (`pegboard.namespace_creating_status_ttl_ms`) while it is `Creating`, else
+/// `ttl_ms`, whichever is shorter. A root leaves `Creating` once its group record is written,
+/// which takes milliseconds, so a request soon after the create sees it live; the short bound
+/// keeps a root stuck in `Creating` from adding a read to every request on the routing path.
+fn cached_ttl_ms(state: &ns::NamespaceState, ttl_ms: u64, creating_ttl_ms: u64) -> u64 {
 	match state.phase {
-		ns::NamespacePhase::NamespaceCreating(_) => CREATING_STATUS_TTL_MS.min(ttl_ms),
+		ns::NamespacePhase::NamespaceCreating(_) => creating_ttl_ms.min(ttl_ms),
 		ns::NamespacePhase::NamespaceForking(_)
 		| ns::NamespacePhase::NamespaceLive
 		| ns::NamespacePhase::NamespaceArchiving(_)
@@ -1985,7 +1983,9 @@ pub async fn cached_namespace_standing(
 	};
 	let now_boot_ms = ctx.env().clock().observe()?.boot_ms;
 	let ttl_ms = ctx.config().pegboard().namespace_status_ttl_ms();
-	if now_boot_ms.saturating_sub(cached.read_at_boot_ms()) >= cached_ttl_ms(cached.state(), ttl_ms)
+	let creating_ttl_ms = ctx.config().pegboard().namespace_creating_status_ttl_ms();
+	if now_boot_ms.saturating_sub(cached.read_at_boot_ms())
+		>= cached_ttl_ms(cached.state(), ttl_ms, creating_ttl_ms)
 	{
 		refresh_in_background(
 			ctx,

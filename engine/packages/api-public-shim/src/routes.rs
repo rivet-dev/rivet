@@ -307,7 +307,8 @@ fn node_json(
 		"create_ts": record.create_unix_ms,
 		"last_ping_ts": state.heartbeat_unix_ms,
 		"connected": record.connected,
-		"stopping": record.stopping,
+		"stopping": record.stopping_unix_ms.is_some(),
+		"stopping_ts": record.stopping_unix_ms,
 	})
 }
 

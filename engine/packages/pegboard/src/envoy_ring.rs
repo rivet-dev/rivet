@@ -158,7 +158,7 @@ pub fn ring_open(ctx: &EngineContext) -> bool {
 /// them. Longer than the eligibility window, so a connection whose heartbeat writes are only
 /// delayed by a slow flush is skipped by allocation but not removed.
 fn lost_threshold_ms(ctx: &EngineContext) -> i64 {
-	i64::try_from(ctx.config().pegboard().envoy_lost_threshold())
+	i64::try_from(ctx.config().pegboard().node_lost_threshold())
 		.unwrap_or(i64::MAX)
 		.max(crate::ENVOY_HEARTBEAT_TIMEOUT_MS)
 }
@@ -1323,10 +1323,10 @@ pub async fn pick_envoy(
 /// the envoy stopped heartbeating.
 fn pick_retirement(ctx: &EngineContext) -> PickRetirement {
 	let config = ctx.config().pegboard();
-	let flush_ms = config.envoy_index_flush_interval();
+	let flush_ms = config.node_index_flush_interval();
 	PickRetirement {
 		expiry_ms: config
-			.envoy_update_ping_interval()
+			.node_update_ping_interval()
 			.saturating_add(flush_ms.saturating_mul(2)),
 		covered_after_ms: i64::try_from(flush_ms).unwrap_or(i64::MAX),
 	}

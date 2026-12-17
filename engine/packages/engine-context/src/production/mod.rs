@@ -29,9 +29,12 @@ pub async fn storage_adapters(
 	if provider.install_default().is_err() {
 		tracing::debug!("crypto provider already installed in this process");
 	}
-	let http = reqwest::peer_client_with(&config.pubsub().peer_transport)?;
+	let peer_transport = &config.pubsub().peer_transport;
+	let http = reqwest::peer_client_with(peer_transport)?;
 	// The destination policy is validated here, at bootstrap, before any user URL is reached.
 	let outbound_policy = reqwest::outbound_policy(config).await?;
+	let outbound = config.outbound();
+	outbound.validate()?;
 	let fs = env.fs();
 	// One bounded cache serves every cold-store database this process opens.
 	let cold_store = &config.depot().cold_store;
@@ -60,16 +63,19 @@ pub async fn storage_adapters(
 		fs,
 		object_stores,
 		http,
-		operator_http: reqwest::operator_client()?,
-		external_http: reqwest::external_client(outbound_policy)?,
+		operator_http: reqwest::operator_client_with(
+			outbound.connect_timeout(),
+			&config.runtime.dns,
+		)?,
+		external_http: reqwest::external_client_with(
+			outbound_policy,
+			outbound.connect_timeout(),
+			&config.runtime.dns,
+		)?,
 		http_server: Arc::new(
-			rivet_env::backends::production::http::AxumServer::with_connection_capacity(
-				config
-					.pubsub()
-					.peer_transport
-					.server_connection_capacity
-					.unwrap_or(8192),
-			),
+			rivet_env::backends::production::http::AxumServer::with_settings(reqwest::peer_server(
+				peer_transport,
+			)),
 		),
 		depot_databases,
 	})

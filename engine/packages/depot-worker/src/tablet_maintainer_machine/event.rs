@@ -487,9 +487,9 @@ pub enum MaintainerEvent {
 	/// **State**
 	///
 	/// Records whether the memtable budget is full. Once it has stayed full for
-	/// `MEMTABLE_FULL_SHED_AFTER_MS`, reads that would wait for an apply or for queued store
-	/// work, and opens whose row lookup would queue behind store work, are refused at
-	/// admission; a write going through ends that.
+	/// `MaintainerTuning::memtable_full_shed_after_ms`, reads that would wait for an apply or
+	/// for queued store work, and opens whose row lookup would queue behind store work, are
+	/// refused at admission; a write going through ends that.
 	///
 	/// **Effects**
 	///

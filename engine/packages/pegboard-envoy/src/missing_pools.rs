@@ -1,16 +1,14 @@
 //! Connect refusals for node pools that do not exist, tracked per pool name. A node connecting
 //! before its pool is written is an expected race and logs at debug; refusals of one pool name
-//! that persist past [`WARN_AFTER_MS`] take one warning, so a node configured with a pool that
-//! never appears does not retry silently forever. A run ends only after [`RUN_ENDS_AFTER_MS`]
-//! without a refusal, longer than the warning threshold, because a node's retries spread across
-//! every engine process behind the load balancer, so one process can see gaps of over a minute
-//! between refusals of a name that is refused the whole time.
+//! that persist past `pegboard.node_missing_pool_warn_after_ms` take one warning, so a node
+//! configured with a pool that never appears does not retry silently forever. A run ends only
+//! after [`RUN_ENDS_AFTER_MS`] without a refusal, longer than the default warning threshold,
+//! because a node's retries spread across every engine process behind the load balancer, so one
+//! process can see gaps of over a minute between refusals of a name that is refused the whole
+//! time.
 
 use rivet_metrics::{GaugeGuardExt, IntGaugeGuard};
 use std::sync::atomic::{AtomicBool, Ordering};
-
-/// How long refusals of one pool name must persist before they warn.
-pub(crate) const WARN_AFTER_MS: u64 = 60_000;
 
 /// How long without a refusal ends a pool name's run of refusals.
 pub(crate) const RUN_ENDS_AFTER_MS: u64 = 5 * 60_000;
@@ -19,6 +17,8 @@ pub(crate) const RUN_ENDS_AFTER_MS: u64 = 5 * 60_000;
 /// holding at most `capacity` names.
 pub(crate) struct MissingPools {
 	capacity: usize,
+	/// How long refusals of one pool name must persist before they warn.
+	warn_after_ms: u64,
 	refusals: scc::HashMap<(String, String), Refusals>,
 	/// Whether the at-capacity warning fired since a name was last tracked.
 	full_warned: AtomicBool,
@@ -38,23 +38,24 @@ struct Refusals {
 pub(crate) enum Refusal {
 	/// The expected race of a node connecting before its pool is written: logged at debug.
 	Expected,
-	/// The pool name has been refused for at least [`WARN_AFTER_MS`]: warned once per run.
+	/// The pool name has been refused for at least the warning threshold: warned once per run.
 	Sustained { count: u64, refused_for_ms: u64 },
 }
 
 impl MissingPools {
-	pub(crate) fn new(capacity: usize) -> Self {
+	pub(crate) fn new(capacity: usize, warn_after_ms: u64) -> Self {
 		let capacity = capacity.max(1);
 		crate::metrics::MISSING_POOLS_CAPACITY.set(capacity as i64);
 		Self {
 			capacity,
+			warn_after_ms,
 			refusals: scc::HashMap::new(),
 			full_warned: AtomicBool::new(false),
 		}
 	}
 
 	/// Records a refused connect for `pool_name` at `now_boot_ms`. Answers `Sustained` once per
-	/// run of refusals: on the first refusal at least [`WARN_AFTER_MS`] after the run's first. A
+	/// run of refusals: on the first refusal at least `warn_after_ms` after the run's first. A
 	/// run ends after [`RUN_ENDS_AFTER_MS`] without a refusal, or when the pool admits a connection.
 	/// A new name that finds every slot held by a live run is not tracked.
 	pub(crate) async fn refused(
@@ -92,7 +93,7 @@ impl MissingPools {
 				refusals.count += 1;
 				refusals.last_boot_ms = now_boot_ms;
 				let refused_for_ms = now_boot_ms.saturating_sub(refusals.since_boot_ms);
-				if refusals.warned || refused_for_ms < WARN_AFTER_MS {
+				if refusals.warned || refused_for_ms < self.warn_after_ms {
 					return Refusal::Expected;
 				}
 				refusals.warned = true;

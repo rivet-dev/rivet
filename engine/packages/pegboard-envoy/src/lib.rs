@@ -72,16 +72,14 @@ pub fn service(ctx: &EngineContext) -> Service {
 		index_writer: std::sync::Arc::new(connection::IndexWriter::new(ctx)),
 		envoy_connections: Default::default(),
 		missing_pools: std::sync::Arc::new(missing_pools::MissingPools::new(
-			ctx.config().pegboard().envoy_missing_pools_capacity(),
+			ctx.config().pegboard().node_missing_pools_capacity(),
+			ctx.config().pegboard().node_missing_pool_warn_after_ms(),
 		)),
 		connect_admission: std::sync::Arc::new(admission::ConnectAdmission::new(
 			admission::ConnectBudget {
-				admissions_per_second: ctx
-					.config()
-					.pegboard()
-					.envoy_connect_admissions_per_second(),
-				burst: ctx.config().pegboard().envoy_connect_admission_burst(),
-				retry_after_ms: ctx.config().pegboard().envoy_connect_retry_after_ms(),
+				admissions_per_second: ctx.config().pegboard().node_connect_admissions_per_second(),
+				burst: ctx.config().pegboard().node_connect_admission_burst(),
+				retry_after_ms: ctx.config().pegboard().node_connect_retry_after_ms(),
 			},
 		)),
 	}

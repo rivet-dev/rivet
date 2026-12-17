@@ -88,63 +88,14 @@ pub const GROUP_READ_MAX_CHILDREN: usize = 256;
 /// At most this many pending-work keys are visited per discovery page.
 pub const MAX_ORPHAN_SCAN_KEYS: u32 = 128;
 
-/// Deadline for one operator repair cycle of a volume.
-pub const REPAIR_TIMEOUT_MS: u64 = 60_000;
-
-pub(crate) const STARTUP_READINESS_WARN_AFTER_MS: u64 = 120_000;
-pub(crate) const STARTUP_READINESS_WARN_INTERVAL_MS: u64 = 60_000;
-pub(crate) const STARTUP_READINESS_SAMPLE_LIMIT: usize = 4;
-
-/// Brief coalescing window for ready cuts from different volumes.
-pub const COLD_BATCH_DELAY_MS: u64 = 10;
-
-/// Wait before an unacknowledged volume creation is sent again. It exceeds the
-/// operation timeout, so a retry never overlaps the attempt before it.
-pub const CREATION_RETRY_MS: u64 = 60_000;
-
 /// Keys one open may ask to read back; a larger request is answered without them.
 pub const MAX_OPEN_READ_KEYS: u32 = 64;
-
-/// Ceiling of the doubling backoff, from `retry_ms`, between failed reloads of one member.
-pub const MEMBER_REPAIR_MAX_BACKOFF_MS: u64 = 30_000;
-
-/// Bytes of cold reads and cold writes the maintainer holds in memory at once. It fits two
-/// of the largest cold reads with their keys.
-pub const MAX_COLD_BYTES: u64 = 64 * 1024 * 1024;
-
-/// Encoded bytes of maintainer log entries above cold, and ops waiting for an entry, at
-/// which new ops are refused as overloaded until passes trim the log.
-pub const MAX_MAINTAINER_LOG_BYTES: u64 = 16 * 1024 * 1024;
-
-/// How long a requested close waits for the members' notices of the writer's last
-/// appends before its unload decides what it may forget. Writers announce no commits, so
-/// those notices are what prove the tail committed. It should exceed the log shard's
-/// append notice delay; a member still unproven after it is probed once.
-/// Five times the log shard's default append notice delay.
-pub const CLOSE_NOTICE_WAIT_MS: u64 = 500;
 
 /// Entries a volume's apply may lag what its members prove committed before an open of it
 /// is refused with a retry hint. An opener replays the unapplied entries itself, one page of
 /// at most 1024 entries per round trip within its open deadline, so this is one page.
 /// Further behind, the open waits for the maintainer's apply, which keeps its progress.
 pub const OPEN_APPLY_LAG_ENTRIES: u64 = 1024;
-
-/// Estimated bytes of unapplied entries past which an open is refused, as
-/// `OPEN_APPLY_LAG_ENTRIES` is for their count: about a second of an opener's replay on a
-/// 1 Gbit/s link, a third of its default open deadline.
-pub const OPEN_APPLY_LAG_BYTES: u64 = 64 * 1024 * 1024;
-
-/// How long a volume's apply may make no progress while opens of it are refused. After
-/// that, opens are admitted again and replay the unapplied entries themselves, so an apply
-/// that cannot advance never makes its volume unopenable.
-pub const OPEN_APPLY_STALL_MS: u64 = 5_000;
-
-/// Opening performs multiple sequential object-store fencing and recovery steps.
-/// It is not a serving request; admission remains closed until discovery completes.
-pub const COLD_OPEN_TIMEOUT_MS: u64 = 60_000;
-
-/// Deadline for a checkpoint or projected clone; expiry fences and waits for storage cleanup.
-pub const SPLIT_STORAGE_TIMEOUT_MS: u64 = 60_000;
 
 /// The first `depot.fs_rows` version with a fork pin row. A store writing an older version
 /// cannot take a pin, so the maintainer refuses the group fork that needs one until every
@@ -204,9 +155,10 @@ impl TabletWriteVersions {
 	}
 }
 
-/// Maintainer bounds and intervals no deployment sets. Production always runs
-/// [`MaintainerTuning::PRODUCTION`]; only test builds may override them, through
-/// `MaintainerConfig::tuning`, to reach a bound or a deadline quickly.
+/// Maintainer bounds and intervals. [`MaintainerTuning::PRODUCTION`] holds the defaults;
+/// storage workers resolve them from `storage.maintainer` with
+/// [`MaintainerTuning::from_config`], and tests override them to reach a bound or a deadline
+/// quickly.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct MaintainerTuning {
 	/// Wait before a held pending sweep is tried again when no store operation that can
@@ -290,44 +242,188 @@ pub struct MaintainerTuning {
 	/// restart, so only a new grant can select again; a fleet that still mixes versions repeats
 	/// the hand-back at this interval.
 	pub inexpressible_hold_ms: u64,
+	/// Deadline for one operator repair cycle of a volume.
+	pub repair_timeout_ms: u64,
+	/// Wait before an unacknowledged volume creation is sent again. It exceeds
+	/// `operation_timeout_ms`, so a retry never overlaps the attempt before it.
+	pub creation_retry_ms: u64,
+	/// Brief coalescing window for ready cuts from different volumes. Zero starts each flush
+	/// at once.
+	pub cold_batch_delay_ms: u64,
+	/// Ceiling of the doubling backoff, from `retry_ms`, between failed reloads of one member.
+	pub member_repair_max_backoff_ms: u64,
+	/// Bytes of cold reads and cold writes the maintainer holds in memory at once. It fits two
+	/// of the largest cold reads with their keys.
+	pub max_cold_bytes: u64,
+	/// Encoded bytes of maintainer log entries above cold, and ops waiting for an entry, at
+	/// which new ops are refused as overloaded until passes trim the log.
+	pub max_log_bytes: u64,
+	/// How long a requested close waits for the members' notices of the writer's last
+	/// appends before its unload decides what it may forget. Writers announce no commits, so
+	/// those notices are what prove the tail committed. It should exceed the log shard's
+	/// append notice delay; a member still unproven after it is probed once.
+	pub close_notice_wait_ms: u64,
+	/// Estimated bytes of unapplied entries past which an open is refused, as
+	/// `OPEN_APPLY_LAG_ENTRIES` is for their count: about a second of an opener's replay on a
+	/// 1 Gbit/s link, a third of its default open deadline.
+	pub open_apply_lag_bytes: u64,
+	/// How long a volume's apply may make no progress while opens of it are refused. After
+	/// that, opens are admitted again and replay the unapplied entries themselves, so an apply
+	/// that cannot advance never makes its volume unopenable. Zero never refuses an open for a
+	/// stalled apply.
+	pub open_apply_stall_ms: u64,
+	/// Deadline for opening the cold store. Opening performs multiple sequential object-store
+	/// fencing and recovery steps. It is not a serving request; admission remains closed until
+	/// discovery completes.
+	pub cold_open_timeout_ms: u64,
+	/// Deadline for a checkpoint or projected clone; expiry fences and waits for storage cleanup.
+	pub split_storage_timeout_ms: u64,
+	/// Ceiling of the doubling backoff between failed fork image copy attempts.
+	pub materialize_max_backoff_ms: u64,
+	/// Ceiling of the doubling backoff, from `retry_ms`, between failed group record reads.
+	pub group_read_max_backoff_ms: u64,
+	/// How long a membership change waits for a held volume's writer to match the new members
+	/// while this worker is stopping, in place of `membership_holder_wait_ms`. A normal holder
+	/// allowance outlasts a pod drain, so this reserves time for ownership transfer and
+	/// cleanup. The renewable goal deadline remains the single source of its time origin.
+	pub stop_holder_wait_ms: u64,
+	/// How long the tablet store's memtable budget must stay full before reads and opens that
+	/// would wait behind store work are refused. A write blocked behind one upload on a
+	/// healthy store goes through within this, and reads that wait for it still finish; a slow
+	/// store holds the budget full for tens of seconds or minutes, past any caller's deadline.
+	pub memtable_full_shed_after_ms: u64,
+	/// How long the tablet may stay unrecovered after startup before readiness warns about it.
+	pub startup_readiness_warn_after_ms: u64,
+	/// Least time between two readiness warnings about the same unrecovered tablet.
+	pub startup_readiness_warn_interval_ms: u64,
+	/// Volumes one readiness warning names as samples of what keeps the tablet unrecovered.
+	pub startup_readiness_sample_limit: usize,
 }
 
 impl MaintainerTuning {
 	pub const PRODUCTION: Self = Self {
-		held_sweep_retry_ms: 60_000,
-		max_delete_requests: 16,
-		max_delete_rows: 1024,
-		max_repairs: 4,
-		repair_quiet_ms: 1000,
-		repair_open_wait_ms: 1000,
-		max_volume_key_bytes: 4096,
-		listing_page_size: 128,
-		operation_timeout_ms: 5000,
-		cold_io_timeout_ms: 60_000,
-		max_rows_per_pass: 128,
-		max_flush_records: 1024,
-		max_forgets_in_flight: 32,
-		max_initial_bytes: 256 * 1024,
-		max_pending_initial_bytes: 16 * 1024 * 1024,
-		retry_ms: 1000,
-		max_member_repair_loads: 16,
-		max_cold_read_bytes: 4 * 1024 * 1024,
-		max_status_requests: 16,
-		max_status_batch_volumes: 256,
-		max_trim_requests: 512,
-		status_poll_ms: 2000,
+		held_sweep_retry_ms: rivet_config_defaults::maintainer::HELD_SWEEP_RETRY_MS,
+		max_delete_requests: rivet_config_defaults::maintainer::MAX_DELETE_REQUESTS,
+		max_delete_rows: rivet_config_defaults::maintainer::MAX_DELETE_ROWS,
+		max_repairs: rivet_config_defaults::maintainer::MAX_REPAIRS,
+		repair_quiet_ms: rivet_config_defaults::maintainer::REPAIR_QUIET_MS,
+		repair_open_wait_ms: rivet_config_defaults::maintainer::REPAIR_OPEN_WAIT_MS,
+		max_volume_key_bytes: rivet_config_defaults::maintainer::MAX_VOLUME_KEY_BYTES,
+		listing_page_size: rivet_config_defaults::maintainer::LISTING_PAGE_SIZE,
+		operation_timeout_ms: rivet_config_defaults::maintainer::OPERATION_TIMEOUT_MS,
+		cold_io_timeout_ms: rivet_config_defaults::maintainer::COLD_IO_TIMEOUT_MS,
+		max_rows_per_pass: rivet_config_defaults::maintainer::MAX_ROWS_PER_PASS,
+		max_flush_records: rivet_config_defaults::maintainer::MAX_FLUSH_RECORDS,
+		max_forgets_in_flight: rivet_config_defaults::maintainer::MAX_FORGETS_IN_FLIGHT,
+		max_initial_bytes: rivet_config_defaults::maintainer::MAX_INITIAL_BYTES,
+		max_pending_initial_bytes: rivet_config_defaults::maintainer::MAX_PENDING_INITIAL_BYTES,
+		retry_ms: rivet_config_defaults::maintainer::RETRY_MS,
+		max_member_repair_loads: rivet_config_defaults::maintainer::MAX_MEMBER_REPAIR_LOADS,
+		max_cold_read_bytes: rivet_config_defaults::maintainer::MAX_COLD_READ_BYTES,
+		max_status_requests: rivet_config_defaults::maintainer::MAX_STATUS_REQUESTS,
+		max_status_batch_volumes: rivet_config_defaults::maintainer::MAX_STATUS_BATCH_VOLUMES,
+		max_trim_requests: rivet_config_defaults::maintainer::MAX_TRIM_REQUESTS,
+		status_poll_ms: rivet_config_defaults::maintainer::STATUS_POLL_MS,
 		poll_loaded_volumes: false,
 		// A dead engine's volumes unload within about two of these intervals.
-		holder_check_after_ms: 300_000,
+		holder_check_after_ms: rivet_config_defaults::maintainer::HOLDER_CHECK_AFTER_MS,
 		// Several replica set hand-off rounds, so an idle writer adopts the change and matches first.
-		membership_holder_wait_ms: 900_000,
+		membership_holder_wait_ms: rivet_config_defaults::maintainer::MEMBERSHIP_HOLDER_WAIT_MS,
 		// Several topology listings, so a stale view at grant start has refreshed.
-		inexpressible_hold_ms: 30_000,
+		inexpressible_hold_ms: rivet_config_defaults::maintainer::INEXPRESSIBLE_HOLD_MS,
+		repair_timeout_ms: rivet_config_defaults::maintainer::REPAIR_TIMEOUT_MS,
+		creation_retry_ms: rivet_config_defaults::maintainer::CREATION_RETRY_MS,
+		cold_batch_delay_ms: rivet_config_defaults::maintainer::COLD_BATCH_DELAY_MS,
+		member_repair_max_backoff_ms:
+			rivet_config_defaults::maintainer::MEMBER_REPAIR_MAX_BACKOFF_MS,
+		max_cold_bytes: rivet_config_defaults::maintainer::MAX_COLD_BYTES,
+		max_log_bytes: rivet_config_defaults::maintainer::MAX_LOG_BYTES,
+		// Five times the log shard's default append notice delay.
+		close_notice_wait_ms: rivet_config_defaults::maintainer::CLOSE_NOTICE_WAIT_MS,
+		open_apply_lag_bytes: rivet_config_defaults::maintainer::OPEN_APPLY_LAG_BYTES,
+		open_apply_stall_ms: rivet_config_defaults::maintainer::OPEN_APPLY_STALL_MS,
+		cold_open_timeout_ms: rivet_config_defaults::maintainer::COLD_OPEN_TIMEOUT_MS,
+		split_storage_timeout_ms: rivet_config_defaults::maintainer::SPLIT_STORAGE_TIMEOUT_MS,
+		materialize_max_backoff_ms: rivet_config_defaults::maintainer::MATERIALIZE_MAX_BACKOFF_MS,
+		group_read_max_backoff_ms: rivet_config_defaults::maintainer::GROUP_READ_MAX_BACKOFF_MS,
+		stop_holder_wait_ms: rivet_config_defaults::maintainer::STOP_HOLDER_WAIT_MS,
+		memtable_full_shed_after_ms: rivet_config_defaults::maintainer::MEMTABLE_FULL_SHED_AFTER_MS,
+		startup_readiness_warn_after_ms:
+			rivet_config_defaults::maintainer::STARTUP_READINESS_WARN_AFTER_MS,
+		startup_readiness_warn_interval_ms:
+			rivet_config_defaults::maintainer::STARTUP_READINESS_WARN_INTERVAL_MS,
+		startup_readiness_sample_limit:
+			rivet_config_defaults::maintainer::STARTUP_READINESS_SAMPLE_LIMIT,
 	};
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl MaintainerTuning {
+	/// The bounds a storage worker runs with: `storage.maintainer_*` overrides, and
+	/// [`MaintainerTuning::PRODUCTION`] for the fields no deployment sets. An empty config
+	/// resolves to exactly [`MaintainerTuning::PRODUCTION`].
+	pub fn from_config(config: &rivet_config::config::depot::DepotConfig) -> Self {
+		Self {
+			held_sweep_retry_ms: config.maintainer_delete_sweep_retry_ms(),
+			max_delete_requests: config.maintainer_max_delete_requests(),
+			max_delete_rows: config.maintainer_max_delete_rows(),
+			max_repairs: config.maintainer_max_repairs(),
+			repair_quiet_ms: config.maintainer_repair_quiet_ms(),
+			repair_open_wait_ms: config.maintainer_repair_open_wait_ms(),
+			max_volume_key_bytes: Self::PRODUCTION.max_volume_key_bytes,
+			listing_page_size: config.maintainer_listing_page_size(),
+			operation_timeout_ms: config.maintainer_operation_timeout_ms(),
+			cold_io_timeout_ms: config.maintainer_cold_io_timeout_ms(),
+			max_rows_per_pass: config.maintainer_max_rows_per_pass(),
+			max_flush_records: config.maintainer_max_flush_records(),
+			max_forgets_in_flight: config.maintainer_max_forget_requests(),
+			max_initial_bytes: Self::PRODUCTION.max_initial_bytes,
+			max_pending_initial_bytes: config.maintainer_max_pending_initial_bytes(),
+			retry_ms: config.maintainer_retry_ms(),
+			max_member_repair_loads: config.maintainer_max_member_repair_loads(),
+			max_cold_read_bytes: Self::PRODUCTION.max_cold_read_bytes,
+			max_status_requests: config.maintainer_max_status_requests(),
+			max_status_batch_volumes: config.maintainer_max_status_batch_volumes(),
+			max_trim_requests: config.maintainer_max_trim_requests(),
+			status_poll_ms: config.maintainer_status_poll_ms(),
+			poll_loaded_volumes: Self::PRODUCTION.poll_loaded_volumes,
+			holder_check_after_ms: config.maintainer_holder_check_after_ms(),
+			membership_holder_wait_ms: config.maintainer_membership_holder_wait_ms(),
+			inexpressible_hold_ms: config.maintainer_version_mismatch_hold_ms(),
+			repair_timeout_ms: config.maintainer_repair_timeout_ms(),
+			creation_retry_ms: config.maintainer_creation_retry_ms(),
+			cold_batch_delay_ms: config.maintainer_cold_batch_delay_ms(),
+			member_repair_max_backoff_ms: config.maintainer_member_repair_max_backoff_ms(),
+			max_cold_bytes: config.maintainer_max_cold_io_bytes(),
+			max_log_bytes: config.maintainer_max_log_bytes(),
+			close_notice_wait_ms: config.maintainer_close_notice_wait_ms(),
+			open_apply_lag_bytes: config.maintainer_open_apply_lag_bytes(),
+			open_apply_stall_ms: config.maintainer_open_apply_stall_ms(),
+			cold_open_timeout_ms: config.maintainer_cold_open_timeout_ms(),
+			split_storage_timeout_ms: config.maintainer_split_storage_timeout_ms(),
+			materialize_max_backoff_ms: config.maintainer_materialize_max_backoff_ms(),
+			group_read_max_backoff_ms: config.maintainer_group_read_max_backoff_ms(),
+			stop_holder_wait_ms: config.maintainer_stop_holder_wait_ms(),
+			memtable_full_shed_after_ms: config.maintainer_memtable_full_shed_after_ms(),
+			startup_readiness_warn_after_ms: config.maintainer_startup_readiness_warn_after_ms(),
+			startup_readiness_warn_interval_ms: config
+				.maintainer_startup_readiness_warn_interval_ms(),
+			startup_readiness_sample_limit: config.maintainer_startup_readiness_sample_limit(),
+		}
+	}
+}
+
+impl Default for MaintainerTuning {
+	fn default() -> Self {
+		Self::PRODUCTION
+	}
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct MaintainerConfig {
+	/// Retry intervals, deadlines and request windows. Storage workers set it from
+	/// `storage.maintainer_*`.
+	pub tuning: MaintainerTuning,
 	pub alarms: crate::alarms::Limits,
 	/// The versions this grant writes its tablet's data at. The supervisor sets them from
 	/// the topology for every grant; the default is the lowest versions this binary writes.
@@ -451,6 +547,7 @@ pub struct MaintainerConfig {
 impl Default for MaintainerConfig {
 	fn default() -> Self {
 		Self {
+			tuning: MaintainerTuning::PRODUCTION,
 			alarms: Default::default(),
 			write_versions: TabletWriteVersions::lowest(),
 			idle_unload_after_ms: 600_000,
@@ -492,9 +589,9 @@ impl Default for MaintainerConfig {
 }
 
 impl MaintainerConfig {
-	/// The maintainer's fixed bounds and intervals.
+	/// The maintainer's bounds and intervals.
 	pub fn tuning(&self) -> &MaintainerTuning {
-		&MaintainerTuning::PRODUCTION
+		&self.tuning
 	}
 }
 
@@ -779,9 +876,9 @@ pub enum MaintainerTimer {
 	FilesystemRetry(depot_types::VolumeLogKey),
 	/// **When**
 	///
-	/// The filesystem flush coalescing window ends: `COLD_BATCH_DELAY_MS` after a prompt
-	/// flush request, or `memtable_flush_throttle_ms` after a throttled one when nothing
-	/// prompt moved it earlier.
+	/// The filesystem flush coalescing window ends: `MaintainerTuning::cold_batch_delay_ms`
+	/// after a prompt flush request, or `memtable_flush_throttle_ms` after a throttled one
+	/// when nothing prompt moved it earlier.
 	///
 	/// **State**
 	///
@@ -886,8 +983,8 @@ pub enum MaintainerTimer {
 	UnloadRetry(depot_types::VolumeLogKey),
 	/// **When**
 	///
-	/// A requested close began its unload, armed for `CLOSE_NOTICE_WAIT_MS`: the window in
-	/// which the members' shards notice the writer's last appends.
+	/// A requested close began its unload, armed for `MaintainerTuning::close_notice_wait_ms`:
+	/// the window in which the members' shards notice the writer's last appends.
 	///
 	/// **State**
 	///
@@ -1007,6 +1104,25 @@ pub enum MaintainerTimer {
 	MemberRepairRetry(depot_types::VolumeLogKey, WorkerId),
 	/// **When**
 	///
+	/// The earliest background cold-voter repair deadline in `member_repairs.cold_voters` is
+	/// due. Armed at the queue head after every event while serving and cancelled when the
+	/// queue is empty or the maintainer stops serving.
+	///
+	/// **State**
+	///
+	/// Pops a bounded batch of due loaded volumes that hold a voter quorum without an in-sync
+	/// quorum and at least one intact `Repairing` voter, advancing each through cold-record
+	/// lookup, lagging cold trim, fresh status barrier, or `match_at_cold` promotion. Volumes
+	/// that are no longer eligible or are proven unpromotable are untracked.
+	///
+	/// **Effects**
+	///
+	/// Queues `FilesystemLoadRequest` (`StopProof`), lagging trims, `ReadVolumeLogStatusRequest`
+	/// volume barriers, or bounded `ClaimRequest`/`MarkInSyncRequest` cold matches, and rearms
+	/// the timer at the next queue head.
+	ColdVoterRepair,
+	/// **When**
+	///
 	/// The oldest maintainer log entry whose ops are all applied reached the tiering age.
 	/// Armed at that age while serving, moved when the oldest such entry changes, and
 	/// cancelled when none is left above cold.
@@ -1023,7 +1139,7 @@ pub enum MaintainerTimer {
 	/// **When**
 	///
 	/// The tablet store's memtable budget has stayed full for
-	/// `MEMTABLE_FULL_SHED_AFTER_MS` since it filled.
+	/// `MaintainerTuning::memtable_full_shed_after_ms` since it filled.
 	///
 	/// **State**
 	///

@@ -29,6 +29,7 @@ object_store.workspace = true
 parking_lot.workspace = true
 scc.workspace = true
 foundationdb-tuple.workspace = true
+rivet-config-defaults.workspace = true
 rivet-data.workspace = true
 rivet-env.workspace = true
 rivet-error.workspace = true

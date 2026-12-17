@@ -163,7 +163,12 @@ impl LogShardState {
 				&& config.disk_read_concurrency > 0
 				&& config.max_admission_wait_ms > 0
 				&& config.max_append_admission_wait_ms >= config.max_admission_wait_ms
-				&& config.overload_retry_after_ms > 0,
+				&& config.overload_retry_after_ms > 0
+				&& config.max_notice_request_entry_bytes > 0
+				&& config.notice_timeout_ms > 0
+				&& config.notice_retry_base_ms > 0
+				&& config.notice_retry_max_ms >= config.notice_retry_base_ms
+				&& config.slow_write_ms > 0,
 			"invalid shard limits"
 		);
 		Ok(())

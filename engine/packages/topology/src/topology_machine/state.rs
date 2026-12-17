@@ -420,9 +420,10 @@ impl State {
 	/// Selects the version to write this worker's heartbeat at from a complete listing's read
 	/// floor. A refusal keeps the current version.
 	///
-	/// TODO: This assumes every worker is a storage worker. Stateless workers also read
-	/// heartbeats, but discovery never lists them, so the read floor does not count them, and a
-	/// stateless worker on an older binary cannot decode a heartbeat written at this version.
+	/// Stateless workers also read heartbeats, and the read floor does not count them, because
+	/// discovery never lists them. They still decode every version the floor selects: deploys
+	/// roll stateless workers before storage workers, and topology fences a stateless worker
+	/// that starts older than the live storage workers.
 	pub(super) fn select_heartbeat_version(&mut self) {
 		let Some(registration) = self.lease.worker_registration() else {
 			return;

@@ -9,6 +9,7 @@ members = [
 #   "engine/packages/build-meta",
   "engine/packages/cli",
   "engine/packages/config",
+  "engine/packages/config-defaults",
   "engine/packages/cluster-config",
   "engine/packages/config-schema-gen",
   "engine/packages/depot-worker",
@@ -358,6 +359,9 @@ members = [
 
     [workspace.dependencies.rivet-config]
     path = "engine/packages/config"
+
+    [workspace.dependencies.rivet-config-defaults]
+    path = "engine/packages/config-defaults"
 
     [workspace.dependencies.rivet-config-schema-gen]
     path = "engine/packages/config-schema-gen"

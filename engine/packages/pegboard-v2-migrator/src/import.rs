@@ -31,13 +31,6 @@ const MAX_RESUMES: usize = 3;
 /// waits the refusal's hint first.
 const MAX_REFUSAL_RESUMES: usize = 30;
 
-/// How long V2 may take to answer an export request with its response headers.
-const EXPORT_RESPONSE_TIMEOUT: Duration = Duration::from_secs(30);
-/// How long the export stream may stay silent. V2 sends a fence after every transaction, each
-/// bounded to about a second, so a stream silent this long is dead and is resumed from the last
-/// fence like a broken one.
-const EXPORT_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
-
 const KV_NAME: &[u8] = b"kv";
 /// How long one import write may keep being refused by the storage host before the copy gives up
 /// on it.
@@ -243,12 +236,15 @@ async fn stream_once(
 ) -> Result<CopyOutcome> {
 	let mut body = rivet_env::tokio::time::timeout(
 		state.clock.as_ref(),
-		EXPORT_RESPONSE_TIMEOUT,
+		v2.export_response_timeout(),
 		v2.export(v2_actor_id, resume.as_deref()),
 	)
 	.await
 	.context("V2 did not answer the export request")??;
 	let mut buffer = Vec::<u8>::new();
+	// V2 sends a fence after every transaction, each bounded to about a second, so a stream silent
+	// this long is dead and is resumed from the last fence like a broken one.
+	let idle_timeout = v2.export_idle_timeout();
 
 	loop {
 		while let Some((frame_body, used)) = proto::split_frame(&buffer)? {
@@ -332,10 +328,9 @@ async fn stream_once(
 			}
 		}
 
-		let next =
-			rivet_env::tokio::time::timeout(state.clock.as_ref(), EXPORT_IDLE_TIMEOUT, body.next())
-				.await
-				.context("the V2 export stream went silent")?;
+		let next = rivet_env::tokio::time::timeout(state.clock.as_ref(), idle_timeout, body.next())
+			.await
+			.context("the V2 export stream went silent")?;
 		match next {
 			Some(chunk) => buffer.extend_from_slice(&chunk?),
 			None => bail!("V2 export stream ended before its last frame"),

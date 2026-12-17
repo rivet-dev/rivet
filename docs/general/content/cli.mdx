@@ -160,7 +160,7 @@ Fields become a JSON body, and the method defaults to `POST` when a body is give
 
 ```bash
 rivet api '/v2/clusters/{cluster}/regions/us-east4/runner-pools/default' -X PUT \
-  -f build_id=<build-id> -f 'cidr_allowlist[]'
+  -f build_id=<build-id>
 ```
 
 | Flag | Description |

@@ -24,33 +24,50 @@ use rivet_util::Id;
 use std::sync::Arc;
 use std::time::Duration;
 
-/// First wait before retrying a stream open to a running actor that failed in transport.
-const STREAM_RETRY_INITIAL_DELAY: Duration = Duration::from_millis(50);
+/// The waits between stream opens to a running actor that failed in transport.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct StreamRetry {
+	/// First wait; each later retry doubles it.
+	initial: Duration,
+	/// Longest wait between two retries.
+	max: Duration,
+}
 
-/// Longest wait between stream open retries to a running actor.
-const STREAM_RETRY_MAX_DELAY: Duration = Duration::from_millis(500);
-
-/// How long a request waits for its actor before failing.
-const ACQUIRE_TIMEOUT: Duration = Duration::from_secs(45);
+impl StreamRetry {
+	/// Reads `pegboard.gateway_stream_retry_base_ms` and `pegboard.gateway_stream_retry_max_ms`.
+	fn from_config(config: &rivet_config::config::Pegboard) -> Self {
+		Self {
+			initial: Duration::from_millis(config.gateway_stream_retry_base_ms()),
+			max: Duration::from_millis(config.gateway_stream_retry_max_ms()),
+		}
+	}
+}
 
 /// One routing lifetime, shared by every acquisition attempt and its durable waiters.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct RoutingDeadline {
 	pub(crate) boot_ms: u64,
 	pub(crate) unix_ms: i64,
 }
 
 impl RoutingDeadline {
+	/// The deadline of a request arriving now, which waits for its actor at most
+	/// `pegboard.gateway_acquire_timeout_ms`.
 	pub(crate) fn new(ctx: &EngineContext) -> Result<Self> {
 		let now = ctx.env().clock().observe()?;
-		Ok(Self {
-			boot_ms: now
-				.boot_ms
-				.saturating_add(ACQUIRE_TIMEOUT.as_millis() as u64),
-			unix_ms: now
-				.unix_ms
-				.saturating_add(ACQUIRE_TIMEOUT.as_millis() as i64),
-		})
+		Ok(Self::after(
+			now.boot_ms,
+			now.unix_ms,
+			ctx.config().pegboard().gateway_acquire_timeout_ms(),
+		))
+	}
+
+	/// The deadline `timeout_ms` after the boot and Unix times `now_boot_ms` and `now_unix_ms`.
+	fn after(now_boot_ms: u64, now_unix_ms: i64, timeout_ms: u64) -> Self {
+		Self {
+			boot_ms: now_boot_ms.saturating_add(timeout_ms),
+			unix_ms: now_unix_ms.saturating_add(i64::try_from(timeout_ms).unwrap_or(i64::MAX)),
+		}
 	}
 }
 
@@ -404,7 +421,8 @@ impl Acquire<'_> {
 	)> {
 		let ctx = self.ctx;
 		let clock = ctx.env().clock();
-		let mut stream_retry_delay = STREAM_RETRY_INITIAL_DELAY;
+		let stream_retry = StreamRetry::from_config(ctx.config().pegboard());
+		let mut stream_retry_delay = stream_retry.initial;
 		// A credential bound to a namespace is checked before the first read whenever the actor
 		// is known to be in the request's namespace. Its reads, notices and `TryStart`s then
 		// take the same path as any other credential's, and an actor without a data record yet
@@ -604,14 +622,14 @@ impl Acquire<'_> {
 								tracing::debug!(%error, "actor channel open failed on the envoy's newer connection");
 								rivet_env::sleep(clock.as_ref(), stream_retry_delay).await?;
 								stream_retry_delay =
-									(stream_retry_delay * 2).min(STREAM_RETRY_MAX_DELAY);
+									stream_retry_delay.saturating_mul(2).min(stream_retry.max);
 							}
 							Err(error) => return Err(error),
 						},
 						EnvoyCheck::Lost => {
 							next = self.reallocate(epoch, true).await?;
 						}
-						EnvoyCheck::Draining => {
+						EnvoyCheck::Stopping => {
 							next = self.reallocate(epoch, false).await?;
 						}
 						EnvoyCheck::Serving => {
@@ -619,7 +637,7 @@ impl Acquire<'_> {
 							// adds another open per attempt.
 							rivet_env::sleep(clock.as_ref(), stream_retry_delay).await?;
 							stream_retry_delay =
-								(stream_retry_delay * 2).min(STREAM_RETRY_MAX_DELAY);
+								stream_retry_delay.saturating_mul(2).min(stream_retry.max);
 						}
 					}
 				}
@@ -838,11 +856,11 @@ impl Acquire<'_> {
 		match envoy_check(self.ctx, self.namespace, actor, allocation, false).await? {
 			EnvoyCheck::Serving | EnvoyCheck::Newer(_) => Ok(None),
 			EnvoyCheck::Lost => Ok(Some(self.reallocate(epoch, true).await?)),
-			EnvoyCheck::Draining => Ok(Some(self.reallocate(epoch, false).await?)),
+			EnvoyCheck::Stopping => Ok(Some(self.reallocate(epoch, false).await?)),
 		}
 	}
 
-	/// Tells the actor its epoch's envoy is lost or draining, with this request's waiter so it
+	/// Tells the actor its epoch's envoy is lost or stopping, with this request's waiter so it
 	/// follows the reallocation's notices, and returns what the answer settled.
 	async fn reallocate(&mut self, epoch: u32, lost: bool) -> Result<Next> {
 		let waiter = self.wait.waiter(self.ctx, self.deadline_unix_ms).await?;

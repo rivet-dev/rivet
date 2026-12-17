@@ -4,7 +4,6 @@ use super::{
 	JointColdOpen, LoadedVolume, LoadingVolume, MaintainerPhase, MaintainerState, OpenStep,
 	Operation, PendingOpen, fence,
 };
-use crate::tablet_maintainer_machine::types::CREATION_RETRY_MS;
 use crate::tablet_maintainer_machine::{Effects, effect::MaintainerEffect, types::*};
 use depot_types::{VolumeLogKey, partition_key_hash};
 use rivet_data::generated::{
@@ -66,7 +65,11 @@ pub(crate) fn creation_expired(
 			.as_mut()
 			.expect("retained creation")
 			.acknowledged = true;
-		if volume.stored_row.is_none()
+		let needs_first_row = match &volume.stored_row {
+			super::StoredRow::Unknown | super::StoredRow::Absent => true,
+			super::StoredRow::Present(_) | super::StoredRow::Lost => false,
+		};
+		if needs_first_row
 			&& !state.deleting.contains_key(&key)
 			&& !volume.is_deleted()
 			&& !state.pending_rows.contains(&key)
@@ -84,13 +87,14 @@ pub(crate) fn creation_expired(
 	{
 		if volume.idle(state.now_boot_ms, state.config.idle_unload_after_ms) {
 			volume.creation = None;
+			volume.abandoned_create = true;
 			super::filesystem::offer(state, &key);
 		} else {
 			// The first expiry precedes the default idle deadline. Keep checking for a
 			// late quorum or idle cleanup instead of retaining the creation forever.
 			effects.arm_timer_after(
 				MaintainerTimer::CreationExpired(key.clone()),
-				CREATION_RETRY_MS,
+				state.config.tuning().creation_retry_ms,
 			);
 		}
 	}
@@ -217,6 +221,8 @@ fn key_busy(
 		Some("key_opening")
 	} else if state.operations.index().read_rows.contains_key(key) {
 		Some("key_row_read")
+	} else if super::opening::forgetting_any_orphan(state, key) {
+		Some("orphan_forget")
 	} else {
 		None
 	}
@@ -254,6 +260,7 @@ fn take_pending(state: &mut MaintainerState, key: &depot_types::VolumeKey) -> Op
 	let pending = take_pending_to_readmit(state, key);
 	if pending.is_some() {
 		end_cold_opens(state, key);
+		super::unload::mark_incarnations(state, key);
 	}
 	pending
 }
@@ -467,7 +474,9 @@ pub(crate) fn admit_open(
 		.loaded_volumes
 		.range_mut(super::incarnations(&caller.volume_key))
 	{
-		volume.last_activity = now_boot_ms;
+		if !volume.abandoned_create {
+			volume.last_activity = now_boot_ms;
+		}
 	}
 
 	// Any deletion evidence wins before incarnation selection. Partial startup evidence
@@ -476,7 +485,9 @@ pub(crate) fn admit_open(
 	let mut candidates: Vec<_> = state
 		.loaded_volumes
 		.range(super::incarnations(&caller.volume_key))
-		.filter(|(key, _)| !super::deletion::is_replaced(state, key))
+		.filter(|(key, volume)| {
+			!volume.abandoned_create && !super::deletion::is_replaced(state, key)
+		})
 		.collect();
 	candidates
 		.sort_by_key(|(_, volume)| std::cmp::Reverse(super::replica_creation::known_epoch(volume)));
@@ -493,6 +504,10 @@ pub(crate) fn admit_open(
 		);
 		return;
 	}
+	let has_stored_row = |volume: &LoadedVolume| match &volume.stored_row {
+		super::StoredRow::Present(_) => true,
+		super::StoredRow::Unknown | super::StoredRow::Absent | super::StoredRow::Lost => false,
+	};
 	if !candidates.is_empty()
 		&& state.listed.len() < state.members().len()
 		&& !candidates.iter().any(|(_, volume)| {
@@ -500,7 +515,7 @@ pub(crate) fn admit_open(
 				volume.members.contains_key(w)
 			}) || volume.creation.is_some()
 				|| volume.unacknowledged_cold_open.is_some()
-				|| volume.stored_row.is_some()
+				|| has_stored_row(volume)
 		}) {
 		reject(
 			caller.request_id,
@@ -517,19 +532,19 @@ pub(crate) fn admit_open(
 				volume.members.contains_key(w)
 			}) || volume.creation.is_some()
 				|| volume.unacknowledged_cold_open.is_some()
-				|| volume.stored_row.is_some()
+				|| has_stored_row(volume)
 		})
 		// Recovered observations alone cannot know how far an earlier owner wrote to cold.
 		.filter(|(_, volume)| {
 			volume.creation.is_some()
-				|| volume.stored_row.is_some()
+				|| has_stored_row(volume)
 				|| volume.unacknowledged_cold_open.is_some()
 		})
 		.and_then(|(key, volume)| {
 			let row = volume.row(key)?;
 			let metadata = volume
 				.stored_row
-				.as_deref()
+				.as_record()
 				.or_else(|| volume.creation.as_ref().map(|c| &c.row))
 				.or(volume.unacknowledged_cold_open.as_deref())?;
 			(metadata.cold == row.cold).then_some(row)
@@ -559,7 +574,7 @@ pub(crate) fn admit_open(
 					.loaded_volumes
 					.get(key)?
 					.stored_row
-					.as_ref()
+					.as_shared()
 					.map(|row| (key.clone(), row.to_record()))
 			})
 			.flatten()
@@ -573,7 +588,7 @@ pub(crate) fn admit_open(
 		selected = Some(row);
 	}
 	let volume_key = caller.volume_key.clone();
-	super::unload::cancel_key(state, &volume_key, effects);
+	super::unload::prepare_for_open(state, &volume_key, effects);
 	super::repair::cancel_key(state, &volume_key, effects);
 	let waiting = super::repair::holds_key(state, &volume_key);
 	let answer_budget_ms = arm_deadline(state, &caller, effects);
@@ -884,7 +899,9 @@ pub(crate) fn row(
 	let observed = state
 		.loaded_volumes
 		.range(super::incarnations(&key))
-		.filter(|(candidate, _)| !obsolete(candidate.0.volume_incarnation))
+		.filter(|(candidate, volume)| {
+			!volume.abandoned_create && !obsolete(candidate.0.volume_incarnation)
+		})
 		.filter_map(|(candidate, volume)| volume.row(candidate))
 		.collect::<Vec<_>>();
 	let fallback = (observed.len() == 1).then(|| observed[0].clone());
@@ -1086,7 +1103,19 @@ pub(crate) fn row(
 	let mut row = row;
 	if let Some(volume) = state.loaded_volumes.get_mut(&log_key) {
 		if let Some(stored) = stored {
-			volume.stored_row = Some(stored.into());
+			let newer = stored.status == FsVolumeStatus::Deleted
+				|| match &volume.stored_row {
+					super::StoredRow::Present(existing) => {
+						stored.cold.volume_seq >= existing.cold.volume_seq
+							&& stored.cold.client_epoch >= existing.cold.client_epoch
+					}
+					super::StoredRow::Unknown | super::StoredRow::Absent => true,
+					super::StoredRow::Lost => false,
+				};
+			if newer {
+				state.filesystem.record_missing.remove(&log_key);
+				volume.stored_row = super::StoredRow::Present(stored.into());
+			}
 		}
 		if let Some(observed) = volume.row(&log_key)
 			&& observed.cold.volume_seq > row.cold.volume_seq
@@ -1279,7 +1308,12 @@ fn load(
 			// Serving requires a quorum of intact disks. With no observed replica,
 			// their completed listings establish an unloaded volume at the stored floor.
 			unacknowledged_cold_open: (!created).then(|| Box::new(row.clone())),
-			stored_row: None,
+			abandoned_create: false,
+			stored_row: if created {
+				super::StoredRow::Absent
+			} else {
+				super::StoredRow::Unknown
+			},
 			status: Default::default(),
 		});
 	super::track_opened(state, &key);
@@ -1378,6 +1412,9 @@ fn load(
 			creation.row.incarnation_epoch = incarnation_epoch;
 		}
 	}
+	// The open is about to send loads. Retire any certified unload kept during its
+	// metadata lookup and detach the forgets that may still reach the replicas.
+	super::unload::cancel_key(state, &volume_key, effects);
 	// A creation grants each claim to one client and one set of initial entries; see
 	// `GrantedOpen`. Only an exact retry of the newest grant reuses its claim and entries.
 	let (open_claim, initial_entries) = match (claim, unacknowledged_create) {
@@ -1446,7 +1483,7 @@ fn load(
 	if created {
 		effects.arm_timer_after(
 			MaintainerTimer::CreationExpired(key.clone()),
-			CREATION_RETRY_MS,
+			state.config.tuning().creation_retry_ms,
 		);
 	}
 	// The loads below carry the creation and its initial entries, which a quorum may apply
@@ -1619,6 +1656,12 @@ pub(crate) fn loaded(
 					),
 				}
 			});
+		let any_member_above_cold = state.loaded_volumes.get(&key).is_some_and(|volume| {
+			volume
+				.members
+				.values()
+				.any(|r| r.appended.volume_seq > row.cold.volume_seq)
+		});
 		let next = match (&step, returned) {
 			(ReplicaOpenStep::Load, Some(replica))
 				if replica.status != VolumeLogReplicaStatus::Deleted
@@ -1628,10 +1671,15 @@ pub(crate) fn loaded(
 			}
 			// A replica emptied by corruption recovery keeps its record, and with it the
 			// mark that it may lack acknowledged entries, until a client repairs it.
+			// An InSync voter caught up by Trim can keep serving in place. Its peers' hot
+			// suffixes may still be unknown, and a forget could remove the surviving quorum.
 			(ReplicaOpenStep::Trim, Some(replica))
 				if replica.appended == row.cold
 					&& replica.cold == row.cold
-					&& !replica.lost_entries =>
+					&& !replica.lost_entries
+					&& !(replica.status == VolumeLogReplicaStatus::InSync
+						&& (any_member_above_cold
+							|| super::membership::voter(&state.tablet.replica_set, &worker))) =>
 			{
 				Some(ReplicaOpenStep::Forget)
 			}
@@ -1649,12 +1697,13 @@ pub(crate) fn loaded(
 			_ => None,
 		};
 		if let Some(next) = next {
-			if let Some(volume) = state.loaded_volumes.get_mut(&key) {
-				if step == ReplicaOpenStep::Forget {
-					volume.members.remove(&worker);
-				} else if let Some(replica) = returned {
-					volume.members.insert(worker.clone(), replica.clone());
-				}
+			if step == ReplicaOpenStep::Forget {
+				super::member_removed(state, &key, &worker, None, effects);
+			} else if let Some(replica) = returned
+				&& state.members().contains(&worker)
+				&& let Some(volume) = state.loaded_volumes.get_mut(&key)
+			{
+				volume.members.insert(worker.clone(), replica.clone());
 			}
 			super::deletion::observe_loaded(state, &key);
 			super::filesystem::member_observed(state, &key);
@@ -1684,6 +1733,18 @@ pub(crate) fn loaded(
 					})
 				}
 				ReplicaOpenStep::Load => {
+					// Never demote a replica that was already intact `InSync` at `row.cold`
+					// before `Forget` even if a peer appended above `row.cold` concurrently;
+					// doing so could destroy the last surviving `InSync` quorum.
+					let was_in_sync = returned.is_some_and(|replica| {
+						replica.status == VolumeLogReplicaStatus::InSync && !replica.lost_entries
+					});
+					let preserve_forgotten_fence = was_in_sync
+						&& promoted_claim.is_none()
+						&& !joint_claim && (open_claim.is_none()
+						|| state.tablet.replica_set.phase
+							!= rivet_data::generated::shared_depot_types_v1::TabletPhase::Stable)
+						&& returned.is_some_and(|replica| replica.claimed_client.is_some());
 					let mut load = wire::LoadVolumeRequest {
 						creation: state.loaded_volumes.get(&key).and_then(|volume| {
 							volume.creation_evidence(state.config.write_versions.maintainer_log)
@@ -1691,9 +1752,13 @@ pub(crate) fn loaded(
 						// A promoted member installs its selected fence atomically with
 						// InSync. That fence already includes a Joint opener's issued claim;
 						// a load cannot combine a copied fence with an open claim.
-						open_claim: match &promoted_claim {
-							Some((Some(_), _)) => None,
-							Some((None, _)) | None => open_claim,
+						open_claim: if preserve_forgotten_fence {
+							None
+						} else {
+							match &promoted_claim {
+								Some((Some(_), _)) => None,
+								Some((None, _)) | None => open_claim,
+							}
 						},
 						learner_replica_set_version: None,
 						disk_incarnation: state
@@ -1701,15 +1766,19 @@ pub(crate) fn loaded(
 							.expect("current load member"),
 						header,
 						cold: row.cold.clone(),
-						claimed_client: promoted_claim
-							.as_ref()
-							.and_then(|(client, _)| client.clone()),
-						claimed_holder: promoted_claim.and_then(|(_, holder)| holder),
-						status: if state.loaded_volumes[&key]
-							.members
-							.values()
-							.any(|r| r.appended.volume_seq > row.cold.volume_seq)
-						{
+						claimed_client: if preserve_forgotten_fence {
+							returned.and_then(|replica| replica.claimed_client.clone())
+						} else {
+							promoted_claim
+								.as_ref()
+								.and_then(|(client, _)| client.clone())
+						},
+						claimed_holder: if preserve_forgotten_fence {
+							returned.and_then(|replica| replica.claimed_holder.clone())
+						} else {
+							promoted_claim.and_then(|(_, holder)| holder)
+						},
+						status: if !was_in_sync && any_member_above_cold {
 							VolumeLogReplicaStatus::Repairing
 						} else {
 							VolumeLogReplicaStatus::InSync
@@ -1760,9 +1829,9 @@ pub(crate) fn loaded(
 			&result,
 			Ok(StorageWorkerResponse::ReplicaStateResponse(_)
 				| StorageWorkerResponse::RejectResponse(wire::RejectResponse::VolumeNotLoaded))
-		) && let Some(volume) = state.loaded_volumes.get_mut(&key)
-		{
-			volume.members.remove(&worker);
+		) {
+			let site = floor.is_none().then_some("open_forget");
+			super::member_removed(state, &key, &worker, site, effects);
 		}
 		super::catch_up::mark(state, &key);
 		if floor.is_none() {
@@ -1796,16 +1865,18 @@ pub(crate) fn loaded(
 		deleted = response.state.status == VolumeLogReplicaStatus::Deleted;
 		succeeded = response.state.status == VolumeLogReplicaStatus::InSync
 			&& floor.is_none_or(|floor| response.state.appended.volume_seq >= floor);
+		let is_member = state.members().contains(&worker);
 		if let Some(volume) = state.loaded_volumes.get_mut(&key) {
 			returned_state = Some(response.state.clone());
 			// A reply that arrives after the open stopped waiting may be older than a
 			// notice already observed from the same replica; it never rolls that back.
+			// Ignore removed workers so a late load reply cannot re-insert a pruned member.
 			let newer_observed = floor.is_none()
 				&& volume.members.get(&worker).is_some_and(|old| {
 					old.replica_incarnation == response.state.replica_incarnation
 						&& old.appended.volume_seq > response.state.appended.volume_seq
 				});
-			if !newer_observed {
+			if is_member && !newer_observed {
 				volume.members.insert(worker.clone(), response.state);
 			}
 		}
@@ -1815,6 +1886,7 @@ pub(crate) fn loaded(
 		super::filesystem::member_observed(state, &key);
 	}
 	let Some(pending) = state.pending.get_mut(&key.0.volume_key) else {
+		super::try_release_empty_volume(state, &key, "late_load", effects);
 		return;
 	};
 	let OpenStep::Loading(loading) = &mut pending.step else {
@@ -2109,7 +2181,7 @@ fn promote_caught_up(
 	}
 
 	let members = state.members();
-	let workers: BTreeSet<WorkerId> = loading
+	let candidates: Vec<(WorkerId, bool, Option<ClientIdentity>)> = loading
 		.states
 		.iter()
 		.filter(|(worker, replica)| {
@@ -2119,13 +2191,23 @@ fn promote_caught_up(
 				&& replica.status == VolumeLogReplicaStatus::Repairing
 				&& !replica.lost_entries
 				&& replica.appended == cold
-				&& replica.cold == cold
+				&& (replica.cold == cold || replica.cold.volume_seq < cold.volume_seq)
 		})
-		.map(|(worker, _)| worker.clone())
+		.map(|(worker, replica)| {
+			(
+				worker.clone(),
+				replica.cold.volume_seq < cold.volume_seq,
+				replica.claimed_client.clone(),
+			)
+		})
 		.collect();
-	if workers.is_empty() {
+	if candidates.is_empty() {
 		return false;
 	}
+	let workers: BTreeSet<WorkerId> = candidates
+		.iter()
+		.map(|(worker, _, _)| worker.clone())
+		.collect();
 	// The issued claim is newer than prior grants, but is not a disk fence until
 	// installed. Include it in the reload itself, before the opener can run.
 	let mut fence = joint_cold_open
@@ -2147,17 +2229,6 @@ fn promote_caught_up(
 		}
 		fence = Some((client, replica.claimed_holder.as_ref()));
 	}
-	// Each forget expects the claim this attempt's answer showed for its member.
-	let expected_claims = workers
-		.iter()
-		.map(|worker| {
-			let claim = loading
-				.states
-				.get(worker)
-				.and_then(|replica| replica.claimed_client.clone());
-			(worker.clone(), claim)
-		})
-		.collect::<Vec<_>>();
 	let promoted = super::Promoted {
 		workers: workers.clone(),
 		claimed_client: fence.map(|(client, _)| client.clone()),
@@ -2171,21 +2242,38 @@ fn promote_caught_up(
 	);
 
 	let mut op_ids = Vec::new();
-	for (worker, expected_claim) in expected_claims {
-		let request = StorageWorkerRequest::ForgetVolumeRequest(wire::ForgetVolumeRequest {
-			observation: None,
-			header: wire::ReplicaRequestHeader::MaintainerRequestHeader(
-				wire::MaintainerRequestHeader {
-					volume_log_key: key.0.clone(),
-					tablet_grant: state.grant(),
-				},
-			),
-			expected_appended: Some(cold.clone()),
-			expected_claim,
-		});
+	for (worker, needs_trim, expected_claim) in candidates {
+		let header =
+			wire::ReplicaRequestHeader::MaintainerRequestHeader(wire::MaintainerRequestHeader {
+				volume_log_key: key.0.clone(),
+				tablet_grant: state.grant(),
+			});
+		let (step, request) = if needs_trim {
+			// A caught-up Repairing replica whose cold floor lags the durable row must
+			// trim to `cold` before its conditional forget and InSync reload.
+			(
+				ReplicaOpenStep::Trim,
+				StorageWorkerRequest::TrimRequest(wire::TrimRequest {
+					header,
+					cold: cold.clone(),
+					claimed_client: None,
+				}),
+			)
+		} else {
+			// Each forget expects the claim this attempt's answer showed for its member.
+			(
+				ReplicaOpenStep::Forget,
+				StorageWorkerRequest::ForgetVolumeRequest(wire::ForgetVolumeRequest {
+					observation: None,
+					header,
+					expected_appended: Some(cold.clone()),
+					expected_claim,
+				}),
+			)
+		};
 		let op_id = state.begin(
 			Operation::Load {
-				step: ReplicaOpenStep::Forget,
+				step,
 				worker: worker.clone(),
 				key: key.clone(),
 			},
@@ -2237,7 +2325,8 @@ pub(crate) fn complete_load(
 		&& let Some(volume) = state.loaded_volumes.get_mut(&key)
 		&& let Some(row) = volume.unacknowledged_cold_open.take()
 	{
-		volume.stored_row = Some((*row).into());
+		state.filesystem.record_missing.remove(&key);
+		volume.stored_row = super::StoredRow::Present((*row).into());
 	}
 	let pending = take_pending(state, &key.0.volume_key).expect("current caller");
 	// Only a load that left the volume on fewer than every member can leave an orphaned
@@ -2267,21 +2356,10 @@ pub(crate) fn complete_load(
 	}
 	if !super::membership::quorum(&state.tablet.replica_set, |w| loading.succeeded.contains(w)) {
 		// An empty volume that nothing else holds leaves memory with its refused open. Work
-		// that still holds it keeps it loaded for idle cleanup: a load of an earlier open whose
-		// late answer would install a replica nobody tracks, a filesystem load, apply or flush
-		// whose completion fences the tablet when its key is gone, or a deletion. Retrying the
-		// removal once that work ends was rejected: idle cleanup already visits every loaded
-		// volume and owns its release, and a second release path would need its own timer.
-		let held = super::unload::store_busy(state, &key) || state.deleting.contains_key(&key);
-		if !held
-			&& state
-				.loaded_volumes
-				.get(&key)
-				.is_some_and(|volume| volume.members.is_empty() && volume.creation.is_none())
-		{
-			super::filesystem::forget(state, &key, effects);
-			state.remove_loaded_volume(&key);
-		}
+		// that still holds it keeps it loaded for idle cleanup through the shared release guard.
+		super::try_release_empty_volume(state, &key, "open_refused", effects);
+		super::cold::queue_lagging_trims(state, &key);
+		super::member_repair::observe_cold_voter(state, &key);
 		report_no_quorum(state, &key, &loading, "refused");
 		reject(
 			pending.caller.request_id,
@@ -2289,7 +2367,7 @@ pub(crate) fn complete_load(
 				// Give a released volume's final-append barrier and durable
 				// tiering a chance to finish before the edge retries.
 				VolumeRejectResponse::Overloaded(client::Overloaded {
-					retry_after_ms: CLOSE_NOTICE_WAIT_MS
+					retry_after_ms: state.config.tuning().close_notice_wait_ms
 						+ depot_types::client::MAINTAINER_OVERLOAD_RETRY_AFTER_MS,
 				})
 			} else {
@@ -2312,7 +2390,11 @@ pub(crate) fn complete_load(
 	super::release_volume_initial_entries(volume, &mut state.initial_bytes_held);
 	effects.cancel_timer(MaintainerTimer::CreationExpired(key.clone()));
 	let row = volume.row(&key).expect("in-sync quorum");
-	if volume.stored_row.is_none()
+	let needs_first_row = match &volume.stored_row {
+		super::StoredRow::Unknown | super::StoredRow::Absent => true,
+		super::StoredRow::Present(_) | super::StoredRow::Lost => false,
+	};
+	if needs_first_row
 		&& !state.pending_rows.contains(&key)
 		&& !state.operations.index().pass_rows.contains_key(&key)
 	{
@@ -2490,14 +2572,23 @@ pub(crate) fn expired(state: &mut MaintainerState, id: RequestId, fx: &mut Effec
 		}
 		super::unload::mark_scope(state, super::unload::UnloadScope::Keys(vec![key.clone()]));
 		reject(id, depot_types::client::overloaded(), fx);
-		// An expired load may have left minority replicas of any incarnation of this key.
+		// An expired load may have left an empty volume (release it when nothing else holds it)
+		// or minority replicas of any incarnation of this key (queue them for orphan cleanup).
 		let loaded = state
 			.loaded_volumes
 			.range(super::incarnations(&key))
 			.map(|(loaded, _)| loaded.clone())
 			.collect::<Vec<_>>();
-		state.orphan_backlog.extend(loaded);
-		fx.arm_timer_after(MaintainerTimer::OrphanSweep, state.config.tuning().retry_ms);
+		let mut remaining = Vec::new();
+		for incarnation in loaded {
+			if !super::try_release_empty_volume(state, &incarnation, "open_expired", fx) {
+				remaining.push(incarnation);
+			}
+		}
+		if !remaining.is_empty() {
+			state.orphan_backlog.extend(remaining);
+			fx.arm_timer_after(MaintainerTimer::OrphanSweep, state.config.tuning().retry_ms);
+		}
 	}
 }
 

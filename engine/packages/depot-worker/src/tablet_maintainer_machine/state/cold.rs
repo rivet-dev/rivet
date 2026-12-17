@@ -18,7 +18,12 @@ pub(crate) fn observe(
 	worker: WorkerId,
 	observed: VolumeLogReplicaState,
 ) {
-	if super::filesystem::retiring(state, key) {
+	if !state.members().contains(&worker) {
+		return;
+	}
+	if super::filesystem::retiring(state, key)
+		|| super::unload::superseded_by_learning_fence(state, key, &worker, &observed)
+	{
 		return;
 	}
 	// This observation may hide the members' evidence of a commit, so its floor is raised first.
@@ -48,6 +53,7 @@ pub(crate) fn observe(
 	super::deletion::observe_loaded(state, key);
 	// An observation can complete the in-sync quorum that makes the volume eligible.
 	super::filesystem::offer(state, key);
+	super::member_repair::observe_cold_voter(state, key);
 }
 
 /// Replica disk hints may accelerate a flush, but never establish commitment.
@@ -351,16 +357,17 @@ pub(crate) fn trimmed(
 	result: Result<StorageWorkerResponse, String>,
 	effects: &mut Effects,
 ) {
+	if !state.members().contains(&worker) {
+		super::try_release_empty_volume(state, &key, "trim_removed", effects);
+		return;
+	}
 	if matches!(
 		result,
 		Ok(StorageWorkerResponse::RejectResponse(
 			wire::RejectResponse::VolumeNotLoaded
 		))
 	) {
-		if let Some(volume) = state.loaded_volumes.get_mut(&key) {
-			volume.members.remove(&worker);
-			super::catch_up::mark(state, &key);
-		}
+		super::member_removed(state, &key, &worker, Some("trim_absent"), effects);
 		return;
 	}
 	let Ok(StorageWorkerResponse::ReplicaStateResponse(reply)) = result else {
@@ -378,6 +385,9 @@ pub(crate) fn trimmed(
 		state.pending_trims.remove(&key);
 	}
 	observe(state, &key, worker.clone(), reply.state);
+	if acknowledged {
+		super::member_repair::cold_voter_trimmed(state, &key);
+	}
 	if !acknowledged {
 		back_off_trim(state, key, worker, effects);
 	}

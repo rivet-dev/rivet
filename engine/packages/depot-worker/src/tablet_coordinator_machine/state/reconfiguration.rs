@@ -114,7 +114,7 @@ pub(super) fn resize(
 /// Default bound on a Learning phase. It must outlast the membership holder wait (15
 /// minutes by default) plus the copy of a large log suffix, so a slow but progressing
 /// learner finishes; a learner that cannot be reached or cannot catch up is aborted.
-pub const DEFAULT_LEARNING_DEADLINE_MS: u64 = 60 * 60 * 1000;
+pub use rivet_config_defaults::coordinator::DEFAULT_LEARNING_DEADLINE_MS;
 
 pub(super) fn abort(
 	manifest: &mut TabletManifest,

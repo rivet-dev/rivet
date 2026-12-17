@@ -44,6 +44,7 @@ http-body-util.workspace = true
 hyper = { workspace = true, features = ["client", "http2"] }
 hyper-util.workspace = true
 libc.workspace = true
+moka.workspace = true
 reqwest = { workspace = true, features = ["stream", "http2"] }
 tokio-tungstenite.workspace = true
 tokio = { workspace = true, features = ["full"] }

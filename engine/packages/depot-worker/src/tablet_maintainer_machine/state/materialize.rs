@@ -39,8 +39,6 @@ pub(crate) struct Materializations {
 	held: BTreeSet<Scope>,
 }
 
-/// The longest wait before a failed source read is tried again.
-const MAX_RETRY_MS: u64 = 60_000;
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 enum Phase {
 	/// Waiting for the shared ordered store slot.
@@ -135,7 +133,7 @@ fn arm_retry(state: &mut MaintainerState, scope: &Scope, fx: &mut Effects) {
 		.tuning()
 		.retry_ms
 		.saturating_mul(1u64 << (*attempts).min(16))
-		.min(MAX_RETRY_MS);
+		.min(state.config.tuning().materialize_max_backoff_ms);
 	*attempts = attempts.saturating_add(1);
 	fx.arm_timer_after(MaintainerTimer::MaterializeRetry(scope.clone()), delay_ms);
 }

@@ -82,14 +82,7 @@ impl State {
 			return;
 		}
 		let mut manifest = stored.manifest.clone();
-		manifest.stopping.retain(|entry| {
-			// Discovery omissions are hints, not proof that this process stopped.
-			// Only an observed replacement can discard its durable intent.
-			topology
-				.workers
-				.get(&entry.worker_id)
-				.is_none_or(|instance| instance == &entry.instance_id)
-		});
+		super::balancing::prune_replaced_stops(&mut manifest, topology, self.balancing.as_mut());
 		let retire_target = if *retire {
 			let successor = topology.workers.keys().find(|id| {
 				topology.workers.len() == 2

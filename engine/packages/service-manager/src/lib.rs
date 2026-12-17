@@ -393,10 +393,10 @@ pub async fn start(
 	Ok(())
 }
 
+/// Waits `runtime.service_restart_delay_ms` before a service starts again.
 async fn restart_delay(context: &rivet_engine_context::EngineContext) {
-	if let Err(error) =
-		rivet_env::sleep(context.env().clock().as_ref(), Duration::from_secs(1)).await
-	{
+	let delay = context.config().runtime.service_restart_delay();
+	if let Err(error) = rivet_env::sleep(context.env().clock().as_ref(), delay).await {
 		tracing::error!(%error, "service restart clock failed");
 		context.env().exit(1).await;
 	}

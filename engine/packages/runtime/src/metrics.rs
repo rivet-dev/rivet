@@ -1,4 +1,4 @@
-use rivet_metrics::{REGISTRY, TASK_POLL_BUCKETS, prometheus::*};
+use rivet_metrics::{MICRO_BUCKETS, REGISTRY, TASK_POLL_BUCKETS, prometheus::*};
 
 lazy_static::lazy_static! {
 	// MARK: Tokio
@@ -35,6 +35,23 @@ lazy_static::lazy_static! {
 	pub static ref TOKIO_IDLE_BLOCKING_THREAD_COUNT: IntGauge = register_int_gauge_with_registry!(
 		Opts::new("tokio_idle_blocking_thread_count",
 		"Number of idle threads in the blocking thread pool."),
+		*REGISTRY
+	).unwrap();
+	pub static ref TOKIO_BLOCKING_THREAD_MAX: IntGauge = register_int_gauge_with_registry!(
+		Opts::new("tokio_blocking_thread_max",
+		"Configured maximum number of threads in the Tokio blocking thread pool."),
+		*REGISTRY
+	).unwrap();
+	pub static ref TOKIO_BLOCKING_SCHEDULE_DELAY_SECONDS: Histogram = register_histogram_with_registry!(
+		"tokio_blocking_schedule_delay_seconds",
+		"Time a no-op spawn_blocking probe waits in the Tokio blocking pool queue before running.",
+		MICRO_BUCKETS.to_vec(),
+		*REGISTRY
+	).unwrap();
+	pub static ref TOKIO_RUNTIME_SCHEDULE_DELAY_SECONDS: Histogram = register_histogram_with_registry!(
+		"tokio_runtime_schedule_delay_seconds",
+		"Time a yielded probe task waits in the Tokio async scheduler before being polled again.",
+		MICRO_BUCKETS.to_vec(),
 		*REGISTRY
 	).unwrap();
 	pub static ref TOKIO_WORKER_OVERFLOW_COUNT: IntGaugeVec = register_int_gauge_vec_with_registry!(
@@ -84,6 +101,24 @@ lazy_static::lazy_static! {
 		&["worker"],
 		*REGISTRY
 	).unwrap();
+	pub static ref TOKIO_WORKER_STEAL_OPERATIONS_TOTAL: IntCounterVec = register_int_counter_vec_with_registry!(
+		Opts::new("tokio_worker_steal_operations_total",
+		"Number of steal operations a worker performed. With tokio_worker_stolen_tasks_total, gives the average tasks per steal."),
+		&["worker"],
+		*REGISTRY
+	).unwrap();
+	pub static ref TOKIO_WORKER_LOCAL_SCHEDULES_TOTAL: IntCounterVec = register_int_counter_vec_with_registry!(
+		Opts::new("tokio_worker_local_schedules_total",
+		"Tasks scheduled onto a worker's local queue. Compare with tokio_remote_schedules_total for global-queue contention."),
+		&["worker"],
+		*REGISTRY
+	).unwrap();
+	pub static ref TOKIO_WORKER_MEAN_POLL_DURATION_SECONDS: GaugeVec = register_gauge_vec_with_registry!(
+		Opts::new("tokio_worker_mean_poll_duration_seconds",
+		"Exponentially weighted moving average poll duration per worker reported directly by Tokio."),
+		&["worker"],
+		*REGISTRY
+	).unwrap();
 	pub static ref TOKIO_REMOTE_SCHEDULES_TOTAL: IntCounter = register_int_counter_with_registry!(
 		Opts::new("tokio_remote_schedules_total",
 		"Tasks woken from outside a worker thread and scheduled through the global queue."),
@@ -97,6 +132,21 @@ lazy_static::lazy_static! {
 	pub static ref TOKIO_IO_DRIVER_READY_EVENTS_TOTAL: IntCounter = register_int_counter_with_registry!(
 		Opts::new("tokio_io_driver_ready_events_total",
 		"Readiness events the I/O driver received for sockets and other file descriptors."),
+		*REGISTRY
+	).unwrap();
+	pub static ref TOKIO_IO_DRIVER_FD_COUNT: IntGauge = register_int_gauge_with_registry!(
+		Opts::new("tokio_io_driver_fd_count",
+		"File descriptors currently registered with Tokio's I/O driver (registered minus deregistered)."),
+		*REGISTRY
+	).unwrap();
+	pub static ref TOKIO_IO_DRIVER_FD_REGISTERED_TOTAL: IntCounter = register_int_counter_with_registry!(
+		Opts::new("tokio_io_driver_fd_registered_total",
+		"Total file descriptors registered with Tokio's I/O driver."),
+		*REGISTRY
+	).unwrap();
+	pub static ref TOKIO_IO_DRIVER_FD_DEREGISTERED_TOTAL: IntCounter = register_int_counter_with_registry!(
+		Opts::new("tokio_io_driver_fd_deregistered_total",
+		"Total file descriptors deregistered from Tokio's I/O driver."),
 		*REGISTRY
 	).unwrap();
 	pub static ref TOKIO_WORKER_BUSY_CPU_SECONDS_TOTAL: Counter = register_counter_with_registry!(

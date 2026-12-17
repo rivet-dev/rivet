@@ -23,7 +23,6 @@
 pub(crate) mod replay;
 
 use super::{MaintainerPhase, MaintainerState, Operation, fence, membership};
-use crate::tablet_maintainer_machine::types::MAX_MAINTAINER_LOG_BYTES;
 use crate::tablet_maintainer_machine::{Effects, effect::MaintainerEffect, types::*};
 use depot_types::VolumeLogKey;
 use rivet_data::generated::{
@@ -600,7 +599,8 @@ pub(crate) fn op(state: &MaintainerState, token: LogToken) -> Option<MaintainerO
 
 /// Whether the log takes another op now. A full log refuses until passes trim it.
 pub(crate) fn admits(state: &MaintainerState) -> bool {
-	state.maintainer_log.serving() && state.maintainer_log.bytes() < MAX_MAINTAINER_LOG_BYTES
+	state.maintainer_log.serving()
+		&& state.maintainer_log.bytes() < state.config.tuning().max_log_bytes
 }
 
 /// Builds the next entry from the waiting ops and advances every member.

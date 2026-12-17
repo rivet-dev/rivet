@@ -4,16 +4,23 @@ use crate::{
 	Worker,
 	bootstrap::StorageDirectory,
 	coordinator_requests::CoordinatorRequests,
-	tablet_coordinator_machine::runner::TabletCoordinatorService,
-	tablet_maintainer_machine::{executor::cold_store::ColdStoreConfig, types::MaintainerConfig},
-	tablet_supervisor::{SupervisorDependencies, TabletSupervisor},
+	filesystem::filter::{CleanupBudget, CleanupLimits},
+	tablet_coordinator_machine::runner::{CoordinatorTuning, TabletCoordinatorService},
+	tablet_maintainer_machine::{
+		executor::cold_store::ColdStoreConfig,
+		types::{MaintainerConfig, MaintainerTuning},
+	},
+	tablet_supervisor::{SupervisorDependencies, SupervisorTimeouts, TabletSupervisor},
 };
 use anyhow::{Context, Result, anyhow, ensure};
 use depot_log::log_shard_machine::{runner::Shard, snapshot::LogShardSnapshot};
 use depot_volume::ups::UpsLogClient;
 use futures_util::{FutureExt, StreamExt, future::BoxFuture, stream::FuturesUnordered};
 use object_store::ObjectStore;
-use rivet_config::{Config, config::depot::ColdStoreCompression};
+use rivet_config::{
+	Config,
+	config::{DepotConfig, depot::ColdStoreCompression},
+};
 use rivet_env::{
 	Env,
 	capabilities::{shutdown::Shutdown, slatedb::SlateDbFactory},
@@ -279,25 +286,19 @@ async fn run(
 		watch::channel(config.dynamic().depot().balancing.enabled);
 	let coordinator_service = Arc::new(
 		TabletCoordinatorService::new(env.clone(), deps.object_store.clone())
-			// GCS limits repeated mutations of one object. Bootstrap and balancing can
-			// otherwise outpace that limit even while the application has no traffic.
-			.with_manifest_write_interval_ms(
-				if matches!(
+			.with_tuning(coordinator_tuning(
+				settings,
+				matches!(
 					config.object_storage().primary,
 					rivet_config::config::ObjectStoreBackend::Gcs(_)
-				) {
-					1_000
-				} else {
-					0
-				},
-			)
+				),
+			))
 			.with_balancing(Some(balancing_settings(
 				&settings.balancing,
 				&deps.topology.config().lease,
 				settings.zone.is_some(),
 			)?))
 			.with_balancing_enabled(balancing_enabled_updates)
-			.with_learning_deadline_ms(settings.learning_deadline_ms())
 			.with_stop_transport(Arc::new(crate::stop_requests::StopRequests {
 				replicas: replicas.clone(),
 				pubsub: deps.pubsub.clone(),
@@ -385,15 +386,9 @@ async fn run(
 			holder_watches: deps.topology.clone(),
 			cold_config: ColdStoreConfig {
 				checkpoints: checkpoints.clone(),
-				max_read_sessions: settings
-					.max_read_sessions
-					.unwrap_or(ColdStoreConfig::default().max_read_sessions),
-				read_session_idle_ms: settings
-					.read_session_idle_ms
-					.unwrap_or(ColdStoreConfig::default().read_session_idle_ms),
-				latest_session_idle_ms: settings
-					.read_cursor_session_idle_ms
-					.unwrap_or(ColdStoreConfig::default().latest_session_idle_ms),
+				max_read_sessions: settings.max_read_sessions(),
+				read_session_idle_ms: settings.read_session_idle_ms(),
+				latest_session_idle_ms: settings.read_cursor_session_idle_ms(),
 				flush_stage_concurrency: settings
 					.flush_stage_concurrency
 					.unwrap_or(ColdStoreConfig::default().flush_stage_concurrency),
@@ -422,15 +417,15 @@ async fn run(
 				l0_max_ssts: settings.cold_store.l0_max_ssts(),
 				compacted_sst_size_bytes: settings.cold_store.compacted_sst_bytes(),
 				max_compaction_sources: settings.cold_store.l0_max_ssts(),
-				compactor_poll_interval_ms: ColdStoreConfig::default().compactor_poll_interval_ms,
 				compression_codec: match settings.cold_store_compression {
 					None => ColdStoreConfig::default().compression_codec,
 					Some(ColdStoreCompression::None) => None,
 					Some(ColdStoreCompression::Lz4) => Some(CompressionCodec::Lz4),
 				},
-				..Default::default()
+				..cold_store_tuning(settings)
 			},
 			maintainer_config: MaintainerConfig {
+				tuning: MaintainerTuning::from_config(settings),
 				// The shard rejects a batched forget or trim above its own limit, so the
 				// maintainer batches up to exactly that limit.
 				max_forget_batch_volumes: max_grant_batch_volumes,
@@ -501,7 +496,8 @@ async fn run(
 				..Default::default()
 			},
 		},
-	);
+	)
+	.with_timeouts(supervisor_timeouts(settings));
 	if let Some(driver) = driver {
 		supervisor = supervisor.with_alarms(driver)?;
 	}
@@ -526,6 +522,7 @@ async fn run(
 			volume_capacities,
 			// This is the same full-volume barrier as a stop check, not a short RPC.
 			Duration::from_millis(settings.stop_timeout_ms()),
+			super::readiness::Settings::from_config(settings),
 			stopping.clone(),
 		);
 		services.push(async move { ("storage readiness", ready.await) }.boxed());
@@ -677,6 +674,83 @@ async fn traced_reconcile(
 	result
 }
 
+/// The cold store limits that `storage` configuration sets beyond the fields the caller fills
+/// in itself, over the defaults of every other limit.
+fn cold_store_tuning(settings: &DepotConfig) -> ColdStoreConfig {
+	let defaults = ColdStoreConfig::default();
+	let cold_store = &settings.cold_store;
+	ColdStoreConfig {
+		compactor_poll_interval_ms: cold_store
+			.compactor_poll_interval_ms
+			.unwrap_or(defaults.compactor_poll_interval_ms),
+		manifest_poll_interval_ms: cold_store
+			.manifest_poll_interval_ms
+			.unwrap_or(defaults.manifest_poll_interval_ms),
+		compactor_commit_interval_ms: cold_store
+			.compactor_commit_interval_ms
+			.unwrap_or(defaults.compactor_commit_interval_ms),
+		min_compaction_sources: cold_store
+			.min_compaction_sources
+			.unwrap_or(defaults.min_compaction_sources),
+		// `for_maintained_tablets` lowers both to one database's share of the process budget.
+		max_unflushed_bytes: cold_store
+			.max_partition_unflushed_bytes
+			.map_or(defaults.max_unflushed_bytes, saturating_usize),
+		l0_sst_size_bytes: cold_store
+			.l0_sst_bytes
+			.map_or(defaults.l0_sst_size_bytes, saturating_usize),
+		cleanup_budget: CleanupBudget::new(cleanup_limits(settings)),
+		max_read_session_ms: settings.read_session_max_ms(),
+		..defaults
+	}
+}
+
+/// The reclaim limits every partition database of this worker shares.
+fn cleanup_limits(settings: &DepotConfig) -> CleanupLimits {
+	let defaults = CleanupLimits::default();
+	let cold_store = &settings.cold_store;
+	CleanupLimits {
+		concurrency: cold_store
+			.reclaim_concurrency
+			.unwrap_or(defaults.concurrency),
+		min_interval_ms: cold_store
+			.reclaim_min_interval_ms
+			.unwrap_or(defaults.min_interval_ms),
+		max_input_bytes: cold_store
+			.reclaim_max_input_bytes
+			.unwrap_or(defaults.max_input_bytes),
+	}
+}
+
+fn saturating_usize(bytes: u64) -> usize {
+	usize::try_from(bytes).unwrap_or(usize::MAX)
+}
+
+/// The partition coordinator's timings and bounds. `gcs` selects the manifest write spacing
+/// when none is configured: GCS limits repeated mutations of one object, and bootstrap and
+/// balancing can otherwise outpace that limit even while the application has no traffic.
+fn coordinator_tuning(settings: &DepotConfig, gcs: bool) -> CoordinatorTuning {
+	let backend_write_interval_ms = if gcs { 1_000 } else { 0 };
+	CoordinatorTuning {
+		learning_deadline_ms: settings.learning_deadline_ms(),
+		manifest_write_interval_ms: settings
+			.manifest_write_interval_ms
+			.unwrap_or(backend_write_interval_ms),
+		operation_timeout_ms: settings.coordinator_operation_timeout_ms(),
+		retry_ms: settings.coordinator_retry_ms(),
+		max_requests: settings.coordinator_max_requests(),
+	}
+}
+
+/// The supervisor's request deadlines. A fresh-grant request is a coordinator request of the
+/// same kind as a volume lifecycle request, so it shares `storage.volume_request_timeout_ms`.
+fn supervisor_timeouts(settings: &DepotConfig) -> SupervisorTimeouts {
+	SupervisorTimeouts {
+		manifest_read_ms: settings.manifest_read_timeout_ms(),
+		grant_recovery_ms: settings.volume_request_timeout_ms(),
+	}
+}
+
 /// The coordinator's automatic placement settings, or none when the operator disabled it.
 ///
 /// A new worker must stay listed longer than a dead worker can stay listed: a worker that
@@ -701,6 +775,7 @@ fn balancing_settings(
 			tablets_per_core: config.tablets_per_core,
 			destination_stability_ms: config.destination_stability_ms,
 			missing_worker_ms: config.missing_worker_ms,
+			planned_stop_missing_worker_ms: config.planned_stop_missing_worker_ms(),
 			max_disk_probes: config.max_disk_probes,
 		},
 	)

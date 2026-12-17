@@ -9,13 +9,16 @@ use crate::{
 };
 use anyhow::Result;
 use epoxy_protocol::protocol;
-use std::sync::Arc;
+use rivet_config::config::Epoxy;
+use std::{sync::Arc, time::Duration};
 
 #[derive(Clone)]
 pub struct Client {
 	pub(crate) replica: Replica,
 	background: Arc<rivet_env::TaskScope>,
 	pub(crate) transport: Arc<dyn ReplicaTransport>,
+	/// Deadline of one whole key read, from `epoxy.kv_get_timeout_ms`.
+	pub(crate) kv_get_timeout: Duration,
 	_version_discovery: Option<Arc<VersionDiscovery>>,
 }
 
@@ -70,6 +73,7 @@ impl Client {
 				.with_config(config.clone()),
 		);
 		let mut client = Self::with_transport(replica, transport.clone());
+		client.kv_get_timeout = config.epoxy().kv_get_timeout();
 		client._version_discovery = Some(Arc::new(VersionDiscovery {
 			transport,
 			task: tokio::sync::Mutex::new(None),
@@ -83,6 +87,7 @@ impl Client {
 			background,
 			replica,
 			transport,
+			kv_get_timeout: Epoxy::default().kv_get_timeout(),
 			_version_discovery: None,
 		}
 	}

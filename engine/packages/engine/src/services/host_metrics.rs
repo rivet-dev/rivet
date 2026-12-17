@@ -32,6 +32,9 @@ pub async fn start(
 		} else {
 			None
 		},
+		free_space_refresh_ms: hardware.free_space_refresh_ms(),
+		disk_io_refresh_ms: hardware.disk_io_refresh_ms(),
+		network_sockets_refresh_ms: hardware.network_sockets_refresh_ms(),
 	};
 
 	let cancel = CancellationToken::new();

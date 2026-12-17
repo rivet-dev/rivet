@@ -10,6 +10,7 @@ edition.workspace = true
 uuid.workspace = true
 lazy_static.workspace = true
 rivet-metrics.workspace = true
+rivet-config-defaults.workspace = true
 rivet-data.workspace = true
 anyhow.workspace = true
 bytes = { workspace = true, features = ["serde"] }

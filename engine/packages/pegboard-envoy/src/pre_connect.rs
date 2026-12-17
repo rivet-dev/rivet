@@ -85,7 +85,7 @@ pub(crate) async fn first_message(
 	socket: &mut WebSocket,
 	stopping: tokio::sync::watch::Receiver<bool>,
 ) -> Result<Option<Message>> {
-	let timeout_ms = u64::try_from(ctx.config().pegboard().envoy_ping_timeout())
+	let timeout_ms = u64::try_from(ctx.config().pegboard().node_ping_timeout())
 		.context("pegboard.node_ping_timeout is negative")?;
 	let clock = ctx.env().clock();
 

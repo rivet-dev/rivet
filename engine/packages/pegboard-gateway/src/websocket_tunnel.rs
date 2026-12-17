@@ -1,4 +1,8 @@
 //! Bounded WebSocket forwarding tied to one admitted actor generation and UPS stream.
+use crate::websocket_drain::{
+	SERVICE_RESTART_CLOSE_CODE, SERVICE_RESTART_CLOSE_REASON, UPSTREAM_SHUTDOWN_CLOSE_CODE,
+	UPSTREAM_SHUTDOWN_CLOSE_REASON, WebSocketDrainHandle,
+};
 use anyhow::{Context, Result, bail, ensure};
 use futures_util::{Sink, SinkExt, StreamExt};
 use rivet_env::capabilities::websocket::{CloseFrame, Message, WebSocket};
@@ -8,9 +12,10 @@ use std::sync::Arc;
 use universalpubsub::{DuplexStream, PacketReceiver, PacketSender};
 use vbare::Versioned;
 
-/// Whichever peer has made progress, or the keepalive interval; the loop owns both directions'
-/// ordering.
+/// Whichever peer has made progress, the keepalive interval, or this connection's staggered
+/// shutdown drain deadline; the loop owns both directions' ordering.
 enum Input {
+	Drain(Result<(), ClockError>),
 	Actor(Result<Option<bytes::Bytes>>),
 	Client(Option<Result<Message, axum::Error>>),
 	Keepalive(Result<u64, ClockError>),
@@ -167,6 +172,7 @@ pub async fn proxy<VersionOf, Reopen, ReopenFut>(
 	reopen: Reopen,
 	clock: Arc<dyn Clock>,
 	keepalive_interval_ms: u64,
+	mut drain: WebSocketDrainHandle,
 ) -> Result<()>
 where
 	VersionOf: Fn(&DuplexStream) -> u16,
@@ -174,13 +180,41 @@ where
 	ReopenFut:
 		std::future::Future<Output = Result<(DuplexStream, p::MessageId, p::ToEnvoyWebSocketOpen)>>,
 {
+	let close_timeout = drain.close_timeout();
+	let drain_wait = drain.wait_until_close(clock.as_ref());
+	tokio::pin!(drain_wait);
+
+	let opened = rivet_env::select_biased!(
+		"shutdown drain preempts a stalled actor open so the socket still closes on schedule",
+		drained = &mut drain_wait => {
+			if let Err(error) = drained {
+				tracing::debug!(?error, "shutdown drain clock failed during actor WebSocket open");
+			}
+			let _ = rivet_env::timeout(
+				clock.as_ref(),
+				close_timeout,
+				async {
+					let _ = socket
+						.send(Message::Close(Some(CloseFrame {
+							code: SERVICE_RESTART_CLOSE_CODE,
+							reason: SERVICE_RESTART_CLOSE_REASON.into(),
+						})))
+						.await;
+					let _ = socket.close().await;
+				},
+			)
+			.await;
+			return Ok(());
+		},
+		opened = open_tunnel(stream, version_of, identity, open, reopen) => opened?,
+	);
 	let Tunnel {
 		version,
 		mut sender,
 		mut receiver,
 		mut identity,
 		reply,
-	} = open_tunnel(stream, version_of, identity, open, reopen).await?;
+	} = opened;
 	let can_hibernate = match reply {
 		OpenReply::Accepted { can_hibernate } => can_hibernate,
 		OpenReply::Closed(close) => {
@@ -209,11 +243,12 @@ where
 
 	// The first tick completes at once and is skipped; the socket was just opened. Missed ticks
 	// are skipped too, so a connection that was busy for a while sends one ping, not a burst.
-	let mut keepalive = rivet_env::interval(clock, keepalive_interval_ms);
+	let mut keepalive = rivet_env::interval(clock.clone(), keepalive_interval_ms);
 	keepalive.tick().await.context("keepalive clock failed")?;
 
 	loop {
-		let input = rivet_env::select_biased!("actor replies release WebSocket send credit before more client input, and a keepalive ping never preempts either",
+		let input = rivet_env::select_biased!("shutdown drain closes the socket on its staggered deadline even under active traffic, actor replies release WebSocket send credit before more client input, and a keepalive ping never preempts either",
+			drained = &mut drain_wait => Input::Drain(drained),
 			packet = receiver.recv() => Input::Actor(packet),
 			message = async {
 				if pending.is_none() {
@@ -226,6 +261,46 @@ where
 		);
 
 		match input {
+			Input::Drain(result) => {
+				if let Err(error) = result {
+					tracing::debug!(
+						?error,
+						"shutdown drain clock failed; closing actor WebSocket"
+					);
+				}
+				let client_close = async {
+					let _ = socket
+						.send(Message::Close(Some(CloseFrame {
+							code: SERVICE_RESTART_CLOSE_CODE,
+							reason: SERVICE_RESTART_CLOSE_REASON.into(),
+						})))
+						.await;
+					let _ = socket.close().await;
+				};
+				let actor_close = async {
+					let _ = send(
+						&mut sender,
+						&mut identity,
+						version,
+						p::ToEnvoyTunnelMessageKind::ToEnvoyWebSocketClose(
+							p::ToEnvoyWebSocketClose {
+								code: Some(UPSTREAM_SHUTDOWN_CLOSE_CODE),
+								reason: Some(UPSTREAM_SHUTDOWN_CLOSE_REASON.into()),
+							},
+						),
+					)
+					.await;
+					let _ = sender.finish().await;
+				};
+				// Bound and overlap both close flushes so a half-open client socket cannot block
+				// notifying the actor Envoy.
+				let _ = futures_util::future::join(
+					rivet_env::timeout(clock.as_ref(), close_timeout, client_close),
+					rivet_env::timeout(clock.as_ref(), close_timeout, actor_close),
+				)
+				.await;
+				return Ok(());
+			}
 			// Runtime acknowledgements release one message of client-side credit.
 			Input::Actor(packet) => {
 				let bytes = packet?.context("actor WebSocket tunnel ended")?;

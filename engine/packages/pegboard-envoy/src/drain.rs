@@ -20,9 +20,16 @@
 //! A superseded envoy learns the pool's newest live version from every heartbeat's index reply;
 //! a lost reply or a failed eviction is redone by the next heartbeat, and a newest version whose
 //! envoys all died clears that drain.
+//!
+//! A stopping envoy's connection also refuses every actor start, so placement that still picked
+//! the envoy moves on. When such a connection ends holding no epoch, and its envoy brought none
+//! from an earlier connection, its disconnect records that it drained. The engine then ends the
+//! epoch of a start that reached no connection at once, instead of waiting out the envoy's lost
+//! threshold for proof that the envoy stopped it.
 use anyhow::Result;
 use pegboard::wire;
 use rivet_engine_context::EngineContext;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 /// The first envoy protocol version whose envoys wait for the engine to stop their actors when
 /// they shut down.
@@ -110,12 +117,31 @@ struct Drain {
 }
 
 /// One connection's drain state, written by its heartbeats and its stopping message.
-#[derive(Default)]
 pub(crate) struct State {
 	drain: tokio::sync::Mutex<Drain>,
 	/// Actor epochs already asked to move, so a slow stop does not spend the rate budget twice.
 	/// Entries are dropped once the epoch is no longer bound on the connection.
 	asked: scc::HashSet<(String, u32)>,
+	/// Whether the connection refuses actor starts, which it does from the envoy's stopping
+	/// message on. A start holds the read side from its check until its epoch is bound on the
+	/// connection, and closing takes the write side, so once closed every admitted start is
+	/// bound and no other start follows.
+	starts_closed: tokio::sync::RwLock<bool>,
+	/// Whether the envoy may hold actor epochs this connection never started: those it brought
+	/// from an earlier connection, as its connect metadata counts them. It holds until the
+	/// metadata shows none, and for an envoy too old to count them.
+	may_hold_inherited: AtomicBool,
+}
+
+impl Default for State {
+	fn default() -> Self {
+		Self {
+			drain: Default::default(),
+			asked: Default::default(),
+			starts_closed: tokio::sync::RwLock::new(false),
+			may_hold_inherited: AtomicBool::new(true),
+		}
+	}
 }
 
 /// An actor bound on the connection that a batch may evict.
@@ -127,6 +153,45 @@ pub(crate) struct BoundActor {
 }
 
 impl State {
+	/// Admits an actor start unless the envoy is stopping. The returned guard must be held until
+	/// the start's epoch is bound on the connection, so closing waits for it.
+	pub(crate) async fn admit_start(&self) -> Option<tokio::sync::RwLockReadGuard<'_, bool>> {
+		let closed = self.starts_closed.read().await;
+		if *closed {
+			return None;
+		}
+		Some(closed)
+	}
+
+	/// Refuses every later actor start, once every start already admitted is bound.
+	pub(crate) async fn close_starts(&self) {
+		*self.starts_closed.write().await = true;
+	}
+
+	/// Records the actor epochs the envoy reported hosting in its connect metadata, at envoy
+	/// protocol `version`. Only an envoy that counts them and reported none holds no epoch this
+	/// connection did not start.
+	pub(crate) fn record_connect_actor_count(&self, version: u16, actor_count: u32) {
+		let counts = version >= pegboard::envoy_protocol::ACTOR_COUNT_PROTOCOL_VERSION;
+		let none_inherited = counts && actor_count == 0;
+		self.may_hold_inherited
+			.store(!none_inherited, Ordering::Release);
+	}
+
+	/// Whether the connection drained, given `bound_epochs`, the actor epochs still bound on it:
+	/// its starts are closed, its envoy brought no epoch from an earlier connection, and every
+	/// epoch it started was reported stopped. A drained connection's envoy holds no epoch and is
+	/// sent no start on this connection.
+	pub(crate) async fn drained(&self, bound_epochs: usize) -> bool {
+		if !*self.starts_closed.read().await {
+			return false;
+		}
+		if self.may_hold_inherited.load(Ordering::Acquire) {
+			return false;
+		}
+		bound_epochs == 0
+	}
+
 	/// Whether the envoy is inside a drain stretch, so a heartbeat can skip gathering the bound
 	/// actors otherwise.
 	pub(crate) async fn is_draining(&self) -> bool {

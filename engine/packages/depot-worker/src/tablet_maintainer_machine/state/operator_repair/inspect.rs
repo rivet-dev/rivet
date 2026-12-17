@@ -135,7 +135,7 @@ fn incarnation_view(
 	RepairIncarnationView {
 		volume_log_key: key.0.clone(),
 		stored,
-		known: volume.stored_row.as_deref().cloned(),
+		known: volume.stored_row.as_record().cloned(),
 		evidence: volume.row(key),
 		registered: registered.is_some(),
 		applied: registered.map(|volume| volume.applied.clone()),

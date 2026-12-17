@@ -5,9 +5,12 @@ use std::{
 
 use anyhow::*;
 use depot_client::Client as DepotClient;
-use rivet_config::Config;
+use rivet_config::{Config, config::DepotConfig};
 use rivet_data::generated::pegboard_namespace_v1 as ns;
-use rivet_topology::topology::Topology;
+use rivet_topology::{
+	config::{LeaseTiming, TopologyConfig, WatchConfig},
+	topology::Topology,
+};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use crate::{Error, NodeId, ObjectStores, UpsPool, depot::DepotPool};
@@ -416,11 +419,7 @@ impl EngineContext {
 		let topology = Topology::new(
 			env.clone(),
 			object_stores.lease.clone(),
-			rivet_topology::TopologyConfig {
-				endpoint_capacity: (config.depot()).endpoint_cache_capacity(),
-				lookup_request_capacity: config.depot().lookup_request_capacity(),
-				..Default::default()
-			},
+			topology_config(config.depot()),
 		)?;
 
 		let ups = crate::db::ups::setup(
@@ -1086,4 +1085,38 @@ async fn exit_on_fence(env: Arc<dyn rivet_env::Env>, topology: Arc<Topology>) {
 		"this worker's topology lease fenced; exiting the process so its connections close and its supervisor restarts it"
 	);
 	match env.exit(1).await {}
+}
+
+/// The process's topology settings from `storage`. Unset `storage.topology_*` fields keep the
+/// topology defaults, and `DepotConfig::validate` and `Topology::new` both validate the result
+/// against the fixed lease lifetime. Lease lifetime, safety margin, takeover grace and store
+/// timestamp uncertainty are never read from config, because every worker must agree on them.
+fn topology_config(depot: &DepotConfig) -> TopologyConfig {
+	let defaults = TopologyConfig::default();
+	let lease = LeaseTiming {
+		renew_interval_ms: depot.topology_renew_interval_ms(),
+		io_timeout_ms: depot.topology_io_timeout_ms(),
+		heartbeat_attempt_ms: depot.topology_heartbeat_attempt_ms(),
+		refresh_interval_ms: depot.topology_discovery_interval_ms(),
+		refresh_hint_interval_ms: u64::try_from(depot.membership_refresh_cooldown().as_millis())
+			.unwrap_or(u64::MAX),
+		boot_timeout_ms: depot.topology_boot_timeout_ms(),
+		..defaults.lease
+	};
+	let watch = WatchConfig {
+		poll_interval_ms: depot.topology_watch_poll_interval_ms(),
+		..defaults.watch
+	};
+
+	TopologyConfig {
+		lease,
+		discovery_timeout_ms: depot.topology_discovery_timeout_ms(),
+		endpoint_capacity: depot.endpoint_cache_capacity(),
+		lookup_concurrency: depot.topology_lookup_concurrency(),
+		lookup_ttl_ms: depot.topology_lookup_ttl_ms(),
+		lookup_request_capacity: depot.lookup_request_capacity(),
+		endpoint_timeout_invalidate_after_ms: depot.topology_endpoint_timeout_invalidate_after_ms(),
+		watch,
+		..defaults
+	}
 }

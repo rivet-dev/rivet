@@ -56,8 +56,11 @@
     "metrics": {
       "default": {
         "hardware": {
+          "disk_io_refresh_ms": null,
           "disk_probe": null,
-          "disk_probe_bytes": null
+          "disk_probe_bytes": null,
+          "free_space_refresh_ms": null,
+          "network_sockets_refresh_ms": null
         },
         "host": null,
         "port": null
@@ -126,8 +129,19 @@
     "runtime": {
       "default": {
         "clock_suspend_recheck_ms": null,
+        "cluster_config_io_timeout_ms": null,
+        "cluster_config_operation_timeout_ms": null,
+        "cluster_config_refresh_interval_ms": null,
+        "cluster_config_retry_ms": null,
+        "dns": {
+          "cache_capacity": null,
+          "cache_ttl_ms": null,
+          "max_concurrent_lookups": null,
+          "negative_cache_ttl_ms": null
+        },
         "force_shutdown_duration": null,
         "guard_shutdown_duration": null,
+        "service_restart_delay_ms": null,
         "worker_cpu_max": null,
         "worker_max_concurrent_workflows": null,
         "worker_max_deduped_workflows_per_pull": null,
@@ -275,6 +289,15 @@
             "null"
           ],
           "format": "ip"
+        },
+        "operator_timeout_ms": {
+          "description": "Maximum time in milliseconds a storage operator request (such as tiering or dropping caches) waits for the worker's reply. Dropping a large disk cache removes many files. Must be greater than 0. Defaults to 60000.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0.0
         },
         "port": {
           "type": [
@@ -428,6 +451,24 @@
           "format": "uint64",
           "minimum": 0.0
         },
+        "compactor_commit_interval_ms": {
+          "description": "Interval in milliseconds at which a running compaction commits progress to the SlateDB manifest. Must be greater than 0. Defaults to 250.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0.0
+        },
+        "compactor_poll_interval_ms": {
+          "description": "Interval in milliseconds at which each partition database's SlateDB compactor polls for compaction work. Must be greater than 0. Defaults to 5000.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0.0
+        },
         "disk_cache_bytes": {
           "description": "Disk cache capacity in bytes; 0 disables the cache. When unset, a storage worker sizes it from the free space of its filesystem at startup, next to the log shard.",
           "type": [
@@ -476,6 +517,24 @@
           "format": "uint",
           "minimum": 0.0
         },
+        "l0_sst_bytes": {
+          "description": "Memtable size in bytes at which SlateDB flushes an L0 SST (a partition flush pass starts at three quarters of this size; at runtime capped to half the partition's share of `unflushed_budget_bytes`). Must be greater than 0 and less than `max_partition_unflushed_bytes`. Defaults to 67108864 (64 MiB).",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0.0
+        },
+        "manifest_poll_interval_ms": {
+          "description": "Interval in milliseconds at which each partition database rereads its SlateDB manifest. Must be greater than 0. Defaults to 5000.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0.0
+        },
         "max_concurrent_compactions": {
           "description": "Concurrent compactions per partition database. A worker maintaining more than 8 partitions runs one per database. Defaults to 2.",
           "type": [
@@ -483,6 +542,15 @@
             "null"
           ],
           "format": "uint",
+          "minimum": 0.0
+        },
+        "max_partition_unflushed_bytes": {
+          "description": "Maximum unflushed memtable bytes a single partition database may hold, capped by its share of `unflushed_budget_bytes`. Must be at least 2, and must exceed `l0_sst_bytes` when `l0_sst_bytes` is explicitly set. Defaults to 536870912 (512 MiB).",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
           "minimum": 0.0
         },
         "meta_cache_bytes": {
@@ -494,8 +562,44 @@
           "format": "uint64",
           "minimum": 0.0
         },
+        "min_compaction_sources": {
+          "description": "Minimum number of L0 SSTs required to trigger a compaction. Must be at least 2 and at most `l0_max_ssts`. Defaults to 4.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint",
+          "minimum": 0.0
+        },
+        "reclaim_concurrency": {
+          "description": "Maximum concurrent cold-store space-reclamation probes and merges one storage worker runs across its partitions. Must be greater than 0. Defaults to 2.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint",
+          "minimum": 0.0
+        },
+        "reclaim_max_input_bytes": {
+          "description": "Maximum compacted bytes rewritten in a single space-reclamation compaction pass. Must be greater than 0. Defaults to 134217728 (128 MiB).",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0.0
+        },
+        "reclaim_min_interval_ms": {
+          "description": "Minimum interval in milliseconds between full-segment space-reclamation rewrites of a single partition. Must be greater than 0. Defaults to 900000 (15 minutes).",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0.0
+        },
         "unflushed_budget_bytes": {
-          "description": "Unflushed memtable bytes for the whole process, split evenly across the partitions this worker maintains (at most 512 MiB per partition). Defaults to 1/8 of available RAM, up to 1 GiB.",
+          "description": "Unflushed memtable bytes for the whole process, split evenly across the partitions this worker maintains (capped per partition by `max_partition_unflushed_bytes`, default 512 MiB). Defaults to 1/8 of available RAM, up to 1 GiB.",
           "type": [
             "integer",
             "null"
@@ -620,9 +724,90 @@
         }
       ]
     },
-    "Epoxy": {
-      "description": "Epoxy runs in a single datacenter with fixed membership, so it has no settings yet. The section stays so multi-region settings have a home.",
+    "DnsConfig": {
+      "description": "Process-wide DNS caching and concurrency bounds for outbound HTTP and WebSocket clients.",
       "type": "object",
+      "properties": {
+        "cache_capacity": {
+          "description": "Maximum distinct hostnames retained in each outbound client's DNS cache. Must be greater than 0. Defaults to 1024.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0.0
+        },
+        "cache_ttl_ms": {
+          "description": "TTL in milliseconds for cached external DNS lookups. Short enough to follow Kubernetes headless endpoint churn while collapsing reconnect storms. Must be greater than 0. Defaults to 5000 ms.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0.0
+        },
+        "max_concurrent_lookups": {
+          "description": "Maximum concurrent uncached DNS resolutions per outbound client, bounding Tokio blocking-pool usage under distinct-hostname bursts. Must be greater than 0. Defaults to 64.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint",
+          "minimum": 0.0
+        },
+        "negative_cache_ttl_ms": {
+          "description": "TTL in milliseconds for negatively cached failed DNS lookups (such as NXDOMAIN or empty answers), preventing repeated invalid-hostname bursts from saturating the blocking pool. Set to 0 to disable negative caching. Defaults to 1000 ms.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0.0
+        }
+      },
+      "additionalProperties": false
+    },
+    "Epoxy": {
+      "description": "Epoxy runs in a single datacenter with fixed membership. These settings bound its peer requests, its key reads and the storage commands each replica serves at once; every one is optional and has a default.",
+      "type": "object",
+      "properties": {
+        "kv_get_timeout_ms": {
+          "description": "Deadline in milliseconds for one full Epoxy key read. Must be greater than 0. Defaults to 10000.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0.0
+        },
+        "replica_command_concurrency": {
+          "description": "Maximum concurrent Epoxy replica commands, and separately replica reads, that one storage worker runs at once (further bounded by `storage.kv_commands.max_inflight_commands`). Must be greater than 0. Defaults to 256.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint",
+          "minimum": 0.0
+        },
+        "request_timeout_ms": {
+          "description": "Deadline in milliseconds for one HTTP request to a peer Epoxy replica. Must be greater than 0. Defaults to 10000.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0.0
+        },
+        "version_probe_timeout_ms": {
+          "description": "Deadline in milliseconds for one Epoxy peer protocol version probe. Must be greater than 0. Defaults to 5000.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0.0
+        }
+      },
       "additionalProperties": false
     },
     "EventsConfig": {
@@ -962,6 +1147,15 @@
           ],
           "format": "ip"
         },
+        "http_drain_timeout_ms": {
+          "description": "Maximum time in milliseconds Guard waits for in-flight HTTP connections to drain on shutdown after closing its listener. Prevents a single slow or idle HTTP connection from stalling shutdown until the process termination grace expires. Must be in 1..=600000. Defaults to 30000 ms.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0.0
+        },
         "port": {
           "description": "Port for HTTP traffic",
           "type": [
@@ -969,33 +1163,6 @@
             "null"
           ],
           "format": "uint16",
-          "minimum": 0.0
-        },
-        "route_auth_check_timeout_ms": {
-          "description": "Timeout for guard-owned route authorization checks in milliseconds.",
-          "type": [
-            "integer",
-            "null"
-          ],
-          "format": "uint64",
-          "minimum": 0.0
-        },
-        "route_compute_timeout_ms": {
-          "description": "Timeout for resolving compute routes in milliseconds.",
-          "type": [
-            "integer",
-            "null"
-          ],
-          "format": "uint64",
-          "minimum": 0.0
-        },
-        "route_pegboard_auth_check_timeout_ms": {
-          "description": "Timeout for pegboard actor route authorization checks in milliseconds.",
-          "type": [
-            "integer",
-            "null"
-          ],
-          "format": "uint64",
           "minimum": 0.0
         },
         "tcp_nodelay": {
@@ -1032,6 +1199,51 @@
           "format": "uint",
           "minimum": 0.0
         },
+        "websocket_drain_close_timeout_ms": {
+          "description": "Maximum time in milliseconds spent flushing a shutdown close frame on each client or upstream WebSocket so a wedged TCP peer cannot stall draining. Must be in 1..=60000. Defaults to 2000 ms.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0.0
+        },
+        "websocket_drain_flush_grace_ms": {
+          "description": "Extra grace in milliseconds beyond the staggered WebSocket drain window for close-frame flushes and task exit before shutdown proceeds. Must be in 0..=60000. Defaults to 5000 ms.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0.0
+        },
+        "websocket_drain_max_duration_ms": {
+          "description": "Maximum duration in milliseconds over which Guard staggers closing proxied client WebSockets on shutdown. Caps how long large pods spend closing sockets even when `active_websockets / websocket_drain_rate` exceeds this bound. Set to 0 to close immediately. Must be in 0..=300000. Defaults to 60000 ms.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0.0
+        },
+        "websocket_drain_progress_log_interval_ms": {
+          "description": "Interval in milliseconds between progress logs while Guard is draining WebSockets on shutdown. Must be in 1..=60000. Defaults to 5000 ms.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0.0
+        },
+        "websocket_drain_rate": {
+          "description": "Target rate in WebSockets per second at which Guard staggers closing proxied client WebSockets on shutdown so clients reconnect smoothly instead of creating a thundering herd. Combined with `websocket_drain_max_duration_ms`, the effective stagger window is `min(ceil(active_websockets * 1000 / websocket_drain_rate), websocket_drain_max_duration_ms)`. Must be in 1..=1000000. Defaults to 500 WebSockets/sec.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0.0
+        },
         "websocket_keepalive_interval_ms": {
           "description": "Interval in milliseconds at which Guard sends a ping frame on every client WebSocket. Keeps idle connections alive through proxies that close quiet WebSockets, such as Cloudflare's roughly 100 second idle timeout. Must be greater than 0. Defaults to 30000 ms.",
           "type": [
@@ -1048,6 +1260,15 @@
       "description": "Configuration for host hardware metrics.",
       "type": "object",
       "properties": {
+        "disk_io_refresh_ms": {
+          "description": "Interval in milliseconds between re-reads of each data directory device's disk I/O counters. Must be greater than 0. Defaults to 10000.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0.0
+        },
         "disk_probe": {
           "description": "Times sequential writes and fsyncs on each data directory once at startup, in the background. Defaults to true.",
           "type": [
@@ -1057,6 +1278,24 @@
         },
         "disk_probe_bytes": {
           "description": "Bytes the probe writes sequentially to each data directory. The fsync phase writes a further 400 KiB. Defaults to 64 MiB; at most 1 GiB.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0.0
+        },
+        "free_space_refresh_ms": {
+          "description": "Interval in milliseconds between re-reads of each data directory's free disk space. Must be greater than 0. Defaults to 30000.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0.0
+        },
+        "network_sockets_refresh_ms": {
+          "description": "Interval in milliseconds between re-reads of host TCP socket states and local ephemeral port range size. Must be greater than 0. Defaults to 10000.",
           "type": [
             "integer",
             "null"
@@ -1307,6 +1546,24 @@
           "format": "uint",
           "minimum": 0.0
         },
+        "reopen_backoff_base_ms": {
+          "description": "Initial wait in milliseconds of the doubling backoff before reopening a KV command volume whose previous open failed. Must be greater than 0 and at most `reopen_backoff_max_ms`. Defaults to 100.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0.0
+        },
+        "reopen_backoff_max_ms": {
+          "description": "Maximum wait in milliseconds of the doubling backoff before reopening a KV command volume whose previous open failed. Must be at least `reopen_backoff_base_ms`. Defaults to 5000.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0.0
+        },
         "request_capacity": {
           "description": "KV commands one worker holds received and unanswered, and that one caller may have outstanding to one worker, isolated from volume lifecycle requests. A full window refuses a command at once as overloaded, and the caller retries it within its deadline. Each partition's host admits at most the sum of its commands' concurrency caps (4,608 with the default caps and the engine's commands), so the default of 32,768 lets those caps, not this window, refuse load first on a worker that maintains up to seven partitions. Defaults to 32,768.",
           "type": [
@@ -1318,6 +1575,15 @@
         },
         "short_idle_close_ms": {
           "description": "Idle close for volumes of short-lived commands, such as one Epoxy key per volume. Closing also begins the volume's unload. Defaults to 2 seconds.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0.0
+        },
+        "sweep_interval_ms": {
+          "description": "Delay in milliseconds before retrying an idle KV command volume release that could not run because the volume was busy. Must be greater than 0. Defaults to 20.",
           "type": [
             "integer",
             "null"
@@ -1341,6 +1607,15 @@
       "description": "Legacy: the backfill that moves a namespace's actors from before volume groups into its group.",
       "type": "object",
       "properties": {
+        "claim_retry_max_ms": {
+          "description": "Maximum wait in milliseconds of the doubling backoff (starting from `move_poll_interval_ms`, and further capped at `page_timeout_ms / 16`) when a legacy backfill move retries claiming an old actor's database or re-sending sleep to a still-running old actor. Must be greater than 0 and at least `move_poll_interval_ms`. Defaults to 5000.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0.0
+        },
         "max_actor_attempts": {
           "description": "Sends of one backfill page that may fail at the same actor before the backfill gives up on that actor, records it as skipped and moves on (default 10). A namespace with a skipped actor still finishes its backfill, and refuses forks and archives until an operator resolves it.",
           "type": [
@@ -1357,6 +1632,15 @@
             "null"
           ],
           "format": "uint",
+          "minimum": 0.0
+        },
+        "move_poll_interval_ms": {
+          "description": "Poll interval in milliseconds used by a legacy backfill move while waiting for an actor to stop, initialize, or finish destroying, and the base wait for `claim_retry_max_ms`. Must be greater than 0 and at most `claim_retry_max_ms`. Defaults to 250.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
           "minimum": 0.0
         },
         "name_record_writes_in_flight": {
@@ -1411,6 +1695,15 @@
       "description": "The log shard owns resolved defaults and validates relationships between these limits.",
       "type": "object",
       "properties": {
+        "append_notice_delay_ms": {
+          "description": "Coalescing delay in milliseconds that the log shard holds a replica's status notice to batch additional appends into it. Set to 0 to send each notice immediately. Defaults to 100.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0.0
+        },
         "checkpoint_bytes": {
           "type": [
             "integer",
@@ -1530,6 +1823,24 @@
           "format": "uint32",
           "minimum": 0.0
         },
+        "max_notice_entry_bytes": {
+          "description": "Maximum bytes of committed log entries inlined per volume in one status notice to the partition maintainer. Set to 0 to disable inlining (the maintainer then reads entries on demand). Must be at most 4294967295 (u32::MAX). Defaults to 65536 (64 KiB).",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0.0
+        },
+        "max_notice_request_entry_bytes": {
+          "description": "Maximum total bytes of inlined committed log entries carried across all volumes in one batched status notice request. Must be greater than 0. Defaults to 1048576 (1 MiB).",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0.0
+        },
         "max_retained_payload_bytes": {
           "description": "Encoded bytes of synced log entry payloads the shard keeps in memory for reads; defaults to a sixteenth of `max_memory_bytes`. Older payloads are read from disk. It is a soft limit: the reported usage also counts payloads not yet synced, which only `max_memory_bytes` bounds, so usage can exceed it under write load.",
           "type": [
@@ -1549,6 +1860,33 @@
           "minimum": 0.0
         },
         "max_write_bytes": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0.0
+        },
+        "notice_retry_base_ms": {
+          "description": "Initial wait in milliseconds of the doubling backoff before resending a failed status notice. Must be greater than 0 and at most `notice_retry_max_ms`. Defaults to 500.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0.0
+        },
+        "notice_retry_max_ms": {
+          "description": "Maximum wait in milliseconds of the doubling backoff before resending a failed status notice. Must be at least `notice_retry_base_ms`. Defaults to 30000.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0.0
+        },
+        "notice_timeout_ms": {
+          "description": "Deadline in milliseconds for one status notice request from the log shard to a partition maintainer. Must be greater than 0 and should exceed `storage.volume_request_timeout_ms`. Defaults to 10000.",
           "type": [
             "integer",
             "null"
@@ -1606,6 +1944,15 @@
           "format": "uint64",
           "minimum": 0.0
         },
+        "slow_write_ms": {
+          "description": "Duration in milliseconds an in-flight disk write must run before the log shard treats it as slow-disk evidence and shrinks the queued write batch limit to match the observed disk rate. Must be greater than 0. Defaults to 100.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0.0
+        },
         "write_to_cold_at_disk_percent": {
           "description": "Early cold-write watermark, 1..99 percent of the disk cap; defaults to 75.",
           "type": [
@@ -1646,8 +1993,11 @@
         "hardware": {
           "description": "Host hardware metrics, including a short disk probe of each data directory at startup.",
           "default": {
+            "disk_io_refresh_ms": null,
             "disk_probe": null,
-            "disk_probe_bytes": null
+            "disk_probe_bytes": null,
+            "free_space_refresh_ms": null,
+            "network_sockets_refresh_ms": null
           },
           "allOf": [
             {
@@ -1689,6 +2039,15 @@
             "null"
           ]
         },
+        "api_timeout_ms": {
+          "description": "Deadline in milliseconds for one V2 public API call that routing or a keyed create makes, including reading the response. Must be in 1..=604800000 (7 days). Defaults to 15000.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0.0
+        },
         "api_urls": {
           "description": "V2's public API per datacenter label, which the migrator lists and moves actors through.",
           "default": {},
@@ -1726,15 +2085,60 @@
           "format": "uint64",
           "minimum": 0.0
         },
+        "copy_timeout_ms": {
+          "description": "Deadline in milliseconds for one actor's copy before retrying. Must leave room for the largest actor `max_copy_bytes` admits at the copy rate the storage workers sustain. Must be in 1..=604800000 (7 days). Defaults to 3600000 (1 hour).",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0.0
+        },
         "create_ratio": {
           "description": "Share of new creates that land in this cluster. Keyless creates draw against it; keyed creates move here only at 1.0.",
           "default": 0.0,
           "type": "number",
           "format": "double"
         },
+        "delete_poll_ms": {
+          "description": "Poll interval in milliseconds at which `rivet-engine migrate-from-v2 delete-parked` asks V2 about a delete whose workflow is still destroying the actor. Must be in 1..=604800000 (7 days). Defaults to 2000.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0.0
+        },
+        "delete_timeout_ms": {
+          "description": "Maximum time in milliseconds `rivet-engine migrate-from-v2 delete-parked` waits for one actor's destroy before reporting it as still deleting and moving on; a later run asks about it again. Must be in 1..=604800000 (7 days). Defaults to 600000 (10 minutes).",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0.0
+        },
         "endpoint": {
           "description": "V2's gateway, where requests for actors this cluster does not hold are proxied. It does not have to be public.",
           "type": "string"
+        },
+        "export_idle_timeout_ms": {
+          "description": "Maximum time in milliseconds a V2 export stream may stay silent before the copy treats it as broken and resumes from the last exported transaction boundary. V2 sends a boundary marker after every transaction, each bounded to about a second. Must be in 1..=604800000 (7 days). Defaults to 60000.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0.0
+        },
+        "export_response_timeout_ms": {
+          "description": "Maximum time in milliseconds V2 may take to answer an export request with response headers. Must be in 1..=604800000 (7 days). Defaults to 30000.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0.0
         },
         "forward_host": {
           "description": "Whether a request proxied to `endpoint` keeps the client's `Host` header, as it would reaching V2 directly, so actor code that reads the host sees the same value. Turn it on when actors check the host. Leave it off when `endpoint` is behind a proxy or load balancer that routes by host name or checks that TLS SNI matches the host; the request then carries `endpoint`'s host. Defaults to false.",
@@ -1742,6 +2146,15 @@
             "boolean",
             "null"
           ]
+        },
+        "io_timeout_ms": {
+          "description": "Deadline in milliseconds for one migrator step other than a copy, such as a state read or write, a V2 listing, a cutover, a confirm, an activation, or a discard, before retrying. Must be in 1..=604800000 (7 days). Defaults to 60000.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0.0
         },
         "max_actors_per_sec": {
           "type": [
@@ -1770,6 +2183,15 @@
           "minimum": 0.0
         },
         "max_in_flight": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "minimum": 0.0
+        },
+        "max_requested_in_flight": {
+          "description": "Maximum operator-requested actor migrations in flight at once, beyond `max_in_flight`. Requests past this cap are refused as at capacity. Must be in 1..=10000. Defaults to 4.",
           "type": [
             "integer",
             "null"
@@ -1819,6 +2241,33 @@
           "format": "uint64",
           "minimum": 0.0
         },
+        "proxy_response_timeout_ms": {
+          "description": "Maximum time in milliseconds a gateway request proxied to V2 waits for V2's response headers or WebSocket accept. V2's gateway may wake the actor first, so this must outlast V2's wake wait. Must be in 1..=604800000 (7 days). Defaults to 60000.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0.0
+        },
+        "retry_base_ms": {
+          "description": "Initial wait in milliseconds after the first failure of a state write or of one actor's step; each further failure doubles it up to `retry_max_ms`. A failed state load, target group read, or V2 listing is retried after five times this. Must be in 1..=604800000 and at most `retry_max_ms`. Defaults to 1000.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0.0
+        },
+        "retry_max_ms": {
+          "description": "Maximum wait in milliseconds for the migrator failure backoff, and the longest storage refusal retry hint the migrator honors. Must be in 1..=604800000 and at least `retry_base_ms`. Defaults to 30000.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0.0
+        },
         "target_namespace": {
           "description": "The namespace here that the actors land in. Defaults to the V2 namespace's name.",
           "default": null,
@@ -1849,6 +2298,26 @@
     "ObjectStorageConfig": {
       "type": "object",
       "properties": {
+        "connect_timeout_ms": {
+          "description": "Milliseconds the object-store client allows one connection attempt. Must be greater than 0 when set. Unset keeps the client library's default of 5000 ms (5 s) and any value its environment variables set.",
+          "default": null,
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0.0
+        },
+        "max_retries": {
+          "description": "Times the object-store client retries a failed request. Must be at least 1 when set, because a small request cut off by its short first attempt relies on a retry. Unset keeps the client library's default of 10.",
+          "default": null,
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint",
+          "minimum": 0.0
+        },
         "primary": {
           "default": "in_memory",
           "allOf": [
@@ -1859,6 +2328,26 @@
         },
         "read_first_attempt_ms": {
           "description": "Milliseconds the first attempt of a small GET or HEAD may wait for response headers before the client cuts it off and retries it with its normal timeouts. A request on a stalled connection otherwise waits the full 30 s client timeout. Default 250, set from the load cluster's Azure account, where about 0.02% of small requests took longer; 0 disables it. Response bodies are never cut off.",
+          "default": null,
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0.0
+        },
+        "request_timeout_ms": {
+          "description": "Milliseconds the object-store client allows one request attempt, from connecting until the response body ends. Must be greater than 0 when set. Unset keeps the client library's default of 30000 ms (30 s) and any value its environment variables set.",
+          "default": null,
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0.0
+        },
+        "retry_timeout_ms": {
+          "description": "Milliseconds after a request's first attempt past which the object-store client starts no further retry. Must be greater than 0 when set. Unset keeps the client library's default of 180000 ms (3 minutes).",
           "default": null,
           "type": [
             "integer",
@@ -1994,6 +2483,15 @@
             "null"
           ]
         },
+        "connect_timeout_ms": {
+          "description": "Maximum time in milliseconds a TCP/TLS connection attempt to a server outside the cluster may take, for both user-supplied destinations and operator-configured URLs. The caller's deadline still bounds the whole request. Must be greater than 0. Defaults to 10000.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0.0
+        },
         "deny_cidrs": {
           "description": "Additional CIDRs that are always denied. Takes precedence over every allow rule.",
           "type": [
@@ -2052,6 +2550,16 @@
           "type": "integer",
           "format": "uint32",
           "minimum": 0.0
+        },
+        "planned_stop_missing_worker_ms": {
+          "description": "How long an assigned worker that exited after receiving a durable stop permit may stay missing from discovery before the balancer shrinks its replica sets or treats it as gone. Defaults to 600000 ms (10 minutes), or `missing_worker_ms` if larger. Must be at least `missing_worker_ms`.",
+          "default": null,
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0.0
         }
       },
       "additionalProperties": false
@@ -2105,8 +2613,62 @@
           "format": "uint",
           "minimum": 0.0
         },
+        "connect_timeout_ms": {
+          "description": "Milliseconds a peer client waits for a TCP connection to a peer. Without it a blackholed peer holds a connection attempt for the kernel's SYN retry budget. Must be greater than 0. Defaults to 5000.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0.0
+        },
         "incoming_channel_capacity": {
           "description": "Peer channels this worker may serve across all remote workers (default 4096).",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint",
+          "minimum": 0.0
+        },
+        "keep_alive_interval_ms": {
+          "description": "Milliseconds between HTTP/2 keepalive pings on idle peer connections, sent by both the peer client and the peer server. Must be greater than 0. Defaults to 30000.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0.0
+        },
+        "keep_alive_timeout_ms": {
+          "description": "Milliseconds a keepalive ping may wait for its acknowledgement before the connection is closed, on both the peer client and the peer server. Must be greater than 0. Defaults to 10000.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0.0
+        },
+        "max_concurrent_reset_streams": {
+          "description": "Maximum locally reset streams a peer client remembers, so DATA a peer sent before it saw the reset is ignored instead of counted toward `max_local_error_reset_streams`. Must be greater than 0. Defaults to 8192.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint",
+          "minimum": 0.0
+        },
+        "max_local_error_reset_streams": {
+          "description": "Maximum stream resets a peer client or server may send for peer errors on one connection, counted for the connection's whole life. Past this cap the HTTP/2 layer closes the connection. Must be greater than 0. Defaults to 65536.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint",
+          "minimum": 0.0
+        },
+        "max_pending_accept_reset_streams": {
+          "description": "Maximum remote stream resets the peer server tolerates on one connection before the stream is accepted. Past this cap the HTTP/2 layer closes the connection and fails every request on it. Must be greater than 0. Defaults to 65536.",
           "type": [
             "integer",
             "null"
@@ -2151,7 +2713,7 @@
           "minimum": 0.0
         },
         "request_stream_window_bytes": {
-          "description": "HTTP/2 stream window this worker grants a peer channel's replies (default 4 MiB). A worker's server grants each incoming stream a fixed 4 MiB window.",
+          "description": "HTTP/2 stream window this worker grants a peer channel's replies (default 4 MiB). The window a worker's server grants each incoming stream is `server_stream_window_bytes`.",
           "type": [
             "integer",
             "null"
@@ -2166,6 +2728,24 @@
             "null"
           ],
           "format": "uint",
+          "minimum": 0.0
+        },
+        "server_connection_window_bytes": {
+          "description": "HTTP/2 flow-control connection window in bytes that the peer server grants each incoming connection. The HTTP/2 layer closes a connection once unread small DATA frames exceed half of this window. Must be in 1..=2147483647 (2^31 - 1). Defaults to 33554432 (32 MiB).",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "minimum": 0.0
+        },
+        "server_stream_window_bytes": {
+          "description": "HTTP/2 flow-control stream window in bytes that the peer server grants each incoming stream. Must be in 1..=2147483647 (2^31 - 1). Defaults to 4194304 (4 MiB).",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
           "minimum": 0.0
         },
         "stream_connection_window_bytes": {
@@ -2201,6 +2781,42 @@
     "Pegboard": {
       "type": "object",
       "properties": {
+        "actor_effect_backoff_base_ms": {
+          "description": "Initial wait in milliseconds before retrying a failed actor lifecycle side effect (such as a node command or index update); the wait doubles per failure. Must be greater than 0 and at most `actor_effect_backoff_max_ms`. Defaults to 250.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0.0
+        },
+        "actor_effect_backoff_max_ms": {
+          "description": "Maximum wait in milliseconds before retrying a failed actor lifecycle side effect. Must be at least `actor_effect_backoff_base_ms`. Defaults to 30000.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0.0
+        },
+        "actor_failure_retry_base_ms": {
+          "description": "Initial wait in milliseconds before an actor that crashed while starting is woken again; the wait doubles per crash (plus up to 2000 ms random jitter). Must be greater than 0 and at most `actor_failure_retry_max_ms`. Defaults to 1000.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0.0
+        },
+        "actor_failure_retry_max_ms": {
+          "description": "Maximum wait in milliseconds for the actor startup-crash retry backoff. Must be at least `actor_failure_retry_base_ms`, and `actor_failure_retry_max_ms + 2000 + actor_start_threshold` must stay below 300000 ms (the 5 minute crash-streak reset window). Defaults to 30000.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0.0
+        },
         "actor_index_buckets_per_name": {
           "description": "Hashed index bucket volumes for each namespace and actor name (default 8, 1..=256).\n\nThis is part of the index address format. Changing it on a running cluster strands existing rows in buckets that listing and destroy no longer target, so treat it as fixed per cluster.",
           "type": [
@@ -2256,6 +2872,15 @@
           "format": "uint64",
           "minimum": 0.0
         },
+        "actor_select_timeout_ms": {
+          "description": "Deadline in milliseconds for choosing a node to start an actor on, further capped by the command's own deadline. Must be greater than 0. Defaults to 5000.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0.0
+        },
         "actor_start_notice_timeout_ms": {
           "description": "Timeout of one start notice to a waiting gateway worker. Unit is in milliseconds (default 2000, 100..=30000).",
           "type": [
@@ -2283,6 +2908,15 @@
           "format": "uint32",
           "minimum": 0.0
         },
+        "actor_stop_resend_ms": {
+          "description": "Wait in milliseconds before an unacknowledged stop command is sent to the actor's node again. Must be greater than 0 and should stay below `actor_stop_threshold`. Defaults to 5000.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0.0
+        },
         "actor_stop_threshold": {
           "description": "Maximum time for a node to acknowledge an actor's stop before the actor is considered lost. The engine resends an unacknowledged stop, and once the longer of this threshold and `node_lost_threshold`, plus a 5 second margin, has passed since the first stop it ends the actor's run as lost and moves on, as if the node were gone. Once the node acknowledges the stop, the actor may take as long as it needs to report stopped: the engine resends the stop once per `node_lost_threshold` to check that its node is still alive, and ends the run once the node is proven gone. It is also advertised to the node on connect as the time each actor is given to stop: a node shutting down drains its actors within its pool's eviction delay and period plus this budget, and RivetKit uses that sum as the default shutdown grace period.\n\nUnit is in milliseconds (default 30000, 30 seconds).",
           "type": [
@@ -2301,11 +2935,31 @@
           "format": "uint64",
           "minimum": 0.0
         },
+        "alarm_no_node_retry_base_ms": {
+          "description": "Initial wait in milliseconds before a due alarm is retried when no node in its pool is connected; the wait doubles per retry. Must be greater than 0 and at most `alarm_no_node_retry_max_ms`. Defaults to 1000.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0.0
+        },
+        "alarm_no_node_retry_max_ms": {
+          "description": "Maximum wait in milliseconds before a due alarm is retried when no node in its pool is connected. Must be at least `alarm_no_node_retry_base_ms`. Defaults to 30000.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0.0
+        },
         "backfill": {
           "description": "Legacy: the move of a namespace's actors from before volume groups into its group, which runs once per namespace upgraded from 3.0.",
           "default": {
+            "claim_retry_max_ms": null,
             "max_actor_attempts": null,
             "max_skipped": null,
+            "move_poll_interval_ms": null,
             "name_record_writes_in_flight": null,
             "page_size": null,
             "page_timeout_ms": null,
@@ -2332,6 +2986,15 @@
             }
           ]
         },
+        "gateway_acquire_timeout_ms": {
+          "description": "Maximum time in milliseconds a gateway HTTP request or WebSocket stream reopen waits for its target actor to become routable before failing. Initial WebSocket upgrades are also bounded by `gateway_websocket_open_timeout_ms`. Must be greater than 0. Defaults to 45000.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0.0
+        },
         "gateway_port": {
           "description": "Port for the new partition-backed gateway and node Hyper listener (default 6422).",
           "type": [
@@ -2339,6 +3002,24 @@
             "null"
           ],
           "format": "uint16",
+          "minimum": 0.0
+        },
+        "gateway_retry_backoff_base_ms": {
+          "description": "Initial wait in milliseconds before a gateway retries a refused request within the retry budget; the wait doubles per retry. Must be greater than 0 and at most `gateway_retry_backoff_max_ms`. Defaults to 25.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0.0
+        },
+        "gateway_retry_backoff_max_ms": {
+          "description": "Maximum wait in milliseconds between gateway retries of a refused request within the retry budget. Must be at least `gateway_retry_backoff_base_ms`. Defaults to 1000.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
           "minimum": 0.0
         },
         "gateway_retry_budget_max_tokens": {
@@ -2352,6 +3033,15 @@
         },
         "gateway_retry_budget_percent": {
           "description": "Retries of refused requests one gateway process allows, as a percentage of the requests it receives (default 10, 0..=100). A refused request past this budget fails with `guard.service_unavailable` and its retry hint, so the client owns the next attempt.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "minimum": 0.0
+        },
+        "gateway_retry_max_per_request": {
+          "description": "Maximum retries a gateway makes for one request refused due to overload, an interrupted read, or an in-progress legacy move before returning the refusal to the client. Set to 0 to disable these retries (unresolved worker-route retries remain bounded by the gateway retry budget and request deadline). Defaults to 4.",
           "type": [
             "integer",
             "null"
@@ -2378,7 +3068,7 @@
           "minimum": 0.0
         },
         "gateway_route_handles_capacity": {
-          "description": "Running actors one gateway process keeps a route handle for, each with one idle stream parked on the actor's envoy connection (default 1024, 0..=65536). Parked streams count against `pubsub.classes.gateway_http` on both workers, so keep this well below that cap. When full, a request to an actor without a handle routes by reading the actor; 0 turns route handles off.",
+          "description": "Running actors one gateway process keeps a route handle for, each with one idle stream parked on the actor's node connection (default 1024, 0..=65536). Parked streams count against `pubsub.classes.gateway_http` on both workers, so keep this well below that cap. When full, a request to an actor without a handle routes by reading the actor; 0 turns route handles off.",
           "type": [
             "integer",
             "null"
@@ -2413,8 +3103,35 @@
           "format": "uint",
           "minimum": 0.0
         },
+        "gateway_stream_retry_base_ms": {
+          "description": "Initial wait in milliseconds before a gateway reopens a failed stream to an actor's node; the wait doubles per attempt. Must be greater than 0 and at most `gateway_stream_retry_max_ms`. Defaults to 50.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0.0
+        },
+        "gateway_stream_retry_max_ms": {
+          "description": "Maximum wait in milliseconds before a gateway retries reopening a failed stream to an actor's node. Must be at least `gateway_stream_retry_base_ms`. Defaults to 500.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0.0
+        },
         "gateway_websocket_open_timeout_ms": {
           "description": "Time an actor WebSocket upgrade may wait for its actor, as while storage recovers after an engine restart. Past it the gateway accepts the upgrade and closes it with `guard.service_unavailable` and a retry hint, so a client without a connect timeout retries instead of waiting forever. Unit is in milliseconds (default 15000, 1000..=45000).",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0.0
+        },
+        "namespace_creating_status_ttl_ms": {
+          "description": "Lifetime in milliseconds of a cached status for a namespace that is still being created. Must be greater than 0. Defaults to 250.",
           "type": [
             "integer",
             "null"
@@ -2433,6 +3150,15 @@
         },
         "namespace_job_retry_max_ms": {
           "description": "The longest wait between two attempts of a namespace's fork, group archive or index write, in milliseconds (default 30000).",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0.0
+        },
+        "namespace_refresh_failure_cooldown_ms": {
+          "description": "Cooldown in milliseconds after a failed namespace status refresh before the next request attempts another background refresh. Must be greater than 0. Defaults to 1000.",
           "type": [
             "integer",
             "null"
@@ -2548,6 +3274,24 @@
           "format": "uint64",
           "minimum": 0.0
         },
+        "node_event_retry_base_ms": {
+          "description": "Initial wait in milliseconds before a node-reported actor event is retried after a refusal; the wait doubles per attempt within `node_event_delivery_timeout_ms`. Must be greater than 0 and at most `node_event_retry_max_ms`. Defaults to 10.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0.0
+        },
+        "node_event_retry_max_ms": {
+          "description": "Maximum wait in milliseconds for retrying delivery of a node-reported actor event after a refusal. Must be at least `node_event_retry_base_ms`. Defaults to 500.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0.0
+        },
         "node_index_flush_interval": {
           "description": "How often each engine process writes the heartbeats and actor counts of the nodes it holds to their pool's index, in one write per pool. A node's heartbeat becomes visible to allocation up to this long after its pong, so keep it well below the 15 second allocation window. Must be greater than 0.\n\nUnit is in milliseconds. Defaults to 1000.",
           "type": [
@@ -2584,8 +3328,17 @@
           "format": "uint64",
           "minimum": 0.0
         },
+        "node_missing_pool_warn_after_ms": {
+          "description": "Duration in milliseconds that node connects for one missing pool are refused before a warning is logged. Must be greater than 0. Defaults to 60000.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0.0
+        },
         "node_missing_pools_capacity": {
-          "description": "Pool names one process tracks while it refuses node connects because the pool does not exist (default 1024, 1..=65536). Refusals of one name that persist for a minute log one warning; when full, a new name is not tracked until a tracked one stops being refused.",
+          "description": "Pool names one process tracks while it refuses node connects because the pool does not exist (default 1024, 1..=65536). Refusals of one name that persist for `node_missing_pool_warn_after_ms` (default 60000 ms) log one warning; when full, a new name is not tracked until a tracked one stops being refused.",
           "type": [
             "integer",
             "null"
@@ -2601,6 +3354,24 @@
           ],
           "format": "int64"
         },
+        "node_queue_pressure_percent": {
+          "description": "Fill level of a node connection queue, as a percentage of its capacity, at which the queue reports pressure and logs a warning. Must be in 1..=100. Defaults to 90.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "minimum": 0.0
+        },
+        "node_queue_pressure_warn_interval_ms": {
+          "description": "Minimum interval in milliseconds between two pressure warnings for one node connection queue. Must be greater than 0. Defaults to 30000.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0.0
+        },
         "node_record_cache_capacity": {
           "description": "node records cached for routing fallbacks in one process (default 10000).",
           "type": [
@@ -2612,6 +3383,15 @@
         },
         "node_record_cache_ms": {
           "description": "Lifetime of a cached node record read on a routing fallback, in milliseconds (default 2000).",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0.0
+        },
+        "node_shutdown_close_timeout_ms": {
+          "description": "Maximum time in milliseconds a shutting-down node connection waits for its close frame to be queued. Must be greater than 0 and should stay below `runtime.guard_shutdown_duration`. Defaults to 5000.",
           "type": [
             "integer",
             "null"
@@ -2637,6 +3417,15 @@
           "format": "uint64",
           "minimum": 0.0
         },
+        "node_tunnel_end_timeout_ms": {
+          "description": "Maximum time in milliseconds a closing node connection waits for each gateway tunnel stream to end. Must be greater than 0. Defaults to 2000.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0.0
+        },
         "node_tunnel_queue_capacity": {
           "description": "Messages queued toward one gateway tunnel stream on a node connection (default 128, 1..=65536).",
           "type": [
@@ -2648,6 +3437,69 @@
         },
         "node_update_ping_interval": {
           "description": "Ping interval for node updates in milliseconds.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0.0
+        },
+        "sqlite_prefetch_max_actor_bytes": {
+          "description": "Maximum prefetched SQLite page bytes one actor may have in flight at once. Requested pages are never refused for prefetch. Must be greater than 0. Defaults to 4194304 (4 MiB).",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0.0
+        },
+        "sqlite_prefetch_max_opening_pages": {
+          "description": "Maximum number of 4 KiB SQLite pages prefetched ahead with the first read after a database opens. Must be greater than 0. Defaults to 512.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "minimum": 0.0
+        },
+        "sqlite_prefetch_max_reply_pages": {
+          "description": "Maximum number of 4 KiB SQLite pages (requested and prefetched combined) returned in one page-protocol reply. Must be greater than 0, and `sqlite_prefetch_max_reply_pages * 4096` must not exceed `sqlite_remote_max_response_bytes`. Defaults to 1024.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "minimum": 0.0
+        },
+        "sqlite_prefetch_sent_ttl_ms": {
+          "description": "Duration in milliseconds the server remembers which SQLite pages it already sent a client so it does not prefetch them again. Must be greater than 0. Defaults to 30000.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0.0
+        },
+        "sqlite_refusal_backoff_base_ms": {
+          "description": "Initial wait in milliseconds before retrying a remote SQLite request refused by storage (within `sqlite_refusal_budget_ms`); the wait doubles per refusal. Must be greater than 0 and at most `sqlite_refusal_backoff_max_ms`. Defaults to 25.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0.0
+        },
+        "sqlite_refusal_backoff_max_ms": {
+          "description": "Maximum wait in milliseconds between retries of a remote SQLite request refused by storage. Must be at least `sqlite_refusal_backoff_base_ms`. Defaults to 1000.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0.0
+        },
+        "sqlite_refusal_budget_ms": {
+          "description": "Maximum time in milliseconds a remote SQLite request retries retryable refusals from storage (such as a partition maintainer handoff or transient overload) before failing. Must be greater than 0. Defaults to 10000.",
           "type": [
             "integer",
             "null"
@@ -2764,13 +3616,21 @@
             "channel_queue_bytes": null,
             "channel_queue_frames": null,
             "channel_reply_queue_bytes": null,
+            "connect_timeout_ms": null,
             "incoming_channel_capacity": null,
+            "keep_alive_interval_ms": null,
+            "keep_alive_timeout_ms": null,
+            "max_concurrent_reset_streams": null,
+            "max_local_error_reset_streams": null,
+            "max_pending_accept_reset_streams": null,
             "outgoing_channel_capacity": null,
             "reply_queue_bytes": null,
             "request_connection_window_bytes": null,
             "request_connections": null,
             "request_stream_window_bytes": null,
             "server_connection_capacity": null,
+            "server_connection_window_bytes": null,
+            "server_stream_window_bytes": null,
             "stream_connection_window_bytes": null,
             "stream_connections": null,
             "stream_stream_window_bytes": null
@@ -2958,6 +3818,56 @@
           "format": "uint64",
           "minimum": 0.0
         },
+        "cluster_config_io_timeout_ms": {
+          "description": "Deadline in milliseconds for a single cluster-config object-store read or write. Must be greater than 0 and at most `cluster_config_operation_timeout_ms`. Defaults to 5000.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0.0
+        },
+        "cluster_config_operation_timeout_ms": {
+          "description": "Deadline in milliseconds for a full cluster-config bootstrap or CLI operation, including retries. Must be greater than 0 and at least `cluster_config_io_timeout_ms`. Defaults to 30000.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0.0
+        },
+        "cluster_config_refresh_interval_ms": {
+          "description": "Interval in milliseconds at which the cluster config follower reads the stored config, repairing lost change notifications. Must be greater than 0. Defaults to 60000.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0.0
+        },
+        "cluster_config_retry_ms": {
+          "description": "Wait in milliseconds after a failed cluster config read or an unresolved write readback before it is tried again. Must be greater than 0. Defaults to 1000.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0.0
+        },
+        "dns": {
+          "description": "Short-lived DNS cache shared by outbound HTTP and WebSocket clients.",
+          "default": {
+            "cache_capacity": null,
+            "cache_ttl_ms": null,
+            "max_concurrent_lookups": null,
+            "negative_cache_ttl_ms": null
+          },
+          "allOf": [
+            {
+              "$ref": "#/definitions/DnsConfig"
+            }
+          ]
+        },
         "force_shutdown_duration": {
           "description": "Time (in seconds) after which the engine process will forcibly exit after receiving SIGTERM. Must be greater than or equal to both worker_shutdown_duration and guard_shutdown_duration. Defaults to nine minutes and 50 seconds, allowing the storage stop wait, singleton handover and teardown reserve.",
           "type": [
@@ -2974,6 +3884,15 @@
             "null"
           ],
           "format": "uint32",
+          "minimum": 0.0
+        },
+        "service_restart_delay_ms": {
+          "description": "Wait in milliseconds before a failed, panicked or returned service is started again. Must be greater than 0. Defaults to 1000.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
           "minimum": 0.0
         },
         "worker_cpu_max": {
@@ -3146,7 +4065,8 @@
             "enabled": true,
             "max_disk_probes": 4,
             "missing_worker_ms": 120000,
-            "partitions_per_core": 2
+            "partitions_per_core": 2,
+            "planned_stop_missing_worker_ms": null
           },
           "allOf": [
             {
@@ -3203,14 +4123,23 @@
           "default": {
             "block_cache_bytes": null,
             "compacted_sst_bytes": null,
+            "compactor_commit_interval_ms": null,
+            "compactor_poll_interval_ms": null,
             "disk_cache_bytes": null,
             "disk_cache_directory": null,
             "disk_cache_on_compaction": null,
             "disk_cache_on_flush": null,
             "disk_cache_part_bytes": null,
             "l0_max_ssts": null,
+            "l0_sst_bytes": null,
+            "manifest_poll_interval_ms": null,
             "max_concurrent_compactions": null,
+            "max_partition_unflushed_bytes": null,
             "meta_cache_bytes": null,
+            "min_compaction_sources": null,
+            "reclaim_concurrency": null,
+            "reclaim_max_input_bytes": null,
+            "reclaim_min_interval_ms": null,
             "unflushed_budget_bytes": null
           },
           "allOf": [
@@ -3239,6 +4168,24 @@
           "format": "uint64",
           "minimum": 0.0
         },
+        "coordinator_max_requests": {
+          "description": "Maximum commands queued inside the partition coordinator state machine before new commands are refused as overloaded (distinct from `coordinator_request_capacity`, which bounds transport admission). Also bounds concurrent stop rounds. Must be greater than 0. Defaults to 128.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint",
+          "minimum": 0.0
+        },
+        "coordinator_operation_timeout_ms": {
+          "description": "Deadline in milliseconds for one partition coordinator manifest read, conditional write, or disk probe. Must be greater than 0 and should exceed the object store's conditional write latency. Defaults to 5000.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0.0
+        },
         "coordinator_request_capacity": {
           "description": "Exact coordinator subject capacity. Defaults to 256.",
           "type": [
@@ -3246,6 +4193,15 @@
             "null"
           ],
           "format": "uint",
+          "minimum": 0.0
+        },
+        "coordinator_retry_ms": {
+          "description": "Delay in milliseconds before the partition coordinator retries a failed manifest step or handoff. Must be greater than 0. Defaults to 100.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
           "minimum": 0.0
         },
         "durable_max_events_per_commit": {
@@ -3268,7 +4224,7 @@
           "minimum": 0.0
         },
         "events": {
-          "description": "The depot-wide events every storage worker polls: group forks and archives.",
+          "description": "Cluster-wide storage events every storage worker polls: group forks and archives.",
           "default": {
             "poll_interval_ms": null,
             "retained_rows": null,
@@ -3390,8 +4346,11 @@
             "max_open_volumes": null,
             "max_worker_open_volume_bytes": null,
             "max_worker_open_volumes": null,
+            "reopen_backoff_base_ms": null,
+            "reopen_backoff_max_ms": null,
             "request_capacity": null,
             "short_idle_close_ms": null,
+            "sweep_interval_ms": null,
             "volume_idle_close_ms": null
           },
           "allOf": [
@@ -3401,7 +4360,7 @@
           ]
         },
         "learning_deadline_ms": {
-          "description": "How long a partition replica-set change may stay in Learning before the coordinator aborts it and the partition returns to its old members. Defaults to one hour and must be at least 45 minutes. It counts from the phase's start, not from the learner's progress, so it must outlast the membership holder wait (15 minutes) plus the copy of the largest log suffix a learner may have to catch up.",
+          "description": "How long a partition replica-set change may stay in Learning before the coordinator aborts it and the partition returns to its old members. Defaults to one hour and must be at least `maintainer_membership_holder_wait_ms` plus 30 minutes (45 minutes by default). It counts from the phase's start, not from the learner's progress, so it must outlast the membership holder wait plus the copy of the largest log suffix a learner may have to catch up.",
           "type": [
             "integer",
             "null"
@@ -3437,6 +4396,7 @@
         "log_shard": {
           "description": "Optional overrides for the shard's disk, memory and operation bounds.",
           "default": {
+            "append_notice_delay_ms": null,
             "checkpoint_bytes": null,
             "checkpoint_timeout_ms": null,
             "disk_read_concurrency": null,
@@ -3451,15 +4411,21 @@
             "max_loaded_volumes": null,
             "max_memory_bytes": null,
             "max_memory_requests": null,
+            "max_notice_entry_bytes": null,
+            "max_notice_request_entry_bytes": null,
             "max_retained_payload_bytes": null,
             "max_retained_payload_bytes_per_volume": null,
             "max_write_bytes": null,
+            "notice_retry_base_ms": null,
+            "notice_retry_max_ms": null,
+            "notice_timeout_ms": null,
             "overload_retry_after_ms": null,
             "preallocate_segments": null,
             "recovery_timeout_ms": null,
             "release_idle_payloads_after_ms": null,
             "remove_segments_timeout_ms": null,
             "segment_bytes": null,
+            "slow_write_ms": null,
             "write_to_cold_at_disk_percent": null,
             "write_to_disk_timeout_ms": null
           },
@@ -3478,8 +4444,143 @@
           "format": "uint",
           "minimum": 0.0
         },
+        "maintainer_close_notice_wait_ms": {
+          "description": "Time in milliseconds a requested volume close waits for replica status notices confirming the writer's final appends before unloading decides which replicas may be forgotten. Should exceed `storage.log_shard.append_notice_delay_ms`. Must be greater than 0. Defaults to 500.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0.0
+        },
+        "maintainer_cold_batch_delay_ms": {
+          "description": "Coalescing window in milliseconds for grouping ready cold-store writes from different volumes into one flush pass. Set to 0 to start each pass immediately. Defaults to 10.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0.0
+        },
+        "maintainer_cold_io_timeout_ms": {
+          "description": "Deadline in milliseconds for cold-store reads, writes, and metadata operations by a partition maintainer. Must be greater than 0. Defaults to 60000.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0.0
+        },
+        "maintainer_cold_open_timeout_ms": {
+          "description": "Deadline in milliseconds for the object-store fencing and recovery steps that open a partition's cold store. Must be greater than 0. Defaults to 60000.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0.0
+        },
+        "maintainer_creation_retry_ms": {
+          "description": "Wait in milliseconds before resending an unacknowledged volume creation. Must exceed `maintainer_operation_timeout_ms`, so a retry never overlaps the attempt before it. Defaults to 60000.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0.0
+        },
+        "maintainer_delete_sweep_retry_ms": {
+          "description": "Delay in milliseconds before retrying a cold-store deletion sweep that was deferred because an active read session or hold pinned the data, when no hold-releasing store operation completes sooner. Must be greater than 0. Defaults to 60000.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0.0
+        },
+        "maintainer_group_read_max_backoff_ms": {
+          "description": "Maximum wait in milliseconds for the doubling backoff (starting from `maintainer_retry_ms`) between failed volume group record reads. Must be at least `maintainer_retry_ms`. Defaults to 30000.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0.0
+        },
+        "maintainer_holder_check_after_ms": {
+          "description": "Idle time in milliseconds after which a volume held by a known worker process starts periodic liveness checks on that holder, and the interval between checks. Setting this to at least `idle_unload_after_ms` (default 600000) disables holder checks so held volumes idle-unload normally. Must be greater than 0 and at most `maintainer_membership_holder_wait_ms`. Defaults to 300000.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0.0
+        },
         "maintainer_inbox_capacity": {
           "description": "Queued events one partition maintainer accepts before it rejects new requests as overloaded. Every volume open, read, apply and status notice for the partition passes through it, so a burst of actor starts on one partition needs room for several events per start. Must be positive. Defaults to 4096.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "minimum": 0.0
+        },
+        "maintainer_listing_page_size": {
+          "description": "Maximum volume replicas returned per page when the partition maintainer lists a log replica member. Must be greater than 0. Defaults to 128.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "minimum": 0.0
+        },
+        "maintainer_materialize_max_backoff_ms": {
+          "description": "Maximum wait in milliseconds for the doubling backoff (starting from `maintainer_retry_ms`) between failed fork image materialization copy attempts. Must be at least `maintainer_retry_ms`. Defaults to 60000.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0.0
+        },
+        "maintainer_max_cold_io_bytes": {
+          "description": "Maximum bytes of in-flight cold-store reads and writes one partition maintainer holds in memory at once. Must be at least 8396928 bytes (two 4 MiB cold reads plus 4 KiB keys and 64 B framing each). Defaults to 67108864 (64 MiB).",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0.0
+        },
+        "maintainer_max_delete_requests": {
+          "description": "Maximum volume deletion steps (delete claims, cold tombstone sweeps, and final replica forgets) one partition maintainer keeps in flight at once. Must be greater than 0. Defaults to 16.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "minimum": 0.0
+        },
+        "maintainer_max_delete_rows": {
+          "description": "Maximum filesystem row tombstones one partition maintainer processes in a single cold-store deletion sweep. Must be greater than 0. Defaults to 1024.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "minimum": 0.0
+        },
+        "maintainer_max_flush_records": {
+          "description": "Maximum volume records published in one partition filesystem cold-store flush, bounding the partition's unload rate to roughly this many volumes per flush upload. Must be greater than 0. Defaults to 1024.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "minimum": 0.0
+        },
+        "maintainer_max_forget_requests": {
+          "description": "Maximum unload forget requests one partition maintainer keeps in flight to log replicas at once. Must be greater than 0. Defaults to 32.",
           "type": [
             "integer",
             "null"
@@ -3496,8 +4597,44 @@
           "format": "uint32",
           "minimum": 0.0
         },
+        "maintainer_max_log_bytes": {
+          "description": "Maximum encoded bytes of unflushed maintainer log entries and pending log operations held in memory per partition before new operations are refused as overloaded until cold-store flushes trim the log. Must be greater than 0. Defaults to 16777216 (16 MiB).",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0.0
+        },
+        "maintainer_max_member_repair_loads": {
+          "description": "Maximum concurrent background reloads of missing log-replica members for loaded volumes on one partition. Set to 0 to disable background member reloads (missing members are then reloaded on the volume's next open). Defaults to 16.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "minimum": 0.0
+        },
+        "maintainer_max_pending_initial_bytes": {
+          "description": "Maximum total bytes of inline initial write payloads retained in memory across unacknowledged volume creations on one partition for retries. Opens past this budget create the volume empty and write initial data afterward. Must be at least 262144 (256 KiB), the largest initial write one creation carries. Defaults to 16777216 (16 MiB).",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0.0
+        },
         "maintainer_max_queued_opens": {
           "description": "Volume opens queued in one partition maintainer's inbox, not yet taken by its processing task, at which a new open is refused as overloaded at once instead of joining the inbox. Other inbox events do not count. Opens queued past this would mostly expire before admission. Must be positive. Defaults to 1024.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "minimum": 0.0
+        },
+        "maintainer_max_repairs": {
+          "description": "Maximum concurrent volume log recovery sessions one partition maintainer runs at once (for crash or membership repair). Must be greater than 0. Defaults to 4.",
           "type": [
             "integer",
             "null"
@@ -3514,8 +4651,215 @@
           "format": "uint32",
           "minimum": 0.0
         },
+        "maintainer_max_rows_per_pass": {
+          "description": "Maximum volume metadata rows one partition maintainer writes in a single cold-store pass. Must be greater than 0. Defaults to 128.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "minimum": 0.0
+        },
+        "maintainer_max_status_batch_volumes": {
+          "description": "Maximum volumes queried in one batched status request to a log replica member. Must be greater than 0. Defaults to 256.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "minimum": 0.0
+        },
+        "maintainer_max_status_requests": {
+          "description": "Maximum status requests one partition maintainer keeps in flight to log replica members at once. Must be greater than 0. Defaults to 16.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "minimum": 0.0
+        },
+        "maintainer_max_trim_requests": {
+          "description": "Maximum replica trim requests one partition maintainer keeps in flight at once, bounding how fast a burst of volume unloads drains. Must be greater than 0. Defaults to 512.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "minimum": 0.0
+        },
+        "maintainer_member_repair_max_backoff_ms": {
+          "description": "Maximum wait in milliseconds for the doubling backoff (starting from `maintainer_retry_ms`) between failed background reloads of a missing log-replica member. Must be at least `maintainer_retry_ms`. Defaults to 30000.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0.0
+        },
+        "maintainer_membership_holder_wait_ms": {
+          "description": "Maximum time in milliseconds a partition membership change waits for a held volume's active writer to adopt the new replica set before recovery claims the volume and fences that writer. Must be greater than 0, at least `maintainer_holder_check_after_ms` and `maintainer_repair_quiet_ms`, and `learning_deadline_ms` must be at least `maintainer_membership_holder_wait_ms + 1800000` (30 minutes). Defaults to 900000.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0.0
+        },
+        "maintainer_memtable_full_shed_after_ms": {
+          "description": "Duration in milliseconds a partition's cold-store memtable budget may stay full before queued reads and volume opens waiting behind store work are shed as overloaded (and further waiting reads and opens are refused at admission until space frees). Must be greater than 0. Defaults to 1000.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0.0
+        },
+        "maintainer_open_apply_lag_bytes": {
+          "description": "Estimated bytes of unapplied log entries past which opens of that volume are temporarily refused with a retry hint so the maintainer's apply can catch up. Must be greater than 0. Defaults to 67108864 (64 MiB).",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0.0
+        },
+        "maintainer_open_apply_stall_ms": {
+          "description": "Maximum time in milliseconds a lagging volume's apply may make no progress while opens are refused; after this, opens are admitted again and replay unapplied entries themselves. Set to 0 to never refuse opens for apply lag. Defaults to 5000.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0.0
+        },
+        "maintainer_operation_timeout_ms": {
+          "description": "Deadline in milliseconds for a single replica, coordinator, or store operation by a partition maintainer. Must be greater than 0 and less than `maintainer_creation_retry_ms`, so a retry never overlaps the prior attempt. Defaults to 5000.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0.0
+        },
+        "maintainer_repair_open_wait_ms": {
+          "description": "Maximum time in milliseconds a volume reopen waits behind an in-progress learner membership recovery before canceling that recovery so a slow learner cannot stall opens. Must be greater than 0. Defaults to 1000.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0.0
+        },
+        "maintainer_repair_quiet_ms": {
+          "description": "Quiet interval in milliseconds across which two fresh replica listings must observe unchanged client claims and log tails before a volume repair proceeds. Must be greater than 0 and at most `maintainer_membership_holder_wait_ms`. Defaults to 1000.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0.0
+        },
+        "maintainer_repair_timeout_ms": {
+          "description": "Deadline in milliseconds for one operator-initiated repair cycle of a volume. Must be greater than 0. Defaults to 60000.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0.0
+        },
+        "maintainer_retry_ms": {
+          "description": "Base delay in milliseconds before retrying a failed or refused partition maintainer step, and the base of doubling backoffs for member reloads, fork copies, and group reads. Must be greater than 0 and at most `maintainer_member_repair_max_backoff_ms`, `maintainer_materialize_max_backoff_ms`, and `maintainer_group_read_max_backoff_ms`. Defaults to 1000.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0.0
+        },
+        "maintainer_split_storage_timeout_ms": {
+          "description": "Deadline in milliseconds for a partition split's cold-store checkpoint or clone step; expiry fences the grant and waits for storage cleanup. Must be greater than 0. Defaults to 60000.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0.0
+        },
+        "maintainer_startup_readiness_sample_limit": {
+          "description": "Maximum number of sample volume names included in each unrecovered-partition readiness warning. Set to 0 to omit sample volume names. Defaults to 4.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint",
+          "minimum": 0.0
+        },
+        "maintainer_startup_readiness_warn_after_ms": {
+          "description": "Duration in milliseconds a partition may remain unrecovered after startup before readiness logs a warning. Must be greater than 0. Defaults to 120000.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0.0
+        },
+        "maintainer_startup_readiness_warn_interval_ms": {
+          "description": "Minimum interval in milliseconds between repeated readiness warnings for the same unrecovered partition. Must be greater than 0. Defaults to 60000.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0.0
+        },
+        "maintainer_status_poll_ms": {
+          "description": "Base interval in milliseconds between status polls for a loaded volume that needs an observation from its replicas. Must be greater than 0. Defaults to 2000.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0.0
+        },
+        "maintainer_stop_holder_wait_ms": {
+          "description": "Maximum time in milliseconds a membership change waits for a held volume's writer to adopt new members while this storage worker is stopping, replacing `maintainer_membership_holder_wait_ms`. Must be greater than 0. Defaults to 15000.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0.0
+        },
+        "maintainer_version_mismatch_hold_ms": {
+          "description": "Maximum time in milliseconds an apply or fork copy may hold a row whose data format version is newer than the current partition grant negotiated before the maintainer releases the grant so a new grant re-negotiates versions from updated topology. Must be greater than 0. Defaults to 30000.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0.0
+        },
+        "manifest_read_timeout_ms": {
+          "description": "Deadline in milliseconds for a storage worker supervisor's partition manifest read. Must be greater than 0 and should stay below `manifest_refresh_ms`. Defaults to 5000.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0.0
+        },
         "manifest_refresh_ms": {
           "description": "Fallback interval for re-reading the partition manifest. Routing misses and `NotMaintainer` replies refresh it at once. Defaults to 30 seconds.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0.0
+        },
+        "manifest_write_interval_ms": {
+          "description": "Minimum interval in milliseconds between partition manifest writes to object storage. Backends that rate-limit single-object mutations (such as GCS) require spacing; set to 0 to write immediately. Defaults to 1000 on GCS and 0 on other backends.",
           "type": [
             "integer",
             "null"
@@ -3587,7 +4931,7 @@
           "minimum": 0.0
         },
         "read_cursor_session_idle_ms": {
-          "description": "How long a session opened at the latest position stays registered after its last read, in milliseconds. An HTTP directory cursor resumes such a session between pages, and no client reopens it at its position, so a paging client keeps its cursor for this long between pages. Must be positive. Defaults to 30,000, the session lifetime.",
+          "description": "How long a session opened at the latest position stays registered after its last read, in milliseconds. An HTTP directory cursor resumes such a session between pages, and no client reopens it at its position, so a paging client keeps its cursor for this long between pages. Must be greater than 0 and at most `read_session_max_ms`. Defaults to `read_session_max_ms` (30000 ms by default).",
           "type": [
             "integer",
             "null"
@@ -3604,6 +4948,15 @@
           "format": "uint64",
           "minimum": 0.0
         },
+        "read_session_max_ms": {
+          "description": "Maximum lifetime in milliseconds of a filesystem read session, regardless of read activity; readers reopen expired sessions on their next read. Must be greater than 0 and at least both `read_session_idle_ms` and `read_cursor_session_idle_ms` (which defaults to this value). Defaults to 30000.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0.0
+        },
         "retire_on_sigterm": {
           "description": "Permanently retire this worker on SIGTERM once a live successor can serve alone.",
           "default": false,
@@ -3611,6 +4964,15 @@
         },
         "simulated_fs_read_cost_us": {
           "description": "Simulation only: processing time each filesystem read request costs a partition maintainer, in microseconds, spent on the simulated clock so a maintainer busy with reads queues them as a loaded one does. Unset in deployments, where real processing time passes on its own.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0.0
+        },
+        "startup_readiness_recheck_ms": {
+          "description": "Base delay in milliseconds between startup readiness checks waiting for every partition to recover (actual waits are jittered uniformly between this value and twice this value). Must be greater than 0. Defaults to 2500.",
           "type": [
             "integer",
             "null"
@@ -3701,14 +5063,115 @@
             }
           ]
         },
+        "topology_boot_timeout_ms": {
+          "description": "Maximum time in milliseconds a starting worker may take to register its topology lease before aborting startup. Must exceed 36000 ms (30000 ms lease TTL plus 2000 ms takeover grace, 1000 ms timestamp uncertainty, and 3000 ms safety margin). Defaults to 60000.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0.0
+        },
+        "topology_discovery_interval_ms": {
+          "description": "Interval in milliseconds between background storage worker discovery listings. Must be greater than 0. Defaults to 10000.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0.0
+        },
+        "topology_discovery_timeout_ms": {
+          "description": "Deadline in milliseconds for one full storage worker discovery listing. Must be greater than 0. Defaults to 5000.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0.0
+        },
+        "topology_endpoint_timeout_invalidate_after_ms": {
+          "description": "Minimum age in milliseconds since a cached worker endpoint was last confirmed before a request timeout evicts it. Set to 0 to evict on every timeout. Defaults to 5000.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0.0
+        },
+        "topology_heartbeat_attempt_ms": {
+          "description": "Delay in milliseconds before starting a parallel hedged heartbeat renewal write while an earlier attempt is still stalled in object storage. Must be greater than 0, and `topology_renew_interval_ms + topology_heartbeat_attempt_ms` must stay below 27000 ms. Defaults to 3000.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0.0
+        },
+        "topology_io_timeout_ms": {
+          "description": "Deadline in milliseconds for a single topology object-store read or write, and the retry delay after a failure. Must be greater than 0, `topology_renew_interval_ms + topology_io_timeout_ms` must stay below 27000 ms, and must not exceed `topology_watch_poll_interval_ms`. Defaults to 1000.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0.0
+        },
+        "topology_lookup_concurrency": {
+          "description": "Maximum concurrent object-store reads one process runs for worker endpoint lookups and heartbeat inspections (as distinct from `lookup_request_capacity`, which bounds admitted requests). Must be in 1..=64. Defaults to 32.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint",
+          "minimum": 0.0
+        },
+        "topology_lookup_ttl_ms": {
+          "description": "Cache lifetime in milliseconds for a missing worker lookup, and the minimum cache lifetime for a found worker endpoint (found endpoints otherwise stay cached until their lease expires). Must be greater than 0. Defaults to 2000.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0.0
+        },
+        "topology_renew_interval_ms": {
+          "description": "Interval in milliseconds between topology heartbeat lease renewals. Must be greater than 0, `topology_renew_interval_ms + topology_io_timeout_ms` and `topology_renew_interval_ms + topology_heartbeat_attempt_ms` must each stay below 27000 ms (30000 ms TTL minus 3000 ms safety margin), and `balancing.destination_stability_ms` must exceed `32000 + topology_renew_interval_ms`. Defaults to 3000.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0.0
+        },
+        "topology_watch_poll_interval_ms": {
+          "description": "Interval in milliseconds at which background crash-cleanup watches poll watched stateless workers' heartbeats (for example, to unload volumes left open by crashed processes). Must be greater than 0 and at least `topology_io_timeout_ms`. Defaults to 120000.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0.0
+        },
         "volume_client": {
           "default": {
+            "claim_attempts": null,
+            "claim_timeout_ms": null,
             "close_after_idle_ms": null,
+            "finish_recovery_timeout_ms": null,
+            "max_idle_releases": null,
+            "max_in_flight_appends": null,
             "max_loaded_volumes": null,
+            "max_memory_bytes": null,
+            "max_pending_writes": null,
             "max_requests": null,
             "max_volume_key_bytes": null,
             "open_timeout_ms": null,
             "payload_codec": null,
+            "quorum_timeout_ms": null,
+            "repair_backoff_base_ms": null,
+            "repair_backoff_max_ms": null,
+            "stall_timeout_ms": null,
             "sweep_interval_ms": null
           },
           "allOf": [
@@ -3837,12 +5300,57 @@
       "description": "Optional process ownership overrides; the volume client defines the resolved defaults.",
       "type": "object",
       "properties": {
+        "claim_attempts": {
+          "description": "Maximum claim rounds a volume open attempts before failing. Must be greater than 0. Defaults to 5.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "minimum": 0.0
+        },
+        "claim_timeout_ms": {
+          "description": "Deadline in milliseconds for one claim round against a volume's log replicas. Must be greater than 0. Defaults to 2000.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0.0
+        },
         "close_after_idle_ms": {
           "type": [
             "integer",
             "null"
           ],
           "format": "uint64",
+          "minimum": 0.0
+        },
+        "finish_recovery_timeout_ms": {
+          "description": "Deadline in milliseconds for a recovering client to finish replaying and committing unconfirmed tail entries to remaining log replicas. Must be greater than 0. Defaults to 10000.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0.0
+        },
+        "max_idle_releases": {
+          "description": "Maximum idle volumes released in a single volume-client sweep. Must be greater than 0. Defaults to 32.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint",
+          "minimum": 0.0
+        },
+        "max_in_flight_appends": {
+          "description": "Maximum write appends one volume keeps in flight per log replica. Must be greater than 0. Defaults to 16.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
           "minimum": 0.0
         },
         "max_loaded_volumes": {
@@ -3852,6 +5360,24 @@
             "null"
           ],
           "format": "uint",
+          "minimum": 0.0
+        },
+        "max_memory_bytes": {
+          "description": "Maximum queued write payload bytes one volume may buffer in memory. Must be greater than 0. Defaults to 67108864 (64 MiB).",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0.0
+        },
+        "max_pending_writes": {
+          "description": "Maximum queued writes one volume holds before refusing new writes. Must be greater than 0. Defaults to 1024.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
           "minimum": 0.0
         },
         "max_requests": {
@@ -3889,6 +5415,42 @@
               "type": "null"
             }
           ]
+        },
+        "quorum_timeout_ms": {
+          "description": "Deadline in milliseconds for a quorum of log replicas to acknowledge a write. Must be greater than 0. Defaults to 3000.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0.0
+        },
+        "repair_backoff_base_ms": {
+          "description": "Initial wait in milliseconds of the doubling backoff between failed replica repair attempts for a volume. Must be greater than 0 and at most `repair_backoff_max_ms`. Defaults to 50.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0.0
+        },
+        "repair_backoff_max_ms": {
+          "description": "Maximum wait in milliseconds of the doubling backoff between failed replica repair attempts for a volume. Must be at least `repair_backoff_base_ms`. Defaults to 3000.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0.0
+        },
+        "stall_timeout_ms": {
+          "description": "Maximum time in milliseconds a held volume may make no write progress before its client fails it. Must be greater than 0. Defaults to 30000.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0.0
         },
         "sweep_interval_ms": {
           "type": [

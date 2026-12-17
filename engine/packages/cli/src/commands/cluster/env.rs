@@ -83,14 +83,13 @@ impl Opts {
 	}
 }
 
-/// A connected pool: its cluster, region, build, allowlist and variables.
+/// A connected pool: its cluster, region, build and variables.
 struct Pool {
 	cloud: CloudClient,
 	cluster: String,
 	region: String,
 	name: String,
 	build_id: String,
-	cidr_allowlist: Vec<String>,
 	env: BTreeMap<String, EnvValue>,
 }
 
@@ -116,7 +115,6 @@ impl PoolArgs {
 			region,
 			name: self.pool,
 			build_id,
-			cidr_allowlist: pool.cidr_allowlist,
 			env: pool.env,
 		})
 	}
@@ -132,7 +130,6 @@ impl Pool {
 			&self.region,
 			&self.name,
 			&self.build_id,
-			&self.cidr_allowlist,
 			Some(&change.env),
 		)
 		.await?

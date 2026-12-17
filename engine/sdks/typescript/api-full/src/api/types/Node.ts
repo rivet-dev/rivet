@@ -17,6 +17,11 @@ export interface Node {
     lastPingTs: number;
     /** Whether the node is connected. */
     connected: boolean;
-    /** Whether the node is shutting down. */
+    /**
+     * Whether the node is shutting down. Use `stopping_ts`.
+     * @deprecated
+     */
     stopping: boolean;
+    /** When the node began shutting down, in Unix milliseconds. `null` while it is not shutting down. */
+    stoppingTs: number | null;
 }

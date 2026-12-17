@@ -17,12 +17,6 @@ pub struct Guard {
 	/// the peer to acknowledge the previous one, and a peer that delays its ACK holds it for
 	/// about 40 ms. That delay landed on every actor's first response.
 	pub tcp_nodelay: Option<bool>,
-	/// Timeout for resolving compute routes in milliseconds.
-	pub route_compute_timeout_ms: Option<u64>,
-	/// Timeout for guard-owned route authorization checks in milliseconds.
-	pub route_auth_check_timeout_ms: Option<u64>,
-	/// Timeout for pegboard actor route authorization checks in milliseconds.
-	pub route_pegboard_auth_check_timeout_ms: Option<u64>,
 	/// Interval in milliseconds at which Guard sends a ping frame on every client WebSocket.
 	/// Keeps idle connections alive through proxies that close quiet WebSockets, such as
 	/// Cloudflare's roughly 100 second idle timeout. Must be greater than 0. Defaults to
@@ -41,6 +35,32 @@ pub struct Guard {
 	/// dropped unread as soon as its response ends. Must be in
 	/// 1..=1048576. Defaults to 4096.
 	pub upload_drains_capacity: Option<usize>,
+	/// Maximum time in milliseconds Guard waits for in-flight HTTP connections to drain on
+	/// shutdown after closing its listener. Prevents a single slow or idle HTTP connection from
+	/// stalling shutdown until the process termination grace expires. Must be in 1..=600000.
+	/// Defaults to 30000 ms.
+	pub http_drain_timeout_ms: Option<u64>,
+	/// Target rate in WebSockets per second at which Guard staggers closing proxied client
+	/// WebSockets on shutdown so clients reconnect smoothly instead of creating a thundering
+	/// herd. Combined with `websocket_drain_max_duration_ms`, the effective stagger window is
+	/// `min(ceil(active_websockets * 1000 / websocket_drain_rate), websocket_drain_max_duration_ms)`.
+	/// Must be in 1..=1000000. Defaults to 500 WebSockets/sec.
+	pub websocket_drain_rate: Option<u64>,
+	/// Maximum duration in milliseconds over which Guard staggers closing proxied client
+	/// WebSockets on shutdown. Caps how long large pods spend closing sockets even when
+	/// `active_websockets / websocket_drain_rate` exceeds this bound. Set to 0 to close
+	/// immediately. Must be in 0..=300000. Defaults to 60000 ms.
+	pub websocket_drain_max_duration_ms: Option<u64>,
+	/// Maximum time in milliseconds spent flushing a shutdown close frame on each client or
+	/// upstream WebSocket so a wedged TCP peer cannot stall draining. Must be in 1..=60000.
+	/// Defaults to 2000 ms.
+	pub websocket_drain_close_timeout_ms: Option<u64>,
+	/// Extra grace in milliseconds beyond the staggered WebSocket drain window for close-frame
+	/// flushes and task exit before shutdown proceeds. Must be in 0..=60000. Defaults to 5000 ms.
+	pub websocket_drain_flush_grace_ms: Option<u64>,
+	/// Interval in milliseconds between progress logs while Guard is draining WebSockets on
+	/// shutdown. Must be in 1..=60000. Defaults to 5000 ms.
+	pub websocket_drain_progress_log_interval_ms: Option<u64>,
 }
 
 impl Guard {
@@ -56,6 +76,24 @@ impl Guard {
 		}
 		if !(1..=1_048_576).contains(&self.upload_drains_capacity()) {
 			bail!("guard.upload_drains_capacity must be in 1..=1048576");
+		}
+		if !(1..=600_000).contains(&self.http_drain_timeout_ms()) {
+			bail!("guard.http_drain_timeout_ms must be in 1..=600000");
+		}
+		if !(1..=1_000_000).contains(&self.websocket_drain_rate()) {
+			bail!("guard.websocket_drain_rate must be in 1..=1000000");
+		}
+		if self.websocket_drain_max_duration_ms() > 300_000 {
+			bail!("guard.websocket_drain_max_duration_ms must be in 0..=300000");
+		}
+		if !(1..=60_000).contains(&self.websocket_drain_close_timeout_ms()) {
+			bail!("guard.websocket_drain_close_timeout_ms must be in 1..=60000");
+		}
+		if self.websocket_drain_flush_grace_ms() > 60_000 {
+			bail!("guard.websocket_drain_flush_grace_ms must be in 0..=60000");
+		}
+		if !(1..=60_000).contains(&self.websocket_drain_progress_log_interval_ms()) {
+			bail!("guard.websocket_drain_progress_log_interval_ms must be in 1..=60000");
 		}
 
 		Ok(())
@@ -73,18 +111,6 @@ impl Guard {
 		self.tcp_nodelay.unwrap_or(true)
 	}
 
-	pub fn route_compute_timeout(&self) -> std::time::Duration {
-		std::time::Duration::from_millis(self.route_compute_timeout_ms.unwrap_or(10_000))
-	}
-
-	pub fn route_auth_check_timeout(&self) -> std::time::Duration {
-		std::time::Duration::from_millis(self.route_auth_check_timeout_ms.unwrap_or(5_000))
-	}
-
-	pub fn route_pegboard_auth_check_timeout(&self) -> std::time::Duration {
-		std::time::Duration::from_millis(self.route_pegboard_auth_check_timeout_ms.unwrap_or(5_000))
-	}
-
 	pub fn websocket_keepalive_interval_ms(&self) -> u64 {
 		self.websocket_keepalive_interval_ms.unwrap_or(30_000)
 	}
@@ -99,5 +125,30 @@ impl Guard {
 
 	pub fn upload_drains_capacity(&self) -> usize {
 		self.upload_drains_capacity.unwrap_or(4_096)
+	}
+
+	pub fn http_drain_timeout_ms(&self) -> u64 {
+		self.http_drain_timeout_ms.unwrap_or(30_000)
+	}
+
+	pub fn websocket_drain_rate(&self) -> u64 {
+		self.websocket_drain_rate.unwrap_or(500)
+	}
+
+	pub fn websocket_drain_max_duration_ms(&self) -> u64 {
+		self.websocket_drain_max_duration_ms.unwrap_or(60_000)
+	}
+
+	pub fn websocket_drain_close_timeout_ms(&self) -> u64 {
+		self.websocket_drain_close_timeout_ms.unwrap_or(2_000)
+	}
+
+	pub fn websocket_drain_flush_grace_ms(&self) -> u64 {
+		self.websocket_drain_flush_grace_ms.unwrap_or(5_000)
+	}
+
+	pub fn websocket_drain_progress_log_interval_ms(&self) -> u64 {
+		self.websocket_drain_progress_log_interval_ms
+			.unwrap_or(5_000)
 	}
 }

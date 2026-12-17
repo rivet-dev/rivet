@@ -41,6 +41,9 @@ pub(crate) static TABLET_VOLUME_OPEN_REJECTED: Discard = Discard;
 pub(crate) static TABLET_MAINTAINER_FENCES: Discard = Discard;
 pub(crate) static TABLET_FS_OPEN_APPLY_WAITS: Discard = Discard;
 pub(crate) static TABLET_UNLOAD_FORGETS: Discard = Discard;
+pub(crate) static TABLET_ORPHAN_FORGETS: Discard = Discard;
+pub(crate) static TABLET_LEFTOVER_KEPT: Discard = Discard;
+pub(crate) static TABLET_EMPTY_VOLUME_RELEASES: Discard = Discard;
 pub(crate) static TABLET_VOLUME_OPEN_EXPIRED: Discard = Discard;
 pub(crate) static TABLET_VOLUME_OPEN_NO_QUORUM: Discard = Discard;
 

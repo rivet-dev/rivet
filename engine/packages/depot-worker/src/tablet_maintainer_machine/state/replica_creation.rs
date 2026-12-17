@@ -76,7 +76,7 @@ impl LoadedVolume {
 			.find_map(|replica| replica.creation.clone())
 			.or_else(|| {
 				self.stored_row
-					.as_deref()
+					.as_record()
 					.or(self.unacknowledged_cold_open.as_deref())
 					.and_then(|row| encode(row, version))
 			})
@@ -103,7 +103,7 @@ pub(crate) fn newer(state: &MaintainerState, key: &VolumeLogKey) -> Option<Volum
 /// The incarnation's ordering epoch, when its stored record, this lifetime's creation or its
 /// replicas' creation evidence carries one.
 pub(crate) fn known_epoch(volume: &LoadedVolume) -> Option<u64> {
-	if let Some(row) = volume.stored_row.as_deref() {
+	if let Some(row) = volume.stored_row.as_record() {
 		return Some(row.incarnation_epoch);
 	}
 	if let Some(creation) = &volume.creation {
@@ -134,7 +134,11 @@ fn creation_acknowledged(state: &MaintainerState, volume: &LoadedVolume) -> bool
 	if let Some(creation) = &volume.creation {
 		return creation.acknowledged;
 	}
-	volume.stored_row.is_some() || acknowledged(state, volume)
+	let has_stored_row = match &volume.stored_row {
+		super::StoredRow::Present(_) => true,
+		super::StoredRow::Unknown | super::StoredRow::Absent | super::StoredRow::Lost => false,
+	};
+	has_stored_row || acknowledged(state, volume)
 }
 
 /// Whether `volume`'s creation was acknowledged: a quorum of its replicas holds creation

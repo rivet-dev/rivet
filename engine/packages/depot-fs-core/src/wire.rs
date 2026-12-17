@@ -7,17 +7,10 @@ use crate::{
 use rivet_data::generated::shared_depot_fs_read_v2 as wire;
 
 /// Shared default bounds for native and simulated snapshot readers.
-/// Read sessions one tablet holds at once. A held session retains about 1.2 KiB of maintainer
-/// heap (`filesystem_session_memory` in depot-worker), so this holds under 20 MiB per tablet.
-pub const DEFAULT_MAX_SESSIONS: usize = 16_384;
-pub const DEFAULT_READ_SESSION_MS: u64 = 30_000;
-/// How long a read session stays registered after its last read. Each read extends it, up to
-/// the session's lifetime, so sessions track volumes being read rather than volumes open.
-pub const DEFAULT_READ_SESSION_IDLE_MS: u64 = 2_000;
-/// The idle timeout of a session opened at the latest position. Nothing reopens such a session
-/// at its position, and an HTTP directory cursor resumes it between pages, so it keeps the
-/// session lifetime as its idle timeout.
-pub const DEFAULT_LATEST_SESSION_IDLE_MS: u64 = DEFAULT_READ_SESSION_MS;
+pub use rivet_config_defaults::read_session::{
+	DEFAULT_LATEST_SESSION_IDLE_MS, DEFAULT_MAX_SESSIONS, DEFAULT_READ_SESSION_IDLE_MS,
+	DEFAULT_READ_SESSION_MS,
+};
 pub const DEFAULT_MAX_READ_ROWS: usize = 1024;
 pub const DEFAULT_MAX_READ_BYTES: usize = 4 * 1024 * 1024;
 /// Most rows one KV prefetch of an open returns: one page, as the opening scans them. A

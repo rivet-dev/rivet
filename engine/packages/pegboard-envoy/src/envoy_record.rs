@@ -66,7 +66,8 @@ impl RecordState {
 				.as_ref()
 				.map_or(now_unix_ms, |stored| stored.create_unix_ms),
 			heartbeat_unix_ms: now_unix_ms,
-			stopping: false,
+			stopping_unix_ms: None,
+			drained_unix_ms: None,
 			connected: true,
 		};
 		Self {

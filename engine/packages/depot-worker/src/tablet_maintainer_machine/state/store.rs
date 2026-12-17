@@ -226,6 +226,22 @@ impl StoreQueue {
 		!self.index.loads.is_empty()
 	}
 
+	/// Whether any store work naming this exact volume incarnation is queued.
+	pub(crate) fn has_incarnation_work(&self, key: &depot_types::VolumeLogKey) -> bool {
+		self.index.loads.contains_key(key)
+			|| self.index.applies.contains_key(key)
+			|| self.index.unload_reads.contains_key(key)
+			|| self.index.sweeps.contains_key(key)
+			|| self.work.iter().any(|work| {
+				matches!(
+					work,
+					StoreWork::ForkPinPass { key: work_key }
+						| StoreWork::ReadDeleteRow { key: work_key }
+						if work_key == key
+				)
+			})
+	}
+
 	/// Whether a filesystem apply or load of any incarnation of `volume_key` is queued.
 	pub(crate) fn has_keyed_work(&self, volume_key: &depot_types::VolumeKey) -> bool {
 		let incarnations = super::incarnations(volume_key);

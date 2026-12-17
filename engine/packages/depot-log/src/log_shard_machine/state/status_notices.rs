@@ -52,13 +52,6 @@ use std::collections::{BTreeMap, BTreeSet};
 /// Most notices in one request to one maintainer worker.
 pub(crate) const MAX_NOTICES_PER_REQUEST: usize = 256;
 
-/// Backoff after the first failed notice to a maintainer worker.
-const NOTICE_RETRY_BASE_MS: u64 = 500;
-
-/// Longest backoff between notices to a maintainer worker that keeps failing, so a worker
-/// that is gone costs one request per this interval until the routing view drops it.
-const NOTICE_RETRY_MAX_MS: u64 = 30_000;
-
 /// The backoff of a maintainer worker whose last notice failed.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 struct NoticeBackoff {
@@ -627,9 +620,11 @@ fn finish(
 			until_boot_ms: None,
 			failures: 0,
 		});
-	let wait = NOTICE_RETRY_BASE_MS
+	let wait = state
+		.config
+		.notice_retry_base_ms
 		.saturating_mul(1 << backoff.failures.min(16))
-		.min(NOTICE_RETRY_MAX_MS);
+		.min(state.config.notice_retry_max_ms);
 	backoff.failures = backoff.failures.saturating_add(1);
 	backoff.until_boot_ms = Some(now_boot_ms.saturating_add(wait));
 	changed(state, resend);

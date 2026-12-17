@@ -19,9 +19,6 @@ use std::time::Duration;
 
 use crate::keys::partition::V2MigratorVolume;
 
-/// How long a V2 public API call may take.
-const V2_API_TIMEOUT: Duration = Duration::from_secs(15);
-
 /// Largest V2 public API response read.
 const V2_API_RESPONSE_LIMIT_BYTES: usize = 1024 * 1024;
 
@@ -104,7 +101,8 @@ pub async fn api_with_headers(
 	*request.headers_mut() = headers;
 
 	let clock = ctx.env().clock();
-	let deadline = rivet_env::deadline_after(clock.as_ref(), V2_API_TIMEOUT)?;
+	let timeout = Duration::from_millis(config.api_timeout_ms());
+	let deadline = rivet_env::deadline_after(clock.as_ref(), timeout)?;
 	let read = async {
 		let response = ctx.operator_http().execute(request).await?;
 		let (parts, mut body) = response.into_parts();

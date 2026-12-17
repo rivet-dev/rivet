@@ -73,6 +73,14 @@ pub struct PeerTransport {
 	pub request_stream_window_bytes: u32,
 	pub stream_connection_window_bytes: u32,
 	pub stream_stream_window_bytes: u32,
+	/// How long a peer client waits for a TCP connection to a peer.
+	pub connect_timeout: Duration,
+	pub keep_alive_interval: Duration,
+	pub keep_alive_timeout: Duration,
+	/// Defaults to `PEER_MAX_CONCURRENT_RESET_STREAMS`.
+	pub max_concurrent_reset_streams: usize,
+	/// Defaults to `PEER_MAX_LOCAL_ERROR_RESET_STREAMS`.
+	pub max_local_error_reset_streams: usize,
 }
 
 impl Default for PeerTransport {
@@ -84,6 +92,42 @@ impl Default for PeerTransport {
 			request_stream_window_bytes: 4 * 1024 * 1024,
 			stream_connection_window_bytes: PEER_CONNECTION_WINDOW_BYTES,
 			stream_stream_window_bytes: 1024 * 1024,
+			connect_timeout: PEER_CONNECT_TIMEOUT,
+			keep_alive_interval: PEER_KEEP_ALIVE_INTERVAL,
+			keep_alive_timeout: PEER_KEEP_ALIVE_TIMEOUT,
+			max_concurrent_reset_streams: PEER_MAX_CONCURRENT_RESET_STREAMS,
+			max_local_error_reset_streams: PEER_MAX_LOCAL_ERROR_RESET_STREAMS,
+		}
+	}
+}
+
+/// Settings of the peer HTTP server, which serves every request and stream from other workers.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PeerServer {
+	/// TCP connections the server holds at once; it closes further connections at accept.
+	pub connection_capacity: usize,
+	pub keep_alive_interval: Duration,
+	pub keep_alive_timeout: Duration,
+	/// Defaults to `PEER_MAX_PENDING_ACCEPT_RESET_STREAMS`.
+	pub max_pending_accept_reset_streams: usize,
+	/// Defaults to `PEER_MAX_LOCAL_ERROR_RESET_STREAMS`.
+	pub max_local_error_reset_streams: usize,
+	/// Defaults to `PEER_CONNECTION_WINDOW_BYTES`.
+	pub connection_window_bytes: u32,
+	/// Defaults to `PEER_STREAM_WINDOW_BYTES`.
+	pub stream_window_bytes: u32,
+}
+
+impl Default for PeerServer {
+	fn default() -> Self {
+		Self {
+			connection_capacity: 8192,
+			keep_alive_interval: PEER_KEEP_ALIVE_INTERVAL,
+			keep_alive_timeout: PEER_KEEP_ALIVE_TIMEOUT,
+			max_pending_accept_reset_streams: PEER_MAX_PENDING_ACCEPT_RESET_STREAMS,
+			max_local_error_reset_streams: PEER_MAX_LOCAL_ERROR_RESET_STREAMS,
+			connection_window_bytes: PEER_CONNECTION_WINDOW_BYTES,
+			stream_window_bytes: PEER_STREAM_WINDOW_BYTES,
 		}
 	}
 }
@@ -118,6 +162,7 @@ impl PeerHttpClient {
 			.map(|_| {
 				peer_client(
 					PeerLane::Request,
+					transport,
 					transport.request_connection_window_bytes,
 					transport.request_stream_window_bytes,
 				)
@@ -127,6 +172,7 @@ impl PeerHttpClient {
 			.map(|_| {
 				peer_client(
 					PeerLane::Stream,
+					transport,
 					transport.stream_connection_window_bytes,
 					transport.stream_stream_window_bytes,
 				)
@@ -162,7 +208,13 @@ impl PeerHttpClient {
 }
 
 /// How long a peer client waits for a TCP connection to a peer.
-const PEER_CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+const PEER_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// How often both ends of an idle peer connection send an HTTP/2 keepalive ping.
+const PEER_KEEP_ALIVE_INTERVAL: Duration = Duration::from_secs(30);
+
+/// How long a keepalive ping waits for its acknowledgement before the connection is closed.
+const PEER_KEEP_ALIVE_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Locally reset streams a peer client remembers, so DATA a peer sent before it saw the reset is
 /// ignored.
@@ -181,13 +233,14 @@ const PEER_MAX_CONCURRENT_RESET_STREAMS: usize = 8_192;
 /// One peer HTTP/2 client, which keeps a single connection to each peer.
 fn peer_client(
 	lane: PeerLane,
+	transport: &PeerTransport,
 	connection_window_bytes: u32,
 	stream_window_bytes: u32,
 ) -> PeerClient {
 	let mut http = HttpConnector::new();
 	// A blackholed peer would otherwise hold a connection attempt for the kernel's SYN retry
 	// budget, about two minutes.
-	http.set_connect_timeout(Some(PEER_CONNECT_TIMEOUT));
+	http.set_connect_timeout(Some(transport.connect_timeout));
 	// Peer streams carry small packets, which Nagle's algorithm would hold for an ACK.
 	http.set_nodelay(true);
 
@@ -195,12 +248,12 @@ fn peer_client(
 		.timer(TokioTimer::new())
 		.pool_timer(TokioTimer::new())
 		.http2_only(true)
-		.http2_keep_alive_interval(Duration::from_secs(30))
-		.http2_keep_alive_timeout(Duration::from_secs(10))
+		.http2_keep_alive_interval(transport.keep_alive_interval)
+		.http2_keep_alive_timeout(transport.keep_alive_timeout)
 		.http2_initial_connection_window_size(connection_window_bytes)
 		.http2_initial_stream_window_size(stream_window_bytes)
-		.http2_max_concurrent_reset_streams(PEER_MAX_CONCURRENT_RESET_STREAMS)
-		.http2_max_local_error_reset_streams(PEER_MAX_LOCAL_ERROR_RESET_STREAMS)
+		.http2_max_concurrent_reset_streams(transport.max_concurrent_reset_streams)
+		.http2_max_local_error_reset_streams(transport.max_local_error_reset_streams)
 		.build(PeerConnector { http, lane })
 }
 
@@ -300,34 +353,34 @@ impl HttpClient for PeerHttpClient {
 
 pub struct AxumServer;
 
-/// An HTTP listener with a configurable process connection limit.
+/// An HTTP listener with configured peer server settings.
 pub struct BoundedAxumServer {
-	capacity: usize,
+	settings: PeerServer,
 }
 
 impl AxumServer {
-	pub fn with_connection_capacity(capacity: usize) -> BoundedAxumServer {
-		BoundedAxumServer { capacity }
+	pub fn with_settings(settings: PeerServer) -> BoundedAxumServer {
+		BoundedAxumServer { settings }
 	}
 }
 
-struct Listener(tokio::net::TcpListener, usize);
+struct Listener(tokio::net::TcpListener, PeerServer);
 
 impl HttpServer for AxumServer {
 	fn bind(&self, address: SocketAddr) -> HttpFuture<'_, Box<dyn HttpListener>> {
 		Box::pin(async move {
 			let listener = tokio::net::TcpListener::bind(address).await?;
-			Ok(Box::new(Listener(listener, 8192)) as Box<dyn HttpListener>)
+			Ok(Box::new(Listener(listener, PeerServer::default())) as Box<dyn HttpListener>)
 		})
 	}
 }
 
 impl HttpServer for BoundedAxumServer {
 	fn bind(&self, address: SocketAddr) -> HttpFuture<'_, Box<dyn HttpListener>> {
-		let capacity = self.capacity;
+		let settings = self.settings.clone();
 		Box::pin(async move {
 			let listener = tokio::net::TcpListener::bind(address).await?;
-			Ok(Box::new(Listener(listener, capacity)) as Box<dyn HttpListener>)
+			Ok(Box::new(Listener(listener, settings)) as Box<dyn HttpListener>)
 		})
 	}
 }
@@ -342,14 +395,7 @@ impl HttpListener for Listener {
 		router: axum::Router,
 		shutdown: ShutdownFuture,
 	) -> HttpFuture<'static, ()> {
-		Box::pin(serve(
-			self.0,
-			router,
-			shutdown,
-			Duration::from_secs(30),
-			Duration::from_secs(10),
-			self.1,
-		))
+		Box::pin(serve(self.0, router, shutdown, self.1))
 	}
 
 	fn serve_connections(
@@ -420,9 +466,7 @@ async fn serve(
 	listener: tokio::net::TcpListener,
 	router: axum::Router,
 	mut shutdown: ShutdownFuture,
-	keep_alive_interval: Duration,
-	keep_alive_timeout: Duration,
-	capacity: usize,
+	settings: PeerServer,
 ) -> Result<()> {
 	use hyper_util::{
 		rt::{TokioExecutor, TokioIo, TokioTimer},
@@ -436,8 +480,8 @@ async fn serve(
 	builder
 		.http2()
 		.timer(TokioTimer::new())
-		.keep_alive_interval(keep_alive_interval)
-		.keep_alive_timeout(keep_alive_timeout)
+		.keep_alive_interval(settings.keep_alive_interval)
+		.keep_alive_timeout(settings.keep_alive_timeout)
 		// UPS bounds incoming/outgoing operations and rejects excess work at admission.
 		// A second, smaller H2 stream limit silently queues dependency RPCs behind
 		// long-lived waits on the same peer connection, preventing those waits from
@@ -445,11 +489,12 @@ async fn serve(
 		.max_concurrent_streams(None)
 		// Stream reset limits and the connection window keep h2's abuse guards from
 		// closing a peer connection that every request between two workers shares.
-		.max_pending_accept_reset_streams(PEER_MAX_PENDING_ACCEPT_RESET_STREAMS)
-		.max_local_error_reset_streams(PEER_MAX_LOCAL_ERROR_RESET_STREAMS)
-		.initial_connection_window_size(PEER_CONNECTION_WINDOW_BYTES)
-		.initial_stream_window_size(PEER_STREAM_WINDOW_BYTES);
+		.max_pending_accept_reset_streams(settings.max_pending_accept_reset_streams)
+		.max_local_error_reset_streams(settings.max_local_error_reset_streams)
+		.initial_connection_window_size(settings.connection_window_bytes)
+		.initial_stream_window_size(settings.stream_window_bytes);
 	let graceful = GracefulShutdown::new();
+	let capacity = settings.connection_capacity;
 	let mut connections = tokio::task::JoinSet::new();
 	let slots = std::sync::Arc::new(tokio::sync::Semaphore::new(capacity));
 	let _capacity = SERVER_CONNECTIONS_CAPACITY.add_guard(capacity as i64);

@@ -12,7 +12,7 @@ use crate::index;
 use crate::keys::{self, ups::ActorStartNoticeSubject};
 use crate::migrate_from_v2;
 use crate::wire;
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use bytes::Bytes;
 use depot_worker::command::{KvHandle, Transaction};
 use rivet_data::families::VersionFamily;
@@ -37,18 +37,6 @@ use std::time::Duration;
 use vbare::Versioned;
 use xxhash_rust::xxh3::Xxh3;
 
-/// The acknowledgement an envoy connection sends after queueing routed commands on its socket.
-pub const COMMANDS_ACK: &[u8] = b"ok";
-
-/// The answer of an envoy connection that refused routed commands because they name another
-/// volume group than its namespace's: the allocation addressed an envoy of another namespace,
-/// whose actor may have the same id. Nothing was queued, so the send failed.
-pub const COMMANDS_REFUSED_FOREIGN_GROUP: &[u8] = b"foreign_group";
-
-/// The acknowledgement an envoy connection sends once the actor database volume it holds has a
-/// committed entry of its own claim at its tail, so the volume's members prove the tail.
-pub const TAIL_PROVEN_ACK: &[u8] = b"tail proven";
-
 /// The first envoy protocol version that carries [`p::ToEnvoySqliteProveTail`].
 const PROVE_TAIL_MIN_PROTOCOL_VERSION: u16 = 9;
 
@@ -60,10 +48,12 @@ const PROVE_TAIL_STEP_MARGIN_MS: u64 = 2_500;
 /// append a realistic chance.
 pub(super) const PROVE_TAIL_MIN_BUDGET_MS: u64 = 1_000;
 
-/// The wait before an effect's first retry.
-const EFFECT_BACKOFF_BASE_MS: u64 = 250;
-/// The longest wait between two attempts of one effect.
-const EFFECT_BACKOFF_MAX_MS: u64 = 30_000;
+/// Default backoff for retried actor effects when no config override is supplied.
+pub(crate) const DEFAULT_EFFECT_BACKOFF: crate::actor_machine::RetryBackoff =
+	crate::actor_machine::RetryBackoff {
+		base_ms: rivet_config::config::pegboard::DEFAULT_ACTOR_EFFECT_BACKOFF_BASE_MS,
+		max_ms: rivet_config::config::pegboard::DEFAULT_ACTOR_EFFECT_BACKOFF_MAX_MS,
+	};
 /// How many refusals in a row of one report or effect pass before the first warning, and how
 /// many pass between warnings after it. A refusal is load shedding the state machine recovers
 /// from on its own, so only a long run of them is worth a warning.
@@ -72,10 +62,6 @@ const REFUSALS_WARN_EVERY: u32 = 10;
 /// The longest one refusal's hint holds back a report's redelivery, so a large hint never
 /// spends the report's whole deadline on one wait.
 const REPORT_REFUSAL_HINT_MAX_MS: u64 = 1_000;
-
-/// How long envoy selection may take before the event fails. Every event of the actor waits
-/// behind it, so it is short; the caller retries.
-const SELECT_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// How many refusals in a row of one fork step pass before they are logged as a warning.
 const FORK_REFUSALS_WARN_AFTER: u32 = 16;
@@ -168,6 +154,18 @@ impl std::fmt::Display for HostWithoutForks {
 }
 
 impl std::error::Error for HostWithoutForks {}
+
+/// The envoy's connection refused a start because the envoy is stopping, so nothing was queued.
+#[derive(Debug)]
+struct EnvoyStopping;
+
+impl std::fmt::Display for EnvoyStopping {
+	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+		f.write_str("the envoy is stopping and refused the actor start")
+	}
+}
+
+impl std::error::Error for EnvoyStopping {}
 
 #[derive(Clone)]
 pub struct Executor {
@@ -384,7 +382,7 @@ impl Executor {
 				Ok(())
 			}
 			EnvoyCheck::Lost => self.report_check(epoch, true).await,
-			EnvoyCheck::Draining => self.report_check(epoch, false).await,
+			EnvoyCheck::Stopping => self.report_check(epoch, false).await,
 		}
 	}
 
@@ -549,12 +547,16 @@ fn retryable_allocation_error(error: &anyhow::Error) -> bool {
 
 /// All timers in one alarm batch share this absolute cutoff, leaving a second for the
 /// owning actor command to persist its retry even when nested reads use their whole budget.
+/// Envoy selection takes at most `select_timeout_ms` (`pegboard.actor_select_timeout_ms`)
+/// before the event fails. Every event of the actor waits behind it, so it is short; the caller
+/// retries.
 fn allocation_deadline(
 	now_boot_ms: u64,
 	command_deadline_boot_ms: u64,
 	durable_retry: bool,
+	select_timeout_ms: u64,
 ) -> u64 {
-	let limit = now_boot_ms.saturating_add(SELECT_TIMEOUT.as_millis() as u64);
+	let limit = now_boot_ms.saturating_add(select_timeout_ms);
 	if durable_retry {
 		limit.min(command_deadline_boot_ms.saturating_sub(1_000))
 	} else {
@@ -1156,8 +1158,7 @@ async fn ask_holder_to_prove_tail(
 				Duration::from_millis(remaining_ms),
 			)
 			.await?;
-		ensure!(ack.as_ref() == TAIL_PROVEN_ACK, "unexpected tail proof ack");
-		anyhow::Ok(())
+		crate::envoy_protocol::tail_proven(&payload, &ack)
 	}
 	.await;
 	match result {
@@ -1362,11 +1363,7 @@ impl rivet_state_machine_durable::Executor<ActorStateMachine> for Executor {
 	) -> Pin<Box<dyn Future<Output = Result<Preparation>> + Send + 'a>> {
 		Box::pin(async move {
 			let pegboard_config = self.ctx.config().pegboard();
-			let start_threshold_ms = pegboard_config.actor_start_threshold();
-			let stop_threshold_ms = pegboard_config.actor_stop_threshold();
-			let start_waiters_capacity = pegboard_config.actor_start_waiters_capacity();
-			let envoy_lost_threshold_ms = pegboard_config.envoy_lost_threshold();
-			let alarm_ack_timeout_ms = pegboard_config.alarm_ack_timeout_ms();
+			let configured = Preparation::from_config(pegboard_config);
 			let write_version = self.db.write_version(VersionFamily::PEGBOARD_ACTOR)?;
 			let create_placement = self.create_placement(event).await?;
 			let fork_reset = self
@@ -1401,14 +1398,10 @@ impl rivet_state_machine_durable::Executor<ActorStateMachine> for Executor {
 			{
 				return Ok(Preparation {
 					selection: Selection::NoAnswer,
-					start_threshold_ms,
-					stop_threshold_ms,
-					start_waiters_capacity,
-					envoy_lost_threshold_ms,
-					alarm_ack_timeout_ms,
 					write_version,
 					create_placement,
 					fork_reset,
+					..configured
 				});
 			}
 
@@ -1425,7 +1418,12 @@ impl rivet_state_machine_durable::Executor<ActorStateMachine> for Executor {
 			);
 			let clock = self.ctx.env().clock();
 			let now = clock.observe()?.boot_ms;
-			let deadline = allocation_deadline(now, self.db.deadline_boot_ms(), durable_retry);
+			let deadline = allocation_deadline(
+				now,
+				self.db.deadline_boot_ms(),
+				durable_retry,
+				pegboard_config.actor_select_timeout_ms(),
+			);
 			let selection = rivet_env::timeout_at(&*clock, deadline, async {
 				let (actor_id, legacy_namespace, pool_name, name) = match event {
 					RuntimeEvent::Input(Event(wire::ActorEvent::Create(create))) => (
@@ -1463,14 +1461,10 @@ impl rivet_state_machine_durable::Executor<ActorStateMachine> for Executor {
 
 			Ok(Preparation {
 				selection,
-				start_threshold_ms,
-				stop_threshold_ms,
-				start_waiters_capacity,
-				envoy_lost_threshold_ms,
-				alarm_ack_timeout_ms,
 				write_version,
 				create_placement,
 				fork_reset,
+				..configured
 			})
 		})
 	}
@@ -1510,13 +1504,20 @@ impl rivet_state_machine_durable::Executor<ActorStateMachine> for Executor {
 				let self2 = self.clone();
 				ctx.spawn(Box::pin(async move {
 					let res = async {
+						let backoff_ms =
+							effect_backoff_from_config(self2.ctx.config().pegboard(), attempt);
 						self2
 							.ctx
 							.env()
 							.clock()
 							.sleep_until(
-								self2.ctx.env().clock().observe()?.boot_ms
-									+ effect_backoff(attempt),
+								self2
+									.ctx
+									.env()
+									.clock()
+									.observe()?
+									.boot_ms
+									.saturating_add(backoff_ms),
 							)
 							.await?;
 
@@ -1576,13 +1577,20 @@ impl rivet_state_machine_durable::Executor<ActorStateMachine> for Executor {
 				let self2 = self.clone();
 				ctx.spawn(Box::pin(async move {
 					let res = async {
+						let backoff_ms =
+							effect_backoff_from_config(self2.ctx.config().pegboard(), attempt);
 						self2
 							.ctx
 							.env()
 							.clock()
 							.sleep_until(
-								self2.ctx.env().clock().observe()?.boot_ms
-									+ effect_backoff(attempt),
+								self2
+									.ctx
+									.env()
+									.clock()
+									.observe()?
+									.boot_ms
+									.saturating_add(backoff_ms),
 							)
 							.await?;
 
@@ -1747,13 +1755,14 @@ impl rivet_state_machine_durable::Executor<ActorStateMachine> for Executor {
 							error = second;
 						}
 
-						// The stop reached no connection. An envoy disconnected past its lost
-						// threshold has stopped every actor it held, so the epoch can end
-						// without its stopped report; otherwise the stop timer sends it again.
+						// The stop reached no connection. An envoy that drained holds no epoch,
+						// and one disconnected past its lost threshold has stopped every actor
+						// it held, so the epoch can end without its stopped report; otherwise the
+						// stop timer sends it again.
 						if !envoy_gone(
 							envoy.as_ref(),
 							read_unix_ms,
-							self2.ctx.config().pegboard().envoy_lost_threshold(),
+							self2.ctx.config().pegboard().node_lost_threshold(),
 						) {
 							if let Some(envoy) = &envoy
 								&& envoy.connected && connection_ended(&self2.ctx, envoy, &error)
@@ -1768,7 +1777,7 @@ impl rivet_state_machine_durable::Executor<ActorStateMachine> for Executor {
 							?error,
 							envoy_key = %allocation.envoy_key,
 							epoch,
-							"envoy is gone past its lost threshold; ending the epoch without its stopped report"
+							"envoy drained or is gone past its lost threshold; ending the epoch without its stopped report"
 						);
 						self2
 							.report(
@@ -1892,12 +1901,18 @@ impl rivet_state_machine_durable::Executor<ActorStateMachine> for Executor {
 						return;
 					};
 					// Skipping a host known to be old is expected on every wake of a forked
-					// actor while a deploy rolls, so it is not a warning.
+					// actor while a deploy rolls, and so is a start that reaches a stopping
+					// envoy, so neither is a warning.
 					if let Some(skipped) = err.downcast_ref::<HostWithoutForks>() {
 						tracing::debug!(
 							actor_id = %self2.actor_id,
 							worker_id = %skipped.worker_id,
 							"forked start not sent to an envoy host that reads no forks; reporting the start failed"
+						);
+					} else if err.is::<EnvoyStopping>() {
+						tracing::debug!(
+							actor_id = %self2.actor_id,
+							"stopping envoy refused the start; reporting the start failed"
 						);
 					} else {
 						tracing::warn!(
@@ -2080,13 +2095,20 @@ impl rivet_state_machine_durable::Executor<ActorStateMachine> for Executor {
 				let self2 = self.clone();
 				ctx.spawn(Box::pin(async move {
 					let res = async {
+						let backoff_ms =
+							effect_backoff_from_config(self2.ctx.config().pegboard(), attempt);
 						self2
 							.ctx
 							.env()
 							.clock()
 							.sleep_until(
-								self2.ctx.env().clock().observe()?.boot_ms
-									+ effect_backoff(attempt),
+								self2
+									.ctx
+									.env()
+									.clock()
+									.observe()?
+									.boot_ms
+									.saturating_add(backoff_ms),
 							)
 							.await?;
 
@@ -2270,12 +2292,13 @@ async fn send_commands(ctx: &EngineContext, route: &Route, payload: &Bytes) -> R
 			payload,
 		)
 		.await?;
-	ensure!(
-		ack.as_ref() != COMMANDS_REFUSED_FOREIGN_GROUP,
-		"the envoy connection serves another namespace and refused the commands"
-	);
-	ensure!(ack.as_ref() == COMMANDS_ACK, "unexpected envoy ack");
-	Ok(())
+	match crate::envoy_protocol::commands_outcome(payload, &ack)? {
+		p::ToPegboardCommandsOutcome::Delivered => Ok(()),
+		p::ToPegboardCommandsOutcome::RefusedForeignGroup => {
+			bail!("the envoy connection serves another namespace and refused the commands")
+		}
+		p::ToPegboardCommandsOutcome::RefusedStopping => Err(EnvoyStopping.into()),
+	}
 }
 
 /// Legacy: whether the destroy of the unprefixed actor `actor_id` of `namespace` sends the step
@@ -2316,9 +2339,14 @@ pub(crate) fn legacy_destroy_clears_skipped(
 /// stopped its actors, or will stop them before it serves another connection. A missing record
 /// has no envoy behind it.
 ///
-/// A record still marked connected is never gone, even when its worker died or its connection
-/// closed without the disconnect write: its heartbeat is only the last record write, so it
-/// bounds nothing about the envoy's last contact. The stop timer keeps resending until the
+/// A drained record is gone at once, connected or not. Its connection drained only once it was
+/// stopping, refusing every later start, and every epoch it held had reported stopped, with none
+/// inherited from an earlier connection. A reconnect writes a record without the drained time,
+/// so a record that still shows it names an envoy that holds no epoch.
+///
+/// Otherwise a record still marked connected is never gone, even when its worker died or its
+/// connection closed without the disconnect write: its heartbeat is only the last record write,
+/// so it bounds nothing about the envoy's last contact. The stop timer keeps resending until the
 /// record changes.
 pub(crate) fn envoy_gone(
 	envoy: Option<&wire::EnvoyData>,
@@ -2328,6 +2356,9 @@ pub(crate) fn envoy_gone(
 	let Some(envoy) = envoy else {
 		return true;
 	};
+	if envoy.drained_unix_ms.is_some() {
+		return true;
+	}
 	if envoy.connected {
 		return false;
 	}
@@ -2594,13 +2625,27 @@ pub(super) fn report_refusal_delay_ms(
 	half_ms + rng.gen_range(0..delay_ms - half_ms + 1)
 }
 
-pub(crate) fn effect_backoff(attempt: u32) -> u64 {
+pub(crate) fn effect_backoff_for(attempt: u32, backoff: crate::actor_machine::RetryBackoff) -> u64 {
 	let Some(retry) = attempt.checked_sub(2) else {
 		return 0;
 	};
 
 	let multiplier = 1u64.checked_shl(retry).unwrap_or(u64::MAX);
-	EFFECT_BACKOFF_BASE_MS
+	backoff
+		.base_ms
 		.saturating_mul(multiplier)
-		.min(EFFECT_BACKOFF_MAX_MS)
+		.min(backoff.max_ms)
+}
+
+fn effect_backoff_from_config(
+	pegboard: &rivet_config::config::pegboard::Pegboard,
+	attempt: u32,
+) -> u64 {
+	effect_backoff_for(
+		attempt,
+		crate::actor_machine::RetryBackoff {
+			base_ms: pegboard.actor_effect_backoff_base_ms(),
+			max_ms: pegboard.actor_effect_backoff_max_ms(),
+		},
+	)
 }

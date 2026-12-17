@@ -41,7 +41,7 @@
 //! reads the actor from V2, admits it under every selection rule but the share, and replies once
 //! its entry is stored. One request is answered at a time. Requested actors do not wait for
 //! `max_in_flight` slots, which the automatic listing refills the moment they free; they have
-//! their own allowance of [`MAX_REQUESTED_IN_FLIGHT`] and count as taken slots for the listing.
+//! their own allowance of `max_requested_in_flight` and count as taken slots for the listing.
 //! The entries can therefore exceed `max_in_flight` by that allowance plus the one read.
 use anyhow::ensure;
 use rivet_env::Clocks;
@@ -66,12 +66,6 @@ use types::*;
 
 pub type Effects = rivet_state_machine::Effects<Effect, Timer>;
 
-/// Timeout of one effect other than a copy.
-const IO_TIMEOUT_MS: u64 = 60_000;
-/// Timeout of one copy, long enough for a 10 GiB actor at a modest rate.
-const COPY_TIMEOUT_MS: u64 = 60 * 60 * 1000;
-const RETRY_BASE_MS: u64 = 1_000;
-const RETRY_MAX_MS: u64 = 30_000;
 /// Allow time for initial tablet placement before warning about a missing maintainer route.
 const LOAD_ROUTING_GRACE_MS: u64 = 3 * 60_000;
 /// Timeout of an operator request's candidate read. The operator's UPS request waits at most 30
@@ -86,9 +80,6 @@ pub const COPY_BURST_MS: i64 = 1_000;
 /// retries only cover a misread; without a bound the entry would hold its slot, and at the legacy
 /// placement its namespace's backfill, forever.
 pub const HOLD_VANISHED_MAX_ATTEMPTS: u32 = 5;
-/// Operator-requested actors in flight at once, beyond `max_in_flight`. A script that migrates one
-/// actor at a time and waits for each uses one.
-pub const MAX_REQUESTED_IN_FLIGHT: usize = 4;
 
 pub struct MigratorStateMachine;
 
@@ -323,7 +314,7 @@ impl EphemeralStateMachine for MigratorStateMachine {
 								entry.step = Step::Waiting;
 								out.arm_timer_after(
 									Timer::Entry(v2_actor_id),
-									backoff_ms(entry.failures),
+									backoff_ms(&state.settings, entry.failures),
 								);
 							}
 						}
@@ -403,7 +394,7 @@ impl EphemeralStateMachine for MigratorStateMachine {
 fn load(state: &mut State, out: &mut Effects) {
 	let op = state.next_op();
 	state.phase = Phase::Loading { op };
-	out.arm_timer_after(Timer::Io(op), IO_TIMEOUT_MS);
+	out.arm_timer_after(Timer::Io(op), state.settings.io_timeout_ms);
 	out.execute(Effect::LoadStateRequest {
 		op,
 		tenure: state.tenure,
@@ -427,7 +418,7 @@ fn read_target_group(state: &mut State, out: &mut Effects) {
 	};
 	let op = state.next_op();
 	state.target_group = TargetGroupRead::Reading { op };
-	out.arm_timer_after(Timer::Io(op), IO_TIMEOUT_MS);
+	out.arm_timer_after(Timer::Io(op), state.settings.io_timeout_ms);
 	out.execute(Effect::ReadTargetGroupRequest { op, namespace });
 }
 
@@ -474,7 +465,10 @@ fn on_target_group(
 				tracing::warn!(%error, "reading the target namespace's group failed; retrying");
 			}
 			state.target_group = TargetGroupRead::Backoff;
-			out.arm_timer_after(Timer::TargetGroup, RETRY_BASE_MS * 5);
+			out.arm_timer_after(
+				Timer::TargetGroup,
+				state.settings.retry_base_ms.saturating_mul(5),
+			);
 		}
 	}
 }
@@ -510,7 +504,7 @@ fn on_loaded(state: &mut State, op: OpId, result: LoadResult, now: Clocks, out: 
 				tracing::warn!(%error, elapsed_ms, "loading the migration state failed; retrying");
 			}
 			state.phase = Phase::LoadBackoff;
-			out.arm_timer_after(Timer::Load, RETRY_BASE_MS * 5);
+			out.arm_timer_after(Timer::Load, state.settings.retry_base_ms.saturating_mul(5));
 			return;
 		}
 	};
@@ -715,8 +709,8 @@ fn on_written(state: &mut State, op: OpId, result: WriteResult, now: Clocks, out
 				failures = state.persist_failures,
 				"the storage host refused the migration state write; retrying after a backoff"
 			);
-			let backoff_ms =
-				backoff_ms(state.persist_failures).max(retry_after_ms.min(RETRY_MAX_MS));
+			let backoff_ms = backoff_ms(&state.settings, state.persist_failures)
+				.max(retry_after_ms.min(state.settings.retry_max_ms));
 			back_off_persist(state, &persist, backoff_ms, out);
 		}
 		WriteResult::Failed(error) => {
@@ -726,7 +720,7 @@ fn on_written(state: &mut State, op: OpId, result: WriteResult, now: Clocks, out
 				failures = state.persist_failures,
 				"writing the migration state failed; retrying after a backoff"
 			);
-			let backoff_ms = backoff_ms(state.persist_failures);
+			let backoff_ms = backoff_ms(&state.settings, state.persist_failures);
 			back_off_persist(state, &persist, backoff_ms, out);
 		}
 	}
@@ -747,10 +741,12 @@ fn back_off_persist(state: &mut State, persist: &PersistOp, backoff_ms: u64, out
 	out.arm_timer_after(Timer::Persist, backoff_ms);
 }
 
-fn backoff_ms(failures: u32) -> u64 {
-	RETRY_BASE_MS
-		.saturating_mul(1 << failures.min(5))
-		.min(RETRY_MAX_MS)
+fn backoff_ms(settings: &Settings, failures: u32) -> u64 {
+	let multiplier = 1u64.checked_shl(failures).unwrap_or(u64::MAX);
+	settings
+		.retry_base_ms
+		.saturating_mul(multiplier)
+		.min(settings.retry_max_ms)
 }
 
 /// Selects a listed candidate, or returns why it is not admitted.
@@ -977,7 +973,10 @@ fn on_page(
 		ListResult::Failed(error) => {
 			tracing::warn!(%error, datacenter_label, "listing V2 candidates failed; retrying");
 			state.listing = Listing::Backoff;
-			out.arm_timer_after(Timer::Listing, RETRY_BASE_MS * 5);
+			out.arm_timer_after(
+				Timer::Listing,
+				state.settings.retry_base_ms.saturating_mul(5),
+			);
 			return;
 		}
 	};
@@ -1202,7 +1201,7 @@ fn on_migrate_actor_request(
 		.contains(&v2_actor_id.label())
 	{
 		Some(Unavailable::DatacenterNotConfigured)
-	} else if state.requested_entries.len() >= MAX_REQUESTED_IN_FLIGHT {
+	} else if state.requested_entries.len() >= state.settings.max_requested_in_flight as usize {
 		Some(Unavailable::AtCapacity)
 	} else {
 		None
@@ -1460,7 +1459,10 @@ fn retry_later(state: &mut State, v2_actor_id: Id, error: &str, out: &mut Effect
 		"migration step failed; retrying the same request"
 	);
 	entry.step = Step::Waiting;
-	out.arm_timer_after(Timer::Entry(v2_actor_id), backoff_ms(entry.failures));
+	out.arm_timer_after(
+		Timer::Entry(v2_actor_id),
+		backoff_ms(&state.settings, entry.failures),
+	);
 	out.execute(Effect::RecordEffectFailure {
 		phase: phase.to_owned(),
 	});
@@ -1607,7 +1609,10 @@ fn on_reservation(
 			entry.failures += 1;
 			tracing::debug!(%v2_actor_id, "key reservation pending; reading it again");
 			entry.step = Step::Waiting;
-			out.arm_timer_after(Timer::Entry(v2_actor_id), backoff_ms(entry.failures));
+			out.arm_timer_after(
+				Timer::Entry(v2_actor_id),
+				backoff_ms(&state.settings, entry.failures),
+			);
 		}
 		ReservationResult::OwnedElsewhere => discard(
 			state,
@@ -1854,7 +1859,7 @@ fn persist(state: &mut State, out: &mut Effects) {
 		puts,
 		deletes: deletes.clone(),
 	});
-	out.arm_timer_after(Timer::Io(op), IO_TIMEOUT_MS);
+	out.arm_timer_after(Timer::Io(op), state.settings.io_timeout_ms);
 	out.execute(Effect::WriteStateRequest {
 		op,
 		tenure: state.tenure,
@@ -1891,7 +1896,7 @@ fn issue_entry_effects(state: &mut State, out: &mut Effects) {
 					group,
 					namespace,
 				},
-				COPY_TIMEOUT_MS,
+				state.settings.copy_timeout_ms,
 			),
 			wire::MigrateFromV2Phase::MigrateFromV2Reserving => (
 				Effect::ReadReservationRequest {
@@ -1901,7 +1906,7 @@ fn issue_entry_effects(state: &mut State, out: &mut Effects) {
 					migration_id,
 					group,
 				},
-				IO_TIMEOUT_MS,
+				state.settings.io_timeout_ms,
 			),
 			wire::MigrateFromV2Phase::MigrateFromV2CuttingOver(cutting) => (
 				Effect::CutoverRequest {
@@ -1910,7 +1915,7 @@ fn issue_entry_effects(state: &mut State, out: &mut Effects) {
 					generation: record.candidate.generation,
 					cutover_ts: cutting.cutover_ts,
 				},
-				IO_TIMEOUT_MS,
+				state.settings.io_timeout_ms,
 			),
 			wire::MigrateFromV2Phase::MigrateFromV2Confirming(confirming) => (
 				Effect::ConfirmRequest {
@@ -1921,7 +1926,7 @@ fn issue_entry_effects(state: &mut State, out: &mut Effects) {
 					cutover_ts: confirming.cutover_ts,
 					horizon_ms,
 				},
-				IO_TIMEOUT_MS,
+				state.settings.io_timeout_ms,
 			),
 			wire::MigrateFromV2Phase::MigrateFromV2Activating(_) => (
 				Effect::ActivateRequest {
@@ -1932,7 +1937,7 @@ fn issue_entry_effects(state: &mut State, out: &mut Effects) {
 					candidate: record.candidate.clone(),
 					group,
 				},
-				IO_TIMEOUT_MS,
+				state.settings.io_timeout_ms,
 			),
 			wire::MigrateFromV2Phase::MigrateFromV2Discarding(_) => (
 				Effect::DiscardRequest {
@@ -1942,7 +1947,7 @@ fn issue_entry_effects(state: &mut State, out: &mut Effects) {
 					migration_id,
 					group,
 				},
-				IO_TIMEOUT_MS,
+				state.settings.io_timeout_ms,
 			),
 		};
 		if let Some(entry) = state.entries.get_mut(&v2_actor_id) {
@@ -2021,7 +2026,7 @@ fn list(state: &mut State, now: Clocks, out: &mut Effects) {
 		op,
 		datacenter_label: cursor.datacenter_label,
 	};
-	out.arm_timer_after(Timer::Io(op), IO_TIMEOUT_MS);
+	out.arm_timer_after(Timer::Io(op), state.settings.io_timeout_ms);
 	out.execute(Effect::ListCandidatesRequest {
 		op,
 		datacenter_label: cursor.datacenter_label,

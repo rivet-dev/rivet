@@ -13,7 +13,7 @@
 		"build": "vite build && vite build --mode server"
 	},
 	"dependencies": {
-		"better-auth": "1.6.23",
+		"better-auth": "1.7.29",
 		"hono": "^4.12.25",
 		"react": "19.1.0",
 		"react-dom": "19.1.0",

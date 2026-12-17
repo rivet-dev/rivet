@@ -571,9 +571,13 @@ impl VolumeClientState {
 				&& config.max_append_bytes > 128
 				&& config.max_in_flight > 0
 				&& config.append_timeout_ms > 0
+				&& config.claim_timeout_ms > 0
+				&& config.claim_attempts > 0
 				&& config.quorum_timeout_ms > 0
 				&& config.open_timeout_ms > 0
-				&& config.stall_timeout_ms > 0,
+				&& config.stall_timeout_ms > 0
+				&& config.repair_backoff_base_ms > 0
+				&& config.repair_backoff_max_ms >= config.repair_backoff_base_ms,
 			"invalid volume client limits"
 		);
 		anyhow::ensure!(

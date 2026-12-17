@@ -1,6 +1,6 @@
 //! The envoy protocol version engine workers encode the envoy messages they pass to each other over
 //! UPS: pegboard's start and stop commands and SQLite tail proof requests and the gateway's tunnel
-//! messages to pegboard-envoy, and pegboard-envoy's tunnel replies to the gateway. During a rolling
+//! messages to pegboard-envoy, and pegboard-envoy's replies to each. During a rolling
 //! deploy an engine worker from before the latest version refuses a message encoded at it, so each
 //! sender encodes at the version its receiving worker reads. That worker advertises the
 //! `envoy.protocol` version family in its topology heartbeat; a binary from before the family does
@@ -13,10 +13,32 @@
 //! supported version, which every engine worker reads, so a cold cache costs the newest
 //! features of one message, never its delivery. The envoy WebSocket is separate: it negotiates
 //! its version per connection.
+//!
+//! A message uses its one receiver's version, not the fleet floor that persisted data uses: the
+//! floor counts only storage workers, so it says nothing about a stateless receiver, and it holds
+//! two upgraded workers to the oldest version until the last old worker leaves. Only fork
+//! admission reads the floor, because the worker that will host the fork is not known yet.
+//!
+//! A reply goes to the worker that wrote the request, at the higher of topology's view of that
+//! worker and the version in the request's header ([`reply_version_for`]). A worker writes only
+//! versions it reads, so the header proves its sender reads at least that version even when this
+//! worker's view of it is cold or stale. Taking the higher makes the reply rule exact: a request
+//! written at [`PEGBOARD_REPLY_PROTOCOL_VERSION`] or later is never answered below it, so its
+//! sender can refuse the legacy acknowledgement on that stream instead of taking a stray byte
+//! string for success. Depot's command responses use the request's version the other way, as a
+//! ceiling (`response_version` in depot-worker), because their baseline is the storage workers'
+//! fleet floor, which an older caller may not read. Here the baseline is the receiver's own
+//! advertised version, which a cold view can only understate.
 
+use anyhow::{Context, Result, bail};
+use bytes::Bytes;
 use rivet_engine_context::EngineContext;
-use rivet_envoy_protocol::{PROTOCOL_VERSION, versioned::MIN_PROTOCOL_VERSION};
+use rivet_envoy_protocol::{
+	self as p, PROTOCOL_VERSION,
+	versioned::{self, MIN_PROTOCOL_VERSION},
+};
 use rivet_topology::{versions::VersionFamily, worker::WorkerId};
+use vbare::Versioned;
 
 /// How long a caller refused while older engine workers run waits before retrying.
 pub const FLEET_PENDING_RETRY_AFTER_MS: u64 = 5_000;
@@ -39,6 +61,12 @@ pub const ACTOR_COUNT_PROTOCOL_VERSION: u16 = 12;
 /// workers that read it, and routes every request to the others by reading the actor.
 pub const ROUTE_BIND_PROTOCOL_VERSION: u16 = 13;
 
+/// The first envoy protocol version whose pegboard-envoy answers pegboard's commands and SQLite
+/// tail proof requests with a `ToPegboard` reply. A request written below it, by an engine worker
+/// from before it or one whose topology view of the receiver is older, takes the legacy
+/// byte-string acknowledgement.
+pub const PEGBOARD_REPLY_PROTOCOL_VERSION: u16 = 14;
+
 /// The kind of engine-internal envoy message being encoded, for the downgrade counter.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum InternalMessage {
@@ -54,6 +82,10 @@ pub enum InternalMessage {
 	RouteBind,
 	/// Pegboard-envoy's replies to the gateway on one tunnel, counted once per tunnel.
 	TunnelReply,
+	/// Pegboard-envoy's answer to pegboard's commands.
+	CommandsReply,
+	/// Pegboard-envoy's answer to a SQLite tail proof request.
+	TailProofReply,
 }
 
 impl InternalMessage {
@@ -65,6 +97,8 @@ impl InternalMessage {
 			Self::Tunnel => "tunnel",
 			Self::RouteBind => "route_bind",
 			Self::TunnelReply => "tunnel_reply",
+			Self::CommandsReply => "commands_reply",
+			Self::TailProofReply => "tail_proof_reply",
 		}
 	}
 }
@@ -112,6 +146,167 @@ pub fn reply_version(ctx: &EngineContext, gateway: &WorkerId, request_version: u
 	let version = reply_version_for(peer_version(ctx, gateway), request_version);
 	record(version, InternalMessage::TunnelReply);
 	version
+}
+
+/// Pegboard-envoy's answer to commands `sender` wrote at `request_version`. A `ToPegboard`
+/// reply is encoded at the version [`reply_version_for`] picks, which `sender` reads: the
+/// higher of topology's view of it and its request's version. Below
+/// [`PEGBOARD_REPLY_PROTOCOL_VERSION`] the answer is the legacy acknowledgement, and `None` for
+/// a stopping refusal, which has none: the stream then ends unanswered and the sender reads its
+/// send as failed.
+pub fn commands_reply(
+	ctx: &EngineContext,
+	sender: &WorkerId,
+	request_version: u16,
+	outcome: p::ToPegboardCommandsOutcome,
+) -> Result<Option<Bytes>> {
+	let version =
+		pegboard_reply_version(ctx, sender, request_version, InternalMessage::CommandsReply);
+	encode_commands_reply(version, outcome)
+}
+
+/// [`commands_reply`] at `version`.
+fn encode_commands_reply(
+	version: u16,
+	outcome: p::ToPegboardCommandsOutcome,
+) -> Result<Option<Bytes>> {
+	if version < PEGBOARD_REPLY_PROTOCOL_VERSION {
+		return Ok(legacy_commands_ack(outcome).map(Bytes::from_static));
+	}
+	let reply = p::ToPegboard::ToPegboardCommandsReply(p::ToPegboardCommandsReply { outcome });
+	let encoded = versioned::ToPegboard::serialize_with_embedded_version(&reply, version)?;
+	Ok(Some(Bytes::from(encoded)))
+}
+
+/// Pegboard-envoy's answer to a SQLite tail proof request `sender` wrote at
+/// `request_version`, sent once the tail is proven. See [`commands_reply`] for its version.
+pub fn tail_proven_reply(
+	ctx: &EngineContext,
+	sender: &WorkerId,
+	request_version: u16,
+) -> Result<Bytes> {
+	let version = pegboard_reply_version(
+		ctx,
+		sender,
+		request_version,
+		InternalMessage::TailProofReply,
+	);
+	encode_tail_proven_reply(version)
+}
+
+/// [`tail_proven_reply`] at `version`.
+fn encode_tail_proven_reply(version: u16) -> Result<Bytes> {
+	if version < PEGBOARD_REPLY_PROTOCOL_VERSION {
+		return Ok(Bytes::from_static(LEGACY_TAIL_PROVEN_ACK));
+	}
+	Ok(Bytes::from(
+		versioned::ToPegboard::serialize_with_embedded_version(
+			&p::ToPegboard::ToPegboardTailProven,
+			version,
+		)?,
+	))
+}
+
+/// The outcome pegboard-envoy answered to commands this worker sent as `request`. A request
+/// written at [`PEGBOARD_REPLY_PROTOCOL_VERSION`] or later reached a receiver that reads it, which
+/// answers with a `ToPegboard` reply, so a legacy acknowledgement there is refused. Below it the
+/// receiver may run either binary, and both answers are taken.
+pub fn commands_outcome(request: &[u8], reply: &[u8]) -> Result<p::ToPegboardCommandsOutcome> {
+	if request_version(request)? < PEGBOARD_REPLY_PROTOCOL_VERSION {
+		if let Some(outcome) = legacy_commands_outcome(reply) {
+			return Ok(outcome);
+		}
+	}
+	match decode_pegboard_reply(reply)? {
+		p::ToPegboard::ToPegboardCommandsReply(reply) => Ok(reply.outcome),
+		p::ToPegboard::ToPegboardTailProven => {
+			bail!("pegboard-envoy answered commands with a tail proof")
+		}
+	}
+}
+
+/// Whether pegboard-envoy answered the SQLite tail proof request this worker sent as `request`
+/// with a proven tail; see [`commands_outcome`] for which answers are taken.
+pub fn tail_proven(request: &[u8], reply: &[u8]) -> Result<()> {
+	if request_version(request)? < PEGBOARD_REPLY_PROTOCOL_VERSION
+		&& reply == LEGACY_TAIL_PROVEN_ACK
+	{
+		return Ok(());
+	}
+	match decode_pegboard_reply(reply)? {
+		p::ToPegboard::ToPegboardTailProven => Ok(()),
+		p::ToPegboard::ToPegboardCommandsReply(_) => {
+			bail!("pegboard-envoy answered a tail proof request with a commands reply")
+		}
+	}
+}
+
+/// The version a `ToPegboard` reply to `sender` is encoded at, recorded as a downgrade when it is
+/// older than the latest.
+fn pegboard_reply_version(
+	ctx: &EngineContext,
+	sender: &WorkerId,
+	request_version: u16,
+	message: InternalMessage,
+) -> u16 {
+	let version = reply_version_for(peer_version(ctx, sender), request_version);
+	record(version, message);
+	version
+}
+
+/// The version header of an engine-internal envoy request this worker encoded.
+fn request_version(request: &[u8]) -> Result<u16> {
+	let header = request
+		.get(..2)
+		.context("envoy message shorter than its version header")?;
+	Ok(u16::from_le_bytes([header[0], header[1]]))
+}
+
+fn decode_pegboard_reply(reply: &[u8]) -> Result<p::ToPegboard> {
+	versioned::ToPegboard::deserialize_with_embedded_version(reply)
+		.context("pegboard-envoy answered with an unreadable reply")
+}
+
+/// Legacy: pegboard-envoy's answer to commands that reached it, from before `ToPegboard`.
+/// Pegboard-envoy queued every command on its envoy's socket. Taken for commands written below
+/// [`PEGBOARD_REPLY_PROTOCOL_VERSION`]; later ones are answered with a
+/// `ToPegboardCommandsReply` of `DELIVERED`.
+const LEGACY_COMMANDS_ACK: &[u8] = b"ok";
+
+/// Legacy: pegboard-envoy's refusal of commands naming another volume group than its
+/// connection's namespace, from before `ToPegboard`. Taken for commands written below
+/// [`PEGBOARD_REPLY_PROTOCOL_VERSION`]; later ones are answered with a
+/// `ToPegboardCommandsReply` of `REFUSED_FOREIGN_GROUP`.
+const LEGACY_COMMANDS_REFUSED_FOREIGN_GROUP: &[u8] = b"foreign_group";
+
+/// Legacy: pegboard-envoy's answer to a SQLite tail proof request once the tail is proven, from
+/// before `ToPegboard`. Taken for requests written below [`PEGBOARD_REPLY_PROTOCOL_VERSION`];
+/// later ones are answered with `ToPegboardTailProven`.
+const LEGACY_TAIL_PROVEN_ACK: &[u8] = b"tail proven";
+
+/// Legacy: the byte-string acknowledgement for `outcome`, answered to commands written below
+/// [`PEGBOARD_REPLY_PROTOCOL_VERSION`]. A stopping refusal has none, since it is newer than the
+/// byte strings.
+fn legacy_commands_ack(outcome: p::ToPegboardCommandsOutcome) -> Option<&'static [u8]> {
+	match outcome {
+		p::ToPegboardCommandsOutcome::Delivered => Some(LEGACY_COMMANDS_ACK),
+		p::ToPegboardCommandsOutcome::RefusedForeignGroup => {
+			Some(LEGACY_COMMANDS_REFUSED_FOREIGN_GROUP)
+		}
+		p::ToPegboardCommandsOutcome::RefusedStopping => None,
+	}
+}
+
+/// Legacy: the outcome a byte-string acknowledgement names, or `None` when `reply` is not one.
+/// Read only for commands written below [`PEGBOARD_REPLY_PROTOCOL_VERSION`].
+fn legacy_commands_outcome(reply: &[u8]) -> Option<p::ToPegboardCommandsOutcome> {
+	if reply == LEGACY_COMMANDS_ACK {
+		return Some(p::ToPegboardCommandsOutcome::Delivered);
+	}
+	if reply == LEGACY_COMMANDS_REFUSED_FOREIGN_GROUP {
+		return Some(p::ToPegboardCommandsOutcome::RefusedForeignGroup);
+	}
+	None
 }
 
 /// [`reply_version`] from the gateway's version by topology's view and its request's version.

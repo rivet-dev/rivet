@@ -2,9 +2,34 @@ use anyhow::{Result, bail};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
+use super::validation::{ensure_min_le_max, ensure_positive_opt};
+
+/// Bytes of one SQLite page, which the prefetch reply cap is counted in.
+const SQLITE_PAGE_BYTES: u64 = 4096;
+
+/// Most a counted actor start failure retry is delayed past its wait, drawn per retry so actors
+/// that failed together do not retry in lockstep.
+pub const ACTOR_FAILURE_RETRY_JITTER_MS: u64 = 2 * 1000;
+/// How long after the last counted failure the next one starts a new streak at one. Must exceed
+/// `actor_failure_retry_max_ms + ACTOR_FAILURE_RETRY_JITTER_MS + actor_start_threshold`, or a
+/// crash loop resets its streak every round and never terminates.
+pub const ACTOR_FAILURE_RETRY_RESET_MS: u64 = 5 * 60 * 1000;
+/// Default first wait before a failed actor state machine effect is tried again.
+pub const DEFAULT_ACTOR_EFFECT_BACKOFF_BASE_MS: u64 = 250;
+/// Default longest wait before a failed actor state machine effect is tried again.
+pub const DEFAULT_ACTOR_EFFECT_BACKOFF_MAX_MS: u64 = 30_000;
+
 #[derive(Debug, Serialize, Deserialize, Clone, Default, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Pegboard {
+	/// Legacy: the move of a namespace's actors from before volume groups into its group, which
+	/// runs once per namespace upgraded from 3.0.
+	#[serde(default)]
+	pub backfill: LegacyBackfill,
+	/// Per-class handler concurrency for the storage commands pegboard registers on storage workers.
+	#[serde(default)]
+	pub command_concurrency: CommandConcurrency,
+
 	/// Maximum actor storage lanes retained by one node connection (default 4000).
 	/// Explicit overrides must be positive; each lane retains its database volume until stop.
 	pub sqlite_sessions: Option<usize>,
@@ -26,34 +51,28 @@ pub struct Pegboard {
 	/// Messages queued in each of one node connection's separate inbound, data and control
 	/// lanes (default 128 per lane, 1..=65536). Inbound storage and lifecycle wire bytes each
 	/// have a separate 32 MiB cap, including executing work.
-	#[serde(rename = "node_socket_queue_capacity")]
-	pub envoy_socket_queue_capacity: Option<usize>,
+	pub node_socket_queue_capacity: Option<usize>,
 	/// Messages queued toward one gateway tunnel stream on a node connection (default 128,
 	/// 1..=65536).
-	#[serde(rename = "node_tunnel_queue_capacity")]
-	pub envoy_tunnel_queue_capacity: Option<usize>,
+	pub node_tunnel_queue_capacity: Option<usize>,
 	/// Commands and tunnel messages queued toward one actor on a node connection (default 128,
 	/// 1..=65536).
-	#[serde(rename = "node_actor_lane_capacity")]
-	pub envoy_actor_lane_capacity: Option<usize>,
+	pub node_actor_lane_capacity: Option<usize>,
 	/// Events, KV and SQLite requests queued from one actor on a node connection (default 128,
 	/// 1..=65536).
-	#[serde(rename = "node_actor_inbound_capacity")]
-	pub envoy_actor_inbound_capacity: Option<usize>,
+	pub node_actor_inbound_capacity: Option<usize>,
 	/// Retained actor handles per node connection (default 16384, 1..=65536).
-	#[serde(rename = "node_actor_handles_capacity")]
-	pub envoy_actor_handles_capacity: Option<usize>,
+	pub node_actor_handles_capacity: Option<usize>,
 	/// Longest time a node connection holds a gateway request for an actor generation whose
 	/// start command it has not forwarded yet, in milliseconds (default 1000). A gateway sends a
 	/// request right behind the start, so this keeps the request from reaching the node first.
 	/// When it runs out the request is forwarded anyway, and the node refuses it as not found.
-	#[serde(rename = "node_start_wait_ms")]
-	pub envoy_start_wait_ms: Option<u64>,
+	pub node_start_wait_ms: Option<u64>,
 	/// Pool names one process tracks while it refuses node connects because the pool does not
-	/// exist (default 1024, 1..=65536). Refusals of one name that persist for a minute log one
-	/// warning; when full, a new name is not tracked until a tracked one stops being refused.
-	#[serde(rename = "node_missing_pools_capacity")]
-	pub envoy_missing_pools_capacity: Option<usize>,
+	/// exist (default 1024, 1..=65536). Refusals of one name that persist for
+	/// `node_missing_pool_warn_after_ms` (default 60000 ms) log one warning; when full, a new
+	/// name is not tracked until a tracked one stops being refused.
+	pub node_missing_pools_capacity: Option<usize>,
 	/// Gateway workers one actor keeps waiting for its start (default 64, 1..=1024). A request
 	/// that finds the list full waits on its fallback poll alone.
 	pub actor_start_waiters_capacity: Option<u32>,
@@ -64,7 +83,7 @@ pub struct Pegboard {
 	/// 1..=1048576). When full, a new request waits on its fallback poll alone.
 	pub gateway_start_waits_capacity: Option<usize>,
 	/// Running actors one gateway process keeps a route handle for, each with one idle stream
-	/// parked on the actor's envoy connection (default 1024, 0..=65536). Parked streams count
+	/// parked on the actor's node connection (default 1024, 0..=65536). Parked streams count
 	/// against `pubsub.classes.gateway_http` on both workers, so keep this well below that cap.
 	/// When full, a request to an actor without a handle routes by reading the actor; 0 turns
 	/// route handles off.
@@ -86,18 +105,15 @@ pub struct Pegboard {
 	/// 1..=100000). A connect past the budget is closed at once with
 	/// `node.connect_overloaded` and a retry hint, before any work, so a fleet reconnecting
 	/// after an outage cannot overwhelm guard.
-	#[serde(rename = "node_connect_admissions_per_second")]
-	pub envoy_connect_admissions_per_second: Option<u32>,
+	pub node_connect_admissions_per_second: Option<u32>,
 	/// node connects one process can admit in a burst; the budget starts full (default 400,
 	/// 1..=1000000).
-	#[serde(rename = "node_connect_admission_burst")]
-	pub envoy_connect_admission_burst: Option<u32>,
+	pub node_connect_admission_burst: Option<u32>,
 	/// Retry hint sent with a shed node connect. The node waits between one and two hints, so
 	/// shed connects return spread out, and caps the hint at 5 s so a shed node still retries
 	/// well inside the lost threshold. The same hint goes with a connect refused because storage
 	/// could not register the node yet. Unit is in milliseconds (default 1000, 100..=5000).
-	#[serde(rename = "node_connect_retry_after_ms")]
-	pub envoy_connect_retry_after_ms: Option<u64>,
+	pub node_connect_retry_after_ms: Option<u64>,
 	/// Time after a gateway request starts waiting for an actor's start notice before its first
 	/// fallback read. Unit is in milliseconds (default 2000, 100..=30000).
 	pub gateway_start_poll_after_ms: Option<u64>,
@@ -112,7 +128,7 @@ pub struct Pegboard {
 	/// Port for the new partition-backed gateway and node Hyper listener (default 6422).
 	pub gateway_port: Option<u16>,
 
-	// === Envoy Settings ===
+	// === Node Settings ===
 	/// How long a disconnected node keeps its actors before stopping them, advertised to the
 	/// node on connect. The engine waits as long after a connection closes before it judges the
 	/// node's actors lost, so both sides agree. It must leave a node time to reconnect after an
@@ -121,8 +137,7 @@ pub struct Pegboard {
 	/// this threshold.
 	///
 	/// Unit is in milliseconds (default 40000).
-	#[serde(rename = "node_lost_threshold")]
-	pub envoy_lost_threshold: Option<u64>,
+	pub node_lost_threshold: Option<u64>,
 	/// How long the engine waits after sending an actor's start for the node to acknowledge
 	/// receiving it. Past it the start is given up: the node is told to stop that epoch, and the
 	/// actor starts again once the node reports it stopped, is proven gone, or the stop
@@ -168,36 +183,30 @@ pub struct Pegboard {
 	/// Unit is in milliseconds (default 300000, 5 minutes).
 	pub alarm_ack_timeout_ms: Option<u64>,
 	/// Max time since last pong before the node connection is terminated. Unit is in milliseconds.
-	#[serde(rename = "node_ping_timeout")]
-	pub envoy_ping_timeout: Option<i64>,
+	pub node_ping_timeout: Option<i64>,
 	/// Ping interval for node updates in milliseconds.
-	#[serde(rename = "node_update_ping_interval")]
-	pub envoy_update_ping_interval: Option<u64>,
+	pub node_update_ping_interval: Option<u64>,
 	/// How often each engine process writes the heartbeats and actor counts of the nodes it
 	/// holds to their pool's index, in one write per pool. A node's heartbeat becomes visible to
 	/// allocation up to this long after its pong, so keep it well below the 15 second
 	/// allocation window. Must be greater than 0.
 	///
 	/// Unit is in milliseconds. Defaults to 1000.
-	#[serde(rename = "node_index_flush_interval")]
-	pub envoy_index_flush_interval: Option<u64>,
+	pub node_index_flush_interval: Option<u64>,
 	/// Time a lifecycle event may spend retrying storage command deadlines before its node
 	/// socket is closed for reconnection. Defaults to 120000 ms.
-	#[serde(rename = "node_event_delivery_timeout_ms")]
-	pub envoy_event_delivery_timeout_ms: Option<u64>,
+	pub node_event_delivery_timeout_ms: Option<u64>,
 	/// Maximum age of the process-local node directory that actor allocation reads instead of
 	/// listing the node index on every allocation. Must be greater than 0.
 	///
 	/// Unit is in milliseconds. Defaults to 1000.
-	#[serde(rename = "node_directory_cache_ms")]
-	pub envoy_directory_cache_ms: Option<u64>,
+	pub node_directory_cache_ms: Option<u64>,
 	/// Maximum age of a node directory listing that allocation still uses while one background
 	/// listing replaces it. Allocation waits for a listing only past this age. Must be at least
 	/// `node_directory_cache_ms`.
 	///
 	/// Unit is in milliseconds. Defaults to 5000.
-	#[serde(rename = "node_directory_max_stale_ms")]
-	pub envoy_directory_max_stale_ms: Option<u64>,
+	pub node_directory_max_stale_ms: Option<u64>,
 	/// Hashed index bucket volumes for each namespace and actor name (default 8, 1..=256).
 	///
 	/// This is part of the index address format. Changing it on a running cluster strands
@@ -227,30 +236,124 @@ pub struct Pegboard {
 	/// Lazy orphan deletes an actor listing runs at once (default 16).
 	pub actor_index_reaper_max_concurrency: Option<usize>,
 	/// Stale node row deletes one reader may queue at once (default 256).
-	#[serde(rename = "node_index_reaper_max_pending")]
-	pub envoy_index_reaper_max_pending: Option<usize>,
+	pub node_index_reaper_max_pending: Option<usize>,
 	/// Stale node row deletes one reader runs at once (default 8).
-	#[serde(rename = "node_index_reaper_max_concurrency")]
-	pub envoy_index_reaper_max_concurrency: Option<usize>,
+	pub node_index_reaper_max_concurrency: Option<usize>,
 	/// Lifetime of a cached node record read on a routing fallback, in milliseconds
 	/// (default 2000).
-	#[serde(rename = "node_record_cache_ms")]
-	pub envoy_record_cache_ms: Option<u64>,
+	pub node_record_cache_ms: Option<u64>,
 	/// node records cached for routing fallbacks in one process (default 10000).
-	#[serde(rename = "node_record_cache_capacity")]
-	pub envoy_record_cache_capacity: Option<u64>,
+	pub node_record_cache_capacity: Option<u64>,
 	/// Actor key reservations and key epochs cached in one process, each (default 100000).
 	/// Reservations never change, so a cached one is kept until evicted.
 	pub actor_key_cache_capacity: Option<u64>,
 	/// Maximum actor index bucket pages one listing reads at once (default 32).
 	pub actor_index_list_concurrency: Option<usize>,
-	/// Per-class handler concurrency for the storage commands pegboard registers on storage workers.
-	#[serde(default)]
-	pub command_concurrency: CommandConcurrency,
-	/// Legacy: the move of a namespace's actors from before volume groups into its group, which
-	/// runs once per namespace upgraded from 3.0.
-	#[serde(default)]
-	pub backfill: LegacyBackfill,
+	/// Initial wait in milliseconds before an actor that crashed while starting is woken again;
+	/// the wait doubles per crash (plus up to 2000 ms random jitter). Must be greater than 0 and
+	/// at most `actor_failure_retry_max_ms`. Defaults to 1000.
+	pub actor_failure_retry_base_ms: Option<u64>,
+	/// Maximum wait in milliseconds for the actor startup-crash retry backoff. Must be at least
+	/// `actor_failure_retry_base_ms`, and `actor_failure_retry_max_ms + 2000 + actor_start_threshold`
+	/// must stay below 300000 ms (the 5 minute crash-streak reset window). Defaults to 30000.
+	pub actor_failure_retry_max_ms: Option<u64>,
+	/// Initial wait in milliseconds before a due alarm is retried when no node in its pool is
+	/// connected; the wait doubles per retry. Must be greater than 0 and at most
+	/// `alarm_no_node_retry_max_ms`. Defaults to 1000.
+	pub alarm_no_node_retry_base_ms: Option<u64>,
+	/// Maximum wait in milliseconds before a due alarm is retried when no node in its pool is
+	/// connected. Must be at least `alarm_no_node_retry_base_ms`. Defaults to 30000.
+	pub alarm_no_node_retry_max_ms: Option<u64>,
+	/// Wait in milliseconds before an unacknowledged stop command is sent to the actor's node
+	/// again. Must be greater than 0 and should stay below `actor_stop_threshold`. Defaults to
+	/// 5000.
+	pub actor_stop_resend_ms: Option<u64>,
+	/// Initial wait in milliseconds before retrying a failed actor lifecycle side effect (such as
+	/// a node command or index update); the wait doubles per failure. Must be greater than 0 and
+	/// at most `actor_effect_backoff_max_ms`. Defaults to 250.
+	pub actor_effect_backoff_base_ms: Option<u64>,
+	/// Maximum wait in milliseconds before retrying a failed actor lifecycle side effect. Must be
+	/// at least `actor_effect_backoff_base_ms`. Defaults to 30000.
+	pub actor_effect_backoff_max_ms: Option<u64>,
+	/// Deadline in milliseconds for choosing a node to start an actor on, further capped by the
+	/// command's own deadline. Must be greater than 0. Defaults to 5000.
+	pub actor_select_timeout_ms: Option<u64>,
+	/// Cooldown in milliseconds after a failed namespace status refresh before the next request
+	/// attempts another background refresh. Must be greater than 0. Defaults to 1000.
+	pub namespace_refresh_failure_cooldown_ms: Option<u64>,
+	/// Lifetime in milliseconds of a cached status for a namespace that is still being created.
+	/// Must be greater than 0. Defaults to 250.
+	pub namespace_creating_status_ttl_ms: Option<u64>,
+	/// Fill level of a node connection queue, as a percentage of its capacity, at which the queue
+	/// reports pressure and logs a warning. Must be in 1..=100. Defaults to 90.
+	pub node_queue_pressure_percent: Option<u32>,
+	/// Minimum interval in milliseconds between two pressure warnings for one node connection
+	/// queue. Must be greater than 0. Defaults to 30000.
+	pub node_queue_pressure_warn_interval_ms: Option<u64>,
+	/// Duration in milliseconds that node connects for one missing pool are refused before a
+	/// warning is logged. Must be greater than 0. Defaults to 60000.
+	pub node_missing_pool_warn_after_ms: Option<u64>,
+	/// Initial wait in milliseconds before a node-reported actor event is retried after a
+	/// refusal; the wait doubles per attempt within `node_event_delivery_timeout_ms`. Must be
+	/// greater than 0 and at most `node_event_retry_max_ms`. Defaults to 10.
+	pub node_event_retry_base_ms: Option<u64>,
+	/// Maximum wait in milliseconds for retrying delivery of a node-reported actor event after a
+	/// refusal. Must be at least `node_event_retry_base_ms`. Defaults to 500.
+	pub node_event_retry_max_ms: Option<u64>,
+	/// Maximum time in milliseconds a shutting-down node connection waits for its close frame to
+	/// be queued. Must be greater than 0 and should stay below `runtime.guard_shutdown_duration`.
+	/// Defaults to 5000.
+	pub node_shutdown_close_timeout_ms: Option<u64>,
+	/// Maximum time in milliseconds a closing node connection waits for each gateway tunnel
+	/// stream to end. Must be greater than 0. Defaults to 2000.
+	pub node_tunnel_end_timeout_ms: Option<u64>,
+	/// Maximum time in milliseconds a remote SQLite request retries retryable refusals from
+	/// storage (such as a partition maintainer handoff or transient overload) before failing.
+	/// Must be greater than 0. Defaults to 10000.
+	pub sqlite_refusal_budget_ms: Option<u64>,
+	/// Initial wait in milliseconds before retrying a remote SQLite request refused by storage
+	/// (within `sqlite_refusal_budget_ms`); the wait doubles per refusal. Must be greater than 0
+	/// and at most `sqlite_refusal_backoff_max_ms`. Defaults to 25.
+	pub sqlite_refusal_backoff_base_ms: Option<u64>,
+	/// Maximum wait in milliseconds between retries of a remote SQLite request refused by
+	/// storage. Must be at least `sqlite_refusal_backoff_base_ms`. Defaults to 1000.
+	pub sqlite_refusal_backoff_max_ms: Option<u64>,
+	/// Maximum number of 4 KiB SQLite pages (requested and prefetched combined) returned in one
+	/// page-protocol reply. Must be greater than 0, and `sqlite_prefetch_max_reply_pages * 4096`
+	/// must not exceed `sqlite_remote_max_response_bytes`. Defaults to 1024.
+	pub sqlite_prefetch_max_reply_pages: Option<u32>,
+	/// Maximum prefetched SQLite page bytes one actor may have in flight at once. Requested pages
+	/// are never refused for prefetch. Must be greater than 0. Defaults to 4194304 (4 MiB).
+	pub sqlite_prefetch_max_actor_bytes: Option<u64>,
+	/// Maximum number of 4 KiB SQLite pages prefetched ahead with the first read after a database
+	/// opens. Must be greater than 0. Defaults to 512.
+	pub sqlite_prefetch_max_opening_pages: Option<u32>,
+	/// Duration in milliseconds the server remembers which SQLite pages it already sent a client
+	/// so it does not prefetch them again. Must be greater than 0. Defaults to 30000.
+	pub sqlite_prefetch_sent_ttl_ms: Option<u64>,
+	/// Maximum time in milliseconds a gateway HTTP request or WebSocket stream reopen waits for
+	/// its target actor to become routable before failing. Initial WebSocket upgrades are also
+	/// bounded by `gateway_websocket_open_timeout_ms`. Must be greater than 0. Defaults to 45000.
+	pub gateway_acquire_timeout_ms: Option<u64>,
+	/// Initial wait in milliseconds before a gateway reopens a failed stream to an actor's node;
+	/// the wait doubles per attempt. Must be greater than 0 and at most
+	/// `gateway_stream_retry_max_ms`. Defaults to 50.
+	pub gateway_stream_retry_base_ms: Option<u64>,
+	/// Maximum wait in milliseconds before a gateway retries reopening a failed stream to an
+	/// actor's node. Must be at least `gateway_stream_retry_base_ms`. Defaults to 500.
+	pub gateway_stream_retry_max_ms: Option<u64>,
+	/// Initial wait in milliseconds before a gateway retries a refused request within the retry
+	/// budget; the wait doubles per retry. Must be greater than 0 and at most
+	/// `gateway_retry_backoff_max_ms`. Defaults to 25.
+	pub gateway_retry_backoff_base_ms: Option<u64>,
+	/// Maximum wait in milliseconds between gateway retries of a refused request within the retry
+	/// budget. Must be at least `gateway_retry_backoff_base_ms`. Defaults to 1000.
+	pub gateway_retry_backoff_max_ms: Option<u64>,
+	/// Maximum retries a gateway makes for one request refused due to overload, an interrupted
+	/// read, or an in-progress legacy move before returning the refusal to the client. Set to 0
+	/// to disable these retries (unresolved worker-route retries remain bounded by the gateway
+	/// retry budget and request deadline). Defaults to 4.
+	pub gateway_retry_max_per_request: Option<u32>,
 }
 
 impl Pegboard {
@@ -274,26 +377,22 @@ impl Pegboard {
 		if !(1_000..=3_600_000).contains(&self.alarm_ack_timeout_ms()) {
 			bail!("pegboard.alarm_ack_timeout_ms must be in 1000..=3600000");
 		}
-		if !(1..self.envoy_lost_threshold()).contains(&self.envoy_update_ping_interval()) {
+		if !(1..self.node_lost_threshold()).contains(&self.node_update_ping_interval()) {
 			bail!(
 				"pegboard.node_update_ping_interval must be positive and less than pegboard.node_lost_threshold"
 			);
 		}
+		if self.node_ping_timeout.is_some_and(|ms| ms <= 0) {
+			bail!("pegboard.node_ping_timeout must be greater than 0");
+		}
 
-		if !(1..self.envoy_lost_threshold()).contains(&self.envoy_index_flush_interval()) {
+		if !(1..self.node_lost_threshold()).contains(&self.node_index_flush_interval()) {
 			bail!(
 				"pegboard.node_index_flush_interval must be positive and less than pegboard.node_lost_threshold"
 			);
 		}
 
-		if self.envoy_event_delivery_timeout_ms == Some(0) {
-			bail!("pegboard.node_event_delivery_timeout_ms must be greater than 0");
-		}
-
-		if self.envoy_directory_cache_ms == Some(0) {
-			bail!("pegboard.node_directory_cache_ms must be greater than 0");
-		}
-		if self.envoy_directory_max_stale_ms() < self.envoy_directory_cache_ms() {
+		if self.node_directory_max_stale_ms() < self.node_directory_cache_ms() {
 			bail!(
 				"pegboard.node_directory_max_stale_ms must be at least pegboard.node_directory_cache_ms"
 			);
@@ -302,63 +401,37 @@ impl Pegboard {
 		if !(1..=256).contains(&self.actor_index_buckets_per_name()) {
 			bail!("pegboard.actor_index_buckets_per_name must be in 1..=256");
 		}
-		if self.envoy_record_cache_ms == Some(0) || self.envoy_record_cache_capacity == Some(0) {
-			bail!("pegboard.node_record_cache limits must be greater than 0");
-		}
-		if self.actor_key_cache_capacity == Some(0) {
-			bail!("pegboard.actor_key_cache_capacity must be greater than 0");
-		}
-		if self.namespace_status_ttl_ms == Some(0) {
-			bail!("pegboard.namespace_status_ttl_ms must be greater than 0");
-		}
 		if !(1..=4096).contains(&self.namespace_status_refresh_max_concurrency()) {
 			bail!("pegboard.namespace_status_refresh_max_concurrency must be in 1..=4096");
 		}
 		if !(1..=1024).contains(&self.namespace_start_waiters_capacity()) {
 			bail!("pegboard.namespace_start_waiters_capacity must be in 1..=1024");
 		}
-		if self.namespace_fork_retry_ms == Some(0) || self.namespace_job_retry_max_ms == Some(0) {
-			bail!("pegboard.namespace retry intervals must be greater than 0");
-		}
-		if self.actor_index_reaper_max_pending == Some(0)
-			|| self.actor_index_reaper_max_concurrency == Some(0)
-			|| self.envoy_index_reaper_max_pending == Some(0)
-			|| self.envoy_index_reaper_max_concurrency == Some(0)
-		{
-			bail!("pegboard.actor_index_reaper limits must be greater than 0");
-		}
-
-		if self.actor_index_list_concurrency == Some(0) {
-			bail!("pegboard.actor_index_list_concurrency must be greater than 0");
-		}
 		if !(1..=256).contains(&self.sqlite_remote_worker_threads()) {
 			bail!("pegboard.sqlite_remote_worker_threads must be in 1..=256");
-		}
-		if self.sqlite_sessions == Some(0) {
-			bail!("pegboard.sqlite_sessions must be greater than 0");
 		}
 
 		for (key, capacity) in [
 			(
 				"node_actor_handles_capacity",
-				self.envoy_actor_handles_capacity(),
+				self.node_actor_handles_capacity(),
 			),
 			(
 				"node_socket_queue_capacity",
-				self.envoy_socket_queue_capacity(),
+				self.node_socket_queue_capacity(),
 			),
 			(
 				"node_tunnel_queue_capacity",
-				self.envoy_tunnel_queue_capacity(),
+				self.node_tunnel_queue_capacity(),
 			),
-			("node_actor_lane_capacity", self.envoy_actor_lane_capacity()),
+			("node_actor_lane_capacity", self.node_actor_lane_capacity()),
 			(
 				"node_actor_inbound_capacity",
-				self.envoy_actor_inbound_capacity(),
+				self.node_actor_inbound_capacity(),
 			),
 			(
 				"node_missing_pools_capacity",
-				self.envoy_missing_pools_capacity(),
+				self.node_missing_pools_capacity(),
 			),
 		] {
 			if !(1..=65_536).contains(&capacity) {
@@ -387,13 +460,13 @@ impl Pegboard {
 		if self.gateway_retry_budget_max_tokens() > 100_000 {
 			bail!("pegboard.gateway_retry_budget_max_tokens must be in 0..=100000");
 		}
-		if !(1..=100_000).contains(&self.envoy_connect_admissions_per_second()) {
+		if !(1..=100_000).contains(&self.node_connect_admissions_per_second()) {
 			bail!("pegboard.node_connect_admissions_per_second must be in 1..=100000");
 		}
-		if !(1..=1_000_000).contains(&self.envoy_connect_admission_burst()) {
+		if !(1..=1_000_000).contains(&self.node_connect_admission_burst()) {
 			bail!("pegboard.node_connect_admission_burst must be in 1..=1000000");
 		}
-		if !(100..=5_000).contains(&self.envoy_connect_retry_after_ms()) {
+		if !(100..=5_000).contains(&self.node_connect_retry_after_ms()) {
 			bail!("pegboard.node_connect_retry_after_ms must be in 100..=5000");
 		}
 		if !(1_000..=45_000).contains(&self.gateway_websocket_open_timeout_ms()) {
@@ -416,6 +489,227 @@ impl Pegboard {
 			if !(100..=30_000).contains(&value) {
 				bail!("pegboard.{key} must be in 100..=30000");
 			}
+		}
+
+		ensure_positive_opt(
+			"pegboard",
+			&[
+				(
+					"node_event_delivery_timeout_ms",
+					self.node_event_delivery_timeout_ms,
+				),
+				("node_directory_cache_ms", self.node_directory_cache_ms),
+				("node_record_cache_ms", self.node_record_cache_ms),
+				(
+					"node_record_cache_capacity",
+					self.node_record_cache_capacity,
+				),
+				("actor_key_cache_capacity", self.actor_key_cache_capacity),
+				("namespace_status_ttl_ms", self.namespace_status_ttl_ms),
+				("namespace_fork_retry_ms", self.namespace_fork_retry_ms),
+				(
+					"namespace_job_retry_max_ms",
+					self.namespace_job_retry_max_ms,
+				),
+				(
+					"actor_failure_retry_base_ms",
+					self.actor_failure_retry_base_ms,
+				),
+				(
+					"actor_failure_retry_max_ms",
+					self.actor_failure_retry_max_ms,
+				),
+				(
+					"alarm_no_node_retry_base_ms",
+					self.alarm_no_node_retry_base_ms,
+				),
+				(
+					"alarm_no_node_retry_max_ms",
+					self.alarm_no_node_retry_max_ms,
+				),
+				("actor_stop_resend_ms", self.actor_stop_resend_ms),
+				(
+					"actor_effect_backoff_base_ms",
+					self.actor_effect_backoff_base_ms,
+				),
+				(
+					"actor_effect_backoff_max_ms",
+					self.actor_effect_backoff_max_ms,
+				),
+				("actor_select_timeout_ms", self.actor_select_timeout_ms),
+				(
+					"namespace_refresh_failure_cooldown_ms",
+					self.namespace_refresh_failure_cooldown_ms,
+				),
+				(
+					"namespace_creating_status_ttl_ms",
+					self.namespace_creating_status_ttl_ms,
+				),
+				(
+					"node_queue_pressure_warn_interval_ms",
+					self.node_queue_pressure_warn_interval_ms,
+				),
+				(
+					"node_missing_pool_warn_after_ms",
+					self.node_missing_pool_warn_after_ms,
+				),
+				("node_event_retry_base_ms", self.node_event_retry_base_ms),
+				("node_event_retry_max_ms", self.node_event_retry_max_ms),
+				(
+					"node_shutdown_close_timeout_ms",
+					self.node_shutdown_close_timeout_ms,
+				),
+				(
+					"node_tunnel_end_timeout_ms",
+					self.node_tunnel_end_timeout_ms,
+				),
+				("sqlite_refusal_budget_ms", self.sqlite_refusal_budget_ms),
+				(
+					"sqlite_refusal_backoff_base_ms",
+					self.sqlite_refusal_backoff_base_ms,
+				),
+				(
+					"sqlite_refusal_backoff_max_ms",
+					self.sqlite_refusal_backoff_max_ms,
+				),
+				(
+					"sqlite_prefetch_max_actor_bytes",
+					self.sqlite_prefetch_max_actor_bytes,
+				),
+				(
+					"sqlite_prefetch_sent_ttl_ms",
+					self.sqlite_prefetch_sent_ttl_ms,
+				),
+				(
+					"gateway_acquire_timeout_ms",
+					self.gateway_acquire_timeout_ms,
+				),
+				(
+					"gateway_stream_retry_base_ms",
+					self.gateway_stream_retry_base_ms,
+				),
+				(
+					"gateway_stream_retry_max_ms",
+					self.gateway_stream_retry_max_ms,
+				),
+				(
+					"gateway_retry_backoff_base_ms",
+					self.gateway_retry_backoff_base_ms,
+				),
+				(
+					"gateway_retry_backoff_max_ms",
+					self.gateway_retry_backoff_max_ms,
+				),
+			],
+		)?;
+		ensure_positive_opt(
+			"pegboard",
+			&[
+				(
+					"sqlite_prefetch_max_reply_pages",
+					self.sqlite_prefetch_max_reply_pages,
+				),
+				(
+					"sqlite_prefetch_max_opening_pages",
+					self.sqlite_prefetch_max_opening_pages,
+				),
+			],
+		)?;
+		ensure_positive_opt(
+			"pegboard",
+			&[
+				(
+					"actor_index_reaper_max_pending",
+					self.actor_index_reaper_max_pending,
+				),
+				(
+					"actor_index_reaper_max_concurrency",
+					self.actor_index_reaper_max_concurrency,
+				),
+				(
+					"node_index_reaper_max_pending",
+					self.node_index_reaper_max_pending,
+				),
+				(
+					"node_index_reaper_max_concurrency",
+					self.node_index_reaper_max_concurrency,
+				),
+				(
+					"actor_index_list_concurrency",
+					self.actor_index_list_concurrency,
+				),
+				("sqlite_sessions", self.sqlite_sessions),
+			],
+		)?;
+		if !(1..=100).contains(&self.node_queue_pressure_percent()) {
+			bail!("pegboard.node_queue_pressure_percent must be in 1..=100");
+		}
+		ensure_min_le_max(
+			"pegboard",
+			&[
+				(
+					"actor_failure_retry_base_ms",
+					self.actor_failure_retry_base_ms(),
+					"actor_failure_retry_max_ms",
+					self.actor_failure_retry_max_ms(),
+				),
+				(
+					"alarm_no_node_retry_base_ms",
+					self.alarm_no_node_retry_base_ms(),
+					"alarm_no_node_retry_max_ms",
+					self.alarm_no_node_retry_max_ms(),
+				),
+				(
+					"actor_effect_backoff_base_ms",
+					self.actor_effect_backoff_base_ms(),
+					"actor_effect_backoff_max_ms",
+					self.actor_effect_backoff_max_ms(),
+				),
+				(
+					"node_event_retry_base_ms",
+					self.node_event_retry_base_ms(),
+					"node_event_retry_max_ms",
+					self.node_event_retry_max_ms(),
+				),
+				(
+					"sqlite_refusal_backoff_base_ms",
+					self.sqlite_refusal_backoff_base_ms(),
+					"sqlite_refusal_backoff_max_ms",
+					self.sqlite_refusal_backoff_max_ms(),
+				),
+				(
+					"gateway_stream_retry_base_ms",
+					self.gateway_stream_retry_base_ms(),
+					"gateway_stream_retry_max_ms",
+					self.gateway_stream_retry_max_ms(),
+				),
+				(
+					"gateway_retry_backoff_base_ms",
+					self.gateway_retry_backoff_base_ms(),
+					"gateway_retry_backoff_max_ms",
+					self.gateway_retry_backoff_max_ms(),
+				),
+			],
+		)?;
+		let failure_retry_round_ms = self
+			.actor_failure_retry_max_ms()
+			.saturating_add(ACTOR_FAILURE_RETRY_JITTER_MS)
+			.saturating_add(self.actor_start_threshold());
+		if failure_retry_round_ms >= ACTOR_FAILURE_RETRY_RESET_MS {
+			bail!(
+				"pegboard.actor_failure_retry_max_ms ({}) + {ACTOR_FAILURE_RETRY_JITTER_MS} ms jitter + pegboard.actor_start_threshold ({}) must stay below the {ACTOR_FAILURE_RETRY_RESET_MS} ms crash streak reset",
+				self.actor_failure_retry_max_ms(),
+				self.actor_start_threshold(),
+			);
+		}
+		// Checked only when set, so a config that lowers the response cap alone keeps loading.
+		if let Some(pages) = self.sqlite_prefetch_max_reply_pages
+			&& u64::from(pages).saturating_mul(SQLITE_PAGE_BYTES)
+				> self.sqlite_remote_max_response_bytes() as u64
+		{
+			bail!(
+				"pegboard.sqlite_prefetch_max_reply_pages of {SQLITE_PAGE_BYTES} byte pages must fit in pegboard.sqlite_remote_max_response_bytes"
+			);
 		}
 
 		self.command_concurrency.validate()?;
@@ -448,24 +742,24 @@ impl Pegboard {
 		self.namespace_job_retry_max_ms.unwrap_or(30_000)
 	}
 
-	pub fn envoy_record_cache_ms(&self) -> u64 {
-		self.envoy_record_cache_ms.unwrap_or(2_000)
+	pub fn node_record_cache_ms(&self) -> u64 {
+		self.node_record_cache_ms.unwrap_or(2_000)
 	}
 
-	pub fn envoy_record_cache_capacity(&self) -> u64 {
-		self.envoy_record_cache_capacity.unwrap_or(10_000)
+	pub fn node_record_cache_capacity(&self) -> u64 {
+		self.node_record_cache_capacity.unwrap_or(10_000)
 	}
 
 	pub fn actor_key_cache_capacity(&self) -> u64 {
 		self.actor_key_cache_capacity.unwrap_or(100_000)
 	}
 
-	pub fn envoy_index_reaper_max_pending(&self) -> usize {
-		self.envoy_index_reaper_max_pending.unwrap_or(256)
+	pub fn node_index_reaper_max_pending(&self) -> usize {
+		self.node_index_reaper_max_pending.unwrap_or(256)
 	}
 
-	pub fn envoy_index_reaper_max_concurrency(&self) -> usize {
-		self.envoy_index_reaper_max_concurrency.unwrap_or(8)
+	pub fn node_index_reaper_max_concurrency(&self) -> usize {
+		self.node_index_reaper_max_concurrency.unwrap_or(8)
 	}
 
 	pub fn actor_index_reaper_max_pending(&self) -> usize {
@@ -476,32 +770,158 @@ impl Pegboard {
 		self.actor_index_reaper_max_concurrency.unwrap_or(16)
 	}
 
+	pub fn actor_failure_retry_base_ms(&self) -> u64 {
+		self.actor_failure_retry_base_ms.unwrap_or(1_000)
+	}
+
+	pub fn actor_failure_retry_max_ms(&self) -> u64 {
+		self.actor_failure_retry_max_ms.unwrap_or(30_000)
+	}
+
+	pub fn alarm_no_node_retry_base_ms(&self) -> u64 {
+		self.alarm_no_node_retry_base_ms.unwrap_or(1_000)
+	}
+
+	pub fn alarm_no_node_retry_max_ms(&self) -> u64 {
+		self.alarm_no_node_retry_max_ms.unwrap_or(30_000)
+	}
+
+	pub fn actor_stop_resend_ms(&self) -> u64 {
+		self.actor_stop_resend_ms.unwrap_or(5_000)
+	}
+
+	pub fn actor_effect_backoff_base_ms(&self) -> u64 {
+		self.actor_effect_backoff_base_ms
+			.unwrap_or(DEFAULT_ACTOR_EFFECT_BACKOFF_BASE_MS)
+	}
+
+	pub fn actor_effect_backoff_max_ms(&self) -> u64 {
+		self.actor_effect_backoff_max_ms
+			.unwrap_or(DEFAULT_ACTOR_EFFECT_BACKOFF_MAX_MS)
+	}
+
+	pub fn actor_select_timeout_ms(&self) -> u64 {
+		self.actor_select_timeout_ms.unwrap_or(5_000)
+	}
+
+	pub fn namespace_refresh_failure_cooldown_ms(&self) -> u64 {
+		self.namespace_refresh_failure_cooldown_ms.unwrap_or(1_000)
+	}
+
+	pub fn namespace_creating_status_ttl_ms(&self) -> u64 {
+		self.namespace_creating_status_ttl_ms.unwrap_or(250)
+	}
+
+	pub fn node_queue_pressure_percent(&self) -> u32 {
+		self.node_queue_pressure_percent.unwrap_or(90)
+	}
+
+	pub fn node_queue_pressure_warn_interval_ms(&self) -> u64 {
+		self.node_queue_pressure_warn_interval_ms.unwrap_or(30_000)
+	}
+
+	pub fn node_missing_pool_warn_after_ms(&self) -> u64 {
+		self.node_missing_pool_warn_after_ms.unwrap_or(60_000)
+	}
+
+	pub fn node_event_retry_base_ms(&self) -> u64 {
+		self.node_event_retry_base_ms.unwrap_or(10)
+	}
+
+	pub fn node_event_retry_max_ms(&self) -> u64 {
+		self.node_event_retry_max_ms.unwrap_or(500)
+	}
+
+	pub fn node_shutdown_close_timeout_ms(&self) -> u64 {
+		self.node_shutdown_close_timeout_ms.unwrap_or(5_000)
+	}
+
+	pub fn node_tunnel_end_timeout_ms(&self) -> u64 {
+		self.node_tunnel_end_timeout_ms.unwrap_or(2_000)
+	}
+
+	pub fn sqlite_refusal_budget_ms(&self) -> u64 {
+		self.sqlite_refusal_budget_ms.unwrap_or(10_000)
+	}
+
+	pub fn sqlite_refusal_backoff_base_ms(&self) -> u64 {
+		self.sqlite_refusal_backoff_base_ms.unwrap_or(25)
+	}
+
+	pub fn sqlite_refusal_backoff_max_ms(&self) -> u64 {
+		self.sqlite_refusal_backoff_max_ms.unwrap_or(1_000)
+	}
+
+	/// Configured reply page cap, or `None` to keep `sqlite-prefetch`'s default (1024).
+	pub fn sqlite_prefetch_max_reply_pages(&self) -> Option<u32> {
+		self.sqlite_prefetch_max_reply_pages
+	}
+
+	/// Configured per-actor prefetch byte budget, or `None` to keep `sqlite-prefetch`'s default (4 MiB).
+	pub fn sqlite_prefetch_max_actor_bytes(&self) -> Option<u64> {
+		self.sqlite_prefetch_max_actor_bytes
+	}
+
+	/// Configured opening-read prefetch pages, or `None` to keep `sqlite-prefetch`'s default (512).
+	pub fn sqlite_prefetch_max_opening_pages(&self) -> Option<u32> {
+		self.sqlite_prefetch_max_opening_pages
+	}
+
+	/// Configured prefetch sent-page TTL, or `None` to keep `sqlite-prefetch`'s default (30 s).
+	pub fn sqlite_prefetch_sent_ttl_ms(&self) -> Option<u64> {
+		self.sqlite_prefetch_sent_ttl_ms
+	}
+
+	pub fn gateway_acquire_timeout_ms(&self) -> u64 {
+		self.gateway_acquire_timeout_ms.unwrap_or(45_000)
+	}
+
+	pub fn gateway_stream_retry_base_ms(&self) -> u64 {
+		self.gateway_stream_retry_base_ms.unwrap_or(50)
+	}
+
+	pub fn gateway_stream_retry_max_ms(&self) -> u64 {
+		self.gateway_stream_retry_max_ms.unwrap_or(500)
+	}
+
+	pub fn gateway_retry_backoff_base_ms(&self) -> u64 {
+		self.gateway_retry_backoff_base_ms.unwrap_or(25)
+	}
+
+	pub fn gateway_retry_backoff_max_ms(&self) -> u64 {
+		self.gateway_retry_backoff_max_ms.unwrap_or(1_000)
+	}
+
+	pub fn gateway_retry_max_per_request(&self) -> u32 {
+		self.gateway_retry_max_per_request.unwrap_or(4)
+	}
+
 	pub fn actor_index_list_concurrency(&self) -> usize {
 		self.actor_index_list_concurrency.unwrap_or(32)
 	}
 
-	pub fn envoy_socket_queue_capacity(&self) -> usize {
-		self.envoy_socket_queue_capacity.unwrap_or(128)
+	pub fn node_socket_queue_capacity(&self) -> usize {
+		self.node_socket_queue_capacity.unwrap_or(128)
 	}
 
-	pub fn envoy_tunnel_queue_capacity(&self) -> usize {
-		self.envoy_tunnel_queue_capacity.unwrap_or(128)
+	pub fn node_tunnel_queue_capacity(&self) -> usize {
+		self.node_tunnel_queue_capacity.unwrap_or(128)
 	}
 
-	pub fn envoy_actor_lane_capacity(&self) -> usize {
-		self.envoy_actor_lane_capacity.unwrap_or(128)
+	pub fn node_actor_lane_capacity(&self) -> usize {
+		self.node_actor_lane_capacity.unwrap_or(128)
 	}
 
-	pub fn envoy_actor_inbound_capacity(&self) -> usize {
-		self.envoy_actor_inbound_capacity.unwrap_or(128)
+	pub fn node_actor_inbound_capacity(&self) -> usize {
+		self.node_actor_inbound_capacity.unwrap_or(128)
 	}
 
-	pub fn envoy_actor_handles_capacity(&self) -> usize {
-		self.envoy_actor_handles_capacity.unwrap_or(16_384)
+	pub fn node_actor_handles_capacity(&self) -> usize {
+		self.node_actor_handles_capacity.unwrap_or(16_384)
 	}
 
-	pub fn envoy_start_wait_ms(&self) -> u64 {
-		self.envoy_start_wait_ms.unwrap_or(1_000)
+	pub fn node_start_wait_ms(&self) -> u64 {
+		self.node_start_wait_ms.unwrap_or(1_000)
 	}
 
 	pub fn actor_start_waiters_capacity(&self) -> u32 {
@@ -548,20 +968,20 @@ impl Pegboard {
 		self.gateway_retry_budget_max_tokens.unwrap_or(100)
 	}
 
-	pub fn envoy_connect_admissions_per_second(&self) -> u32 {
-		self.envoy_connect_admissions_per_second.unwrap_or(200)
+	pub fn node_connect_admissions_per_second(&self) -> u32 {
+		self.node_connect_admissions_per_second.unwrap_or(200)
 	}
 
-	pub fn envoy_connect_admission_burst(&self) -> u32 {
-		self.envoy_connect_admission_burst.unwrap_or(400)
+	pub fn node_connect_admission_burst(&self) -> u32 {
+		self.node_connect_admission_burst.unwrap_or(400)
 	}
 
-	pub fn envoy_connect_retry_after_ms(&self) -> u64 {
-		self.envoy_connect_retry_after_ms.unwrap_or(1_000)
+	pub fn node_connect_retry_after_ms(&self) -> u64 {
+		self.node_connect_retry_after_ms.unwrap_or(1_000)
 	}
 
-	pub fn envoy_missing_pools_capacity(&self) -> usize {
-		self.envoy_missing_pools_capacity.unwrap_or(1024)
+	pub fn node_missing_pools_capacity(&self) -> usize {
+		self.node_missing_pools_capacity.unwrap_or(1024)
 	}
 
 	pub fn sqlite_sessions(&self) -> usize {
@@ -586,20 +1006,20 @@ impl Pegboard {
 			.clamp(1, 64 * 1024 * 1024)
 	}
 
-	pub fn envoy_event_delivery_timeout_ms(&self) -> u64 {
-		self.envoy_event_delivery_timeout_ms.unwrap_or(120_000)
+	pub fn node_event_delivery_timeout_ms(&self) -> u64 {
+		self.node_event_delivery_timeout_ms.unwrap_or(120_000)
 	}
 
-	pub fn envoy_directory_cache_ms(&self) -> u64 {
-		self.envoy_directory_cache_ms.unwrap_or(1_000)
+	pub fn node_directory_cache_ms(&self) -> u64 {
+		self.node_directory_cache_ms.unwrap_or(1_000)
 	}
 
-	pub fn envoy_directory_max_stale_ms(&self) -> u64 {
-		self.envoy_directory_max_stale_ms.unwrap_or(5_000)
+	pub fn node_directory_max_stale_ms(&self) -> u64 {
+		self.node_directory_max_stale_ms.unwrap_or(5_000)
 	}
 
-	pub fn envoy_lost_threshold(&self) -> u64 {
-		self.envoy_lost_threshold.unwrap_or(40_000)
+	pub fn node_lost_threshold(&self) -> u64 {
+		self.node_lost_threshold.unwrap_or(40_000)
 	}
 
 	pub fn actor_start_threshold(&self) -> u64 {
@@ -610,25 +1030,23 @@ impl Pegboard {
 		self.actor_stop_threshold.unwrap_or(30_000)
 	}
 
-	/// The actor lost threshold. When unset, the default is raised to the start, stop and node
-	/// lost thresholds if one of them is longer, so an acknowledged start or stop never gets a
-	/// shorter deadline than an unacknowledged one. A set value is used as given; validation
-	/// refuses one shorter than those thresholds.
+	/// How long the engine waits after an actor's alarm fired for the node to acknowledge that
+	/// every scheduled action due by then ran, or to report progress.
 	pub fn alarm_ack_timeout_ms(&self) -> u64 {
 		self.alarm_ack_timeout_ms.unwrap_or(300_000)
 	}
 
-	pub fn envoy_ping_timeout(&self) -> i64 {
-		self.envoy_ping_timeout.unwrap_or(15_000)
+	pub fn node_ping_timeout(&self) -> i64 {
+		self.node_ping_timeout.unwrap_or(15_000)
 	}
 
-	pub fn envoy_index_flush_interval(&self) -> u64 {
-		self.envoy_index_flush_interval.unwrap_or(1_000)
+	pub fn node_index_flush_interval(&self) -> u64 {
+		self.node_index_flush_interval.unwrap_or(1_000)
 	}
 
-	pub fn envoy_update_ping_interval(&self) -> u64 {
-		self.envoy_update_ping_interval
-			.unwrap_or_else(|| (self.envoy_lost_threshold() / 2).clamp(1, 3_000))
+	pub fn node_update_ping_interval(&self) -> u64 {
+		self.node_update_ping_interval
+			.unwrap_or_else(|| (self.node_lost_threshold() / 2).clamp(1, 3_000))
 	}
 }
 
@@ -674,6 +1092,15 @@ pub struct LegacyBackfill {
 	/// `page_timeout_ms` instead of giving up on another actor, logging an error and counting
 	/// `pegboard_backfill_give_ups_refused_total`, so the backfill waits for an operator.
 	pub max_skipped: Option<usize>,
+	/// Poll interval in milliseconds used by a legacy backfill move while waiting for an actor to
+	/// stop, initialize, or finish destroying, and the base wait for `claim_retry_max_ms`. Must
+	/// be greater than 0 and at most `claim_retry_max_ms`. Defaults to 250.
+	pub move_poll_interval_ms: Option<u64>,
+	/// Maximum wait in milliseconds of the doubling backoff (starting from `move_poll_interval_ms`,
+	/// and further capped at `page_timeout_ms / 16`) when a legacy backfill move retries claiming
+	/// an old actor's database or re-sending sleep to a still-running old actor. Must be greater
+	/// than 0 and at least `move_poll_interval_ms`. Defaults to 5000.
+	pub claim_retry_max_ms: Option<u64>,
 }
 
 impl LegacyBackfill {
@@ -701,6 +1128,22 @@ impl LegacyBackfill {
 				"pegboard.backfill.max_skipped must be in 1..=1000, the most skipped actors a finished backfill lists"
 			);
 		}
+		ensure_positive_opt(
+			"pegboard.backfill",
+			&[
+				("move_poll_interval_ms", self.move_poll_interval_ms),
+				("claim_retry_max_ms", self.claim_retry_max_ms),
+			],
+		)?;
+		ensure_min_le_max(
+			"pegboard.backfill",
+			&[(
+				"move_poll_interval_ms",
+				self.move_poll_interval_ms(),
+				"claim_retry_max_ms",
+				self.claim_retry_max_ms(),
+			)],
+		)?;
 		Ok(())
 	}
 
@@ -731,6 +1174,14 @@ impl LegacyBackfill {
 	pub fn max_skipped(&self) -> usize {
 		self.max_skipped.unwrap_or(1_000)
 	}
+
+	pub fn move_poll_interval_ms(&self) -> u64 {
+		self.move_poll_interval_ms.unwrap_or(250)
+	}
+
+	pub fn claim_retry_max_ms(&self) -> u64 {
+		self.claim_retry_max_ms.unwrap_or(5_000)
+	}
 }
 
 /// Maximum simultaneous handlers per pegboard command class on one storage worker. Each value is
@@ -752,10 +1203,15 @@ pub struct CommandConcurrency {
 
 impl CommandConcurrency {
 	pub fn validate(&self) -> Result<()> {
-		if [self.actor_event, self.actor_read, self.actor, self.index].contains(&Some(0)) {
-			bail!("pegboard.command_concurrency values must be greater than 0");
-		}
-		Ok(())
+		ensure_positive_opt(
+			"pegboard.command_concurrency",
+			&[
+				("actor_event", self.actor_event),
+				("actor_read", self.actor_read),
+				("actor", self.actor),
+				("index", self.index),
+			],
+		)
 	}
 
 	pub fn actor_event(&self) -> usize {

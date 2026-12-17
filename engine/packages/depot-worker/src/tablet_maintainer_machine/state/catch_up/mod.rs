@@ -1,9 +1,10 @@
 //! A grant-scoped, bounded suffix copy and matching of proven committed learner histories.
 
 mod progress;
-use crate::tablet_maintainer_machine::types::MAX_COLD_BYTES;
 use progress::ready_to_report;
-pub(crate) use progress::{Checks, Goal, mark, stop_requested, untrack};
+pub(crate) use progress::{
+	Checks, Goal, holder_wait_until, mark, quiet_after, stop_requested, untrack,
+};
 
 use super::{LoadedVolume, MaintainerPhase, MaintainerState, Operation, cold};
 use crate::tablet_maintainer_machine::{Effects, effect::MaintainerEffect, types::*};
@@ -169,6 +170,7 @@ pub(super) fn refresh_learner(state: &mut MaintainerState, worker: &WorkerId, fx
 		return;
 	}
 	state.listing_cursors.remove(worker);
+	super::unload::mark_all(state);
 	fx.cancel_timer(MaintainerTimer::ListRetry(worker.clone()));
 	super::opening::list(state, worker.clone(), None, fx);
 }
@@ -195,11 +197,24 @@ pub(crate) fn start(state: &mut MaintainerState, fx: &mut Effects) {
 		}
 		state.catch_up = CatchUpCycle::Idle;
 	}
-	if learner(state).is_none()
-		|| !matches!(state.catch_up, CatchUpCycle::Idle | CatchUpCycle::Swept)
-	{
+	if learner(state).is_none() {
+		if matches!(state.tablet.replica_set.phase, TabletPhase::Learning(_))
+			&& !matches!(
+				state.catch_up,
+				CatchUpCycle::Reporting | CatchUpCycle::Reported
+			) && !ready_to_report(state)
+		{
+			progress::cleanup_learning_minorities(state, fx);
+			progress::repair_cold_voters(state, fx);
+			progress::record_stall_progress(state, true);
+			fx.arm_timer_after(MaintainerTimer::CatchUp, state.config.tuning().retry_ms);
+		}
 		return;
 	}
+	if !matches!(state.catch_up, CatchUpCycle::Idle | CatchUpCycle::Swept) {
+		return;
+	}
+	progress::cleanup_learning_minorities(state, fx);
 	// Each round starts after a barrier observing every loaded volume, which membership
 	// recovery of volumes a slow learner cannot catch up still relies on.
 	let generation = super::poll::refresh_all(state, fx);
@@ -241,7 +256,13 @@ fn eligible(state: &MaintainerState, key: &VolumeLogKey) -> bool {
 fn count_copy_visit() {}
 
 /// One page per volume per round bounds memory and prevents one busy volume starving the others.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn drive(state: &mut MaintainerState, fx: &mut Effects) {
+	drive_with_logs(state, fx, true);
+}
+
+/// Advances catch-up, suppressing diagnostic log output during debug oracle full-pass checks.
+pub(crate) fn drive_with_logs(state: &mut MaintainerState, fx: &mut Effects, emit_logs: bool) {
 	if state.phase != MaintainerPhase::Serving {
 		return;
 	}
@@ -259,7 +280,7 @@ pub(crate) fn drive(state: &mut MaintainerState, fx: &mut Effects) {
 		CatchUpCycle::Copying { .. } | CatchUpCycle::Swept
 	) && ready_to_report(state)
 	{
-		finish_round(state, fx);
+		finish_round_with_logs(state, fx, emit_logs);
 		return;
 	}
 	// The learner check comes first: it is cheap, and a stable tablet has no copy work.
@@ -271,7 +292,7 @@ pub(crate) fn drive(state: &mut MaintainerState, fx: &mut Effects) {
 				CatchUpCycle::Reporting | CatchUpCycle::Reported
 			) {
 			if ready_to_report(state) {
-				finish_round(state, fx);
+				finish_round_with_logs(state, fx, emit_logs);
 			} else {
 				progress::match_members(state, fx);
 			}
@@ -291,7 +312,7 @@ pub(crate) fn drive(state: &mut MaintainerState, fx: &mut Effects) {
 	if copying_to_target {
 		// A failed extra learner may retain a sent load indefinitely. Its
 		// uncertainty barrier does not prevent matching a retained voter.
-		progress::match_members(state, fx);
+		progress::match_members_while_copying(state, fx);
 		return;
 	}
 	// A block owns no I/O or payload. Drop it with the volume, a different
@@ -317,7 +338,9 @@ pub(crate) fn drive(state: &mut MaintainerState, fx: &mut Effects) {
 			return;
 		};
 		// Reuse the cold read reservation, including encoded entries while Append is in flight.
-		if cold::bytes(state).saturating_add(cold::read_budget(state)) > MAX_COLD_BYTES {
+		if cold::bytes(state).saturating_add(cold::read_budget(state))
+			> state.config.tuning().max_cold_bytes
+		{
 			return;
 		}
 		if visits == progress::CHECK_BUDGET {
@@ -326,7 +349,7 @@ pub(crate) fn drive(state: &mut MaintainerState, fx: &mut Effects) {
 		}
 		let Some(key) = progress::next_copy_key(state, after.as_ref()) else {
 			progress::mark_copy_swept(state);
-			finish_round(state, fx);
+			finish_round_with_logs(state, fx, emit_logs);
 			return;
 		};
 		visits += 1;
@@ -417,30 +440,30 @@ pub(crate) fn drive(state: &mut MaintainerState, fx: &mut Effects) {
 	}
 }
 
-/// Retry a whole bounded round until the current phase's committed prefix is covered.
-///
-/// A round that is not ready waits as `Swept` until its retry timer. Readiness can depend on
-/// lifecycle work that is only briefly in flight, such as an open of a volume reopened every
-/// few milliseconds, so every event in that wait checks it again instead of only the next
-/// round's end.
-fn finish_round(state: &mut MaintainerState, fx: &mut Effects) {
+fn finish_round_with_logs(state: &mut MaintainerState, fx: &mut Effects, emit_logs: bool) {
 	if !ready_to_report(state) {
 		progress::match_members(state, fx);
+		progress::cleanup_learning_minorities(state, fx);
+		progress::repair_cold_voters(state, fx);
 		progress::pass_for_lifecycle(state, fx);
+		progress::record_stall_progress(state, emit_logs);
 		state.catch_up = CatchUpCycle::Swept;
 		fx.arm_timer_after(MaintainerTimer::CatchUp, state.config.tuning().retry_ms);
 		return;
 	}
+	progress::reset_stall_progress(state);
 	let tablet_replica_set_version = state.tablet.replica_set.tablet_replica_set_version;
 	let learner = learner(state);
-	tracing::info!(
-		tablet_id = %uuid::Uuid::from_bytes(state.tablet.id),
-		tablet_replica_set_version,
-		learning = matches!(state.tablet.replica_set.phase, TabletPhase::Learning(_)),
-		loaded_volumes = state.loaded_volumes.len(),
-		learner = ?learner,
-		"tablet maintainer reported a membership phase covered"
-	);
+	if emit_logs {
+		tracing::info!(
+			tablet_id = %uuid::Uuid::from_bytes(state.tablet.id),
+			tablet_replica_set_version,
+			learning = matches!(state.tablet.replica_set.phase, TabletPhase::Learning(_)),
+			loaded_volumes = state.loaded_volumes.len(),
+			learner = ?learner,
+			"tablet maintainer reported a membership phase covered"
+		);
+	}
 	state.catch_up = CatchUpCycle::Reporting;
 	let op_id = state.begin(
 		Operation::ReportCatchUp {
@@ -737,6 +760,7 @@ fn read_page(
 		first_volume_seq: first,
 		max_bytes: state.config.tuning().max_cold_read_bytes,
 	});
+	super::unload::mark(state, &key);
 	let op_id = state.begin(
 		Operation::CatchUp {
 			key,
@@ -767,6 +791,7 @@ fn send(
 	request: Request,
 	fx: &mut Effects,
 ) {
+	super::unload::mark(state, &key);
 	let op_id = state.begin(
 		Operation::CatchUp {
 			key,
@@ -835,7 +860,10 @@ pub(crate) fn completed(
 	if !matches!(&step, CopyStep::Read(_))
 		&& matches!(
 			&result,
-			Err(_) | Ok(Response::RejectResponse(RejectResponse::NotServing))
+			Err(_)
+				| Ok(Response::RejectResponse(
+					RejectResponse::NotServing | RejectResponse::DiskIncarnationMismatch(_)
+				))
 		) {
 		refresh_learner(state, &target, fx);
 	}
@@ -848,6 +876,7 @@ pub(crate) fn completed(
 				Err(_) => {
 					if !load_retained(state, &target) {
 						tracing::debug!(worker_id = ?target, "dropping uncertain catch-up load to a worker that left the replica set");
+						super::try_release_empty_volume(state, &key, "catch_up_removed", fx);
 						return;
 					}
 					let op_id = state.begin(
@@ -865,11 +894,19 @@ pub(crate) fn completed(
 					return;
 				}
 				Ok(response) => {
-					observe(state, key, target, Ok(response));
+					let still_member = state.members().contains(&target);
+					observe(state, key.clone(), target, Ok(response), fx);
+					if !still_member {
+						super::try_release_empty_volume(state, &key, "catch_up_removed", fx);
+					}
 					return;
 				}
 			};
 			cold::observe(state, &key, target.clone(), response.state);
+			if !state.members().contains(&target) {
+				super::try_release_empty_volume(state, &key, "catch_up_removed", fx);
+				return;
+			}
 			if learner(state).as_ref() == Some(&target) {
 				read_next(state, key, target, fx);
 			}
@@ -885,7 +922,7 @@ pub(crate) fn completed(
 				// A delayed match must not replace a more recent claim, tail, or incarnation.
 				&& state.loaded_volumes[&key].members.get(&target) == Some(&replica)
 			{
-				observe(state, key, target, result);
+				observe(state, key, target, result, fx);
 			}
 		}
 		CopyStep::Read(source) => {
@@ -910,7 +947,7 @@ pub(crate) fn completed(
 					block(state, key, target, "append", reject.max_bytes);
 				}
 			} else {
-				observe(state, key, target, result);
+				observe(state, key, target, result, fx);
 			}
 		}
 	}
@@ -941,7 +978,7 @@ fn read(
 			block(state, key, target, "read", reject.max_bytes);
 			return;
 		}
-		observe(state, key, source, result);
+		observe(state, key, source, result, fx);
 		return;
 	};
 	if page.state.replica_incarnation != proof.replica_incarnation
@@ -1053,6 +1090,7 @@ fn observe(
 	key: VolumeLogKey,
 	worker: WorkerId,
 	result: Result<Response, String>,
+	fx: &mut Effects,
 ) {
 	let observed = match result {
 		Ok(Response::ReplicaStateResponse(response)) => Some(response.state),
@@ -1062,9 +1100,7 @@ fn observe(
 			RejectResponse::BelowCold(r) => Some(r.state),
 			RejectResponse::VolumeLogReplicaDeleted(r) => Some(r.state),
 			RejectResponse::VolumeNotLoaded => {
-				if let Some(volume) = state.loaded_volumes.get_mut(&key) {
-					volume.members.remove(&worker);
-				}
+				super::member_removed(state, &key, &worker, Some("catch_up_absent"), fx);
 				progress::mark(state, &key);
 				None
 			}

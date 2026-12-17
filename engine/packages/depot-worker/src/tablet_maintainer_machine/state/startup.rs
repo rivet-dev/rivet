@@ -12,13 +12,7 @@ use super::{
 	LoadedVolume, MaintainerPhase, MaintainerState, filesystem, member_repair, membership, poll,
 	repair, stop, unload,
 };
-use crate::tablet_maintainer_machine::{
-	Effects,
-	types::{
-		RequestId, STARTUP_READINESS_SAMPLE_LIMIT, STARTUP_READINESS_WARN_AFTER_MS,
-		STARTUP_READINESS_WARN_INTERVAL_MS,
-	},
-};
+use crate::tablet_maintainer_machine::{Effects, types::RequestId};
 use depot_types::VolumeLogKey;
 use rivet_data::generated::{
 	depot_log_shard_v1::VolumeLogReplicaState,
@@ -196,7 +190,7 @@ pub(crate) fn admit(
 				started_at_boot_ms: state.now_boot_ms,
 				next_warning_at_boot_ms: state
 					.now_boot_ms
-					.saturating_add(STARTUP_READINESS_WARN_AFTER_MS),
+					.saturating_add(state.config.tuning().startup_readiness_warn_after_ms),
 				remaining,
 			},
 		);
@@ -308,7 +302,28 @@ pub(super) fn completed(state: &mut MaintainerState, fx: &mut Effects) {
 						.get(key)
 						.is_some_and(|absent| absent.contains(&member))
 			});
-			if cold_observed && minority_leftover(state, key, volume, goal, &worker) {
+			let committed_prefix = filesystem::committed_prefix(state, key);
+			let covers_startup_floor = |position: &VolumeLogPosition| {
+				covers_floor(position, &goal.committed)
+					&& covers_floor(position, &committed_prefix)
+					&& goal
+						.bound
+						.as_ref()
+						.is_none_or(|bound| history_order(position) >= history_order(bound))
+			};
+			if stop::minority_cold_covered(
+				state,
+				key,
+				volume,
+				observations,
+				state.stop_checks.startup.absent.get(key),
+				&covers_startup_floor,
+			) {
+				return false;
+			}
+			if cold_observed
+				&& minority_leftover(state, key, volume, &worker, &covers_startup_floor)
+			{
 				// The leftover may still pin a segment even though startup can proceed.
 				if observed.is_some_and(|replica| {
 					replica.status == VolumeLogReplicaStatus::InSync
@@ -350,7 +365,7 @@ pub(super) fn completed(state: &mut MaintainerState, fx: &mut Effects) {
 			if ready {
 				return false;
 			}
-			if sample.len() < STARTUP_READINESS_SAMPLE_LIMIT {
+			if sample.len() < state.config.tuning().startup_readiness_sample_limit {
 				sample.push(VolumeBlocker {
 					volume_log_key: key.0.clone(),
 					member: *worker.as_bytes(),
@@ -384,6 +399,16 @@ pub(super) fn completed(state: &mut MaintainerState, fx: &mut Effects) {
 			if let Some(repair) = cold_repair {
 				apply_cold_repair(state, key, &worker, observed.cloned(), repair, fx);
 			} else {
+				if stop::needs_fresh_stop_record(
+					state,
+					key,
+					volume,
+					observations,
+					state.stop_checks.startup.absent.get(key),
+					&covers_startup_floor,
+				) {
+					filesystem::load_stop_record(state, key.clone());
+				}
 				stop::recover_replica(state, key, &worker, fx);
 			}
 			if needs_repair {
@@ -400,7 +425,7 @@ pub(super) fn completed(state: &mut MaintainerState, fx: &mut Effects) {
 		if warn && blocking_volumes > 0 {
 			session.next_warning_at_boot_ms = state
 				.now_boot_ms
-				.saturating_add(STARTUP_READINESS_WARN_INTERVAL_MS);
+				.saturating_add(state.config.tuning().startup_readiness_warn_interval_ms);
 		}
 		state.stop_checks.startup.sessions.insert(worker, session);
 		stop::reply(
@@ -417,12 +442,12 @@ pub(super) fn completed(state: &mut MaintainerState, fx: &mut Effects) {
 		);
 	}
 	for key in hot_leftovers {
-		match state.loaded_volumes[&key].stored_row.as_deref() {
-			None => filesystem::load_stop_record(state, key),
-			Some(row) if row.status == FsVolumeStatus::Live => {
+		match &state.loaded_volumes[&key].stored_row {
+			super::StoredRow::Unknown => filesystem::load_stop_record(state, key),
+			super::StoredRow::Present(row) if row.status == FsVolumeStatus::Live => {
 				super::cold::queue_lagging_trims(state, &key);
 			}
-			Some(_) => {}
+			super::StoredRow::Absent | super::StoredRow::Present(_) | super::StoredRow::Lost => {}
 		}
 	}
 	// Give volumes that have never tried, or have waited the longest since their
@@ -550,7 +575,7 @@ fn log_blocker(
 		all_voters_observed = cold_observed,
 		replica_observations = ?observed,
 		absent_members = ?absent,
-		stored_cold = ?volume.stored_row.as_ref().map(|row| &row.cold),
+		stored_cold = ?volume.stored_row.as_record().map(|row| &row.cold),
 		applied = ?state.filesystem.volumes.get(key).map(|volume| &volume.applied),
 		"volume is blocking storage startup readiness"
 	);
@@ -739,8 +764,8 @@ fn minority_leftover(
 	state: &MaintainerState,
 	key: &VolumeLogKey,
 	volume: &LoadedVolume,
-	goal: &Goal,
 	joiner: &WorkerId,
+	covers_startup_floor: impl Fn(&VolumeLogPosition) -> bool,
 ) -> bool {
 	let Some(answers) = state.stop_checks.startup.observations.get(key) else {
 		return false;
@@ -755,20 +780,26 @@ fn minority_leftover(
 	};
 	let lifecycle_in_flight = volume.creation.is_some()
 		|| volume.unacknowledged_cold_open.is_some()
-		|| state.pending.contains_key(&key.0.volume_key);
+		|| state.pending.contains_key(&key.0.volume_key)
+		|| state.operations.index().loads.contains_key(key);
 	if lifecycle_in_flight
+		|| replica.lost_entries
 		|| !matches!(state.tablet.replica_set.phase, TabletPhase::Stable)
 		|| membership::quorum(&state.tablet.replica_set, stores)
 	{
 		return false;
 	}
 
-	let cold_covers = volume.stored_row.as_deref().is_some_and(|row| {
-		row.status == FsVolumeStatus::Live
-			&& row.volume_incarnation == key.0.volume_incarnation
-			&& covers_floor(&row.cold, &goal.committed)
-	});
-	covers_floor(&replica.appended, &goal.committed) || cold_covers
+	let cold_covers = match &volume.stored_row {
+		super::StoredRow::Present(row) => {
+			row.status == FsVolumeStatus::Live
+				&& row.volume_incarnation == key.0.volume_incarnation
+				&& covers_startup_floor(&row.cold)
+		}
+		super::StoredRow::Unknown | super::StoredRow::Absent | super::StoredRow::Lost => false,
+	};
+	(replica.status == VolumeLogReplicaStatus::InSync && covers_startup_floor(&replica.appended))
+		|| cold_covers
 }
 
 /// A voting read quorum intersects every committing quorum. Its newest history therefore

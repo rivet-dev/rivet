@@ -8,12 +8,32 @@ use std::sync::{
 };
 use tokio::sync::mpsc;
 
-/// A queue is near its capacity once this share of its slots is in use, in percent.
-const PRESSURE_PERCENT: usize = 90;
+/// When a queue counts as near its capacity, and how often one connection may warn about it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct PressureSettings {
+	/// A queue is near its capacity once this share of its slots is in use, in percent.
+	percent: usize,
+	/// One warning per connection per window, so a full queue under sustained load does not
+	/// flood the log.
+	warn_interval_ms: u64,
+}
 
-/// One warning per connection per window, so a full queue under sustained load does not flood
-/// the log.
-const PRESSURE_WARN_INTERVAL_MS: u64 = 30_000;
+impl Default for PressureSettings {
+	fn default() -> Self {
+		Self::from_config(&rivet_config::config::Pegboard::default())
+	}
+}
+
+impl PressureSettings {
+	/// Reads `pegboard.node_queue_pressure_percent` and
+	/// `pegboard.node_queue_pressure_warn_interval_ms`.
+	pub(crate) fn from_config(config: &rivet_config::config::Pegboard) -> Self {
+		Self {
+			percent: usize::try_from(config.node_queue_pressure_percent()).unwrap_or(usize::MAX),
+			warn_interval_ms: config.node_queue_pressure_warn_interval_ms(),
+		}
+	}
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum QueueKind {
@@ -44,12 +64,12 @@ impl QueueKind {
 	fn config_key(self) -> &'static str {
 		match self {
 			QueueKind::Socket | QueueKind::SocketControl | QueueKind::SocketInbound => {
-				"pegboard.envoy_socket_queue_capacity"
+				"pegboard.node_socket_queue_capacity"
 			}
-			QueueKind::Tunnel => "pegboard.envoy_tunnel_queue_capacity",
-			QueueKind::ActorLane => "pegboard.envoy_actor_lane_capacity",
+			QueueKind::Tunnel => "pegboard.node_tunnel_queue_capacity",
+			QueueKind::ActorLane => "pegboard.node_actor_lane_capacity",
 			QueueKind::ActorInbound | QueueKind::ActorStorage => {
-				"pegboard.envoy_actor_inbound_capacity"
+				"pegboard.node_actor_inbound_capacity"
 			}
 		}
 	}
@@ -58,14 +78,16 @@ impl QueueKind {
 /// Rate-limits the near-capacity warning across every queue of one connection.
 pub(crate) struct QueuePressure {
 	clock: Arc<dyn Clock>,
+	settings: PressureSettings,
 	/// Boot time of the last warning plus one, or 0 before the first.
 	last_warn_boot_ms: AtomicU64,
 }
 
 impl QueuePressure {
-	pub(crate) fn new(clock: Arc<dyn Clock>) -> Self {
+	pub(crate) fn new(clock: Arc<dyn Clock>, settings: PressureSettings) -> Self {
 		QueuePressure {
 			clock,
+			settings,
 			last_warn_boot_ms: AtomicU64::new(0),
 		}
 	}
@@ -73,7 +95,7 @@ impl QueuePressure {
 	/// Logs a warning when the queue is near its capacity and this connection has not warned
 	/// within the window.
 	pub(crate) fn observe(&self, kind: QueueKind, in_use: usize, capacity: usize) {
-		if !near_capacity(in_use, capacity) {
+		if !self.near_capacity(in_use, capacity) {
 			return;
 		}
 		let Ok(now) = self.clock.observe() else {
@@ -94,7 +116,8 @@ impl QueuePressure {
 	/// window when it is.
 	pub(crate) fn claim_warning(&self, now_boot_ms: u64) -> bool {
 		let last = self.last_warn_boot_ms.load(Ordering::Relaxed);
-		let due = last == 0 || now_boot_ms.saturating_add(1) >= last + PRESSURE_WARN_INTERVAL_MS;
+		let due = last == 0
+			|| now_boot_ms.saturating_add(1) >= last.saturating_add(self.settings.warn_interval_ms);
 		if !due {
 			return false;
 		}
@@ -107,10 +130,11 @@ impl QueuePressure {
 			)
 			.is_ok()
 	}
-}
 
-pub(crate) fn near_capacity(in_use: usize, capacity: usize) -> bool {
-	in_use.saturating_mul(100) >= capacity.saturating_mul(PRESSURE_PERCENT)
+	/// Whether `in_use` of `capacity` slots is at or past the pressure share.
+	pub(crate) fn near_capacity(&self, in_use: usize, capacity: usize) -> bool {
+		in_use.saturating_mul(100) >= capacity.saturating_mul(self.settings.percent)
+	}
 }
 
 /// Creates a bounded queue of `kind` with `capacity` slots.

@@ -14,6 +14,35 @@ pub const MIN_CONFIRM_DELAY_MS: u64 = 15_000;
 pub const MIN_WAKE_HORIZON_MS: u64 = 21_000;
 const MAX_IN_FLIGHT: u32 = 10_000;
 const MAX_ACTORS_PER_SEC: u32 = 100_000;
+/// Default of `confirm_delay_ms`.
+pub const DEFAULT_CONFIRM_DELAY_MS: u64 = 20_000;
+/// Default of `candidates_page_limit`.
+pub const DEFAULT_CANDIDATES_PAGE_LIMIT: u32 = 200;
+/// Default of `parked_page_limit`.
+pub const DEFAULT_PARKED_PAGE_LIMIT: u32 = 100;
+/// Default of `io_timeout_ms`.
+pub const DEFAULT_IO_TIMEOUT_MS: u64 = 60_000;
+/// Default of `copy_timeout_ms`.
+pub const DEFAULT_COPY_TIMEOUT_MS: u64 = 60 * 60 * 1000;
+/// Default of `retry_base_ms`.
+pub const DEFAULT_RETRY_BASE_MS: u64 = 1_000;
+/// Default of `retry_max_ms`.
+pub const DEFAULT_RETRY_MAX_MS: u64 = 30_000;
+/// Default of `max_requested_in_flight`.
+pub const DEFAULT_MAX_REQUESTED_IN_FLIGHT: u32 = 4;
+/// Default of `export_response_timeout_ms`.
+pub const DEFAULT_EXPORT_RESPONSE_TIMEOUT_MS: u64 = 30_000;
+/// Default of `export_idle_timeout_ms`.
+pub const DEFAULT_EXPORT_IDLE_TIMEOUT_MS: u64 = 60_000;
+/// Default of `delete_poll_ms`.
+pub const DEFAULT_DELETE_POLL_MS: u64 = 2_000;
+/// Default of `delete_timeout_ms`.
+pub const DEFAULT_DELETE_TIMEOUT_MS: u64 = 10 * 60 * 1000;
+/// Default of `api_timeout_ms`.
+pub const DEFAULT_API_TIMEOUT_MS: u64 = 15_000;
+/// Default of `proxy_response_timeout_ms`, for a proxied request whose section a dynamic update
+/// removed while it was in flight.
+pub const DEFAULT_PROXY_RESPONSE_TIMEOUT_MS: u64 = 60_000;
 const MAX_INTERVAL_MS: u64 = 7 * 24 * 60 * 60 * 1000;
 const MAX_NAMESPACE_NAME_BYTES: usize = 63;
 /// Largest page V2's candidates and parked listings accept.
@@ -97,6 +126,49 @@ pub struct MigrateFromV2 {
 	/// request. V2 accepts 1 to 500; a smaller page keeps each V2 listing request shorter.
 	/// Defaults to 100.
 	pub parked_page_limit: Option<u32>,
+	/// Deadline in milliseconds for one migrator step other than a copy, such as a state read or
+	/// write, a V2 listing, a cutover, a confirm, an activation, or a discard, before retrying.
+	/// Must be in 1..=604800000 (7 days). Defaults to 60000.
+	pub io_timeout_ms: Option<u64>,
+	/// Deadline in milliseconds for one actor's copy before retrying. Must leave room for the
+	/// largest actor `max_copy_bytes` admits at the copy rate the storage workers sustain. Must
+	/// be in 1..=604800000 (7 days). Defaults to 3600000 (1 hour).
+	pub copy_timeout_ms: Option<u64>,
+	/// Initial wait in milliseconds after the first failure of a state write or of one actor's
+	/// step; each further failure doubles it up to `retry_max_ms`. A failed state load, target
+	/// group read, or V2 listing is retried after five times this. Must be in 1..=604800000 and
+	/// at most `retry_max_ms`. Defaults to 1000.
+	pub retry_base_ms: Option<u64>,
+	/// Maximum wait in milliseconds for the migrator failure backoff, and the longest storage
+	/// refusal retry hint the migrator honors. Must be in 1..=604800000 and at least
+	/// `retry_base_ms`. Defaults to 30000.
+	pub retry_max_ms: Option<u64>,
+	/// Maximum operator-requested actor migrations in flight at once, beyond `max_in_flight`.
+	/// Requests past this cap are refused as at capacity. Must be in 1..=10000. Defaults to 4.
+	pub max_requested_in_flight: Option<u32>,
+	/// Maximum time in milliseconds V2 may take to answer an export request with response
+	/// headers. Must be in 1..=604800000 (7 days). Defaults to 30000.
+	pub export_response_timeout_ms: Option<u64>,
+	/// Maximum time in milliseconds a V2 export stream may stay silent before the copy treats it
+	/// as broken and resumes from the last exported transaction boundary. V2 sends a boundary
+	/// marker after every transaction, each bounded to about a second. Must be in 1..=604800000
+	/// (7 days). Defaults to 60000.
+	pub export_idle_timeout_ms: Option<u64>,
+	/// Poll interval in milliseconds at which `rivet-engine migrate-from-v2 delete-parked` asks
+	/// V2 about a delete whose workflow is still destroying the actor. Must be in 1..=604800000
+	/// (7 days). Defaults to 2000.
+	pub delete_poll_ms: Option<u64>,
+	/// Maximum time in milliseconds `rivet-engine migrate-from-v2 delete-parked` waits for one
+	/// actor's destroy before reporting it as still deleting and moving on; a later run asks
+	/// about it again. Must be in 1..=604800000 (7 days). Defaults to 600000 (10 minutes).
+	pub delete_timeout_ms: Option<u64>,
+	/// Deadline in milliseconds for one V2 public API call that routing or a keyed create makes,
+	/// including reading the response. Must be in 1..=604800000 (7 days). Defaults to 15000.
+	pub api_timeout_ms: Option<u64>,
+	/// Maximum time in milliseconds a gateway request proxied to V2 waits for V2's response
+	/// headers or WebSocket accept. V2's gateway may wake the actor first, so this must outlast
+	/// V2's wake wait. Must be in 1..=604800000 (7 days). Defaults to 60000.
+	pub proxy_response_timeout_ms: Option<u64>,
 }
 
 impl std::fmt::Debug for MigrateFromV2 {
@@ -122,6 +194,20 @@ impl std::fmt::Debug for MigrateFromV2 {
 			.field("max_copy_bytes_per_sec", &self.max_copy_bytes_per_sec)
 			.field("candidates_page_limit", &self.candidates_page_limit)
 			.field("parked_page_limit", &self.parked_page_limit)
+			.field("io_timeout_ms", &self.io_timeout_ms)
+			.field("copy_timeout_ms", &self.copy_timeout_ms)
+			.field("retry_base_ms", &self.retry_base_ms)
+			.field("retry_max_ms", &self.retry_max_ms)
+			.field("max_requested_in_flight", &self.max_requested_in_flight)
+			.field(
+				"export_response_timeout_ms",
+				&self.export_response_timeout_ms,
+			)
+			.field("export_idle_timeout_ms", &self.export_idle_timeout_ms)
+			.field("delete_poll_ms", &self.delete_poll_ms)
+			.field("delete_timeout_ms", &self.delete_timeout_ms)
+			.field("api_timeout_ms", &self.api_timeout_ms)
+			.field("proxy_response_timeout_ms", &self.proxy_response_timeout_ms)
 			.field("backup", &self.backup)
 			.finish()
 	}
@@ -251,6 +337,72 @@ pub struct MigrateFromV2Overrides {
 		skip_serializing_if = "Option::is_none"
 	)]
 	pub parked_page_limit: Option<Option<u32>>,
+	#[serde(
+		default,
+		deserialize_with = "crate::dynamic::double_option",
+		skip_serializing_if = "Option::is_none"
+	)]
+	pub io_timeout_ms: Option<Option<u64>>,
+	#[serde(
+		default,
+		deserialize_with = "crate::dynamic::double_option",
+		skip_serializing_if = "Option::is_none"
+	)]
+	pub copy_timeout_ms: Option<Option<u64>>,
+	#[serde(
+		default,
+		deserialize_with = "crate::dynamic::double_option",
+		skip_serializing_if = "Option::is_none"
+	)]
+	pub retry_base_ms: Option<Option<u64>>,
+	#[serde(
+		default,
+		deserialize_with = "crate::dynamic::double_option",
+		skip_serializing_if = "Option::is_none"
+	)]
+	pub retry_max_ms: Option<Option<u64>>,
+	#[serde(
+		default,
+		deserialize_with = "crate::dynamic::double_option",
+		skip_serializing_if = "Option::is_none"
+	)]
+	pub max_requested_in_flight: Option<Option<u32>>,
+	#[serde(
+		default,
+		deserialize_with = "crate::dynamic::double_option",
+		skip_serializing_if = "Option::is_none"
+	)]
+	pub export_response_timeout_ms: Option<Option<u64>>,
+	#[serde(
+		default,
+		deserialize_with = "crate::dynamic::double_option",
+		skip_serializing_if = "Option::is_none"
+	)]
+	pub export_idle_timeout_ms: Option<Option<u64>>,
+	#[serde(
+		default,
+		deserialize_with = "crate::dynamic::double_option",
+		skip_serializing_if = "Option::is_none"
+	)]
+	pub delete_poll_ms: Option<Option<u64>>,
+	#[serde(
+		default,
+		deserialize_with = "crate::dynamic::double_option",
+		skip_serializing_if = "Option::is_none"
+	)]
+	pub delete_timeout_ms: Option<Option<u64>>,
+	#[serde(
+		default,
+		deserialize_with = "crate::dynamic::double_option",
+		skip_serializing_if = "Option::is_none"
+	)]
+	pub api_timeout_ms: Option<Option<u64>>,
+	#[serde(
+		default,
+		deserialize_with = "crate::dynamic::double_option",
+		skip_serializing_if = "Option::is_none"
+	)]
+	pub proxy_response_timeout_ms: Option<Option<u64>>,
 }
 
 impl std::fmt::Debug for MigrateFromV2Overrides {
@@ -275,6 +427,20 @@ impl std::fmt::Debug for MigrateFromV2Overrides {
 			.field("max_copy_bytes_per_sec", &self.max_copy_bytes_per_sec)
 			.field("candidates_page_limit", &self.candidates_page_limit)
 			.field("parked_page_limit", &self.parked_page_limit)
+			.field("io_timeout_ms", &self.io_timeout_ms)
+			.field("copy_timeout_ms", &self.copy_timeout_ms)
+			.field("retry_base_ms", &self.retry_base_ms)
+			.field("retry_max_ms", &self.retry_max_ms)
+			.field("max_requested_in_flight", &self.max_requested_in_flight)
+			.field(
+				"export_response_timeout_ms",
+				&self.export_response_timeout_ms,
+			)
+			.field("export_idle_timeout_ms", &self.export_idle_timeout_ms)
+			.field("delete_poll_ms", &self.delete_poll_ms)
+			.field("delete_timeout_ms", &self.delete_timeout_ms)
+			.field("api_timeout_ms", &self.api_timeout_ms)
+			.field("proxy_response_timeout_ms", &self.proxy_response_timeout_ms)
 			.finish()
 	}
 }
@@ -311,6 +477,17 @@ impl MigrateFromV2Overrides {
 				max_copy_bytes_per_sec: None,
 				candidates_page_limit: None,
 				parked_page_limit: None,
+				io_timeout_ms: None,
+				copy_timeout_ms: None,
+				retry_base_ms: None,
+				retry_max_ms: None,
+				max_requested_in_flight: None,
+				export_response_timeout_ms: None,
+				export_idle_timeout_ms: None,
+				delete_poll_ms: None,
+				delete_timeout_ms: None,
+				api_timeout_ms: None,
+				proxy_response_timeout_ms: None,
 			},
 		};
 
@@ -371,6 +548,39 @@ impl MigrateFromV2Overrides {
 		if let Some(Some(value)) = self.parked_page_limit {
 			section.parked_page_limit = Some(value);
 		}
+		if let Some(Some(value)) = self.io_timeout_ms {
+			section.io_timeout_ms = Some(value);
+		}
+		if let Some(Some(value)) = self.copy_timeout_ms {
+			section.copy_timeout_ms = Some(value);
+		}
+		if let Some(Some(value)) = self.retry_base_ms {
+			section.retry_base_ms = Some(value);
+		}
+		if let Some(Some(value)) = self.retry_max_ms {
+			section.retry_max_ms = Some(value);
+		}
+		if let Some(Some(value)) = self.max_requested_in_flight {
+			section.max_requested_in_flight = Some(value);
+		}
+		if let Some(Some(value)) = self.export_response_timeout_ms {
+			section.export_response_timeout_ms = Some(value);
+		}
+		if let Some(Some(value)) = self.export_idle_timeout_ms {
+			section.export_idle_timeout_ms = Some(value);
+		}
+		if let Some(Some(value)) = self.delete_poll_ms {
+			section.delete_poll_ms = Some(value);
+		}
+		if let Some(Some(value)) = self.delete_timeout_ms {
+			section.delete_timeout_ms = Some(value);
+		}
+		if let Some(Some(value)) = self.api_timeout_ms {
+			section.api_timeout_ms = Some(value);
+		}
+		if let Some(Some(value)) = self.proxy_response_timeout_ms {
+			section.proxy_response_timeout_ms = Some(value);
+		}
 		Ok(section)
 	}
 }
@@ -407,7 +617,7 @@ impl MigrateFromV2 {
 	}
 
 	pub fn confirm_delay_ms(&self) -> u64 {
-		self.confirm_delay_ms.unwrap_or(20_000)
+		self.confirm_delay_ms.unwrap_or(DEFAULT_CONFIRM_DELAY_MS)
 	}
 
 	pub fn max_copy_bytes(&self) -> u64 {
@@ -419,11 +629,60 @@ impl MigrateFromV2 {
 	}
 
 	pub fn candidates_page_limit(&self) -> u32 {
-		self.candidates_page_limit.unwrap_or(200)
+		self.candidates_page_limit
+			.unwrap_or(DEFAULT_CANDIDATES_PAGE_LIMIT)
 	}
 
 	pub fn parked_page_limit(&self) -> u32 {
-		self.parked_page_limit.unwrap_or(100)
+		self.parked_page_limit.unwrap_or(DEFAULT_PARKED_PAGE_LIMIT)
+	}
+
+	pub fn io_timeout_ms(&self) -> u64 {
+		self.io_timeout_ms.unwrap_or(DEFAULT_IO_TIMEOUT_MS)
+	}
+
+	pub fn copy_timeout_ms(&self) -> u64 {
+		self.copy_timeout_ms.unwrap_or(DEFAULT_COPY_TIMEOUT_MS)
+	}
+
+	pub fn retry_base_ms(&self) -> u64 {
+		self.retry_base_ms.unwrap_or(DEFAULT_RETRY_BASE_MS)
+	}
+
+	pub fn retry_max_ms(&self) -> u64 {
+		self.retry_max_ms.unwrap_or(DEFAULT_RETRY_MAX_MS)
+	}
+
+	pub fn max_requested_in_flight(&self) -> u32 {
+		self.max_requested_in_flight
+			.unwrap_or(DEFAULT_MAX_REQUESTED_IN_FLIGHT)
+	}
+
+	pub fn export_response_timeout_ms(&self) -> u64 {
+		self.export_response_timeout_ms
+			.unwrap_or(DEFAULT_EXPORT_RESPONSE_TIMEOUT_MS)
+	}
+
+	pub fn export_idle_timeout_ms(&self) -> u64 {
+		self.export_idle_timeout_ms
+			.unwrap_or(DEFAULT_EXPORT_IDLE_TIMEOUT_MS)
+	}
+
+	pub fn delete_poll_ms(&self) -> u64 {
+		self.delete_poll_ms.unwrap_or(DEFAULT_DELETE_POLL_MS)
+	}
+
+	pub fn delete_timeout_ms(&self) -> u64 {
+		self.delete_timeout_ms.unwrap_or(DEFAULT_DELETE_TIMEOUT_MS)
+	}
+
+	pub fn api_timeout_ms(&self) -> u64 {
+		self.api_timeout_ms.unwrap_or(DEFAULT_API_TIMEOUT_MS)
+	}
+
+	pub fn proxy_response_timeout_ms(&self) -> u64 {
+		self.proxy_response_timeout_ms
+			.unwrap_or(DEFAULT_PROXY_RESPONSE_TIMEOUT_MS)
 	}
 
 	pub fn validate(&self) -> Result<()> {
@@ -460,11 +719,31 @@ impl MigrateFromV2 {
 			(1..=MAX_ACTORS_PER_SEC).contains(&self.max_actors_per_sec()),
 			"migrate_from_v2.max_actors_per_sec must be between 1 and {MAX_ACTORS_PER_SEC}"
 		);
+		ensure!(
+			(1..=MAX_IN_FLIGHT).contains(&self.max_requested_in_flight()),
+			"migrate_from_v2.max_requested_in_flight must be between 1 and {MAX_IN_FLIGHT}"
+		);
 		for (name, value) in [
 			("pass_interval_ms", self.pass_interval_ms()),
 			("min_sleep_ms", self.min_sleep_ms()),
 			("wake_horizon_ms", self.wake_horizon_ms()),
 			("confirm_delay_ms", self.confirm_delay_ms()),
+			("io_timeout_ms", self.io_timeout_ms()),
+			("copy_timeout_ms", self.copy_timeout_ms()),
+			("retry_base_ms", self.retry_base_ms()),
+			("retry_max_ms", self.retry_max_ms()),
+			(
+				"export_response_timeout_ms",
+				self.export_response_timeout_ms(),
+			),
+			("export_idle_timeout_ms", self.export_idle_timeout_ms()),
+			("delete_poll_ms", self.delete_poll_ms()),
+			("delete_timeout_ms", self.delete_timeout_ms()),
+			("api_timeout_ms", self.api_timeout_ms()),
+			(
+				"proxy_response_timeout_ms",
+				self.proxy_response_timeout_ms(),
+			),
 		] {
 			ensure!(
 				(1..=MAX_INTERVAL_MS).contains(&value),
@@ -495,6 +774,10 @@ impl MigrateFromV2 {
 		ensure!(
 			self.confirm_delay_ms() >= MIN_CONFIRM_DELAY_MS,
 			"migrate_from_v2.confirm_delay_ms must be at least {MIN_CONFIRM_DELAY_MS}"
+		);
+		ensure!(
+			self.retry_max_ms() >= self.retry_base_ms(),
+			"migrate_from_v2.retry_max_ms must be at least retry_base_ms"
 		);
 		Ok(())
 	}

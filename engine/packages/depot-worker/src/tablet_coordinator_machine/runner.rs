@@ -272,9 +272,34 @@ impl Coordinator {
 		learning_deadline_ms: u64,
 		manifest_write_interval_ms: u64,
 	) -> Self {
+		Self::start_tuned(
+			env,
+			store,
+			authority,
+			stop_transport,
+			settings,
+			balancing_enabled,
+			CoordinatorTuning {
+				learning_deadline_ms,
+				manifest_write_interval_ms,
+				..Default::default()
+			},
+		)
+	}
+
+	/// Starts the coordinator as `start_balancing` does, with every configured timing and bound
+	/// of its core taken from `tuning`.
+	fn start_tuned(
+		env: Arc<dyn Env>,
+		store: Arc<dyn ObjectStore>,
+		authority: Arc<dyn CoordinatorAuthority>,
+		stop_transport: Option<Arc<dyn StopTransport>>,
+		settings: Option<super::state::balancing::Settings>,
+		balancing_enabled: watch::Receiver<bool>,
+		tuning: CoordinatorTuning,
+	) -> Self {
 		let mut state = State::default();
-		state.learning_deadline_ms = learning_deadline_ms;
-		state.manifest_write_interval_ms = manifest_write_interval_ms;
+		tuning.apply(&mut state);
 		state.balancing = match (&stop_transport, settings) {
 			(Some(_), Some(settings)) => Some(
 				super::state::balancing::Balancing::new(settings)
@@ -958,14 +983,53 @@ fn not_coordinator() -> TabletCoordinatorResponse {
 	)
 }
 
+/// Timings and bounds of the coordinator core that come from `storage` configuration.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CoordinatorTuning {
+	/// How long a replica-set change may stay in Learning before it is aborted.
+	pub learning_deadline_ms: u64,
+	/// Least time between two manifest writes. Backends with a per-object write limit need it;
+	/// 0 writes as soon as a change is ready.
+	pub manifest_write_interval_ms: u64,
+	/// Deadline of one manifest read or conditional write, and of one disk probe.
+	pub operation_timeout_ms: u64,
+	/// Wait before a failed manifest step or hand-off is tried again.
+	pub retry_ms: u64,
+	/// Commands queued before more are refused as overloaded, which also bounds concurrent
+	/// stop rounds.
+	pub max_requests: usize,
+}
+
+impl Default for CoordinatorTuning {
+	fn default() -> Self {
+		let state = State::default();
+		Self {
+			learning_deadline_ms: state.learning_deadline_ms,
+			manifest_write_interval_ms: state.manifest_write_interval_ms,
+			operation_timeout_ms: state.operation_timeout_ms,
+			retry_ms: state.retry_ms,
+			max_requests: state.max_requests,
+		}
+	}
+}
+
+impl CoordinatorTuning {
+	fn apply(self, state: &mut State) {
+		state.learning_deadline_ms = self.learning_deadline_ms;
+		state.manifest_write_interval_ms = self.manifest_write_interval_ms;
+		state.operation_timeout_ms = self.operation_timeout_ms;
+		state.retry_ms = self.retry_ms;
+		state.max_requests = self.max_requests;
+	}
+}
+
 /// Install beside the existing singleton services. Construction starts no work.
 pub struct TabletCoordinatorService {
 	/// Automatic placement settings; absent leaves the layout to operator commands.
 	settings: Option<super::state::balancing::Settings>,
 	/// The dynamic switch for the configured balancer, followed by every tenure.
 	balancing_enabled: watch::Receiver<bool>,
-	learning_deadline_ms: u64,
-	manifest_write_interval_ms: u64,
+	tuning: CoordinatorTuning,
 	stop_transport: Option<Arc<dyn StopTransport>>,
 	pub env: Arc<dyn Env>,
 	pub store: Arc<dyn ObjectStore>,
@@ -974,10 +1038,10 @@ pub struct TabletCoordinatorService {
 }
 
 impl TabletCoordinatorService {
-	/// Spaces manifest mutations for backends with a per-object write limit. The core
-	/// owns the wait, and the executor still checks current authority when dispatching.
-	pub fn with_manifest_write_interval_ms(mut self, interval_ms: u64) -> Self {
-		self.manifest_write_interval_ms = interval_ms;
+	/// Sets the core's timings and bounds. The core owns the manifest write spacing, and the
+	/// executor still checks current authority when dispatching.
+	pub fn with_tuning(mut self, tuning: CoordinatorTuning) -> Self {
+		self.tuning = tuning;
 		self
 	}
 	pub fn with_balancing(mut self, settings: Option<super::state::balancing::Settings>) -> Self {
@@ -989,10 +1053,6 @@ impl TabletCoordinatorService {
 		self.balancing_enabled = enabled;
 		self
 	}
-	pub fn with_learning_deadline_ms(mut self, learning_deadline_ms: u64) -> Self {
-		self.learning_deadline_ms = learning_deadline_ms;
-		self
-	}
 	pub fn with_stop_transport(mut self, transport: Arc<dyn StopTransport>) -> Self {
 		self.stop_transport = Some(transport);
 		self
@@ -1001,8 +1061,7 @@ impl TabletCoordinatorService {
 		Self {
 			settings: Some(Default::default()),
 			balancing_enabled: watch::channel(true).1,
-			learning_deadline_ms: super::state::DEFAULT_LEARNING_DEADLINE_MS,
-			manifest_write_interval_ms: 0,
+			tuning: CoordinatorTuning::default(),
 			env,
 			store,
 			active: watch::channel(None).0,
@@ -1015,15 +1074,14 @@ impl TabletCoordinatorService {
 #[async_trait::async_trait]
 impl SingletonServices for TabletCoordinatorService {
 	async fn run(&self, authority: Authority) -> Result<()> {
-		let coordinator = Coordinator::start_balancing(
+		let coordinator = Coordinator::start_tuned(
 			self.env.clone(),
 			self.store.clone(),
 			Arc::new(authority.clone()),
 			self.stop_transport.clone(),
 			self.settings.clone(),
 			self.balancing_enabled.clone(),
-			self.learning_deadline_ms,
-			self.manifest_write_interval_ms,
+			self.tuning,
 		);
 		self.active.send_replace(Some(coordinator.client.clone()));
 		*self.coordinator.lock().await = Some(coordinator);
