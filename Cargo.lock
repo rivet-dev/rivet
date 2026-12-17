@@ -4398,6 +4398,7 @@ dependencies = [
  "bytes",
  "depot-client",
  "depot-fs-core",
+ "depot-types",
  "futures-util",
  "http",
  "hyper",
