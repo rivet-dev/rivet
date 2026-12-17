@@ -198,13 +198,15 @@ pub(crate) fn start(state: &mut MaintainerState, fx: &mut Effects) {
 		state.catch_up = CatchUpCycle::Idle;
 	}
 	if learner(state).is_none() {
-		if matches!(state.tablet.replica_set.phase, TabletPhase::Learning(_))
-			&& !matches!(
-				state.catch_up,
-				CatchUpCycle::Reporting | CatchUpCycle::Reported
-			) && !ready_to_report(state)
+		if matches!(
+			state.tablet.replica_set.phase,
+			TabletPhase::Learning(_) | TabletPhase::Joint(_)
+		) && !matches!(
+			state.catch_up,
+			CatchUpCycle::Reporting | CatchUpCycle::Reported
+		) && !ready_to_report(state)
 		{
-			progress::cleanup_learning_minorities(state, fx);
+			progress::cleanup_membership_minorities(state, fx);
 			progress::repair_cold_voters(state, fx);
 			progress::record_stall_progress(state, true);
 			fx.arm_timer_after(MaintainerTimer::CatchUp, state.config.tuning().retry_ms);
@@ -214,7 +216,7 @@ pub(crate) fn start(state: &mut MaintainerState, fx: &mut Effects) {
 	if !matches!(state.catch_up, CatchUpCycle::Idle | CatchUpCycle::Swept) {
 		return;
 	}
-	progress::cleanup_learning_minorities(state, fx);
+	progress::cleanup_membership_minorities(state, fx);
 	// Each round starts after a barrier observing every loaded volume, which membership
 	// recovery of volumes a slow learner cannot catch up still relies on.
 	let generation = super::poll::refresh_all(state, fx);
@@ -443,7 +445,7 @@ pub(crate) fn drive_with_logs(state: &mut MaintainerState, fx: &mut Effects, emi
 fn finish_round_with_logs(state: &mut MaintainerState, fx: &mut Effects, emit_logs: bool) {
 	if !ready_to_report(state) {
 		progress::match_members(state, fx);
-		progress::cleanup_learning_minorities(state, fx);
+		progress::cleanup_membership_minorities(state, fx);
 		progress::repair_cold_voters(state, fx);
 		progress::pass_for_lifecycle(state, fx);
 		progress::record_stall_progress(state, emit_logs);

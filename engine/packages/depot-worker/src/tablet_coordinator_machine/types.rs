@@ -62,9 +62,19 @@ pub enum WriteOrigin {
 		/// Tablets this write re-grants because their maintainer left storage discovery.
 		regranted: u64,
 	},
+	/// An automatic handoff away from one stale disk. No caller waits.
+	ReplacedDiskHandoff {
+		/// The tablet and grant epoch held by the old owner.
+		old_grant: ([u8; 16], u64),
+	},
 	/// A pre-publication handoff was cancelled or timed out. This unchanged-assignment
-	/// touch fences its old readiness/CAS before callers are rejected.
-	HandoffAborted { request_ids: Vec<u64> },
+	/// touch fences its old readiness/CAS before callers are rejected or repair retries.
+	HandoffAborted {
+		request_ids: Vec<u64>,
+		/// An automatic stale-disk handoff must wait before retrying this exact grant.
+		#[serde(default)]
+		replaced_disk_grant: Option<([u8; 16], u64)>,
+	},
 	/// A stop request's own write; its completion decides the reply.
 	Stop {
 		request_id: u64,

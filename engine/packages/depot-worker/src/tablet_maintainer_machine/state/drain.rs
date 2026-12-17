@@ -17,11 +17,12 @@ use super::{MaintainerState, Operation, membership};
 use crate::tablet_maintainer_machine::{Effects, effect::MaintainerEffect, types::*};
 use depot_types::VolumeLogKey;
 use rivet_data::generated::{
+	depot_log_shard_v1::VolumeLogReplicaState,
 	depot_storage_worker_protocol_v1::{
 		self as wire, RejectResponse, StorageWorkerRequest as Request,
 		StorageWorkerResponse as Response,
 	},
-	shared_depot_types_v1::{ClientIdentity, VolumeLogPosition},
+	shared_depot_types_v1::{ClientIdentity, VolumeLogPosition, VolumeLogReplicaStatus as Status},
 };
 use rivet_topology::worker::WorkerId;
 use serde::{Deserialize, Serialize};
@@ -230,10 +231,29 @@ pub(crate) fn applying_scope(
 
 /// Whether a recovered delete's drain applies the tail `key`'s tombstones keep.
 pub(crate) fn applying_from_tombstones(state: &MaintainerState, key: &VolumeLogKey) -> bool {
-	state
-		.drains
-		.get(key)
-		.is_some_and(|drain| drain.from_tombstones && matches!(drain.phase, Phase::Applying { .. }))
+	recovered_through(state, key).is_some()
+}
+
+/// The fixed tail of a recovered delete, as opposed to a drain still acting on a live claim.
+pub(super) fn recovered_through<'a>(
+	state: &'a MaintainerState,
+	key: &VolumeLogKey,
+) -> Option<&'a VolumeLogPosition> {
+	let drain = state.drains.get(key)?;
+	match &drain.phase {
+		Phase::Applying { through } if drain.from_tombstones => Some(through),
+		_ => None,
+	}
+}
+
+/// A replica that reported entry loss cannot serve a fixed tail as a Repairing read source.
+pub(crate) fn holds_intact_tail(
+	replica: &VolumeLogReplicaState,
+	through: &VolumeLogPosition,
+) -> bool {
+	!replica.lost_entries
+		&& replica.cold.volume_seq < through.volume_seq
+		&& holds_through(&replica.appended, through)
 }
 
 /// The final tail apply may treat as committed on a replica holding exactly it.
@@ -415,15 +435,15 @@ fn apply(state: &mut MaintainerState, key: &VolumeLogKey) {
 	// and are not applied. If none does any longer, for example after a repair truncated it,
 	// claim again at a higher epoch and fix a new tail. A tombstoned replica keeps its tail,
 	// so it is a source for a delete's drain.
+	let from_tombstones = state.drains[key].from_tombstones;
 	let holds_tail = state.loaded_volumes.get(key).is_some_and(|volume| {
-		volume.members.values().any(|replica| {
-			use rivet_data::generated::shared_depot_types_v1::VolumeLogReplicaStatus as Status;
-			holds_through(&replica.appended, &through)
-				&& matches!(replica.status, Status::InSync | Status::Deleted)
+		volume.members.values().any(|replica| match replica.status {
+			Status::InSync | Status::Deleted => holds_through(&replica.appended, &through),
+			Status::Repairing => from_tombstones && holds_intact_tail(replica, &through),
 		})
 	});
 	if !holds_tail {
-		if state.drains[key].from_tombstones {
+		if from_tombstones {
 			// No observed member holds the tail now. The retry deadline loads it again
 			// once one does; claiming would report the tombstones absent and drop the tail.
 			return;

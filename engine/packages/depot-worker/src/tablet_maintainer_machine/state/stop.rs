@@ -689,9 +689,9 @@ pub(super) fn cold_reload_source(
 		if let Some((previous, holder)) = fence {
 			if previous.client_epoch == client.client_epoch {
 				// A trim can copy the seal without its holder. Keep the known holder
-				// when repairing a voter, and reject conflicting identities or holders.
-				let holder_conflict = holder != observed_holder
-					&& (!for_voter_repair || holder.is_some() && observed_holder.is_some());
+				// and reject conflicting client identities or holders.
+				let holder_conflict =
+					holder != observed_holder && holder.is_some() && observed_holder.is_some();
 				if previous != client || holder_conflict {
 					return None;
 				}

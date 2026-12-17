@@ -234,15 +234,26 @@ pub(crate) fn completed(
 			frame.state,
 		);
 	}
+	let was_observed = observed(state);
+	let mut listed_changed = false;
 	if let Promotion::Observing {
 		listed, cursors, ..
 	} = &mut state.promotion
 	{
 		if count < state.config.tuning().listing_page_size as usize {
-			listed.insert(worker.clone());
+			listed_changed = listed.insert(worker.clone());
 			cursors.remove(&worker);
 		} else {
 			cursors.insert(worker, cursor);
+		}
+	}
+	if listed_changed {
+		super::unload::mark_all(state);
+	}
+	if !was_observed && observed(state) {
+		let keys = state.loaded_volumes.keys().cloned().collect::<Vec<_>>();
+		for key in keys {
+			super::member_repair::observe_cold_voter(state, &key);
 		}
 	}
 }
@@ -276,6 +287,21 @@ pub(crate) fn frontier_position(state: &MaintainerState, key: &VolumeLogKey) -> 
 	})
 }
 
+/// A cold row used for Joint recovery must cover remembered commits and the old-only
+/// prefix the post-fence listings captured. Neither requires a current supporting replica.
+pub(crate) fn cold_covers_retained_prefix(
+	state: &MaintainerState,
+	key: &VolumeLogKey,
+	cold: &VolumeLogPosition,
+) -> bool {
+	let committed = super::filesystem::committed_prefix(state, key);
+	let frontier = frontier_position(state, key);
+	cold.volume_seq >= committed.volume_seq
+		&& cold.client_epoch >= committed.client_epoch
+		&& cold.volume_seq >= frontier.volume_seq
+		&& cold.client_epoch >= frontier.client_epoch
+}
+
 /// Failed reads back off without occupying a transport slot.
 fn retry_later(state: &mut MaintainerState, worker: WorkerId, fx: &mut Effects) {
 	match &mut state.promotion {
@@ -306,4 +332,34 @@ pub(crate) fn member_observed(state: &MaintainerState, worker: &[u8; 16]) -> boo
 		Promotion::Observing { listed, .. } => listed.contains(&WorkerId::from_bytes(*worker)),
 		_ => false,
 	}
+}
+
+/// The post-fence listing saw this incarnation on an old voter, even if a later
+/// observation removed it. A zero frontier still records the presence of a replica.
+pub(crate) fn old_member_had_replica(
+	state: &MaintainerState,
+	key: &VolumeLogKey,
+	worker: &WorkerId,
+) -> bool {
+	match &state.promotion {
+		Promotion::Observing {
+			listed, frontiers, ..
+		} => {
+			listed.contains(worker)
+				&& frontiers
+					.get(worker)
+					.is_some_and(|keys| keys.contains_key(key))
+		}
+		_ => false,
+	}
+}
+
+/// Every member of `members ∪ next` completed a post-barrier `Joint` listing on its admitted
+/// disk incarnation, so every absent member is authoritatively absent post-fence.
+pub(crate) fn all_members_observed(state: &MaintainerState) -> bool {
+	observed(state)
+		&& state
+			.members()
+			.iter()
+			.all(|worker| member_observed(state, worker.as_bytes()))
 }

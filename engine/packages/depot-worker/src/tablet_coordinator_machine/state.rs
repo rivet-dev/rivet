@@ -365,8 +365,20 @@ impl State {
 			.boot_ms
 			.saturating_add(self.manifest_write_interval_ms);
 		match write.origin {
-			WriteOrigin::Takeover => {}
-			WriteOrigin::HandoffAborted { request_ids } => {
+			WriteOrigin::Takeover | WriteOrigin::ReplacedDiskHandoff { .. } => {}
+			WriteOrigin::HandoffAborted {
+				request_ids,
+				replaced_disk_grant,
+			} => {
+				// Start the retry window only after the old readiness barrier has been
+				// fenced durably, even when confirmation required CAS readback.
+				if let Some(grant) = replaced_disk_grant
+					&& let Some(balance) = self.balancing.as_mut()
+				{
+					balance
+						.replaced_owner_retry_at
+						.insert(grant, effects.now_boot_ms().saturating_add(self.retry_ms));
+				}
 				for request_id in request_ids {
 					reject(request_id, Reject::Overloaded, effects);
 				}
@@ -552,7 +564,12 @@ impl State {
 			changed |= self.balance(&mut manifest, effects, entropy);
 			self.publish_balancing(&stored.manifest, effects);
 		}
-		if !changed {
+		let replaced_disk_grant = if !changed && !stop_next {
+			self.regrant_replaced_disk_owner(&mut manifest, effects)
+		} else {
+			None
+		};
+		if !changed && replaced_disk_grant.is_none() {
 			return stop_next;
 		}
 		let Some(version) = manifest.tablet_manifest_version.checked_add(1) else {
@@ -565,9 +582,12 @@ impl State {
 		self.prepare_grant_write(
 			stored.clone(),
 			ManifestWrite {
-				origin: WriteOrigin::Commands {
-					request_ids,
-					regranted,
+				origin: match replaced_disk_grant {
+					Some(old_grant) => WriteOrigin::ReplacedDiskHandoff { old_grant },
+					None => WriteOrigin::Commands {
+						request_ids,
+						regranted,
+					},
 				},
 				manifest,
 				expected_etag: Some(stored.etag.clone()),
@@ -579,19 +599,19 @@ impl State {
 		false
 	}
 
-	/// Assigned workers the balancer has seen missing for its replacement grace. The evidence
-	/// comes from the discovery snapshot, which queueing cannot extend past its monotonic
-	/// lifetime, so a stale snapshot proves nothing missing.
-	pub(super) fn missing_workers(&self, now_boot_ms: u64) -> BTreeSet<[u8; 16]> {
+	/// Assigned `(worker_id, disk_incarnation)` pairs the balancer has seen missing for its
+	/// replacement grace. The evidence comes from the discovery snapshot, which queueing cannot
+	/// extend past its monotonic lifetime, so a stale snapshot proves nothing missing.
+	pub(super) fn missing_disks(&self, now_boot_ms: u64) -> BTreeSet<([u8; 16], [u8; 16])> {
 		match (&self.balancing, &self.discovery) {
 			(Some(balancing), Some(discovery)) if now_boot_ms < discovery.valid_until_boot_ms => {
-				balancing.missing(now_boot_ms)
+				balancing.missing_disks(now_boot_ms)
 			}
 			_ => BTreeSet::new(),
 		}
 	}
 
-	/// Aborts Learning phases past their deadline, or whose learner the balancer has seen
+	/// Aborts Learning phases past their deadline, or whose learner disk the balancer has seen
 	/// missing for its replacement grace, on `manifest`, and arms the timer for the next
 	/// deadline. The deadline counts from the phase's persisted start, so a new coordinator
 	/// re-arms it from the manifest it reads. Returns whether any phase was aborted; an abort
@@ -606,7 +626,7 @@ impl State {
 			effects.cancel_timer(Timer::LearningDeadline);
 			return false;
 		}
-		let missing = self.missing_workers(effects.now_boot_ms());
+		let missing = self.missing_disks(effects.now_boot_ms());
 		let mut candidate = manifest.clone();
 		let (expired, next) = reconfiguration::expire_learning(
 			&mut candidate,
@@ -699,6 +719,44 @@ impl State {
 		*manifest = candidate;
 		(regrants.granted, missing_owner_grants)
 	}
+
+	/// Hands off one stale-disk owner's grant through the ordinary V2 barrier after
+	/// ordinary placement has had a chance to proceed.
+	fn regrant_replaced_disk_owner(
+		&mut self,
+		manifest: &mut TabletManifest,
+		effects: &mut Effects,
+	) -> Option<([u8; 16], u64)> {
+		let discovery = self.discovery.as_ref()?;
+		let now = effects.now_boot_ms();
+		if now >= discovery.valid_until_boot_ms {
+			return None;
+		}
+		let balance = self.balancing.as_ref()?;
+		let search = balance.search.as_ref().filter(|search| search.complete)?;
+		let mut candidate = manifest.clone();
+		let grant = regrant::regrant_replaced_disk_owner(
+			&mut candidate,
+			discovery,
+			&search.input,
+			|tablet| {
+				let at = balance
+					.replaced_owner_retry_at
+					.get(&(tablet.id, tablet.tablet_grant_epoch))
+					.copied()
+					.unwrap_or_default();
+				(at <= now).then_some(at)
+			},
+			effects.clocks().unix_ms,
+		)?;
+		if validate(&candidate).is_err()
+			|| !super::store::has_completion_headroom(&candidate, &self.alarms)
+		{
+			return None;
+		}
+		*manifest = candidate;
+		Some(grant)
+	}
 }
 
 /// Only an existing owner needs an isolated handoff barrier. First grants on distinct
@@ -718,8 +776,9 @@ fn has_previous_owner(request: &Request, manifest: &TabletManifest) -> bool {
 
 fn reject_write(write: ManifestWrite, effects: &mut Effects) {
 	match write.origin {
-		WriteOrigin::Takeover => {}
-		WriteOrigin::Commands { request_ids, .. } | WriteOrigin::HandoffAborted { request_ids } => {
+		WriteOrigin::Takeover | WriteOrigin::ReplacedDiskHandoff { .. } => {}
+		WriteOrigin::Commands { request_ids, .. }
+		| WriteOrigin::HandoffAborted { request_ids, .. } => {
 			for request_id in request_ids {
 				reject(request_id, Reject::NotCoordinator, effects);
 			}

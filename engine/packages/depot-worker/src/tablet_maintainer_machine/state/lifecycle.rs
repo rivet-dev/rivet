@@ -2582,6 +2582,7 @@ pub(crate) fn expired(state: &mut MaintainerState, id: RequestId, fx: &mut Effec
 		let mut remaining = Vec::new();
 		for incarnation in loaded {
 			if !super::try_release_empty_volume(state, &incarnation, "open_expired", fx) {
+				super::member_repair::observe_cold_voter(state, &incarnation);
 				remaining.push(incarnation);
 			}
 		}

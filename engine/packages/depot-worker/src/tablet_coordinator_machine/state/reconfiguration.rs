@@ -140,16 +140,17 @@ pub(super) fn abort(
 }
 
 /// Aborts every Learning phase that started at least `deadline_ms` before `now`, and every
-/// one whose learner is in `missing`: assigned workers that storage discovery has not seen on
-/// their assigned disk for the replacement grace. A learner never votes in Learning, so the
-/// abort only returns the tablet to its old members, which still hold every committed entry;
-/// the balancer or an operator can then start a new change. A split requires a Stable parent,
-/// so no Learning tablet is splitting. Returns the aborted tablets and the next deadline, in
-/// ms from `now`, of the Learning phases left running.
+/// one whose learner disk is missing or whose shrink can no longer reach a majority on its next disks.
+/// `missing` tracks exact assigned disks past the replacement grace, so a stale wiped disk
+/// cannot abort Learning onto a freshly verified disk. An abort keeps the old voting set,
+/// which still holds every committed entry. The balancer or an operator can then start a new
+/// change. Learning tablets cannot split.
+/// Returns the aborted tablets and the next deadline, in ms from `now`, of the Learning phases
+/// left running.
 pub(super) fn expire_learning(
 	manifest: &mut TabletManifest,
 	deadline_ms: u64,
-	missing: &BTreeSet<[u8; 16]>,
+	missing: &BTreeSet<([u8; 16], [u8; 16])>,
 	now: i64,
 ) -> (Vec<[u8; 16]>, Option<u64>) {
 	let deadline_ms = i64::try_from(deadline_ms).unwrap_or(i64::MAX);
@@ -165,10 +166,30 @@ pub(super) fn expire_learning(
 			.iter()
 			.find(|worker| !tablet.replica_set.members.contains(worker))
 			.copied();
+		let learner_disk = learner.and_then(|learner| {
+			tablet
+				.replica_set
+				.disks
+				.iter()
+				.find(|disk| disk.worker_id == learner)
+				.map(|disk| (disk.worker_id, disk.disk_incarnation))
+		});
 		let reason = if phase_age_ms >= deadline_ms {
 			"the learner did not catch up within the Learning deadline; check the joining worker's reachability and disk"
-		} else if learner.is_some_and(|learner| missing.contains(&learner)) {
+		} else if learner_disk.is_some_and(|disk| missing.contains(&disk)) {
 			"the learner left storage discovery or its disk for the replacement grace; the balancer can choose another worker"
+		} else if learner.is_none()
+			&& tablet
+				.replica_set
+				.disks
+				.iter()
+				.filter(|disk| {
+					phase.next.contains(&disk.worker_id)
+						&& !missing.contains(&(disk.worker_id, disk.disk_incarnation))
+				})
+				.count() <= phase.next.len() / 2
+		{
+			"the shrink can no longer reach a majority on its next disks; the balancer can choose a new replica set"
 		} else {
 			let remaining = u64::try_from(deadline_ms - phase_age_ms).unwrap_or(u64::MAX);
 			next = Some(next.map_or(remaining, |next| next.min(remaining)));

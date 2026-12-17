@@ -4,7 +4,7 @@ use crate::balancing_config::TabletBalancingConfig;
 use num_bigint::BigInt;
 use rivet_data::generated::{
 	depot_tablet_manifest_v1::{Tablet, TabletManifest},
-	shared_depot_types_v1::{PartitionKeyHashRange, TabletPhase},
+	shared_depot_types_v1::{PartitionKeyHashRange, StorageWorkerDisk, TabletPhase},
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -78,6 +78,14 @@ pub struct Worker {
 	pub versions: Option<std::sync::Arc<[rivet_topology::versions::FamilyVersions]>>,
 }
 
+fn assigned_disk<'a>(tablet: &'a Tablet, worker: &Id) -> Option<&'a StorageWorkerDisk> {
+	tablet
+		.replica_set
+		.disks
+		.iter()
+		.find(|disk| disk.worker_id == *worker)
+}
+
 /// Observations are supplied by the coordinator. They never authorize storage mutations.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct Input {
@@ -87,16 +95,33 @@ pub struct Input {
 	pub available: BTreeMap<Id, Worker>,
 	/// Freshly verified assigned disks, or workers past the destination stability window.
 	pub destinations: BTreeSet<Id>,
-	/// Assigned workers past the absence grace or already granted a durable stop permit.
-	pub replaceable: BTreeSet<Id>,
-	/// Assigned workers past the absence grace. Only these shrink a replica set; a stop
-	/// intent or permit never does, because a stopping worker may be restarting on its disk.
-	pub gone: BTreeSet<Id>,
+	/// Workers with a durable stop permit may be replaced before their absence grace elapses.
+	pub permitted_stops: BTreeSet<Id>,
+	/// Assigned disks past their own absence grace. Shrink requires this evidence.
+	pub missing_disks: BTreeSet<(Id, Id)>,
 	pub tablets_per_core: u32,
 	/// Whether discretionary actions may be chosen: bootstrap, splits, rebalancing
 	/// replacements and grant moves. Repair never depends on it: replacing a dead or stopping
 	/// replica, growing a replica set below its target size and repairing zone spread run either way.
 	pub discretionary: bool,
+}
+
+impl Input {
+	fn disk_missing(&self, disk: &StorageWorkerDisk) -> bool {
+		self.missing_disks
+			.contains(&(disk.worker_id, disk.disk_incarnation))
+	}
+
+	pub(super) fn disk_replaced(&self, tablet: &Tablet, worker: &Id) -> bool {
+		self.available.get(worker).is_some_and(|observed| {
+			assigned_disk(tablet, worker)
+				.is_some_and(|disk| disk.disk_incarnation != observed.disk_incarnation)
+		})
+	}
+
+	pub(super) fn may_replace(&self, disk: &StorageWorkerDisk) -> bool {
+		self.permitted_stops.contains(&disk.worker_id) || self.disk_missing(disk)
+	}
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -526,11 +551,10 @@ impl Search {
 		if replaceable_elsewhere || admitting {
 			return;
 		}
-		let Some(leaving) = members
-			.iter()
-			.copied()
-			.find(|id| self.input.gone.contains(id) && !self.available(tablet, id))
-		else {
+		let Some(leaving) = members.iter().copied().find(|id| {
+			!self.available(tablet, id)
+				&& assigned_disk(tablet, id).is_some_and(|disk| self.input.disk_missing(disk))
+		}) else {
 			return;
 		};
 		let survivors = members.len() - 1;
@@ -611,8 +635,8 @@ impl Search {
 			});
 			return;
 		}
-		let required =
-			self.input.replaceable.contains(&leaving) && !self.available(tablet, &leaving);
+		let required = !self.available(tablet, &leaving)
+			&& assigned_disk(tablet, &leaving).is_some_and(|disk| self.input.may_replace(disk));
 		if !required
 			&& !tablet
 				.replica_set
@@ -635,6 +659,16 @@ impl Search {
 		let Some(owner) = tablet.maintainer else {
 			return;
 		};
+		// A live owner on a replacement disk uses the isolated handoff path first.
+		// Combining the grant with replacement would skip that path's retry ordering.
+		if self.input.disk_replaced(tablet, &owner)
+			&& !manifest
+				.stopping
+				.iter()
+				.any(|entry| entry.worker_id == owner)
+		{
+			return;
+		}
 		let owner_waits_for_handoff = self.available(tablet, &owner)
 			&& manifest
 				.stopping

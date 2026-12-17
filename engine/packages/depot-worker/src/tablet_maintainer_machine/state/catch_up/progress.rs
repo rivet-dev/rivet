@@ -91,6 +91,8 @@ pub(crate) struct Checks {
 	uncovered: std::collections::BTreeSet<VolumeLogKey>,
 	/// Matching visits at most CHECK_BUDGET uncovered keys per drive.
 	matching_after: Option<VolumeLogKey>,
+	/// Last key visited by Joint's separate bounded cleanup pass.
+	joint_cleanup_after: Option<VolumeLogKey>,
 	/// A copy round visited every loaded volume under this assignment. A new learner
 	/// needs every volume loaded once; afterwards only keys still missing their phase
 	/// proof can need a copy, so later rounds visit `uncovered` alone.
@@ -617,28 +619,65 @@ pub(super) fn membership_recovery_finished(state: &mut MaintainerState, key: &Vo
 	}
 }
 
-/// Cleans up minority leftovers blocking `Learning` progress without waiting for the 60-minute
-/// Learning deadline:
+/// Cleans up minority leftovers blocking `Learning` or `Joint` progress without waiting for
+/// the phase deadline or permanently wedging `Joint`:
 /// 1. Loads missing cold records (`StopProof`) for uncovered voter minorities so their cold
 ///    coverage or absence can be proved.
 /// 2. Queues trims for minorities lagging an already-durable cold row.
-/// 3. Hands proven cold-only minorities, uncommitted minorities, and stale learner-only replicas
-///    to orphan cleanup (after `goal.match_after_boot_ms` for voter minorities).
-pub(super) fn cleanup_learning_minorities(state: &mut MaintainerState, fx: &mut Effects) {
-	if !discovered(state) || !matches!(state.tablet.replica_set.phase, TabletPhase::Learning(_)) {
+/// 3. In `Learning`: hands proven cold-only minorities, uncommitted minorities, and stale
+///    learner-only replicas to orphan cleanup (after `goal.match_after_boot_ms`).
+/// 4. In `Joint` (once `promotion::all_members_observed` proves every member in `members ∪ next`
+///    answered post-fence):
+///    - Proven uncommitted creates with NEITHER an `old` (`members`) NOR a `next` present
+///      majority (`StoredRow::Absent`, zero cold/committed) are unconditionally forgotten.
+///    - Absent-row volumes where `old` (`members`) holds an intact `InSync` majority at
+///      `(0, 0, 0)` (create could have been acknowledged before `Joint`) flush their initial
+///      `Live(cold=0)` row to cold storage rather than forgetting unconditionally.
+///    - Cold-covered missing-dual-quorum volumes (`StoredRow::Present(Live)`) start a fenced
+///      `UnloadReason::JointMinority` unload after `goal.match_after_boot_ms` and holder grace.
+pub(super) fn cleanup_membership_minorities(state: &mut MaintainerState, fx: &mut Effects) {
+	if !discovered(state) {
 		return;
 	}
+	let is_joint = match state.tablet.replica_set.phase {
+		TabletPhase::Learning(_) => false,
+		TabletPhase::Joint(_) => {
+			if !promotion::all_members_observed(state) {
+				return;
+			}
+			true
+		}
+		TabletPhase::Stable => return,
+	};
+	let lower = if is_joint {
+		state
+			.membership_checks
+			.joint_cleanup_after
+			.as_ref()
+			.map_or(Unbounded, Excluded)
+	} else {
+		Unbounded
+	};
 	let candidates: Vec<_> = state
 		.membership_checks
 		.uncovered
-		.iter()
+		.range((lower, Unbounded))
 		.take(CHECK_BUDGET)
 		.cloned()
 		.collect();
+	if is_joint {
+		state.membership_checks.joint_cleanup_after = if candidates.len() == CHECK_BUDGET {
+			candidates.last().cloned()
+		} else {
+			None
+		};
+	}
 	let mut load_records = Vec::new();
 	let mut trim_keys = Vec::new();
 	let mut abandoned_keys = Vec::new();
 	let mut forget_keys = Vec::new();
+	let mut flush_zero_keys = Vec::new();
+	let mut joint_unload_keys = Vec::new();
 	for key in candidates {
 		let Some(volume) = state.loaded_volumes.get(&key) else {
 			continue;
@@ -646,9 +685,14 @@ pub(super) fn cleanup_learning_minorities(state: &mut MaintainerState, fx: &mut 
 		if state.operations.index().forget_orphans.contains_key(&key) {
 			continue;
 		}
-		if super::super::opening::stale_learner_only(state, &key, volume).is_some()
-			|| super::super::opening::learning_cleanup_orphan(state, &key, volume)
+		if !is_joint
+			&& (super::super::opening::stale_learner_only(state, &key, volume).is_some()
+				|| super::super::opening::learning_cleanup_orphan(state, &key, volume))
 		{
+			forget_keys.push(key);
+			continue;
+		}
+		if is_joint && super::super::opening::joint_cleanup_orphan(state, &key, volume) {
 			forget_keys.push(key);
 			continue;
 		}
@@ -656,7 +700,11 @@ pub(super) fn cleanup_learning_minorities(state: &mut MaintainerState, fx: &mut 
 			|| volume.creation.is_some()
 			|| volume.unacknowledged_cold_open.is_some()
 			|| volume.abandoned_create
+			|| volume.is_deleted()
+			|| state.deleting.contains_key(&key)
+			|| state.deletion_candidates.contains(&key)
 			|| super::super::unload::store_busy(state, &key)
+			|| super::super::unload::forgetting(state, &key)
 			|| filesystem::is_record_missing(state, &key)
 			|| super::super::maintainer_log::replay::pending_for(state, &key.0.volume_key)
 			|| super::super::operator_repair::claims::holds(state, &key)
@@ -666,42 +714,121 @@ pub(super) fn cleanup_learning_minorities(state: &mut MaintainerState, fx: &mut 
 			}) {
 			continue;
 		}
-		let has_intact_voter = state.tablet.replica_set.members.iter().any(|member| {
-			let worker = WorkerId::from_bytes(*member);
-			volume
+		if !is_joint {
+			let has_intact_voter = state.tablet.replica_set.members.iter().any(|member| {
+				let worker = WorkerId::from_bytes(*member);
+				volume.members.get(&worker).is_some_and(|replica| {
+					replica.status != Status::Deleted && !replica.lost_entries
+				})
+			});
+			let empty_all_listed =
+				volume.members.is_empty() && super::super::opening::all_voters_listed(state);
+			if !has_intact_voter && !empty_all_listed {
+				continue;
+			}
+			match &volume.stored_row {
+				super::super::StoredRow::Unknown => {
+					load_records.push(key);
+				}
+				super::super::StoredRow::Absent => {
+					if super::super::opening::is_proven_uncommitted_minority(state, &key, volume) {
+						abandoned_keys.push(key);
+					}
+				}
+				super::super::StoredRow::Present(row)
+					if row.status == FsVolumeStatus::Live
+						&& row.volume_incarnation == key.0.volume_incarnation =>
+				{
+					let needs_trim = volume.members.values().any(|replica| {
+						replica.status != Status::Deleted
+							&& !replica.lost_entries
+							&& replica.cold.volume_seq < row.cold.volume_seq
+							&& replica.appended.volume_seq <= row.cold.volume_seq
+					});
+					if needs_trim {
+						trim_keys.push(key);
+					}
+				}
+				super::super::StoredRow::Present(_) | super::super::StoredRow::Lost => {}
+			}
+		} else {
+			if volume
 				.members
-				.get(&worker)
-				.is_some_and(|replica| replica.status != Status::Deleted && !replica.lost_entries)
-		});
-		let empty_all_listed =
-			volume.members.is_empty() && super::super::opening::all_voters_listed(state);
-		if !has_intact_voter && !empty_all_listed {
-			continue;
-		}
-		match &volume.stored_row {
-			super::super::StoredRow::Unknown => {
-				load_records.push(key);
-			}
-			super::super::StoredRow::Absent => {
-				if super::super::opening::is_proven_uncommitted_minority(state, &key, volume) {
-					abandoned_keys.push(key);
-				}
-			}
-			super::super::StoredRow::Present(row)
-				if row.status == FsVolumeStatus::Live
-					&& row.volume_incarnation == key.0.volume_incarnation =>
+				.values()
+				.any(|replica| replica.status == Status::Deleted || replica.lost_entries)
 			{
-				let needs_trim = volume.members.values().any(|replica| {
-					replica.status != Status::Deleted
-						&& !replica.lost_entries
-						&& replica.cold.volume_seq < row.cold.volume_seq
-						&& replica.appended.volume_seq <= row.cold.volume_seq
-				});
-				if needs_trim {
-					trim_keys.push(key);
-				}
+				continue;
 			}
-			super::super::StoredRow::Present(_) | super::super::StoredRow::Lost => {}
+			match &volume.stored_row {
+				super::super::StoredRow::Unknown => {
+					load_records.push(key);
+				}
+				super::super::StoredRow::Absent => {
+					let frontier = promotion::frontier_position(state, &key);
+					if super::super::opening::is_proven_uncommitted_minority(state, &key, volume) {
+						abandoned_keys.push(key);
+					} else if state.unloading.get(&key).is_none_or(|unload| {
+						!super::super::unload::awaiting_close_notices(state, unload)
+					}) && !volume.members.is_empty()
+						&& frontier.volume_seq == 0
+						&& frontier.client_epoch == 0
+						&& filesystem::known_committed(state, &key) == 0
+						&& filesystem::committed_prefix(state, &key).volume_seq == 0
+						&& state
+							.tablet
+							.replica_set
+							.members
+							.iter()
+							.filter(|member| {
+								volume
+									.members
+									.get(&WorkerId::from_bytes(**member))
+									.is_some_and(|replica| {
+										replica.status == Status::InSync && !replica.lost_entries
+									})
+							})
+							.count() > state.tablet.replica_set.members.len() / 2
+						&& volume.members.values().all(|replica| {
+							replica.status != Status::Deleted
+								&& !replica.lost_entries && replica.appended.volume_seq == 0
+								&& replica.appended.client_epoch == 0
+								&& replica.cold.volume_seq == 0
+								&& replica.cold.client_epoch == 0
+								&& replica.known_committed_volume_seq == 0
+						}) {
+						flush_zero_keys.push(key);
+					}
+				}
+				super::super::StoredRow::Present(row)
+					if !state.unloading.contains_key(&key)
+						&& super::super::unload::joint_cold_row_covers(
+							state, &key, volume, row,
+						) =>
+				{
+					let needs_trim = volume
+						.members
+						.values()
+						.any(|replica| replica.cold.volume_seq < row.cold.volume_seq);
+					if needs_trim {
+						trim_keys.push(key);
+					} else if let Some(goal) = state.membership_goals.get(&key) {
+						let wait_until = if holders::holder(volume).is_some() {
+							goal.match_after_boot_ms()
+								.max(holder_wait_until(state, goal))
+						} else {
+							goal.match_after_boot_ms().max(
+								volume
+									.last_activity
+									.saturating_add(quiet_after(state, volume)),
+							)
+						};
+						if state.now_boot_ms >= wait_until {
+							joint_unload_keys.push(key);
+						}
+					}
+				}
+				super::super::StoredRow::Present(_) | super::super::StoredRow::Lost => {}
+			}
 		}
 	}
 	for key in load_records {
@@ -709,6 +836,26 @@ pub(super) fn cleanup_learning_minorities(state: &mut MaintainerState, fx: &mut 
 	}
 	for key in trim_keys {
 		super::super::cold::queue_lagging_trims(state, &key);
+	}
+	for key in flush_zero_keys {
+		if filesystem::owns(state, &key) {
+			filesystem::request_due_flush(state, &key, fx);
+		} else {
+			if state.pending_rows.push_back(key) {
+				super::super::cold_pass::row_queued(state, fx);
+			}
+			super::super::store::queue_cold_pass(state);
+		}
+	}
+	for key in joint_unload_keys {
+		if let Some(id) = state.volume_keys.find(&key) {
+			holders::unpark(&mut state.held_volumes, id);
+		}
+		super::super::unload::begin(
+			state,
+			key,
+			super::super::unload::UnloadReason::JointMinority,
+		);
 	}
 	if !abandoned_keys.is_empty() {
 		for key in &abandoned_keys {
@@ -743,17 +890,25 @@ pub(super) fn cleanup_learning_minorities(state: &mut MaintainerState, fx: &mut 
 		}
 		super::super::opening::collect_orphans(
 			state,
-			"learning_minority",
+			if is_joint {
+				"joint_minority"
+			} else {
+				"learning_minority"
+			},
 			super::super::opening::OrphanScan::Volumes(forget_keys),
 			fx,
 		);
 	}
 }
 
-/// Promotes cold-covered `Repairing` voters on uncovered `Learning` volumes when a voting quorum
-/// is present without an `InSync` quorum.
+/// Promotes cold-covered `Repairing` voters on uncovered `Learning` or `Joint` volumes when a
+/// voting quorum is present without an `InSync` quorum.
 pub(super) fn repair_cold_voters(state: &mut MaintainerState, fx: &mut Effects) {
-	if !discovered(state) || !matches!(state.tablet.replica_set.phase, TabletPhase::Learning(_)) {
+	if !discovered(state)
+		|| !matches!(
+			state.tablet.replica_set.phase,
+			TabletPhase::Learning(_) | TabletPhase::Joint(_)
+		) {
 		return;
 	}
 	let candidates: Vec<_> = state

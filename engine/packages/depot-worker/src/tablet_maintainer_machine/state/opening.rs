@@ -363,32 +363,78 @@ pub(crate) fn stale_learner_only(
 	Some(learner)
 }
 
+fn old_majority(state: &MaintainerState, key: &VolumeLogKey, volume: &LoadedVolume) -> bool {
+	let old = &state.tablet.replica_set.members;
+	old.iter()
+		.filter(|worker| {
+			let worker = WorkerId::from_bytes(**worker);
+			volume.members.contains_key(&worker)
+				|| super::promotion::old_member_had_replica(state, key, &worker)
+		})
+		.count()
+		> old.len() / 2
+}
+
+/// An empty create may have been acknowledged before loss of an old voter, even if the
+/// post-fence lists never see that voter hold it. Retain the veto against orphan cleanup.
+pub(super) fn remember_create_quorum(state: &mut MaintainerState, key: &VolumeLogKey) {
+	if state.loaded_volumes.get(key).is_some_and(|volume| {
+		matches!(
+			volume.stored_row,
+			super::StoredRow::Unknown | super::StoredRow::Absent
+		) && old_majority(state, key, volume)
+	}) {
+		state.observed_create_quorums.insert(key.clone());
+	}
+}
+
 /// Whether `key` is a proven uncommitted minority create after a cold-store lookup confirmed no
-/// stored record exists (`StoredRow::Absent`): every current voter answered listing on
-/// its admitted disk, fewer than a quorum store it, committed/cold floors are all zero, and no
-/// lifecycle work owns it. Safe in both `Stable` and `Learning` because `Learning` keeps the old
-/// voting configuration as the sole committing set.
+/// stored record exists (`StoredRow::Absent`): every relevant member answered listing on its
+/// admitted disk (`all_voters_listed` in `Stable`/`Learning`, post-Joint-fence
+/// `promotion::all_members_observed` in `Joint`), no voting set holds a present majority,
+/// committed/cold floors are all zero, and no lifecycle work owns it.
+///
+/// In `Joint`, NEITHER `members` (old) NOR `next` may hold a present majority, ensuring no
+/// create could have been acknowledged under either `old` or `Joint`.
 pub(crate) fn is_proven_uncommitted_minority(
 	state: &MaintainerState,
 	key: &VolumeLogKey,
 	volume: &LoadedVolume,
 ) -> bool {
+	use rivet_data::generated::shared_depot_types_v1::TabletPhase;
+
 	let confirmed_absent = match &volume.stored_row {
 		super::StoredRow::Absent => true,
 		super::StoredRow::Unknown | super::StoredRow::Present(_) | super::StoredRow::Lost => false,
 	};
+	let (discovery_complete, has_any_present_majority) = match &state.tablet.replica_set.phase {
+		TabletPhase::Stable | TabletPhase::Learning(_) => (
+			all_voters_listed(state),
+			super::membership::quorum(&state.tablet.replica_set, |worker| {
+				volume.members.contains_key(worker)
+			}),
+		),
+		TabletPhase::Joint(phase) => {
+			let old_majority =
+				state.observed_create_quorums.contains(key) || old_majority(state, key, volume);
+			let next_majority = phase
+				.next
+				.iter()
+				.filter(|worker| volume.members.contains_key(&WorkerId::from_bytes(**worker)))
+				.count() > phase.next.len() / 2;
+			(
+				super::promotion::all_members_observed(state),
+				old_majority || next_majority,
+			)
+		}
+	};
 	if state.phase != MaintainerPhase::Serving
-		|| !matches!(
-			state.tablet.replica_set.phase,
-			rivet_data::generated::shared_depot_types_v1::TabletPhase::Stable
-				| rivet_data::generated::shared_depot_types_v1::TabletPhase::Learning(_)
-		) || !all_voters_listed(state)
+		|| !discovery_complete
 		|| volume.members.is_empty()
 		|| !confirmed_absent
 		|| state.filesystem.volumes.contains_key(key)
-		|| super::membership::quorum(&state.tablet.replica_set, |worker| {
-			volume.members.contains_key(worker)
-		}) || !free_for_orphan_cleanup(state, key, volume, true)
+		|| has_any_present_majority
+		|| !free_for_orphan_cleanup(state, key, volume, true)
 	{
 		return false;
 	}
@@ -402,7 +448,7 @@ pub(crate) fn is_proven_uncommitted_minority(
 		if replica.status == VolumeLogReplicaStatus::Deleted {
 			return false;
 		}
-		if state.tablet.replica_set.members.contains(worker.as_bytes()) {
+		if super::membership::voter(&state.tablet.replica_set, worker) {
 			!replica.lost_entries
 				&& replica.cold.volume_seq == 0
 				&& replica.known_committed_volume_seq == 0
@@ -413,6 +459,33 @@ pub(crate) fn is_proven_uncommitted_minority(
 					&& replica.known_committed_volume_seq == 0)
 		}
 	})
+}
+
+/// Whether an uncommitted create minority blocking `Joint` is proven safe to forget
+/// unconditionally via `ForgetOrphan`: every member of `members ∪ next` completed post-fence
+/// `promotion::member_observed`, neither `members` nor `next` holds a present majority,
+/// `StoredRow::Absent` is confirmed, `abandoned_create` is set, and `goal.match_after_boot_ms`
+/// has elapsed.
+pub(crate) fn joint_cleanup_orphan(
+	state: &MaintainerState,
+	key: &VolumeLogKey,
+	volume: &LoadedVolume,
+) -> bool {
+	if !matches!(
+		state.tablet.replica_set.phase,
+		rivet_data::generated::shared_depot_types_v1::TabletPhase::Joint(_)
+	) || !volume.abandoned_create
+		|| !free_for_orphan_cleanup(state, key, volume, false)
+	{
+		return false;
+	}
+	let Some(goal) = state.membership_goals.get(key) else {
+		return false;
+	};
+	if state.now_boot_ms < goal.match_after_boot_ms() {
+		return false;
+	}
+	is_proven_uncommitted_minority(state, key, volume)
 }
 
 /// Whether a minority volume blocking `Learning` is proven safe to forget via `ForgetOrphan`:
@@ -581,7 +654,13 @@ pub(crate) fn collect_orphans(
 			state.tablet.replica_set.phase,
 			rivet_data::generated::shared_depot_types_v1::TabletPhase::Learning(_)
 		) && discovered_voters(state);
-	if !stable_provable && !learning_cleanup {
+	let joint_cleanup = !stable_provable
+		&& state.phase == MaintainerPhase::Serving
+		&& matches!(
+			state.tablet.replica_set.phase,
+			rivet_data::generated::shared_depot_types_v1::TabletPhase::Joint(_)
+		) && super::promotion::all_members_observed(state);
+	if !stable_provable && !learning_cleanup && !joint_cleanup {
 		return;
 	}
 	// Cold-only minorities parked while proofs were unavailable (for example during `Learning`)
@@ -618,10 +697,12 @@ pub(crate) fn collect_orphans(
 			let volume = state.loaded_volumes.get(&key)?;
 			let eligible = if stable_provable {
 				is_orphan(state, &key, volume)
-			} else {
+			} else if learning_cleanup {
 				!scan_every
 					&& (stale_learner_only(state, &key, volume).is_some()
 						|| learning_cleanup_orphan(state, &key, volume))
+			} else {
+				!scan_every && joint_cleanup_orphan(state, &key, volume)
 			};
 			if !eligible {
 				return None;
@@ -631,7 +712,7 @@ pub(crate) fn collect_orphans(
 				.members
 				.iter()
 				.map(|(worker, replica)| {
-					let is_nonvoter = !state.tablet.replica_set.members.contains(worker.as_bytes());
+					let is_nonvoter = !super::membership::voter(&state.tablet.replica_set, worker);
 					let unconditional = abandoned_create
 						|| (is_nonvoter
 							&& (replica.appended != replica.cold || replica.lost_entries)

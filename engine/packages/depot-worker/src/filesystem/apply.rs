@@ -650,17 +650,27 @@ impl TransactionReader for ReplicaTransactionReader<'_> {
 			let wire::StorageWorkerResponse::ReadVolumeLogEntriesResponse(page) = reply else {
 				return Err(unavailable("transaction source rejected read".into()).into());
 			};
-			// A delete's drain reads its final tail from a tombstone, which keeps that tail.
-			let readable =
-				|state: &rivet_data::generated::depot_log_shard_v1::VolumeLogReplicaState| {
-					state.status == VolumeLogReplicaStatus::InSync
-						|| (state.status == VolumeLogReplicaStatus::Deleted
-							&& self.drain_through.is_some())
-				};
+			// Only recovered deletes select a Repairing source. Confirm that its captured
+			// proof and the reply still hold the same fixed tail without entry loss.
+			let readable = if proof.status == VolumeLogReplicaStatus::Repairing
+				|| page.state.status == VolumeLogReplicaStatus::Repairing
+			{
+				proof.status == VolumeLogReplicaStatus::Repairing
+					&& self.drain_through.as_ref().is_some_and(|through| {
+						use crate::tablet_maintainer_machine::state::drain::holds_intact_tail;
+						self.through <= through.volume_seq
+							&& holds_intact_tail(proof, through)
+							&& holds_intact_tail(&page.state, through)
+					})
+			} else {
+				page.state.status == VolumeLogReplicaStatus::InSync
+					|| (page.state.status == VolumeLogReplicaStatus::Deleted
+						&& self.drain_through.is_some())
+			};
 			// The entries through `self.through` were proven committed when the apply
 			// started, and a committed entry is never cut from a replica, so the source
 			// still holds them while it keeps its incarnation and a tail at or past them.
-			if !readable(&page.state)
+			if !readable
 				|| page.state.replica_incarnation != proof.replica_incarnation
 				|| page.state.appended.volume_seq < self.through
 				|| proof.appended.volume_seq < self.through

@@ -56,6 +56,15 @@ pub(crate) enum DeleteStep {
 	WaitingForCover {
 		through_dispatch: u64,
 	},
+	/// A recovered tombstone has already read its own stored record, so no further cold-store
+	/// reads are needed, but too few members have answered to prove its tail above cold. Member
+	/// listings, status updates, and assignment changes re-evaluate the tail directly; `attempts`
+	/// backs off the fallback `DeleteRetry` alarm up to `TAIL_RETRY_MAX_MS`.
+	WaitingForTail {
+		row: FsVolumeRecord,
+		pin_mark: Option<u64>,
+		attempts: u8,
+	},
 	/// A live grouped incarnation whose group was forked after the last fork it stands pinned
 	/// through logs its fork pin before the delete claims or drains it, so each child of those
 	/// forks keeps reading it at the fork once its data would otherwise be swept. `row` is the
@@ -119,6 +128,7 @@ pub(crate) enum DeletePhase {
 	ReadingRow,
 	WaitingForReplay,
 	WaitingForCover,
+	WaitingForTail,
 	Pinning,
 	WaitingForReplica,
 	WaitingForRow,
@@ -136,6 +146,7 @@ impl DeletePhase {
 		"READING_ROW",
 		"WAITING_REPLAY",
 		"WAITING_COVER",
+		"WAITING_TAIL",
 		"PINNING",
 		"WAITING_REPLICA",
 		"WAITING_ROW",
@@ -158,6 +169,7 @@ impl DeleteStep {
 			Self::ReadingRow { .. } => DeletePhase::ReadingRow,
 			Self::WaitingForReplay { .. } => DeletePhase::WaitingForReplay,
 			Self::WaitingForCover { .. } => DeletePhase::WaitingForCover,
+			Self::WaitingForTail { .. } => DeletePhase::WaitingForTail,
 			Self::Pinning { .. } => DeletePhase::Pinning,
 			Self::Active(progress) => match progress.cold {
 				ColdProgress::WaitingForReplica => DeletePhase::WaitingForReplica,
@@ -180,6 +192,17 @@ pub(crate) struct DeletePhaseObservation {
 }
 
 pub(crate) const SAMPLE_INTERVAL_MS: u64 = 10_000;
+
+/// Cap on the doubling backoff between fallback re-evaluations while a recovered delete's tail
+/// is unknown.
+const TAIL_RETRY_MAX_MS: u64 = 60_000;
+
+fn tail_retry_delay_ms(base_ms: u64, attempts: u8) -> u64 {
+	let shift = u32::from(attempts.min(16));
+	let factor = 1u64.checked_shl(shift).unwrap_or(u64::MAX);
+	let cap = TAIL_RETRY_MAX_MS.max(base_ms);
+	base_ms.saturating_mul(factor).min(cap)
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub(crate) struct DeletionSnapshot {
@@ -272,6 +295,7 @@ pub(crate) fn recreate(state: &MaintainerState, key: &depot_types::VolumeKey) ->
 			DeleteStep::ReadingRow { .. }
 			| DeleteStep::WaitingForReplay { .. }
 			| DeleteStep::WaitingForCover { .. }
+			| DeleteStep::WaitingForTail { .. }
 			| DeleteStep::Pinning { .. } => false,
 		};
 		if !acknowledged || deleted {
@@ -704,50 +728,30 @@ fn activate(
 		return;
 	};
 	// The tail to apply is fixed before the delete takes its fencing epoch, which it does not
-	// depend on, so a tablet that cannot tell it yet retries without consuming an epoch.
-	let tail = match state.loaded_volumes.get(&key) {
-		Some(volume) => {
-			// A stored Deleted record already covers the tail its deletion's drain fixed, so
-			// a longer log on a replica outside that drain's claim quorum was never committed
-			// and is not applied. The filesystem also never registers a persisted Deleted
-			// record, so a tail drain over one could not apply.
-			let stored_deleted = match &volume.stored_row {
-				super::StoredRow::Present(stored) => stored.status == FsVolumeStatus::Deleted,
-				super::StoredRow::Unknown | super::StoredRow::Absent | super::StoredRow::Lost => {
-					false
+	// depend on, so a tablet that cannot tell it yet waits without consuming an epoch or
+	// re-reading the cold store.
+	let tail = if known_deleted {
+		refresh_recovered_cold(&mut row, state.loaded_volumes.get(&key));
+		match pending_tombstone_tail(state, &key, &row) {
+			TombstoneTail::Cold => None,
+			TombstoneTail::Above(through) => Some(through),
+			TombstoneTail::Unknown => {
+				if let Some(delete) = state.deleting.get_mut(&key) {
+					delete.step = DeleteStep::WaitingForTail {
+						row,
+						pin_mark,
+						attempts: 0,
+					};
 				}
-			};
-			// Without a stored record, a tombstone whose cold position moved was recorded and
-			// then swept: its delete reached its last step, so no tail is left to apply. A
-			// quarantined incarnation also has no record to apply a tail into.
-			let swept_or_lost = match &volume.stored_row {
-				super::StoredRow::Unknown | super::StoredRow::Absent => row.cold.volume_seq > 0,
-				super::StoredRow::Lost => true,
-				super::StoredRow::Present(_) => false,
-			};
-			if known_deleted && !stored_deleted && !swept_or_lost {
-				match tombstone_tail(state, &key, &row.cold) {
-					TombstoneTail::Cold => None,
-					TombstoneTail::Above(through) => Some(through),
-					TombstoneTail::Unknown => {
-						// Read the row and the members again after the retry delay.
-						if let Some(delete) = state.deleting.get_mut(&key) {
-							delete.step = DeleteStep::ReadingRow {
-								observed: Some(row.clone()),
-							};
-						}
-						fx.arm_timer_after(
-							MaintainerTimer::DeleteRetry(key),
-							state.config.tuning().retry_ms,
-						);
-						return;
-					}
-				}
-			} else {
-				None
+				fx.arm_timer_after(
+					MaintainerTimer::DeleteRetry(key),
+					tail_retry_delay_ms(state.config.tuning().retry_ms, 0),
+				);
+				return;
 			}
 		}
-		None => None,
+	} else {
+		None
 	};
 	// The delete's fencing epoch comes from this lifetime's grant. Without one, read the row
 	// again after the retry delay and activate then.
@@ -783,6 +787,11 @@ fn activate(
 	row.status = FsVolumeStatus::Deleted;
 	row.deleted_at_fork = deleted_at_fork;
 	let volume = &state.loaded_volumes[&key];
+	if let Some(stored) = volume.stored_row.as_record()
+		&& stored.cold.volume_seq > row.cold.volume_seq
+	{
+		row.cold = stored.cold.clone();
+	}
 	// Missing members load a tombstone directly; present live replicas must be claimed first.
 	let observations = volume.members.clone();
 	let members = state
@@ -865,7 +874,7 @@ fn needs_pin(
 				| DeleteStep::WaitingForCover { .. }
 				| DeleteStep::Pinning { .. },
 			) => true,
-			Some(DeleteStep::Active(_)) | None => false,
+			Some(DeleteStep::Active(_) | DeleteStep::WaitingForTail { .. }) | None => false,
 		};
 	}
 	let Some(latest_fork) = latest_fork else {
@@ -1088,6 +1097,97 @@ pub(crate) fn pinning(state: &MaintainerState, key: &VolumeLogKey) -> bool {
 	)
 }
 
+/// A tombstone loaded through an applied tail may be ahead of the durable record. Use the
+/// stored position when available. Otherwise retain the lowest cold position observed.
+fn refresh_recovered_cold(row: &mut FsVolumeRecord, volume: Option<&LoadedVolume>) {
+	let Some(volume) = volume else {
+		return;
+	};
+	if let Some(stored) = volume.stored_row.as_record() {
+		row.cold = stored.cold.clone();
+	} else if let Some(tombstone) = volume.lowest_tombstone()
+		&& tombstone.cold.volume_seq < row.cold.volume_seq
+	{
+		row.cold = tombstone.cold.clone();
+	}
+}
+
+/// Evaluates whether a recovered delete needs a tail drain above its refreshed cold position.
+fn pending_tombstone_tail(
+	state: &MaintainerState,
+	key: &VolumeLogKey,
+	row: &FsVolumeRecord,
+) -> TombstoneTail {
+	let Some(volume) = state.loaded_volumes.get(key) else {
+		return TombstoneTail::Cold;
+	};
+	// A stored Deleted record already covers the tail its deletion's drain fixed, so
+	// a longer log on a replica outside that drain's claim quorum was never committed
+	// and is not applied. The filesystem also never registers a persisted Deleted
+	// record, so a tail drain over one could not apply.
+	let stored_deleted = match &volume.stored_row {
+		super::StoredRow::Present(stored) => stored.status == FsVolumeStatus::Deleted,
+		super::StoredRow::Unknown | super::StoredRow::Absent | super::StoredRow::Lost => false,
+	};
+	// Without a stored record, a tombstone whose cold position moved was recorded and
+	// then swept: its delete reached its last step, so no tail is left to apply. A
+	// quarantined incarnation also has no record to apply a tail into.
+	let swept_or_lost = match &volume.stored_row {
+		super::StoredRow::Unknown | super::StoredRow::Absent => row.cold.volume_seq > 0,
+		super::StoredRow::Lost => true,
+		super::StoredRow::Present(_) => false,
+	};
+	if stored_deleted || swept_or_lost {
+		TombstoneTail::Cold
+	} else {
+		tombstone_tail(state, key, &row.cold)
+	}
+}
+
+/// Whether `key`'s delete waits for member answers to fix its recovered tombstone tail.
+fn waiting_for_tail(state: &MaintainerState, key: &VolumeLogKey) -> bool {
+	matches!(
+		state.deleting.get(key),
+		Some(Deletion {
+			step: DeleteStep::WaitingForTail { .. },
+			..
+		})
+	)
+}
+
+/// Re-evaluates a delete waiting for its tombstone tail without issuing another cold-store read.
+/// Refreshes the cold position while leaving the retry schedule alone.
+fn drive_waiting_for_tail(
+	state: &mut MaintainerState,
+	key: &VolumeLogKey,
+	entropy: Entropy,
+	fx: &mut Effects,
+) {
+	if let Some(Deletion {
+		step: DeleteStep::WaitingForTail { row, .. },
+		..
+	}) = state.deleting.get_mut(key)
+	{
+		refresh_recovered_cold(row, state.loaded_volumes.get(key));
+	}
+	let Some(Deletion {
+		step: DeleteStep::WaitingForTail { row, pin_mark, .. },
+		..
+	}) = state.deleting.get(key)
+	else {
+		return;
+	};
+	if matches!(
+		pending_tombstone_tail(state, key, row),
+		TombstoneTail::Unknown
+	) {
+		return;
+	}
+	let (row, pin_mark) = (row.clone(), *pin_mark);
+	fx.cancel_timer(MaintainerTimer::DeleteRetry(key.clone()));
+	activate(state, key.clone(), row, pin_mark, entropy, fx);
+}
+
 /// The tail a deleted incarnation's replicas hold above `cold`, if any: the shortest log
 /// that a quorum of members holds at most. Every quorum includes a member holding every
 /// committed entry, so the tail covers the committed history. The deletion's drain claimed a
@@ -1100,43 +1200,75 @@ fn tombstone_tail(
 	key: &VolumeLogKey,
 	cold: &rivet_data::generated::shared_depot_types_v1::VolumeLogPosition,
 ) -> TombstoneTail {
-	let observed = state.loaded_volumes.get(key).map(|volume| &volume.members);
-	let held = |worker: &WorkerId| -> Option<Option<(u64, u64)>> {
-		match observed.and_then(|members| members.get(worker)) {
-			Some(replica) if matches!(replica.status, Status::InSync | Status::Deleted) => {
-				let appended = &replica.appended;
-				Some(
-					(appended.volume_seq > cold.volume_seq)
-						.then_some((appended.client_epoch, appended.volume_seq)),
-				)
-			}
-			Some(_) => None,
-			None if state.listed.contains(worker) => Some(None),
-			None => None,
-		}
-	};
-	let supports = |bound: Option<(u64, u64)>| {
-		super::membership::quorum(&state.tablet.replica_set, |worker| match held(worker) {
-			Some(None) => true,
-			Some(Some(position)) => bound.is_some_and(|bound| position <= bound),
-			None => false,
-		})
-	};
-	if supports(None) {
-		return TombstoneTail::Cold;
+	match observed_tombstone_tail(state, key, cold, false) {
+		TombstoneTail::Unknown => observed_tombstone_tail(state, key, cold, true),
+		tail => tail,
 	}
-	let mut candidates = observed
-		.into_iter()
-		.flat_map(|members| members.values())
-		.filter(|replica| matches!(replica.status, Status::InSync | Status::Deleted))
-		.map(|replica| replica.appended.clone())
-		.filter(|appended| appended.volume_seq > cold.volume_seq)
-		.collect::<Vec<_>>();
-	candidates.sort_by_key(|appended| (appended.client_epoch, appended.volume_seq));
-	candidates
-		.into_iter()
-		.find(|appended| supports(Some((appended.client_epoch, appended.volume_seq))))
-		.map_or(TombstoneTail::Unknown, TombstoneTail::Above)
+}
+
+fn observed_tombstone_tail(
+	state: &MaintainerState,
+	key: &VolumeLogKey,
+	cold: &rivet_data::generated::shared_depot_types_v1::VolumeLogPosition,
+	include_repairing: bool,
+) -> TombstoneTail {
+	let set = &state.tablet.replica_set;
+	let observed = state.loaded_volumes.get(key).map(|volume| &volume.members);
+	let answers = |replica: &rivet_data::generated::depot_log_shard_v1::VolumeLogReplicaState| {
+		matches!(replica.status, Status::InSync | Status::Deleted)
+			|| (include_repairing && replica.status == Status::Repairing && !replica.lost_entries)
+	};
+	let covers = |worker: &WorkerId, bound: Option<(u64, u64)>| match observed
+		.and_then(|members| members.get(worker))
+	{
+		Some(replica) if answers(replica) => {
+			let appended = &replica.appended;
+			appended.volume_seq <= cold.volume_seq
+				|| bound.is_some_and(|bound| (appended.client_epoch, appended.volume_seq) <= bound)
+		}
+		Some(_) => false,
+		None => state.listed.contains(worker),
+	};
+	let supports = |bound| super::membership::quorum(set, |worker| covers(worker, bound));
+	let through = if supports(None) {
+		None
+	} else {
+		let mut candidates = observed
+			.into_iter()
+			.flat_map(|members| members.values())
+			.filter(|replica| answers(replica))
+			.map(|replica| replica.appended.clone())
+			.filter(|appended| appended.volume_seq > cold.volume_seq)
+			.collect::<Vec<_>>();
+		candidates.sort_by_key(|appended| (appended.client_epoch, appended.volume_seq));
+		let Some(through) = candidates
+			.into_iter()
+			.find(|appended| supports(Some((appended.client_epoch, appended.volume_seq))))
+		else {
+			return TombstoneTail::Unknown;
+		};
+		Some(through)
+	};
+
+	// Corruption recovery can preserve a Deleted marker while discarding its hot entries.
+	// If this bound needed a Repairing vote, confirm every voter is accounted for at the same
+	// bound. An unlisted voter or a longer observed log may still hold the discarded tail.
+	if include_repairing
+		&& !state
+			.members()
+			.into_iter()
+			.filter(|worker| super::membership::voter(set, worker))
+			.all(|worker| {
+				covers(
+					&worker,
+					through
+						.as_ref()
+						.map(|pos| (pos.client_epoch, pos.volume_seq)),
+				)
+			}) {
+		return TombstoneTail::Unknown;
+	}
+	through.map_or(TombstoneTail::Cold, TombstoneTail::Above)
 }
 
 /// What a recovered delete's tombstones say about the tail above the stored cold position.
@@ -1324,8 +1456,8 @@ fn read_rows_after_replay(state: &mut MaintainerState, keys: Vec<VolumeLogKey>) 
 }
 
 /// Only the retry alarm releases failed member work; unrelated events cannot form a busy loop.
-pub(crate) fn retry(state: &mut MaintainerState, key: VolumeLogKey) {
-	// A delete that waited for a claim epoch reads its row again.
+pub(crate) fn retry(state: &mut MaintainerState, key: VolumeLogKey, fx: &mut Effects) {
+	// A delete that waited for a claim epoch or group stamp reads its row again.
 	if let Some(Deletion {
 		step: DeleteStep::ReadingRow { .. },
 		..
@@ -1341,6 +1473,7 @@ pub(crate) fn retry(state: &mut MaintainerState, key: VolumeLogKey) {
 		}
 		return;
 	}
+	let retry_ms = state.config.tuning().retry_ms;
 	match state.deleting.get_mut(&key).map(|delete| &mut delete.step) {
 		Some(DeleteStep::Active(progress)) => {
 			if progress.cold == ColdProgress::Held {
@@ -1354,6 +1487,13 @@ pub(crate) fn retry(state: &mut MaintainerState, key: VolumeLogKey) {
 		}
 		// Only the end of the name's replay moves a delete waiting for it.
 		Some(DeleteStep::WaitingForReplay { .. }) => {}
+		// Re-evaluate the tombstone tail with doubling backoff and no cold-store re-read.
+		Some(DeleteStep::WaitingForTail { attempts, .. }) => {
+			*attempts = attempts.saturating_add(1);
+			let delay = tail_retry_delay_ms(retry_ms, *attempts);
+			fx.arm_timer_after(MaintainerTimer::DeleteRetry(key.clone()), delay);
+			state.deletion_drive.dirty.insert(key);
+		}
 		// The drive looks at the pin again.
 		Some(DeleteStep::Pinning { .. }) => {
 			state.deletion_drive.dirty.insert(key);
@@ -1527,6 +1667,15 @@ pub(crate) fn drive(state: &mut MaintainerState, entropy: Entropy, fx: &mut Effe
 			if pinning(state, &key) {
 				drive_pin(state, &key, fx);
 				continue;
+			}
+			if waiting_for_tail(state, &key) {
+				drive_waiting_for_tail(state, &key, entropy.clone(), fx);
+				if !matches!(
+					state.deleting.get(&key).map(|delete| &delete.step),
+					Some(DeleteStep::Active(_))
+				) {
+					continue;
+				}
 			}
 			if super::drain::active(state, &key) {
 				continue;

@@ -268,17 +268,21 @@ impl LoadedVolume {
 			.cloned()
 	}
 
+	/// The lowest tombstone cold position bounds the tail a recovered delete still owes the store.
+	fn lowest_tombstone(&self) -> Option<&VolumeLogReplicaState> {
+		self.members
+			.values()
+			.filter(|replica| replica.status == VolumeLogReplicaStatus::Deleted)
+			.min_by_key(|replica| replica.cold.volume_seq)
+	}
+
 	/// Deleted evidence dominates; cold comes from in-sync replicas or a confirmed stored row.
 	pub fn row(&self, key: &VolumeLogKey) -> Option<FsVolumeRecord> {
 		// A member a delete loaded after applying its tail carries that tail as its
-		// tombstone's cold position; the members the delete marked keep the real one. The
-		// lowest is the position the store is known to hold, and anything above it is a
-		// tail a recovered delete still applies.
-		let deleted = self
-			.members
-			.values()
-			.filter(|r| r.status == VolumeLogReplicaStatus::Deleted)
-			.min_by_key(|r| r.cold.volume_seq);
+		// tombstone's cold position; the members the delete marked keep their earlier position.
+		// Use the lowest observed tombstone here. Delete recovery checks the stored record
+		// to find the position the store actually holds.
+		let deleted = self.lowest_tombstone();
 		let best = deleted.or_else(|| {
 			self.members
 				.values()
@@ -846,6 +850,8 @@ pub struct MaintainerState {
 	pub(crate) membership_goals: BTreeMap<VolumeLogKey, catch_up::Goal>,
 	pub(crate) membership_checks: catch_up::Checks,
 	pub(crate) promotion: promotion::Promotion,
+	/// Possible acknowledged creates whose old quorum lost a replica before a row was durable.
+	pub(crate) observed_create_quorums: BTreeSet<VolumeLogKey>,
 	/// Size-incompatible copies wait for cold/learner progress without stopping the tablet.
 	pub(crate) blocked_copies: BTreeMap<VolumeLogKey, catch_up::BlockedCopy>,
 	pub(crate) split_preparation: Option<split::SplitPreparation>,
@@ -1115,6 +1121,7 @@ impl MaintainerState {
 			promotion: promotion::Promotion::for_phase(&tablet.replica_set.phase),
 			membership_goals: BTreeMap::new(),
 			membership_checks: Default::default(),
+			observed_create_quorums: Default::default(),
 			blocked_copies: Default::default(),
 			deleting: BTreeMap::new(),
 			drains: BTreeMap::new(),
@@ -1300,6 +1307,7 @@ impl MaintainerState {
 		self.trim_backoff.retain(|(k, _)| k != key);
 		self.pending_trims.remove(key);
 		self.filesystem.committed_floors.remove(key);
+		self.observed_create_quorums.remove(key);
 		self.filesystem.waiting_opens.remove(key);
 		self.filesystem.record_missing.remove(key);
 		if let Some(id) = self.volume_keys.find(key) {
@@ -1789,6 +1797,7 @@ pub(super) fn revoke_lifetime(state: &mut MaintainerState, effects: &mut Effects
 	state.catch_up = Default::default();
 	state.membership_goals.clear();
 	state.membership_checks = Default::default();
+	state.observed_create_quorums.clear();
 	state.blocked_copies.clear();
 	effects.cancel_timer(MaintainerTimer::CatchUp);
 	retired::cancel(state, effects);
@@ -2093,6 +2102,7 @@ pub(crate) fn member_removed(
 		}
 		return false;
 	}
+	opening::remember_create_quorum(state, key);
 	// Preserve any commit proof this member contributed before dropping its state.
 	filesystem::raise_committed_floor(state, key);
 	let removed = state

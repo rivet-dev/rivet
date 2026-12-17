@@ -901,15 +901,15 @@ async fn envoy_loop(
 		stop_all_actors_lost(&mut ctx);
 	}
 	// Cleanup
-	{
+	let close_queued = {
 		let guard = ctx.shared.ws_tx.lock().await;
-		if let Some(tx) = guard.as_ref() {
-			let _ = tx.send(WsTxMessage::Close);
+		match guard.as_ref() {
+			Some(tx) => tx.send(WsTxMessage::Close).is_ok(),
+			None => false,
 		}
-	}
+	};
 	if let Some(connection_task) = connection_task {
-		connection_task.abort();
-		let _ = connection_task.await;
+		stop_connection_task(connection_task, close_queued).await;
 	}
 	let session = ctx.shared.connection_session.load(Ordering::Acquire);
 	if session != 0 {
@@ -1197,6 +1197,35 @@ fn lost_deadline_after_close(
 	)]
 	let now = Instant::now();
 	now + std::time::Duration::from_millis(lost_threshold)
+}
+
+/// The longest a stopping envoy waits for its connection to write the frames queued before its
+/// close frame, send the close and read the engine's reply.
+const SHUTDOWN_CLOSE_TIMEOUT_MS: u64 = 1_000;
+
+/// Stops the connection task. When a close frame was queued, the task first gets to write it and
+/// finish the closing handshake, after which it ends on its own because the envoy is shutting
+/// down; aborting it right away drops the socket before the frame is written, and the engine
+/// sees a reset instead of `envoy.shutdown`. A connection with no close queued, or one whose
+/// socket stalls past `SHUTDOWN_CLOSE_TIMEOUT_MS`, is aborted.
+async fn stop_connection_task(
+	mut connection_task: tokio::task::JoinHandle<()>,
+	close_queued: bool,
+) {
+	if close_queued {
+		let timeout = std::time::Duration::from_millis(SHUTDOWN_CLOSE_TIMEOUT_MS);
+		tokio::select! {
+			_ = &mut connection_task => return,
+			_ = crate::utils::sleep(timeout) => {
+				tracing::warn!(
+					timeout_ms = SHUTDOWN_CLOSE_TIMEOUT_MS,
+					"connection did not close in time, likely a stalled socket; dropping it without a close frame"
+				);
+			}
+		}
+	}
+	connection_task.abort();
+	let _ = connection_task.await;
 }
 
 /// The longest the envoy waits after the drain period for the engine's last stop commands

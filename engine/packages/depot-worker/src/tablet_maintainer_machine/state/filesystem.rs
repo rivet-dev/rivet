@@ -1022,7 +1022,7 @@ pub(crate) fn loaded(
 		}
 		super::catch_up::mark(state, &key);
 		super::cold::queue_lagging_trims(state, &key);
-		super::member_repair::cold_voter_row_loaded(state, &key);
+		super::member_repair::cold_voter_row_observed(state, &key);
 		if state.loaded_volumes[&key].members.is_empty() {
 			super::try_release_empty_volume(state, &key, "stop_proof", fx);
 		}
@@ -1036,7 +1036,7 @@ pub(crate) fn loaded(
 	if purpose == LoadPurpose::StopProof {
 		super::cold::queue_lagging_trims(state, &key);
 	}
-	super::member_repair::cold_voter_row_loaded(state, &key);
+	super::member_repair::cold_voter_row_observed(state, &key);
 	if state.filesystem.volumes.contains_key(&key) {
 		// A stored record whose `fork_pinned_through` lags a pin this load deleted is stored
 		// again by the next ordinary pass, so a later load does not rebuild a lower value.
@@ -1441,9 +1441,7 @@ pub(crate) fn drive(state: &mut MaintainerState, fx: &mut Effects) {
 					state.config.local_worker.as_ref(),
 					|w, r| {
 						!volume.unavailable_sources.contains(w)
-							&& (r.status == VolumeLogReplicaStatus::InSync
-								|| (r.status == VolumeLogReplicaStatus::Deleted
-									&& super::drain::applying(state, key)))
+							&& readable_source(state, key, r)
 							&& r.cold.volume_seq <= volume.applied.volume_seq
 							&& committed_on(state, key, r) > volume.applied.volume_seq
 					},
@@ -1513,6 +1511,20 @@ pub(crate) fn drive(state: &mut MaintainerState, fx: &mut Effects) {
 		});
 	}
 }
+/// A recovered drain can read from an intact Repairing replica that holds its fixed tail.
+fn readable_source(
+	state: &MaintainerState,
+	key: &VolumeLogKey,
+	replica: &VolumeLogReplicaState,
+) -> bool {
+	match replica.status {
+		VolumeLogReplicaStatus::InSync => true,
+		VolumeLogReplicaStatus::Deleted => super::drain::applying(state, key),
+		VolumeLogReplicaStatus::Repairing => super::drain::recovered_through(state, key)
+			.is_some_and(|through| super::drain::holds_intact_tail(replica, through)),
+	}
+}
+
 pub(crate) fn read(
 	state: &mut MaintainerState,
 	key: VolumeLogKey,
@@ -1527,10 +1539,16 @@ pub(crate) fn read(
 		retry(state, key, fx);
 		return;
 	};
-	// A delete's drain reads its tail from a tombstone.
-	let readable = page.state.status == VolumeLogReplicaStatus::InSync
-		|| (page.state.status == VolumeLogReplicaStatus::Deleted
-			&& super::drain::applying(state, &key));
+	let readable = if proof.status == VolumeLogReplicaStatus::Repairing
+		|| page.state.status == VolumeLogReplicaStatus::Repairing
+	{
+		super::drain::recovered_through(state, &key).is_some_and(|through| {
+			super::drain::holds_intact_tail(&proof, through)
+				&& super::drain::holds_intact_tail(&page.state, through)
+		})
+	} else {
+		readable_source(state, &key, &page.state)
+	};
 	if !readable || page.state.replica_incarnation != proof.replica_incarnation {
 		let still_member = state.members().contains(&worker);
 		super::cold::observe(state, &key, worker, page.state);
@@ -2049,9 +2067,7 @@ pub(crate) fn dispatch_apply(state: &mut MaintainerState, key: VolumeLogKey, fx:
 						.unavailable_sources
 						.contains(w) && first_pending.is_none_or(|first| r.cold.volume_seq < first)
 						// A delete's drain reads its tail from a tombstone.
-						&& (r.status == VolumeLogReplicaStatus::InSync
-							|| (r.status == VolumeLogReplicaStatus::Deleted
-								&& super::drain::applying(state, &key)))
+						&& readable_source(state, &key, r)
 						&& committed_on(state, &key, r) >= page.through.volume_seq
 				},
 				|candidates| candidates.next(),
@@ -2888,7 +2904,7 @@ pub(crate) fn flushed(
 		for worker in state.members() {
 			super::cold::trim(state, key.clone(), worker, fx);
 		}
-		super::member_repair::observe_cold_voter(state, &key);
+		super::member_repair::cold_voter_row_observed(state, &key);
 	}
 	let mut more = false;
 	let mut released = false;
@@ -3708,7 +3724,7 @@ pub(crate) fn record_flushed(
 		for worker in state.members() {
 			super::cold::trim(state, key.clone(), worker, fx);
 		}
-		super::member_repair::observe_cold_voter(state, &key);
+		super::member_repair::cold_voter_row_observed(state, &key);
 	}
 }
 

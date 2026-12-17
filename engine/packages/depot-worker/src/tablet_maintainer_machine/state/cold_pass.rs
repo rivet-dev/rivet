@@ -367,7 +367,8 @@ pub(crate) fn row_stored(state: &mut MaintainerState, key: VolumeLogKey, row: Fs
 		volume.stored_row = super::StoredRow::Present(row.into());
 	}
 	super::deletion::observe_loaded(state, &key);
+	super::catch_up::mark(state, &key);
 	// A stored row makes a volume whose creation was never acknowledged eligible.
 	super::filesystem::offer(state, &key);
-	super::member_repair::observe_cold_voter(state, &key);
+	super::member_repair::cold_voter_row_observed(state, &key);
 }

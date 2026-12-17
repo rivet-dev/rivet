@@ -563,7 +563,7 @@ impl EphemeralStateMachine for TabletMaintainerMachine {
 			RuntimeEvent::Timer(MaintainerTimer::DeleteRetry(key)) => {
 				state::drain::retry(state, &key, effects);
 				state::deletion::pin_retry(state, &key, effects);
-				state::deletion::retry(state, key)
+				state::deletion::retry(state, key, effects)
 			}
 			RuntimeEvent::Input(MaintainerEvent::PrepareSplitResponse { op_id, result }) => {
 				state::split::prepared(state, op_id, result, effects)

@@ -87,7 +87,7 @@ impl Default for Settings {
 		}
 	}
 }
-/// One continuous absence episode for an assigned worker.
+/// One continuous absence episode for an assigned `(worker_id, disk_incarnation)` pair.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 struct Absence {
 	since_boot_ms: u64,
@@ -100,6 +100,11 @@ struct Absence {
 	/// `missing_worker_ms` and is waiting on the extended `planned_stop_missing_worker_ms` grace.
 	#[serde(default)]
 	warned_extended_grace: bool,
+	/// Set once the worker verified on a different disk incarnation than this assigned disk,
+	/// proving this disk did not return; prevents later stop permits on the replacement disk
+	/// from restoring planned-stop grace to the stale disk.
+	#[serde(default)]
+	disk_replaced: bool,
 }
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 enum Probe {
@@ -131,7 +136,15 @@ pub struct Balancing {
 	reported: Option<Status>,
 	pub settings: Settings,
 	workers: BTreeMap<Id, Observation>,
-	absent_since_boot_ms: BTreeMap<Id, Absence>,
+	absent_since_boot_ms: BTreeMap<(Id, Id), Absence>,
+	/// Departures observed before the worker verified a disk incarnation; materialized into
+	/// per-disk `absent_since_boot_ms` entries on the next `input()` call.
+	#[serde(default)]
+	pending_absence: BTreeMap<Id, Absence>,
+	/// Deadline for retrying the same stale-disk owner's grant. Expired entries keep
+	/// their order until the grant changes, so other tablets get a turn first.
+	#[serde(default)]
+	pub(super) replaced_owner_retry_at: BTreeMap<(Id, u64), u64>,
 	pub search: Option<placement::Search>,
 	armed_at: Option<u64>,
 }
@@ -145,6 +158,8 @@ impl Balancing {
 			settings,
 			workers: BTreeMap::new(),
 			absent_since_boot_ms: BTreeMap::new(),
+			pending_absence: BTreeMap::new(),
+			replaced_owner_retry_at: BTreeMap::new(),
 			search: None,
 			armed_at: None,
 		}
@@ -210,7 +225,7 @@ impl Balancing {
 				Some(
 					if unavailable
 						.iter()
-						.any(|disk| search.input.replaceable.contains(&disk.worker_id))
+						.any(|disk| search.input.may_replace(disk))
 					{
 						BlockReason::NoDestinationOrQuorum
 					} else {
@@ -298,6 +313,8 @@ impl Balancing {
 		effects.cancel_timer(Timer::Balance);
 		self.workers.clear();
 		self.absent_since_boot_ms.clear();
+		self.pending_absence.clear();
+		self.replaced_owner_retry_at.clear();
 		self.search = None;
 		self.last_rejection = None;
 		self.armed_at = None;
@@ -324,11 +341,22 @@ impl Balancing {
 					.unwrap_or(TabletBalancingConfig::MILLICORES_PER_CORE)
 					== observation.capacity;
 			if !same {
-				self.absent_since_boot_ms.entry(*id).or_insert(Absence {
+				let absence = Absence {
 					since_boot_ms: now,
 					planned_stop: false,
 					warned_extended_grace: false,
-				});
+					disk_replaced: false,
+				};
+				match observation.probe {
+					Probe::Verified { disk } => {
+						self.absent_since_boot_ms
+							.entry((*id, disk))
+							.or_insert(absence);
+					}
+					Probe::Waiting { .. } | Probe::Running { .. } => {
+						self.pending_absence.entry(*id).or_insert(absence);
+					}
+				}
 				if let Probe::Running { operation } = observation.probe {
 					effects.cancel_timer(Timer::DiskProbe(*id, operation));
 				}
@@ -391,20 +419,31 @@ impl Balancing {
 		}
 	}
 
-	/// Assigned workers that storage discovery has not shown on their assigned disk for at
-	/// least the replacement grace, the same evidence that lets the balancer replace them.
-	pub(in crate::tablet_coordinator_machine) fn missing(&self, now: u64) -> BTreeSet<Id> {
+	/// Assigned `(worker_id, disk_incarnation)` pairs that storage discovery has not shown on
+	/// their assigned disk for at least the replacement grace, the same evidence that lets the
+	/// balancer replace them. Keying by disk incarnation prevents a stale wiped disk on one
+	/// tablet from flagging the same worker's freshly verified replacement disk on another
+	/// tablet as missing.
+	pub(in crate::tablet_coordinator_machine) fn missing_disks(
+		&self,
+		now: u64,
+	) -> BTreeSet<(Id, Id)> {
 		self.absent_since_boot_ms
 			.iter()
 			.filter(|(_, absence)| {
 				now.saturating_sub(absence.since_boot_ms) >= self.grace_ms(**absence)
 			})
-			.map(|(id, _)| *id)
+			.map(|(disk, _)| *disk)
 			.collect()
 	}
 
 	pub(in crate::tablet_coordinator_machine) fn record_planned_stop(&mut self, worker: Id) {
-		if let Some(absence) = self.absent_since_boot_ms.get_mut(&worker) {
+		for ((id, _), absence) in &mut self.absent_since_boot_ms {
+			if *id == worker && !absence.disk_replaced {
+				absence.planned_stop = true;
+			}
+		}
+		if let Some(absence) = self.pending_absence.get_mut(&worker) {
 			absence.planned_stop = true;
 		}
 	}
@@ -424,49 +463,85 @@ impl Balancing {
 					.insert(d.disk_incarnation);
 				assigned
 			});
+		let assigned_disks: BTreeSet<(Id, Id)> = assigned
+			.iter()
+			.flat_map(|(id, disks)| disks.iter().map(|disk| (*id, *disk)))
+			.collect();
 		self.absent_since_boot_ms
+			.retain(|key, _| assigned_disks.contains(key));
+		self.pending_absence
 			.retain(|id, _| assigned.contains_key(id));
-		for (id, disks) in &assigned {
+		for &(id, disk_incarnation) in &assigned_disks {
 			let has_stop_permit = manifest
 				.stopping
 				.iter()
-				.any(|s| s.worker_id == *id && s.permitted_at.is_some());
-			match self.workers.get(id).map(|w| &w.probe) {
-				Some(Probe::Verified { disk }) if disks.iter().all(|assigned| assigned == disk) => {
-					self.absent_since_boot_ms.remove(id);
+				.any(|s| s.worker_id == id && s.permitted_at.is_some());
+			let seed = self.pending_absence.get(&id).copied();
+			match self.workers.get(&id).map(|w| &w.probe) {
+				Some(Probe::Verified { disk }) if *disk == disk_incarnation => {
+					self.absent_since_boot_ms.remove(&(id, disk_incarnation));
 				}
 				Some(Probe::Verified { .. }) => {
-					// Verified on a different disk incarnation: the previous disk did not come
-					// back, so planned-stop restart grace no longer applies.
-					let absence = self.absent_since_boot_ms.entry(*id).or_insert(Absence {
-						since_boot_ms: now,
-						planned_stop: false,
-						warned_extended_grace: false,
-					});
+					// Verified on a different disk incarnation: this assigned disk did not come
+					// back, so planned-stop restart grace no longer applies to it.
+					let absence = self
+						.absent_since_boot_ms
+						.entry((id, disk_incarnation))
+						.or_insert_with(|| {
+							seed.unwrap_or(Absence {
+								since_boot_ms: now,
+								planned_stop: false,
+								warned_extended_grace: false,
+								disk_replaced: true,
+							})
+						});
 					absence.planned_stop = false;
 					absence.warned_extended_grace = false;
+					absence.disk_replaced = true;
 				}
 				None => {
-					let absence = self.absent_since_boot_ms.entry(*id).or_insert(Absence {
-						since_boot_ms: now,
-						planned_stop: has_stop_permit,
-						warned_extended_grace: false,
-					});
-					absence.planned_stop |= has_stop_permit;
+					let absence = self
+						.absent_since_boot_ms
+						.entry((id, disk_incarnation))
+						.or_insert_with(|| {
+							seed.unwrap_or(Absence {
+								since_boot_ms: now,
+								planned_stop: has_stop_permit,
+								warned_extended_grace: false,
+								disk_replaced: false,
+							})
+						});
+					if !absence.disk_replaced {
+						absence.planned_stop |= has_stop_permit;
+					}
 				}
 				Some(Probe::Waiting { .. } | Probe::Running { .. }) => {
-					// Preserve planned-stop absence while a returning worker's disk probe is in
-					// flight after `cleanup_stops` removed its stopping entry.
-					if let Some(absence) = self.absent_since_boot_ms.get_mut(id) {
+					// Apply any unverified-worker departure recorded by `observed`, and preserve
+					// planned-stop absence while a returning worker's disk probe is in flight
+					// after `cleanup_stops` removed its stopping entry.
+					if let Some(seed) = seed {
+						let absence = self
+							.absent_since_boot_ms
+							.entry((id, disk_incarnation))
+							.or_insert(seed);
+						if !absence.disk_replaced {
+							absence.planned_stop |= seed.planned_stop;
+						}
+					}
+					if let Some(absence) =
+						self.absent_since_boot_ms.get_mut(&(id, disk_incarnation))
+						&& !absence.disk_replaced
+					{
 						absence.planned_stop |= has_stop_permit;
 					}
 				}
 			}
 		}
+		self.pending_absence.clear();
 		if self.settings.planned_stop_missing_worker_ms > self.settings.missing_worker_ms {
 			let missing_worker_ms = self.settings.missing_worker_ms;
 			let planned_stop_missing_worker_ms = self.settings.planned_stop_missing_worker_ms;
-			for (id, absence) in &mut self.absent_since_boot_ms {
+			for ((id, disk_incarnation), absence) in &mut self.absent_since_boot_ms {
 				if !absence.planned_stop || absence.warned_extended_grace {
 					continue;
 				}
@@ -476,6 +551,7 @@ impl Balancing {
 					absence.warned_extended_grace = true;
 					tracing::warn!(
 						worker_id = %uuid::Uuid::from_bytes(*id),
+						disk_incarnation = %uuid::Uuid::from_bytes(*disk_incarnation),
 						absent_ms,
 						missing_worker_ms,
 						planned_stop_missing_worker_ms,
@@ -528,26 +604,17 @@ impl Balancing {
 					})
 			})
 			.collect();
-		let gone = self.missing(now);
-		let replaceable = gone
+		let permitted_stops = manifest
+			.stopping
 			.iter()
-			.copied()
-			// A durable stop permit has already withdrawn this process from
-			// quorum availability. Waiting for failure-detection grace here can
-			// strand the next drain behind the already permitted replica.
-			.chain(
-				manifest
-					.stopping
-					.iter()
-					.filter_map(|entry| entry.permitted_at.map(|_| entry.worker_id)),
-			)
+			.filter_map(|entry| entry.permitted_at.map(|_| entry.worker_id))
 			.collect();
 		placement::Input {
 			require_zone_labels: self.require_zone_labels,
 			available,
 			destinations,
-			replaceable,
-			gone,
+			permitted_stops,
+			missing_disks: self.missing_disks(now),
 			tablets_per_core: self.settings.tablets_per_core,
 			discretionary: self.enabled,
 		}
@@ -593,6 +660,7 @@ impl Balancing {
 					})
 					.flatten(),
 			)
+			.chain(self.replaced_owner_retry_at.values().copied())
 			.filter(|deadline| *deadline > now)
 			.min();
 		let next = if self.search.as_ref().is_some_and(|s| !s.complete) {
@@ -727,6 +795,16 @@ impl State {
 					operation,
 				});
 			}
+		}
+		if !balance.replaced_owner_retry_at.is_empty() {
+			let current_grants: BTreeSet<_> = manifest
+				.tablets
+				.iter()
+				.map(|tablet| (tablet.id, tablet.tablet_grant_epoch))
+				.collect();
+			balance
+				.replaced_owner_retry_at
+				.retain(|grant, _| current_grants.contains(grant));
 		}
 		// This also arms grace/admission deadlines while a manual write takes precedence.
 		let input = balance.input(manifest, effects.now_boot_ms());

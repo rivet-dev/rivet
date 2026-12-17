@@ -550,7 +550,7 @@ where
 						}
 					}
 					EitherWrite::Legacy(WsTxMessage::Close) => {
-						let _ = write
+						let result = write
 							.send(tungstenite::Message::Close(Some(
 								tungstenite::protocol::CloseFrame {
 									code: tungstenite::protocol::frame::coding::CloseCode::Normal,
@@ -558,7 +558,16 @@ where
 								},
 							)))
 							.await;
-						break;
+						return match result {
+							Ok(()) => WriterEnd::SentClose,
+							Err(error) => {
+								tracing::warn!(
+									?error,
+									"failed to send the shutdown close frame; the engine sees a reset"
+								);
+								WriterEnd::Stopped
+							}
+						};
 					}
 					EitherWrite::Http(message) => {
 						let result = write
@@ -573,6 +582,8 @@ where
 					}
 				}
 			}
+
+			WriterEnd::Stopped
 		}
 		.instrument(write_span),
 	);
@@ -587,8 +598,11 @@ where
 		let msg = tokio::select! {
 			biased;
 			_ = tokio::time::sleep_until(deadline) => break true,
-			_ = writer.join_next() => {
-				disconnect_reason = "write_error";
+			ended = writer.join_next() => {
+				disconnect_reason = match ended {
+					Some(Ok(WriterEnd::SentClose)) => "shutdown",
+					Some(Ok(WriterEnd::Stopped)) | Some(Err(_)) | None => "write_error",
+				};
 				result = read_close_after_writer(&mut read, deadline).await
 					.and_then(|frame| parse_ws_close_reason(&frame.reason));
 				break Instant::now() >= deadline;
@@ -747,6 +761,14 @@ async fn read_close_after_writer(
 		}
 	}
 	None
+}
+
+/// Why the writer task returned.
+enum WriterEnd {
+	/// It wrote the envoy's shutdown close frame.
+	SentClose,
+	/// A write failed or its queues closed.
+	Stopped,
 }
 
 enum EitherWrite {

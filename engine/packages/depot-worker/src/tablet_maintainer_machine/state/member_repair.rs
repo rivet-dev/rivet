@@ -31,7 +31,8 @@ use rivet_data::generated::{
 	},
 	shared_depot_fs_v2::FsVolumeStatus,
 	shared_depot_types_v1::{
-		ClientIdentity, TabletPhase, VolumeHolder, VolumeLogReplicaStatus as Status,
+		ClientIdentity, TabletPhase, VolumeHolder, VolumeLogPosition,
+		VolumeLogReplicaStatus as Status,
 	},
 };
 use rivet_state_machine::IndexedDeadlineQueue;
@@ -669,16 +670,30 @@ fn cold_voter_backoff_ms(state: &MaintainerState, attempt: u32) -> u64 {
 		.min(state.config.tuning().member_repair_max_backoff_ms)
 }
 
-/// Cold-voter repair requires a serving Stable or Learning tablet with a listed voter
-/// quorum, and a volume with an intact voter quorum and a Repairing voter. A cached InSync
-/// quorum skips new candidates. In-progress repair verifies its quorum with fresh replies.
+/// Current voting members of the tablet: `members` in `Stable` and `Learning`, and
+/// `members ∪ next` in `Joint`.
+fn voters(state: &MaintainerState) -> Vec<WorkerId> {
+	state
+		.members()
+		.into_iter()
+		.filter(|worker| super::membership::voter(&state.tablet.replica_set, worker))
+		.collect()
+}
+
+/// Cold-voter repair requires a serving tablet with a listed voter quorum in Stable or Learning,
+/// or a post-fence dual quorum in Joint. The volume must have an intact voter quorum and a
+/// Repairing voter. A cached InSync quorum skips new candidates; in-progress repair verifies its
+/// quorum with fresh replies.
 fn structural_cold_voter_candidate(state: &MaintainerState, key: &VolumeLogKey) -> bool {
+	let discovery_ready = match &state.tablet.replica_set.phase {
+		TabletPhase::Stable | TabletPhase::Learning(_) => {
+			super::membership::quorum(&state.tablet.replica_set, |w| state.listed.contains(w))
+		}
+		TabletPhase::Joint(_) => super::promotion::observed(state),
+	};
 	if state.phase != MaintainerPhase::Serving
 		|| state.config.tuning().max_member_repair_loads == 0
-		|| !matches!(
-			state.tablet.replica_set.phase,
-			TabletPhase::Stable | TabletPhase::Learning(_)
-		) || !super::membership::quorum(&state.tablet.replica_set, |w| state.listed.contains(w))
+		|| !discovery_ready
 	{
 		return false;
 	}
@@ -717,8 +732,7 @@ fn structural_cold_voter_candidate(state: &MaintainerState, key: &VolumeLogKey) 
 	if !has_intact_quorum {
 		return false;
 	}
-	state.tablet.replica_set.members.iter().any(|member| {
-		let worker = WorkerId::from_bytes(*member);
+	voters(state).into_iter().any(|worker| {
 		state.disk_incarnation(&worker).is_some()
 			&& volume
 				.members
@@ -774,6 +788,56 @@ fn reconcile_fence<'a>(
 	Ok(fence.map(|(client, holder)| (client.clone(), holder.cloned())))
 }
 
+fn cold_covers_commit(
+	state: &MaintainerState,
+	key: &VolumeLogKey,
+	cold: &VolumeLogPosition,
+) -> bool {
+	if matches!(state.tablet.replica_set.phase, TabletPhase::Joint(_)) {
+		super::promotion::cold_covers_retained_prefix(state, key, cold)
+	} else {
+		super::filesystem::known_committed(state, key) <= cold.volume_seq
+	}
+}
+
+/// Whether a replica is intact with zero cold, appended, and committed state.
+fn intact_zero(replica: &VolumeLogReplicaState) -> bool {
+	replica.status != Status::Deleted
+		&& !replica.lost_entries
+		&& replica.appended.volume_seq == 0
+		&& replica.appended.client_epoch == 0
+		&& replica.cold.volume_seq == 0
+		&& replica.cold.client_epoch == 0
+		&& replica.known_committed_volume_seq == 0
+}
+
+/// Whether an absent-row volume with a voter quorum and at least one intact `InSync` voter
+/// (never all `Repairing`) has zero cold/appended/committed state across all observed members,
+/// so flushing its initial `Live(cold=0)` row is safe and unblocks promoting `Repairing` voters.
+fn absent_zero_flush_candidate(state: &MaintainerState, key: &VolumeLogKey) -> bool {
+	let Some(volume) = state.loaded_volumes.get(key) else {
+		return false;
+	};
+	let zero = VolumeLogPosition {
+		client_epoch: 0,
+		volume_seq: 0,
+	};
+	if !matches!(volume.stored_row, StoredRow::Absent)
+		|| volume.members.is_empty()
+		|| !super::promotion::cold_covers_retained_prefix(state, key, &zero)
+	{
+		return false;
+	}
+	let has_intact_in_sync_voter = voters(state).into_iter().any(|worker| {
+		state.disk_incarnation(&worker).is_some()
+			&& volume
+				.members
+				.get(&worker)
+				.is_some_and(|replica| replica.status == Status::InSync && intact_zero(replica))
+	});
+	has_intact_in_sync_voter && volume.members.values().all(intact_zero)
+}
+
 /// Checks whether currently cached state proves `key` cannot be cold-promoted without a future
 /// state change (such as a flush, trim, or deletion). Avoids periodic polling of hot or
 /// permanently unpromotable volumes.
@@ -786,7 +850,8 @@ fn cached_state_promotable(state: &MaintainerState, key: &VolumeLogKey) -> bool 
 	}
 	match &volume.stored_row {
 		StoredRow::Unknown => true,
-		StoredRow::Absent | StoredRow::Lost => false,
+		StoredRow::Absent => absent_zero_flush_candidate(state, key),
+		StoredRow::Lost => false,
 		StoredRow::Present(row) => {
 			if row.status != FsVolumeStatus::Live
 				|| row.volume_incarnation != key.0.volume_incarnation
@@ -804,7 +869,7 @@ fn cached_state_promotable(state: &MaintainerState, key: &VolumeLogKey) -> bool 
 			if max_member_cold > row.cold.volume_seq {
 				return true;
 			}
-			if super::filesystem::known_committed(state, key) > row.cold.volume_seq {
+			if !cold_covers_commit(state, key, &row.cold) {
 				return false;
 			}
 			!volume.members.values().any(|replica| {
@@ -901,8 +966,8 @@ pub(crate) fn cold_voter_timer_due(state: &mut MaintainerState, fx: &mut Effects
 	}
 }
 
-/// Brings a tracked cold-voter repair forward after a durable cold row loaded.
-pub(crate) fn cold_voter_row_loaded(state: &mut MaintainerState, key: &VolumeLogKey) {
+/// Rechecks cold-voter repair after a cold row lookup or durable write.
+pub(crate) fn cold_voter_row_observed(state: &mut MaintainerState, key: &VolumeLogKey) {
 	if !structural_cold_voter_candidate(state, key) || !cached_state_promotable(state, key) {
 		untrack_cold_voter(state, key);
 		return;
@@ -925,7 +990,15 @@ pub(crate) fn cold_voter_row_load_failed(
 	transient: bool,
 ) {
 	if !transient {
-		untrack_cold_voter(state, key);
+		let confirmed_absent = state
+			.loaded_volumes
+			.get(key)
+			.is_some_and(|volume| matches!(volume.stored_row, StoredRow::Absent));
+		if confirmed_absent {
+			cold_voter_row_observed(state, key);
+		} else {
+			untrack_cold_voter(state, key);
+		}
 		return;
 	}
 	let Some(entry) = state.member_repairs.cold_voters.entries.get_mut(key) else {
@@ -960,8 +1033,7 @@ pub(crate) fn cold_voter_trimmed(state: &mut MaintainerState, key: &VolumeLogKey
 	let Some(row) = volume.stored_row.as_record() else {
 		return;
 	};
-	let still_lagging = state.tablet.replica_set.members.iter().any(|member| {
-		let worker = WorkerId::from_bytes(*member);
+	let still_lagging = voters(state).into_iter().any(|worker| {
 		volume.members.get(&worker).is_some_and(|replica| {
 			replica.status != Status::Deleted
 				&& !replica.lost_entries
@@ -1091,14 +1163,91 @@ fn advance_cold_voter(state: &mut MaintainerState, key: &VolumeLogKey, fx: &mut 
 		return;
 	}
 
-	// Step A: Load or refresh the durable cold record (`StopProof`).
+	// Step A: Load or refresh the durable cold record (`StopProof`), or flush `Live(cold=0)`
+	// after a fresh barrier when `StoredRow::Absent` holds a voter quorum with >= 1 intact
+	// `InSync(0,0,0)` voter and all observed members intact at `(0,0,0)`.
 	let row = match &state.loaded_volumes[key].stored_row {
 		StoredRow::Unknown => {
 			super::filesystem::load_stop_record(state, key.clone());
 			schedule_cold_voter(state, key, retry_at);
 			return;
 		}
-		StoredRow::Absent | StoredRow::Lost => {
+		StoredRow::Absent => {
+			if state.pending_rows.contains(key) {
+				super::store::queue_cold_pass(state);
+				schedule_cold_voter(state, key, retry_at);
+				return;
+			}
+			let observations = match phase {
+				ColdVoterPhase::Probed { observations } => observations,
+				ColdVoterPhase::Idle
+				| ColdVoterPhase::Probing { .. }
+				| ColdVoterPhase::Matching { .. } => {
+					let barrier = super::poll::refresh_volume(state, key.clone(), fx);
+					if let Some(entry) = state.member_repairs.cold_voters.entries.get_mut(key) {
+						entry.phase = ColdVoterPhase::Probing {
+							barrier,
+							observations: BTreeMap::new(),
+						};
+					}
+					return;
+				}
+			};
+			let volume = &state.loaded_volumes[key];
+			if volume
+				.members
+				.values()
+				.chain(observations.values())
+				.any(|replica| !intact_zero(replica))
+			{
+				untrack_cold_voter(state, key);
+				return;
+			}
+			let answered_zero_quorum =
+				super::membership::quorum(&state.tablet.replica_set, |member| {
+					observations.get(member).is_some_and(intact_zero)
+				});
+			if !answered_zero_quorum {
+				let delay = {
+					let entry = state
+						.member_repairs
+						.cold_voters
+						.entries
+						.get_mut(key)
+						.expect("tracked cold voter");
+					entry.attempt = entry.attempt.saturating_add(1);
+					let attempt = entry.attempt;
+					cold_voter_backoff_ms(state, attempt)
+				};
+				schedule_cold_voter(state, key, state.now_boot_ms.saturating_add(delay));
+				return;
+			}
+			let answered_in_sync_voter = voters(state).into_iter().any(|worker| {
+				state.disk_incarnation(&worker).is_some()
+					&& observations.get(&worker).is_some_and(|observed| {
+						observed.status == Status::InSync
+							&& intact_zero(observed)
+							&& volume.members.get(&worker) == Some(observed)
+					})
+			});
+			if !answered_in_sync_voter
+				|| reconcile_fence(volume.members.values().chain(observations.values())).is_err()
+			{
+				untrack_cold_voter(state, key);
+				return;
+			}
+			if super::filesystem::owns(state, key) {
+				super::filesystem::request_due_flush(state, key, fx);
+			} else {
+				if state.pending_rows.push_back(key.clone()) {
+					super::cold_pass::row_queued(state, fx);
+				}
+				super::store::queue_cold_pass(state);
+			}
+			schedule_cold_voter(state, key, retry_at);
+			return;
+		}
+		StoredRow::Lost => {
 			untrack_cold_voter(state, key);
 			return;
 		}
@@ -1126,8 +1275,7 @@ fn advance_cold_voter(state: &mut MaintainerState, key: &VolumeLogKey, fx: &mut 
 
 	// Queue lagging trims without making the fresh quorum proof wait for every voter.
 	// An unavailable member may still have a cached lagging floor.
-	let has_lagging_voter = state.tablet.replica_set.members.iter().any(|member| {
-		let worker = WorkerId::from_bytes(*member);
+	let has_lagging_voter = voters(state).into_iter().any(|worker| {
 		state.loaded_volumes[key]
 			.members
 			.get(&worker)
@@ -1159,7 +1307,7 @@ fn advance_cold_voter(state: &mut MaintainerState, key: &VolumeLogKey, fx: &mut 
 
 	// Verify all safety invariants strictly against the fresh barrier observations and current
 	// member state before calling `match_at_cold`.
-	if super::filesystem::known_committed(state, key) > row.cold.volume_seq {
+	if !cold_covers_commit(state, key, &row.cold) {
 		untrack_cold_voter(state, key);
 		return;
 	}
@@ -1218,8 +1366,7 @@ fn advance_cold_voter(state: &mut MaintainerState, key: &VolumeLogKey, fx: &mut 
 
 	let mut non_fencing = Vec::new();
 	let mut fencing = Vec::new();
-	for member in &state.tablet.replica_set.members {
-		let worker = WorkerId::from_bytes(*member);
+	for worker in voters(state) {
 		if state.disk_incarnation(&worker).is_none() {
 			continue;
 		}
@@ -1247,8 +1394,7 @@ fn advance_cold_voter(state: &mut MaintainerState, key: &VolumeLogKey, fx: &mut 
 
 	if non_fencing.is_empty() && fencing.is_empty() {
 		// Another member may still need a lagging trim that just became visible in the probe.
-		let probe_lagging = state.tablet.replica_set.members.iter().any(|member| {
-			let worker = WorkerId::from_bytes(*member);
+		let probe_lagging = voters(state).into_iter().any(|worker| {
 			observations.get(&worker).is_some_and(|replica| {
 				replica.status != Status::Deleted
 					&& !replica.lost_entries
@@ -1296,15 +1442,17 @@ fn advance_cold_voter(state: &mut MaintainerState, key: &VolumeLogKey, fx: &mut 
 				.last_activity
 				.saturating_add(super::catch_up::quiet_after(state, volume));
 			let wait_until = match state.tablet.replica_set.phase {
-				TabletPhase::Learning(_) => match state.membership_goals.get(key) {
-					Some(goal) => {
-						let holder_until = super::catch_up::holder_wait_until(state, goal);
-						goal.match_after_boot_ms()
-							.max(quiet_until.min(holder_until))
+				TabletPhase::Learning(_) | TabletPhase::Joint(_) => {
+					match state.membership_goals.get(key) {
+						Some(goal) => {
+							let holder_until = super::catch_up::holder_wait_until(state, goal);
+							goal.match_after_boot_ms()
+								.max(quiet_until.min(holder_until))
+						}
+						None => quiet_until,
 					}
-					None => quiet_until,
-				},
-				TabletPhase::Stable | TabletPhase::Joint(_) => quiet_until,
+				}
+				TabletPhase::Stable => quiet_until,
 			};
 			if state.now_boot_ms < wait_until {
 				schedule_cold_voter(state, key, wait_until);

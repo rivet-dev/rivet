@@ -35,11 +35,10 @@ pub struct PendingGrant {
 
 fn request_ids(write: &ManifestWrite) -> Vec<u64> {
 	match &write.origin {
-		WriteOrigin::Commands { request_ids, .. } | WriteOrigin::HandoffAborted { request_ids } => {
-			request_ids.clone()
-		}
+		WriteOrigin::Commands { request_ids, .. }
+		| WriteOrigin::HandoffAborted { request_ids, .. } => request_ids.clone(),
 		WriteOrigin::Stop { request_id, .. } => vec![*request_id],
-		WriteOrigin::Takeover => vec![],
+		WriteOrigin::Takeover | WriteOrigin::ReplacedDiskHandoff { .. } => vec![],
 	}
 }
 
@@ -194,6 +193,10 @@ impl State {
 				expected_etag: Some(pending.stored.etag),
 				origin: WriteOrigin::HandoffAborted {
 					request_ids: request_ids(&pending.write),
+					replaced_disk_grant: match pending.write.origin {
+						WriteOrigin::ReplacedDiskHandoff { old_grant } => Some(old_grant),
+						_ => None,
+					},
 				},
 			},
 			effects,

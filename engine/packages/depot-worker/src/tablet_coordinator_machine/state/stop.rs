@@ -144,7 +144,7 @@ impl State {
 		} else {
 			// A learner has never voted, so aborting its uncommitted replacement keeps every
 			// committed entry on the old members.
-			let missing = self.missing_workers(effects.now_boot_ms());
+			let missing = self.missing_disks(effects.now_boot_ms());
 			let learning: Vec<_> = manifest
 				.tablets
 				.iter()
@@ -557,12 +557,25 @@ impl State {
 /// so such an abort is not proposed again while this worker drains. A grow, or a replacement
 /// of a stopping, absent or missing member, is what placement proposes during a drain, so it
 /// keeps its learner and finishes first.
+fn tablet_disk_missing(
+	tablet: &Tablet,
+	worker: &[u8; 16],
+	missing: &BTreeSet<([u8; 16], [u8; 16])>,
+) -> bool {
+	tablet
+		.replica_set
+		.disks
+		.iter()
+		.find(|disk| disk.worker_id == *worker)
+		.is_some_and(|disk| missing.contains(&(disk.worker_id, disk.disk_incarnation)))
+}
+
 fn stop_aborts_learning(
 	tablet: &Tablet,
 	worker: &[u8; 16],
 	manifest: &TabletManifest,
 	topology: &StopTopology,
-	missing: &BTreeSet<[u8; 16]>,
+	missing: &BTreeSet<([u8; 16], [u8; 16])>,
 ) -> bool {
 	let TabletPhase::Learning(phase) = &tablet.replica_set.phase else {
 		return false;
@@ -584,13 +597,14 @@ fn stop_aborts_learning(
 				.stopping
 				.iter()
 				.any(|entry| entry.worker_id == **id);
-			topology.workers.contains_key(*id) && !stopping && !missing.contains(*id)
+			topology.workers.contains_key(*id)
+				&& !stopping && !tablet_disk_missing(tablet, id, missing)
 		});
 	let learner_missing = phase
 		.next
 		.iter()
 		.filter(|id| !members.contains(id))
-		.any(|id| missing.contains(id));
+		.any(|id| tablet_disk_missing(tablet, id, missing));
 	rebalance || learner_missing
 }
 

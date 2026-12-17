@@ -149,3 +149,98 @@ pub(super) fn regrant(
 	}
 	regrants
 }
+
+fn disk_matches(
+	tablet: &Tablet,
+	worker: &[u8; 16],
+	available: &BTreeMap<[u8; 16], crate::tablet_coordinator_machine::placement::Worker>,
+) -> bool {
+	available.get(worker).is_some_and(|observed| {
+		tablet.replica_set.disks.iter().any(|disk| {
+			disk.worker_id == *worker && disk.disk_incarnation == observed.disk_incarnation
+		})
+	})
+}
+
+fn has_live_quorum(
+	tablet: &Tablet,
+	available: &BTreeMap<[u8; 16], crate::tablet_coordinator_machine::placement::Worker>,
+) -> bool {
+	let majority = |members: &[[u8; 16]]| {
+		members
+			.iter()
+			.filter(|worker| disk_matches(tablet, worker, available))
+			.count() * 2
+			> members.len()
+	};
+	majority(&tablet.replica_set.members)
+		&& match &tablet.replica_set.phase {
+			rivet_data::generated::shared_depot_types_v1::TabletPhase::Joint(joint) => {
+				majority(&joint.next)
+			}
+			rivet_data::generated::shared_depot_types_v1::TabletPhase::Stable
+			| rivet_data::generated::shared_depot_types_v1::TabletPhase::Learning(_) => true,
+		}
+}
+
+/// Moves one stale-disk owner's grant to a surviving member with an assigned-disk
+/// quorum. The caller retains the full V2 handoff barrier for the live owner. Trying
+/// one grant at a time lets ready tablets proceed independently of an unready one.
+pub(super) fn regrant_replaced_disk_owner(
+	manifest: &mut TabletManifest,
+	discovery: &StopTopology,
+	input: &crate::tablet_coordinator_machine::placement::Input,
+	retry_priority: impl Fn(&Tablet) -> Option<u64>,
+	requested_at: i64,
+) -> Option<([u8; 16], u64)> {
+	let mut mismatched: Vec<_> = manifest
+		.tablets
+		.iter()
+		.filter_map(|tablet| {
+			let maintainer = tablet.maintainer?;
+			if !discovery.workers.contains_key(&maintainer)
+				|| !input.disk_replaced(tablet, &maintainer)
+				|| manifest
+					.stopping
+					.iter()
+					.any(|entry| entry.worker_id == maintainer)
+				|| !has_live_quorum(tablet, &input.available)
+			{
+				return None;
+			}
+			let priority = retry_priority(tablet)?;
+			Some((priority, tablet.id, tablet.tablet_grant_epoch, maintainer))
+		})
+		.collect();
+	mismatched.sort_unstable();
+	for (_, tablet_id, grant_epoch, maintainer) in mismatched {
+		let Some(tablet) = manifest
+			.tablets
+			.iter()
+			.find(|tablet| tablet.id == tablet_id)
+		else {
+			continue;
+		};
+		let Some(target) = least_loaded_target(
+			manifest,
+			tablet,
+			&maintainer,
+			discovery,
+			Some(&input.available),
+			false,
+		) else {
+			continue;
+		};
+		if grant_authorized(
+			manifest,
+			tablet_id,
+			target,
+			requested_at,
+			GrantAuthority::Ordinary,
+		) == Ok(true)
+		{
+			return Some((tablet_id, grant_epoch));
+		}
+	}
+	None
+}
