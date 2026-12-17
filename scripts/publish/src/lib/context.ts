@@ -9,7 +9,7 @@ import {
 	parseTargetGroups,
 	type TargetGroup,
 } from "./scope.js";
-import { releaseLatest } from "./version.js";
+import { isCliReleaseVersion, releaseLatest } from "./version.js";
 
 /**
  * Publish context. Resolved once per workflow run by the `context-output` CI
@@ -33,9 +33,12 @@ export interface PublishContext {
 	repoRoot: string;
 	/**
 	 * Selected target groups. Narrowed by the `targets` input on preview
-	 * publishes; always every group on release so a cut is never partial.
+	 * publishes. A release covers every group, except a CLI-only release
+	 * (`X.Y.Z-cli.N`), which covers only `cli`.
 	 */
 	targets: TargetGroup[];
+	/** Release of a `X.Y.Z-cli.N` version that ships only the CLI. */
+	cliRelease: boolean;
 	/** Space-separated native build targets in scope (matrix gate reads this). */
 	buildTargets: string;
 	/** Whether the `build-wasm` job runs. */
@@ -160,6 +163,7 @@ function computeNpmTag(
 		return sanitizeBranch(branch);
 	}
 	// release
+	if (isCliReleaseVersion(version)) return latest ? "latest" : "cli";
 	if (!releaseLatest(version, true)) return "next";
 	return latest ? "latest" : "next";
 }
@@ -238,20 +242,36 @@ export async function resolveContext(
 		const input = readInputFromEvent<unknown>("latest");
 		latest = parseBoolInput(input, false);
 	}
+	const cliRelease = trigger === "release" && isCliReleaseVersion(version);
+	// A near-miss such as `v3.1.4-cli.1` or `3.1.4-cli` must not fall through to a full release.
+	if (trigger === "release" && !cliRelease && version.includes("-cli")) {
+		throw new Error(
+			`CLI release versions must be exactly X.Y.Z-cli.N (got "${version}")`,
+		);
+	}
 	if (trigger !== "release") latest = false;
-	else latest = releaseLatest(version, latest);
+	else if (!cliRelease) latest = releaseLatest(version, latest);
 
 	const npmTag = computeNpmTag(trigger, version, latest, label);
 
 	// Resolve selective-publish scope. Releases always cover every group so a
-	// cut is never partial; only preview publishes may narrow scope.
+	// cut is never partial, except a CLI-only release, which must select
+	// exactly `cli`. Preview publishes may narrow scope freely.
 	const targetsInput =
 		overrides.targets ?? readInputFromEvent<string>("targets");
 	let targets: TargetGroup[];
-	if (trigger === "release") {
+	if (cliRelease) {
+		const requested = parseTargetGroups(targetsInput);
+		if (requested.length !== 1 || requested[0] !== "cli") {
+			throw new Error(
+				`CLI release ${version} publishes only the CLI; pass targets=cli (got targets="${targetsInput || "all"}")`,
+			);
+		}
+		targets = ["cli"];
+	} else if (trigger === "release") {
 		if (targetsInput && !isAllGroups(parseTargetGroups(targetsInput))) {
 			throw new Error(
-				`release publishes must build every target; refusing partial targets="${targetsInput}"`,
+				`release publishes must build every target; refusing partial targets="${targetsInput}" (a CLI-only release needs a X.Y.Z-cli.N version)`,
 			);
 		}
 		targets = [...ALL_GROUPS];
@@ -269,6 +289,7 @@ export async function resolveContext(
 		branch,
 		repoRoot,
 		targets,
+		cliRelease,
 		buildTargets: scope.buildTargets.join(" "),
 		buildWasm: scope.buildWasm,
 		buildDocker: scope.buildDocker,
@@ -286,6 +307,7 @@ export function writeContextToGithubOutput(ctx: PublishContext): void {
 		console.log(`sha=${ctx.sha}`);
 		console.log(`latest=${ctx.latest}`);
 		console.log(`targets=${ctx.targets.join(",")}`);
+		console.log(`cli_release=${ctx.cliRelease}`);
 		console.log(`build_targets=${ctx.buildTargets}`);
 		console.log(`build_wasm=${ctx.buildWasm}`);
 		console.log(`build_docker=${ctx.buildDocker}`);
@@ -299,6 +321,7 @@ export function writeContextToGithubOutput(ctx: PublishContext): void {
 		`sha=${ctx.sha}`,
 		`latest=${ctx.latest}`,
 		`targets=${ctx.targets.join(",")}`,
+		`cli_release=${ctx.cliRelease}`,
 		`build_targets=${ctx.buildTargets}`,
 		`build_wasm=${ctx.buildWasm}`,
 		`build_docker=${ctx.buildDocker}`,

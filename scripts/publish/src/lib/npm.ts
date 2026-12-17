@@ -15,7 +15,7 @@ import {
 	type Package,
 } from "./packages.js";
 import { scopedFamilies, type TargetGroup } from "./scope.js";
-import { releaseLatest } from "./version.js";
+import { isCliReleaseVersion, releaseLatest } from "./version.js";
 
 const log = scoped("npm");
 
@@ -326,7 +326,11 @@ export async function publishAll(
 	const retries = opts.retries ?? 3;
 	const initialBackoffMs = opts.initialBackoffMs ?? 2000;
 	const tag = opts.tag;
-	if (opts.releaseMode && opts.version && !releaseLatest(opts.version, true) && tag !== "next") {
+	if (opts.releaseMode && opts.version && isCliReleaseVersion(opts.version)) {
+		if (tag !== "latest" && tag !== "cli") {
+			throw new Error(`CLI release ${opts.version} must use npm dist-tag latest or cli`);
+		}
+	} else if (opts.releaseMode && opts.version && !releaseLatest(opts.version, true) && tag !== "next") {
 		throw new Error(`prerelease ${opts.version} must use npm dist-tag next`);
 	}
 

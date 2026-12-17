@@ -40,8 +40,8 @@ export async function createGhRelease(
 ): Promise<void> {
 	log.info(`creating GitHub release for ${version}`);
 
-	const { stdout: currentTag } = await $`git describe --tags --exact-match`;
-	const tagName = currentTag.trim();
+	// By name, not `git describe`: a commit can carry several tags, such as a CLI release's.
+	const tagName = `v${version}`;
 
 	const { stdout: releaseJson } =
 		await $`gh release list --json name,tagName --limit 200`;

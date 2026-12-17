@@ -587,6 +587,15 @@ export async function shouldTagAsLatest(version: string): Promise<boolean> {
 	return semver.gt(version, latest);
 }
 
+/**
+ * CLI-only release versions (`X.Y.Z-cli.N`). They publish only `@rivetkit/cli`
+ * and its platform packages, so unlike other prereleases they may take the npm
+ * `latest` dist-tag.
+ */
+export function isCliReleaseVersion(version: string): boolean {
+	return /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)-cli\.(0|[1-9]\d*)$/.test(version);
+}
+
 /** Prereleases can have versioned artifacts, but must never move latest. */
 export function releaseLatest(version: string, requested: boolean): boolean {
 	const parsed = semver.parse(version);
