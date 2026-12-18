@@ -115,7 +115,7 @@ export async function rawHttpFetch(
 		if (originalUrl) {
 			proxyRequestHeaders.set(HEADER_ORIGINAL_REQUEST_URL, originalUrl);
 		}
-		if (params) {
+		if (params !== undefined) {
 			proxyRequestHeaders.set(HEADER_CONN_PARAMS, JSON.stringify(params));
 		}
 		addOutboundTelemetryHeaders(proxyRequestHeaders, telemetryHeaders);

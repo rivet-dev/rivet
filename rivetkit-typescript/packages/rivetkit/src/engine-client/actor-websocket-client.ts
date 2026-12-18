@@ -426,7 +426,7 @@ export function buildWebSocketProtocols(
 	if (shouldSkipReadyWait(options)) {
 		protocols.push(WS_PROTOCOL_SKIP_READY_WAIT);
 	}
-	if (params) {
+	if (params !== undefined) {
 		protocols.push(
 			`${WS_PROTOCOL_CONN_PARAMS}${encodeURIComponent(JSON.stringify(params))}`,
 		);
