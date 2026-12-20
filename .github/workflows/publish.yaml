@@ -235,7 +235,7 @@ jobs:
             upload_prefix: cli
             platform: windows-x64
             release_only: true
-    runs-on: depot-ubuntu-24.04-8
+    runs-on: ubuntu-24.04
     permissions:
       contents: read
       packages: read
@@ -302,7 +302,7 @@ jobs:
     needs: [context]
     if: needs.context.outputs.build_wasm == 'true'
     name: "Build rivetkit-wasm"
-    runs-on: depot-ubuntu-24.04-8
+    runs-on: ubuntu-24.04
     permissions:
       contents: read
     steps:
@@ -346,10 +346,10 @@ jobs:
       matrix:
         include:
           - platform: linux/arm64
-            runner: depot-ubuntu-24.04-arm-8
+            runner: ubuntu-24.04-arm
             arch_suffix: -arm64
           - platform: linux/x86_64
-            runner: depot-ubuntu-24.04-8
+            runner: ubuntu-24.04
             arch_suffix: -amd64
     runs-on: ${{ matrix.runner }}
     steps:
