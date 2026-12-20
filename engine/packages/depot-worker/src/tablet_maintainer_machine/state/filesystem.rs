@@ -2293,11 +2293,13 @@ pub(crate) fn applied(
 		volume.due_boot_ms = Some(fx.now_boot_ms().saturating_add(delay));
 		fx.arm_timer_after(MaintainerTimer::FilesystemDue(key.clone()), delay);
 	}
-	if (volume.flush_requested && !flush_scheduled)
-		|| volume.unflushed_bytes >= state.config.write_to_cold_above_bytes
-		|| pressure
-	{
+	if volume.unflushed_bytes >= state.config.write_to_cold_above_bytes || pressure {
 		request_flush(state, &key, fx);
+	} else if volume.flush_requested && !flush_scheduled {
+		// Preserve an existing throttled/release flush request without escalating it
+		// into a prompt cold_batch_delay_ms pass on a single additional write.
+		state.filesystem.request_throttled_flush(&key);
+		schedule_flush_within(state, state.config.memtable_flush_throttle_ms, fx);
 	} else {
 		let due = volume
 			.due_boot_ms
@@ -2446,10 +2448,10 @@ pub(crate) fn request_flush(state: &mut MaintainerState, key: &VolumeLogKey, fx:
 }
 
 fn release_flush_delay(state: &MaintainerState) -> u64 {
-	state
-		.config
-		.memtable_flush_throttle_ms
-		.min(state.config.tuning().close_notice_wait_ms)
+	// Respect the operator's configured memtable_flush_throttle_ms instead of
+	// silently clamping release flushes to close_notice_wait_ms (default 500 ms).
+	// Unload still waits for replica status notices via close_notice_wait_ms.
+	state.config.memtable_flush_throttle_ms
 }
 
 /// A released filesystem can join the next release batch as soon as it has something to
