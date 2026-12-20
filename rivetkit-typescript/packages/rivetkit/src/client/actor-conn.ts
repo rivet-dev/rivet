@@ -1462,8 +1462,9 @@ export class ActorConnRaw {
 				});
 				queueMessage = true;
 			} else if (readyState === 1) {
+				let messageSerialized: Uint8Array | string;
 				try {
-					const messageSerialized = serializeWithEncoding(
+					messageSerialized = serializeWithEncoding(
 						this.#encoding,
 						message,
 						CLIENT_PROTOCOL_TO_SERVER,
@@ -1494,6 +1495,33 @@ export class ActorConnRaw {
 							}
 						},
 					);
+				} catch (error) {
+					const err =
+						error instanceof Error
+							? error
+							: new Error(stringifyError(error));
+					logger().warn({
+						msg: "failed to serialize message",
+						error: err,
+						connId: this.#connId,
+						messageType: message.body.tag,
+						actionName:
+							message.body.tag === "ActionRequest"
+								? message.body.val.name
+								: undefined,
+					});
+					if (message.body.tag === "ActionRequest") {
+						const actionId = Number(message.body.val.id);
+						const inFlight = this.#actionsInFlight.get(actionId);
+						if (inFlight) {
+							this.#actionsInFlight.delete(actionId);
+							inFlight.reject(err);
+						}
+					}
+					return;
+				}
+
+				try {
 					this.#websocket.send(messageSerialized);
 					const serializedLength = messageLength(messageSerialized);
 					logger().trace({
