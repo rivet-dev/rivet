@@ -1,6 +1,6 @@
 {
 	"name": "@rivetkit/cli-linux-arm64-musl",
-	"version": "2.3.36",
+	"version": "2.3.37",
 	"description": "Rivet CLI for Linux arm64 musl (static)",
 	"license": "LicenseRef-RivetEnterprise",
 	"os": [

@@ -1,6 +1,6 @@
 {
 	"name": "@rivetkit/cloudflare-workers",
-	"version": "2.3.36",
+	"version": "2.3.37",
 	"description": "Cloudflare Workers integration for RivetKit actors",
 	"license": "Apache-2.0",
 	"keywords": [
