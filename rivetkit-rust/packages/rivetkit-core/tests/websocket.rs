@@ -113,4 +113,51 @@ mod moved_tests {
 
 		assert_eq!(ctx.can_sleep().await, CanSleep::Yes);
 	}
+
+	#[tokio::test]
+	async fn close_event_releases_event_callbacks() {
+		let ws = WebSocket::new();
+		let ctx = ActorContext::new(
+			"actor-websocket-close",
+			"websocket-close",
+			Vec::new(),
+			"local",
+		);
+
+		let region_owner = Arc::new(());
+		let region_owner_weak = Arc::downgrade(&region_owner);
+		let region_ctx = ctx.clone();
+		ws.configure_close_event_callback_region(Some(Arc::new(move || {
+			let _ = Arc::strong_count(&region_owner);
+			region_ctx.websocket_callback_region()
+		})));
+
+		let message_owner = Arc::new(());
+		let message_owner_weak = Arc::downgrade(&message_owner);
+		ws.configure_message_event_callback(Some(Arc::new(move |_, _| {
+			let _ = Arc::strong_count(&message_owner);
+			Ok(())
+		})));
+
+		let close_owner = Arc::new(());
+		let close_owner_weak = Arc::downgrade(&close_owner);
+		ws.configure_close_event_callback(Some(Arc::new(move |_, _, _| {
+			let close_owner = close_owner.clone();
+			Box::pin(async move {
+				let _ = Arc::strong_count(&close_owner);
+				Ok(())
+			})
+		})));
+
+		assert!(region_owner_weak.upgrade().is_some());
+		assert!(message_owner_weak.upgrade().is_some());
+		assert!(close_owner_weak.upgrade().is_some());
+
+		ws.dispatch_close_event(1000, "normal".to_owned(), true)
+			.await;
+
+		assert!(region_owner_weak.upgrade().is_none());
+		assert!(message_owner_weak.upgrade().is_none());
+		assert!(close_owner_weak.upgrade().is_none());
+	}
 }
