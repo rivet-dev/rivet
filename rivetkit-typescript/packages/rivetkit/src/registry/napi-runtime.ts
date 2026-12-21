@@ -1320,12 +1320,28 @@ export async function loadNapiRuntime(): Promise<{
 	// would snapshot the native `.node` addon into the deploy and 413. The
 	// computed specifier keeps it opaque to static analysis so it is never
 	// bundled. Enforced by scripts/ci/check-edge-native-closure.mjs.
-	const [{ AsyncLocalStorage }, bindings] = await Promise.all([
-		import("node:async_hooks"),
-		import(["@rivetkit", "rivetkit-napi"].join("/")),
-	]);
-	return {
-		bindings,
-		runtime: new NapiCoreRuntime(bindings, new AsyncLocalStorage()),
-	};
+	//
+	// The NAPI-RS generated loader's `isMusl()` calls
+	// `process.report.getReport()` on Linux. Unless network info is excluded,
+	// that does a synchronous reverse-DNS lookup for every open socket on the
+	// main thread, which blocks until the resolver times out when DNS is
+	// unreachable (e.g. zero-egress sandboxes). `excludeNetwork` is missing
+	// from @types/node 22.
+	const report = process.report as
+		| (NodeJS.ProcessReport & { excludeNetwork?: boolean })
+		| undefined;
+	const excludeNetwork = report?.excludeNetwork;
+	if (report) report.excludeNetwork = true;
+	try {
+		const [{ AsyncLocalStorage }, bindings] = await Promise.all([
+			import("node:async_hooks"),
+			import(["@rivetkit", "rivetkit-napi"].join("/")),
+		]);
+		return {
+			bindings,
+			runtime: new NapiCoreRuntime(bindings, new AsyncLocalStorage()),
+		};
+	} finally {
+		if (report) report.excludeNetwork = excludeNetwork;
+	}
 }
