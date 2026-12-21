@@ -23,7 +23,7 @@ npm run dev
 
 This example demonstrates native WebSocket integration with Rivet Actors:
 
-- **Actor Definition** ([`src/backend/registry.ts`](https://github.com/rivet-dev/rivet/tree/main/examples/native-websockets/src/backend/registry.ts)): Shows how to use native WebSocket APIs with actors for real-time communication
+- **Actor Definition** ([`src/index.ts`](https://github.com/rivet-dev/rivet/tree/main/examples/native-websockets/src/index.ts)): Shows how to use native WebSocket APIs with actors for real-time communication
 
 ## Resources
 

@@ -23,9 +23,9 @@ npm run dev
 
 The coordinator creates document actors and tracks IDs, while each document actor stores Yjs state in SQLite and broadcasts updates.
 
-- **Coordinator and document actors**: [`src/actors.ts`](https://github.com/rivet-dev/rivet/tree/main/examples/collaborative-document/src/actors.ts)
+- **Coordinator and document actors**: [`src/index.ts`](https://github.com/rivet-dev/rivet/tree/main/examples/collaborative-document/src/index.ts)
 - **React editor and presence UI**: [`frontend/App.tsx`](https://github.com/rivet-dev/rivet/tree/main/examples/collaborative-document/frontend/App.tsx)
-- **Server entry point**: [`src/server.ts`](https://github.com/rivet-dev/rivet/tree/main/examples/collaborative-document/src/server.ts)
+- **Server entry point**: [`src/index.ts`](https://github.com/rivet-dev/rivet/tree/main/examples/collaborative-document/src/index.ts)
 
 ## Resources
 

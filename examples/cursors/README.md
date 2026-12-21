@@ -23,7 +23,7 @@ npm run dev
 
 This example demonstrates real-time collaboration using WebSockets and Rivet Actors:
 
-- **Actor Definition** ([`src/backend/registry.ts`](https://github.com/rivet-dev/rivet/tree/main/examples/cursors/src/backend/registry.ts)): Implements the `canvasRoom` actor for tracking cursor positions and managing collaborative canvas state
+- **Actor Definition** ([`src/index.ts`](https://github.com/rivet-dev/rivet/tree/main/examples/cursors/src/index.ts)): Implements the `canvasRoom` actor for tracking cursor positions and managing collaborative canvas state
 
 ## Resources
 

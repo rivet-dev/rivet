@@ -22,10 +22,10 @@ npm run dev
 ## Implementation
 
 The UserSession actor saves its region input in `onCreate` and reads and updates session data directly in SQLite, so each update is a single transaction.
-See the implementation in [`src/actors.ts`](https://github.com/rivet-dev/rivet/tree/main/examples/geo-distributed-database/src/actors.ts).
+See the implementation in [`src/index.ts`](https://github.com/rivet-dev/rivet/tree/main/examples/geo-distributed-database/src/index.ts).
 
 The frontend connects with `createInRegion` and displays session locality from the actor's session data.
-See the client UI in [`frontend/App.tsx`](https://github.com/rivet-dev/rivet/tree/main/examples/geo-distributed-database/frontend/App.tsx) and the server wiring in [`src/server.ts`](https://github.com/rivet-dev/rivet/tree/main/examples/geo-distributed-database/src/server.ts).
+See the client UI in [`frontend/App.tsx`](https://github.com/rivet-dev/rivet/tree/main/examples/geo-distributed-database/frontend/App.tsx) and the server wiring in [`src/index.ts`](https://github.com/rivet-dev/rivet/tree/main/examples/geo-distributed-database/src/index.ts).
 
 ## Resources
 
