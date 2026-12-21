@@ -1498,3 +1498,207 @@ pub(super) fn begin_release(state: &mut State, now_boot_ms: u64, out: &mut Effec
 	);
 	out.arm_timer_at(Timer::ReleaseDeadline, deadline_boot_ms);
 }
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+	use crate::{
+		config::{LeaseTiming, TopologyConfig},
+		topology_machine::{Effect, Effects, Event, Timer, TopologyStateMachine, state::State},
+		worker::{WorkerId, WorkerIdentity, WorkerInstanceId, WorkerRole},
+	};
+	use rivet_env::Clocks;
+	use rivet_state_machine::{Entropy, RuntimeEffect};
+	use rivet_state_machine_ephemeral::{
+		EphemeralStateMachine, EphemeralStateMachineEvent, RuntimeEvent,
+	};
+
+	fn clocks(boot_ms: u64) -> Clocks {
+		Clocks {
+			boot_ms,
+			unix_ms: 1_700_000_000_000 + boot_ms as i64,
+		}
+	}
+
+	fn test_registration() -> WorkerRegistration {
+		WorkerRegistration {
+			storage_capacity_millicores: 1000,
+			identity: WorkerIdentity {
+				worker_id: WorkerId::from_bytes([1; 16]),
+				instance_id: WorkerInstanceId::from_bytes([2; 16]),
+			},
+			role: WorkerRole::Storage,
+			api_peer_address: "127.0.0.1:6420".to_owned(),
+			build_version: env!("CARGO_PKG_VERSION").to_owned(),
+			versions: std::sync::Arc::from(crate::versions::compiled_versions()),
+			build_git_sha: "0000000".to_owned(),
+			started_at_unix_ms: 1_700_000_000_000,
+			directory_lock: None,
+			zone: None,
+		}
+	}
+
+	fn register_live(config: TopologyConfig) -> (State, Vec<RuntimeEffect<Effect, Timer>>) {
+		let mut state = State::new(config, Some(test_registration())).expect("valid config");
+		let mut out = Effects::new(clocks(0));
+		TopologyStateMachine::start(&mut state, clocks(0), Entropy([0; 32]), &mut out);
+		let read_op = out
+			.drain()
+			.into_iter()
+			.find_map(|item| match item {
+				RuntimeEffect::Execute(Effect::ReadLocalHeartbeatRequest { op, .. }) => Some(op),
+				_ => None,
+			})
+			.expect("initial heartbeat read");
+
+		let mut out = Effects::new(clocks(10));
+		TopologyStateMachine::on_event(
+			&mut state,
+			EphemeralStateMachineEvent::<TopologyStateMachine> {
+				now: clocks(10),
+				entropy: Entropy([1; 32]),
+				body: RuntimeEvent::Input(Event::ReadLocalHeartbeatResponse {
+					op: read_op,
+					result: Read::Missing,
+				}),
+			},
+			&mut out,
+		);
+		let write_op = out
+			.drain()
+			.into_iter()
+			.find_map(|item| match item {
+				RuntimeEffect::Execute(Effect::WriteLocalHeartbeatRequest { op, .. }) => Some(op),
+				_ => None,
+			})
+			.expect("initial heartbeat write");
+
+		let mut out = Effects::new(clocks(20));
+		TopologyStateMachine::on_event(
+			&mut state,
+			EphemeralStateMachineEvent::<TopologyStateMachine> {
+				now: clocks(20),
+				entropy: Entropy([2; 32]),
+				body: RuntimeEvent::Input(Event::WriteLocalHeartbeatResponse {
+					op: write_op,
+					result: Write::Confirmed("etag-1".to_owned()),
+				}),
+			},
+			&mut out,
+		);
+		(state, out.drain())
+	}
+
+	fn armed_timer(effects: &[RuntimeEffect<Effect, Timer>], target: Timer) -> Option<u64> {
+		effects.iter().rev().find_map(|item| match item {
+			RuntimeEffect::ArmTimer { timer, at_boot_ms } if *timer == target => Some(*at_boot_ms),
+			_ => None,
+		})
+	}
+
+	#[test]
+	fn healthy_renewals_complete_before_degrade_for_default_and_tuned_intervals() {
+		for renew_interval_ms in [3_000, 10_000] {
+			let config = TopologyConfig {
+				lease: LeaseTiming {
+					renew_interval_ms,
+					..LeaseTiming::default()
+				},
+				..TopologyConfig::default()
+			};
+			let (mut state, effects) = register_live(config);
+			let renew_at = armed_timer(&effects, Timer::Renew).expect("renew timer");
+			let late_at = armed_timer(&effects, Timer::RenewalLate).expect("renewal_late timer");
+			assert_eq!(renew_at, 10 + renew_interval_ms);
+			assert_eq!(late_at, 13_510);
+			assert!(renew_at < late_at);
+			assert!(TopologyStateMachine::snapshot(&state).may_take_ownership(renew_at));
+
+			let mut out = Effects::new(clocks(renew_at));
+			TopologyStateMachine::on_event(
+				&mut state,
+				EphemeralStateMachineEvent::<TopologyStateMachine> {
+					now: clocks(renew_at),
+					entropy: Entropy([3; 32]),
+					body: RuntimeEvent::Timer(Timer::Renew),
+				},
+				&mut out,
+			);
+			let renew_op = out
+				.drain()
+				.into_iter()
+				.find_map(|item| match item {
+					RuntimeEffect::Execute(Effect::WriteLocalHeartbeatRequest { op, .. }) => {
+						Some(op)
+					}
+					_ => None,
+				})
+				.expect("renewal write");
+
+			// Confirm with a 10 ms object-store write round trip; still well below degrade_at.
+			let confirm_at = renew_at + 10;
+			assert!(confirm_at < late_at);
+			let mut out = Effects::new(clocks(confirm_at));
+			TopologyStateMachine::on_event(
+				&mut state,
+				EphemeralStateMachineEvent::<TopologyStateMachine> {
+					now: clocks(confirm_at),
+					entropy: Entropy([4; 32]),
+					body: RuntimeEvent::Input(Event::WriteLocalHeartbeatResponse {
+						op: renew_op,
+						result: Write::Confirmed("etag-2".to_owned()),
+					}),
+				},
+				&mut out,
+			);
+			let confirm_effects = out.drain();
+			assert!(!confirm_effects.iter().any(|item| matches!(
+				item,
+				RuntimeEffect::Execute(Effect::RecordRenewalLate { .. })
+			)));
+			assert!(TopologyStateMachine::snapshot(&state).may_take_ownership(confirm_at));
+			assert_eq!(
+				armed_timer(&confirm_effects, Timer::RenewalLate),
+				Some(renew_at + 13_500)
+			);
+		}
+	}
+
+	#[test]
+	fn state_enforces_degrade_threshold_boundary() {
+		// Structural boundary: 13_499 ms passes validation and arms Timer::Renew 1 ms before
+		// Timer::RenewalLate (real deployments should leave headroom for store write latency).
+		let boundary = TopologyConfig {
+			lease: LeaseTiming {
+				renew_interval_ms: 13_499,
+				..LeaseTiming::default()
+			},
+			..TopologyConfig::default()
+		};
+		let (state, effects) = register_live(boundary);
+		let renew_at = armed_timer(&effects, Timer::Renew).expect("renew timer");
+		let late_at = armed_timer(&effects, Timer::RenewalLate).expect("renewal_late timer");
+		assert_eq!(renew_at, 13_509);
+		assert_eq!(late_at, 13_510);
+		assert!(TopologyStateMachine::snapshot(&state).may_take_ownership(renew_at));
+		assert!(!TopologyStateMachine::snapshot(&state).may_take_ownership(late_at));
+
+		for invalid_ms in [13_500, 15_000, 23_999] {
+			let config = TopologyConfig {
+				lease: LeaseTiming {
+					renew_interval_ms: invalid_ms,
+					..LeaseTiming::default()
+				},
+				..TopologyConfig::default()
+			};
+			let err = State::new(config, Some(test_registration()))
+				.expect_err("State::new must reject renew_interval_ms >= degrade_after_ms");
+			assert!(
+				err.to_string().contains(&format!(
+					"({invalid_ms} ms) must stay below the degrade threshold (13500 ms)"
+				)),
+				"unexpected error for {invalid_ms}: {err}"
+			);
+		}
+	}
+}

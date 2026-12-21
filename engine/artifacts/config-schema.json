@@ -5136,7 +5136,7 @@
           "minimum": 0.0
         },
         "topology_renew_interval_ms": {
-          "description": "Interval in milliseconds between topology heartbeat lease renewals. Must be greater than 0, `topology_renew_interval_ms + topology_io_timeout_ms` and `topology_renew_interval_ms + topology_heartbeat_attempt_ms` must each stay below 27000 ms (30000 ms TTL minus 3000 ms safety margin), and `balancing.destination_stability_ms` must exceed `32000 + topology_renew_interval_ms`. Defaults to 3000.",
+          "description": "Interval in milliseconds between topology heartbeat lease renewals. Must be greater than 0 and strictly below 13500 ms, the point at which the worker stops admitting new ownership and reports late renewals (half of the 27000 ms serving window); leave headroom below 13500 ms for object-store write latency. Additionally, `topology_renew_interval_ms + topology_io_timeout_ms` and `topology_renew_interval_ms + topology_heartbeat_attempt_ms` must each stay below 27000 ms (30000 ms TTL minus 3000 ms safety margin), and `balancing.destination_stability_ms` must exceed `32000 + topology_renew_interval_ms`. Defaults to 3000.",
           "type": [
             "integer",
             "null"

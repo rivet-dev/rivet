@@ -113,9 +113,11 @@ pub struct DepotConfig {
 	/// Concurrent topology endpoint lookups and heartbeat inspections admitted per process. Defaults to 128.
 	pub lookup_request_capacity: Option<usize>,
 	/// Interval in milliseconds between topology heartbeat lease renewals. Must be greater than
-	/// 0, `topology_renew_interval_ms + topology_io_timeout_ms` and
-	/// `topology_renew_interval_ms + topology_heartbeat_attempt_ms` must each stay below
-	/// 27000 ms (30000 ms TTL minus 3000 ms safety margin), and
+	/// 0 and strictly below 13500 ms, the point at which the worker stops admitting new ownership
+	/// and reports late renewals (half of the 27000 ms serving window); leave headroom below
+	/// 13500 ms for object-store write latency. Additionally, `topology_renew_interval_ms +
+	/// topology_io_timeout_ms` and `topology_renew_interval_ms + topology_heartbeat_attempt_ms`
+	/// must each stay below 27000 ms (30000 ms TTL minus 3000 ms safety margin), and
 	/// `balancing.destination_stability_ms` must exceed `32000 + topology_renew_interval_ms`.
 	/// Defaults to 3000.
 	pub topology_renew_interval_ms: Option<u64>,
@@ -1111,7 +1113,16 @@ impl DepotConfig {
 		let renew_ms = self.topology_renew_interval_ms();
 		let io_ms = self.topology_io_timeout_ms();
 		let attempt_ms = self.topology_heartbeat_attempt_ms();
-		let serving_ms = topology::LEASE_TTL_MS.saturating_sub(topology::LEASE_SAFETY_MARGIN_MS);
+		let serving_ms =
+			topology::lease_serving_ms(topology::LEASE_TTL_MS, topology::LEASE_SAFETY_MARGIN_MS);
+		let degrade_after_ms = topology::lease_degrade_after_ms(
+			topology::LEASE_TTL_MS,
+			topology::LEASE_SAFETY_MARGIN_MS,
+		);
+		ensure!(
+			renew_ms < degrade_after_ms,
+			"storage.topology_renew_interval_ms ({renew_ms}) must stay below {degrade_after_ms} ms (half of the {serving_ms} ms serving window, after which the worker stops admitting new ownership and reports late renewals)"
+		);
 		ensure!(
 			topology::LEASE_TTL_MS
 				> topology::LEASE_SAFETY_MARGIN_MS
@@ -2420,4 +2431,128 @@ pub struct AlarmConfig {
 	pub io_timeout_ms: Option<u64>,
 	pub retry_min_ms: Option<u64>,
 	pub retry_max_ms: Option<u64>,
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	#[test]
+	fn topology_renew_interval_default_and_valid_custom_values() {
+		let default_cfg = DepotConfig::default();
+		assert_eq!(default_cfg.topology_renew_interval_ms(), 3_000);
+		default_cfg
+			.validate()
+			.expect("default DepotConfig should validate");
+
+		for valid_ms in [1, 3_000, 10_000, 13_499] {
+			let cfg = DepotConfig {
+				topology_renew_interval_ms: Some(valid_ms),
+				..Default::default()
+			};
+			assert_eq!(cfg.topology_renew_interval_ms(), valid_ms);
+			cfg.validate()
+				.unwrap_or_else(|err| panic!("expected {valid_ms} ms to validate, got: {err}"));
+		}
+	}
+
+	#[test]
+	fn topology_renew_interval_rejects_zero_and_degrade_threshold() {
+		let zero_cfg = DepotConfig {
+			topology_renew_interval_ms: Some(0),
+			..Default::default()
+		};
+		let err = zero_cfg
+			.validate()
+			.expect_err("0 ms renew interval must be rejected");
+		assert!(
+			err.to_string()
+				.contains("storage.topology_renew_interval_ms must be greater than 0"),
+			"unexpected error: {err}"
+		);
+
+		for invalid_ms in [13_500, 15_000, 23_999] {
+			let cfg = DepotConfig {
+				topology_renew_interval_ms: Some(invalid_ms),
+				..Default::default()
+			};
+			let err = cfg
+				.validate()
+				.expect_err("renew interval at or above degrade threshold must be rejected");
+			assert!(
+				err.to_string().contains(&format!(
+					"storage.topology_renew_interval_ms ({invalid_ms}) must stay below 13500 ms"
+				)),
+				"expected error for {invalid_ms} ms to mention 13500 ms degrade threshold, got: {err}"
+			);
+		}
+	}
+
+	#[test]
+	fn topology_renew_interval_still_checks_io_and_attempt_budgets() {
+		// Higher stall/retry budgets alongside the default 3 s renewal interval stay valid
+		// as long as renew + timeout stays under the 27 s serving window.
+		let elevated_timeouts = DepotConfig {
+			topology_renew_interval_ms: Some(3_000),
+			topology_io_timeout_ms: Some(15_000),
+			topology_heartbeat_attempt_ms: Some(15_000),
+			..Default::default()
+		};
+		elevated_timeouts
+			.validate()
+			.expect("3 s renew interval with 15 s io/attempt timeouts should validate");
+
+		let io_exceeded = DepotConfig {
+			topology_renew_interval_ms: Some(10_000),
+			topology_io_timeout_ms: Some(17_000),
+			..Default::default()
+		};
+		let io_err = io_exceeded
+			.validate()
+			.expect_err("renew_ms + io_ms == serving_ms must fail");
+		assert!(
+			io_err.to_string().contains(
+				"storage.topology_renew_interval_ms (10000) + storage.topology_io_timeout_ms (17000) must stay below 27000 ms"
+			),
+			"unexpected error: {io_err}"
+		);
+
+		let attempt_exceeded = DepotConfig {
+			topology_renew_interval_ms: Some(10_000),
+			topology_heartbeat_attempt_ms: Some(17_000),
+			..Default::default()
+		};
+		let attempt_err = attempt_exceeded
+			.validate()
+			.expect_err("renew_ms + attempt_ms == serving_ms must fail");
+		assert!(
+			attempt_err.to_string().contains(
+				"storage.topology_renew_interval_ms (10000) + storage.topology_heartbeat_attempt_ms (17000) must stay below 27000 ms"
+			),
+			"unexpected error: {attempt_err}"
+		);
+	}
+
+	#[test]
+	fn topology_renew_interval_deserializes_under_storage_section() {
+		let root: crate::config::Root =
+			serde_json::from_str(r#"{"storage":{"topology_renew_interval_ms":10000}}"#)
+				.expect("valid JSON");
+		assert_eq!(root.depot().topology_renew_interval_ms(), 10_000);
+		root.depot().validate().expect("10000 ms should validate");
+
+		let bad_root: crate::config::Root =
+			serde_json::from_str(r#"{"storage":{"topology_renew_interval_ms":13500}}"#)
+				.expect("valid JSON");
+		let bad_err = bad_root
+			.depot()
+			.validate()
+			.expect_err("13500 ms from deserialized config must fail");
+		assert!(
+			bad_err
+				.to_string()
+				.contains("storage.topology_renew_interval_ms (13500) must stay below 13500 ms"),
+			"unexpected error: {bad_err}"
+		);
+	}
 }
