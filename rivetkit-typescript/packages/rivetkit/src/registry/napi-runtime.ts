@@ -1309,10 +1309,17 @@ export class NapiCoreRuntime implements CoreRuntime {
 
 export type NapiBindings = NativeBindings;
 
-export async function loadNapiRuntime(): Promise<{
-	bindings: NapiBindings;
-	runtime: NapiCoreRuntime;
-}> {
+let inFlightNapiModules:
+	| Promise<readonly [typeof import("node:async_hooks"), NapiBindings]>
+	| undefined;
+
+function loadNapiModules(): Promise<
+	readonly [typeof import("node:async_hooks"), NapiBindings]
+> {
+	if (inFlightNapiModules !== undefined) {
+		return inFlightNapiModules;
+	}
+
 	// LOAD-BEARING: the specifier is computed (`.join("/")`) on purpose. Do NOT
 	// "simplify" it to a literal `import("@rivetkit/rivetkit-napi")`. Edge
 	// adapters pre-bundle this module for Deno; a
@@ -1327,21 +1334,44 @@ export async function loadNapiRuntime(): Promise<{
 	// main thread, which blocks until the resolver times out when DNS is
 	// unreachable (e.g. zero-egress sandboxes). `excludeNetwork` is missing
 	// from @types/node 22.
-	const report = process.report as
-		| (NodeJS.ProcessReport & { excludeNetwork?: boolean })
-		| undefined;
+	//
+	// Concurrent loads share the in-flight promise so only the single outer
+	// loader saves, sets, and restores `process.report.excludeNetwork`.
+	const report = (
+		typeof process !== "undefined" ? process.report : undefined
+	) as (NodeJS.ProcessReport & { excludeNetwork?: boolean }) | undefined;
 	const excludeNetwork = report?.excludeNetwork;
 	if (report) report.excludeNetwork = true;
+
+	let loadPromise: Promise<
+		readonly [typeof import("node:async_hooks"), NapiBindings]
+	>;
 	try {
-		const [{ AsyncLocalStorage }, bindings] = await Promise.all([
+		loadPromise = Promise.all([
 			import("node:async_hooks"),
 			import(["@rivetkit", "rivetkit-napi"].join("/")),
-		]);
-		return {
-			bindings,
-			runtime: new NapiCoreRuntime(bindings, new AsyncLocalStorage()),
-		};
-	} finally {
+		]).finally(() => {
+			if (inFlightNapiModules === loadPromise) {
+				inFlightNapiModules = undefined;
+			}
+			if (report) report.excludeNetwork = excludeNetwork;
+		});
+	} catch (error) {
 		if (report) report.excludeNetwork = excludeNetwork;
+		throw error;
 	}
+
+	inFlightNapiModules = loadPromise;
+	return loadPromise;
+}
+
+export async function loadNapiRuntime(): Promise<{
+	bindings: NapiBindings;
+	runtime: NapiCoreRuntime;
+}> {
+	const [{ AsyncLocalStorage }, bindings] = await loadNapiModules();
+	return {
+		bindings,
+		runtime: new NapiCoreRuntime(bindings, new AsyncLocalStorage()),
+	};
 }
