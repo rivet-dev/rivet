@@ -1,0 +1,401 @@
+/// EARLY PRE-ALPHA and UNAUDITED. Do not use in production.
+/// APIs will change.
+///
+/// Minimal X.509 v3 issuance for local P-256 authorities and server leaves. The writer composes
+/// strict DER values directly into one pre-sized buffer, signs with deterministic ECDSA, and never
+/// reads a clock, random source, file or socket: callers supply keys, unique serials and validity.
+namespace tls
+
+/// Inclusive certificate validity boundaries. The encoder uses whole seconds.
+@derive(Copy)
+pub struct CertValidity { pub not_before: std.time.Timestamp, pub not_after: std.time.Timestamp }
+/// Caller-supplied inputs for a self-signed local authority.
+pub struct CertAuthority { pub common_name: str, pub key: [u8; 32], pub serial: [u8; 16], pub validity: CertValidity }
+
+pub fn CertAuthority.wipe(mut a: CertAuthority) {
+    std.crypto.Wipe.wipe_in_place(mut a.key)
+}
+
+@derive(Eq, Show, Copy)
+pub enum CertWriteError {
+    EmptyName
+    InvalidValidity
+    LongName
+    InvalidNameEncoding
+    NameNul
+    InvalidSerial
+    BadKey
+    BadHost
+    BadCa { fault: CertError }
+    CaKeyMismatch
+}
+
+priv const XW_V3: [u8; 5] = [0xa0, 0x03, 0x02, 0x01, 0x02]
+priv const XW_EMPTY_SEQ: [u8; 2] = [0x30, 0x00]
+priv const XW_SIG_ALG: [u8; 12] = [0x30, 0x0a, 0x06, 0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03, 0x02]
+priv const XW_KEY_ALG: [u8; 21] = [0x30, 0x13, 0x06, 0x07, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01, 0x06, 0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07]
+priv const XW_BC_CA: [u8; 17] = [0x30, 0x0f, 0x06, 0x03, 0x55, 0x1d, 0x13, 0x01, 0x01, 0xff, 0x04, 0x05, 0x30, 0x03, 0x01, 0x01, 0xff]
+priv const XW_BC_EE: [u8; 14] = [0x30, 0x0c, 0x06, 0x03, 0x55, 0x1d, 0x13, 0x01, 0x01, 0xff, 0x04, 0x02, 0x30, 0x00]
+// Named bit lists use the shortest last octet: 2 unused bits after keyCertSign, 7 after digitalSignature.
+priv const XW_KU_CA: [u8; 16] = [0x30, 0x0e, 0x06, 0x03, 0x55, 0x1d, 0x0f, 0x01, 0x01, 0xff, 0x04, 0x04, 0x03, 0x02, 0x02, 0x04]
+priv const XW_KU_EE: [u8; 16] = [0x30, 0x0e, 0x06, 0x03, 0x55, 0x1d, 0x0f, 0x01, 0x01, 0xff, 0x04, 0x04, 0x03, 0x02, 0x07, 0x80]
+priv const XW_EKU_SRV: [u8; 21] = [0x30, 0x13, 0x06, 0x03, 0x55, 0x1d, 0x25, 0x04, 0x0c, 0x30, 0x0a, 0x06, 0x08, 0x2b, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x01]
+
+/// Append a shortest-form DER length.
+priv fn xw_len(mut out: std.bytes.Bytes, len: u64) requires len <= 0xffffffff {
+    if len < 128 { out.push_byte(len.to_u8()); return }
+    let bytes: u64 = if len <= 0xff { 1 } else if len <= 0xffff { 2 } else if len <= 0xffffff { 3 } else { 4 }
+    out.push_byte(0x80 | bytes.to_u8())
+    for i in 0..bytes { out.push_byte((len >> ((bytes - i - 1) * 8)).to_u8()) }
+}
+
+/// Append one DER tag-length-value directly into `out`.
+priv fn xw_push(mut out: std.bytes.Bytes, tag: u8, body: [u8]) requires body.len <= 0xffffffff {
+    out.push_byte(tag)
+    xw_len(mut out, body.len)
+    out.push_bytes(body)
+}
+
+/// Begin a DER TLV with a 1-byte length placeholder; close with [[xw_close]] using the returned offset.
+priv fn xw_open(mut out: std.bytes.Bytes, tag: u8) -> u64 {
+    out.push_byte(tag)
+    out.push_byte(0)
+    out.len()
+}
+
+/// Patch the shortest-form DER length for a TLV opened at `body`, shifting the body right when
+/// `len >= 128` requires long-form length octets.
+priv fn xw_close(mut out: std.bytes.Bytes, body: u64)
+    requires body >= 2 && body <= out.len() && out.len() - body <= 0xffffffff {
+    let len: u64 = out.len() - body
+    if len < 128 { out.set(body - 1, len.to_u8()); return }
+    let extra: u64 = if len <= 0xff { 1 } else if len <= 0xffff { 2 } else if len <= 0xffffff { 3 } else { 4 }
+    out.resize(out.len() + extra, 0)
+    out.copy_within(body + extra, body, len)
+    out.set(body - 1, 0x80 | extra.to_u8())
+    for j in 0..extra { out.set(body + j, ((len >> ((extra - j - 1) * 8)) & 0xff).to_u8()) }
+}
+
+priv fn xw_push_spki(mut out: std.bytes.Bytes, point: [u8]) requires point.len == 65 {
+    let seq = xw_open(mut out, DER_SEQUENCE)
+    out.push_bytes(XW_KEY_ALG)
+    out.push_bytes([DER_BIT_STRING, 66, 0])
+    out.push_bytes(point)
+    xw_close(mut out, seq)
+}
+
+/// RFC 7093 §2 Method 1: the leftmost 160 bits of SHA-256 over subjectPublicKey.
+priv fn xw_key_id_from_point(point: [u8]) -> [u8; 20] requires point.len == 65 {
+    let digest: [u8; 32] = [0; 32]
+    hash_into(HashAlg.Sha256, point, mut digest)
+    let out: [u8; 20] = [0; 20]
+    let _ = std.slice.copy_bytes(mut out, digest[0..20])
+    out
+}
+
+priv fn xw_check_name(common_name: view str) fails { CertWriteError } {
+    if common_name.len == 0 { fail CertWriteError.EmptyName }
+    if common_name.len > 64 { fail CertWriteError.LongName }
+    if !std.bytes.is_valid_utf8(common_name) { fail CertWriteError.InvalidNameEncoding }
+    if std.bytes.find_byte(common_name, 0, common_name.len, 0) < common_name.len { fail CertWriteError.NameNul }
+}
+
+priv fn xw_push_name(mut out: std.bytes.Bytes, common_name: view str) {
+    let name = xw_open(mut out, DER_SEQUENCE)
+    let rdn = xw_open(mut out, DER_SET)
+    let atv = xw_open(mut out, DER_SEQUENCE)
+    out.push_bytes([DER_OID, 3, 0x55, 0x04, 0x03])
+    xw_push(mut out, DER_UTF8_STRING, common_name)
+    xw_close(mut out, atv)
+    xw_close(mut out, rdn)
+    xw_close(mut out, name)
+}
+
+/// First non-zero byte of a positive RFC 5280 serial, or `InvalidSerial` if all zero.
+priv fn xw_serial_start(serial: [u8; 16]) -> u64 fails { CertWriteError } {
+    let at: u64 = 0
+    while at < serial.len && serial[at] == 0 { at += 1 }
+    if at == serial.len { fail CertWriteError.InvalidSerial }
+    at
+}
+
+priv fn xw_push_serial(mut out: std.bytes.Bytes, serial: [u8; 16], at: u64) requires at < 16 {
+    let pad: u64 = if serial[at] & 0x80 != 0 { 1 } else { 0 }
+    out.push_byte(DER_INTEGER)
+    out.push_byte((pad + 16 - at).to_u8())
+    if pad == 1 { out.push_byte(0) }
+    out.push_bytes(serial[at..16])
+}
+
+priv fn xw_push_two(mut buf: [u8; 15], at: u64, n: u64) {
+    buf[at] = (n / 10).to_u8() + '0'
+    buf[at + 1] = (n % 10).to_u8() + '0'
+}
+
+priv fn xw_push_time(mut out: std.bytes.Bytes, t: std.time.Timestamp) {
+    let dt: std.time.DateTime = std.time.utc(t)
+    let year: u64 = dt.date.year.to_u64()
+    let utc: bool = year >= 1950 && year < 2050
+    let buf: [u8; 15] = [0; 15]
+    let p: u64 = 0
+    if !utc { xw_push_two(mut buf, 0, year / 100); p = 2 }
+    xw_push_two(mut buf, p, year % 100)
+    xw_push_two(mut buf, p + 2, dt.date.month.to_u64())
+    xw_push_two(mut buf, p + 4, dt.date.day.to_u64())
+    xw_push_two(mut buf, p + 6, dt.time.hour.to_u64())
+    xw_push_two(mut buf, p + 8, dt.time.minute.to_u64())
+    xw_push_two(mut buf, p + 10, dt.time.second.to_u64())
+    buf[p + 12] = 'Z'
+    xw_push(mut out, if utc { DER_UTC_TIME } else { DER_GENERALIZED_TIME }, buf[0..p + 13])
+}
+
+priv fn xw_push_validity(mut out: std.bytes.Bytes, validity: CertValidity) {
+    let seq = xw_open(mut out, DER_SEQUENCE)
+    xw_push_time(mut out, validity.not_before)
+    xw_push_time(mut out, validity.not_after)
+    xw_close(mut out, seq)
+}
+
+priv fn xw_push_ext_header(mut out: std.bytes.Bytes, oid: [u8], critical: bool) -> (u64, u64) {
+    let ext = xw_open(mut out, DER_SEQUENCE)
+    xw_push(mut out, DER_OID, oid)
+    if critical { out.push_bytes([DER_BOOLEAN, 1, 0xff]) }
+    let oct = xw_open(mut out, DER_OCTET_STRING)
+    (ext, oct)
+}
+
+priv fn xw_push_ext_close(mut out: std.bytes.Bytes, mark: (u64, u64)) {
+    xw_close(mut out, mark.1)
+    xw_close(mut out, mark.0)
+}
+
+priv fn xw_push_ski(mut out: std.bytes.Bytes, key_id: [u8]) {
+    let m = xw_push_ext_header(mut out, [0x55, 0x1d, 0x0e], false)
+    xw_push(mut out, DER_OCTET_STRING, key_id)
+    xw_push_ext_close(mut out, m)
+}
+
+priv fn xw_push_aki(mut out: std.bytes.Bytes, key_id: [u8]) {
+    let m = xw_push_ext_header(mut out, [0x55, 0x1d, 0x23], false)
+    let seq = xw_open(mut out, DER_SEQUENCE)
+    xw_push(mut out, der_context(0, false), key_id)
+    xw_close(mut out, seq)
+    xw_push_ext_close(mut out, m)
+}
+
+priv fn xw_push_san(mut out: std.bytes.Bytes, name: ServerName) {
+    // An empty subject makes the SAN critical under RFC 5280 §4.2.1.6.
+    let m = xw_push_ext_header(mut out, [0x55, 0x1d, 0x11], true)
+    let seq = xw_open(mut out, DER_SEQUENCE)
+    match name {
+        ServerName.Dns { name: dns } => xw_push(mut out, X509_NAME_DNS, dns)
+        ServerName.Ip4 { addr } => {
+            let b: [u8; 4] = [0; 4]
+            std.bytes.store_u32_be_slice(mut b, 0, addr)
+            xw_push(mut out, X509_NAME_IP, b)
+        }
+        ServerName.Ip6 { hi, lo } => {
+            let b: [u8; 16] = [0; 16]
+            std.bytes.store_u64_be_slice(mut b, 0, hi)
+            std.bytes.store_u64_be_slice(mut b, 8, lo)
+            xw_push(mut out, X509_NAME_IP, b)
+        }
+    }
+    xw_close(mut out, seq)
+    xw_push_ext_close(mut out, m)
+}
+
+priv fn xw_push_extensions(mut out: std.bytes.Bytes, ca: bool, san: Option<ServerName>, key_id: [u8]) {
+    let wrap = xw_open(mut out, X509_EXTENSIONS)
+    let list = xw_open(mut out, DER_SEQUENCE)
+    if ca { xw_push_ski(mut out, key_id) } else { xw_push_aki(mut out, key_id) }
+    if ca { out.push_bytes(XW_BC_CA) } else { out.push_bytes(XW_BC_EE) }
+    out.push_bytes(if ca { XW_KU_CA } else { XW_KU_EE })
+    if !ca {
+        out.push_bytes(XW_EKU_SRV)
+        if san is .Some(value) { xw_push_san(mut out, value) }
+    }
+    xw_close(mut out, list)
+    xw_close(mut out, wrap)
+}
+
+priv fn xw_check_key(key: [u8; 32]) fails { CertWriteError } {
+    if !p256_scalar_valid(key) { fail CertWriteError.BadKey }
+}
+
+priv fn xw_check_ca(ca_der: [u8], ca_key: [u8; 32], mut ca_public: [u8; 65]) -> Cert fails { CertWriteError } {
+    let ca: Cert = try { Cert.parse(ca_der)? } catch {
+        CertRejected { fault, .. } => fail CertWriteError.BadCa { fault },
+    }
+    if x509_issuer_policy(ca, 0) is .Some(fault) { fail CertWriteError.BadCa { fault } }
+    match ca.key {
+        PublicKey.P256 { point } => {
+            p256_public_into(ca_key, mut ca_public)
+            if !std.crypto.ct_eq(ca_public, span_bytes(ca_der, point)) { fail CertWriteError.CaKeyMismatch }
+        }
+        _ => fail CertWriteError.BadCa { fault: CertError.UnsupportedKey },
+    }
+    ca
+}
+
+/// Returns the CA's subjectKeyIdentifier octet-string body span within `ca_der`, avoiding allocation
+/// and avoiding any change to `Cert`.
+priv fn xw_ca_ski(ca: Cert, ca_der: [u8]) -> Option<std.bytes.Span> fails { CertWriteError } {
+    let src: [u8] = span_bytes(ca_der, ca.tbs)
+    try {
+        let top: DerReader = DerReader.new(src)
+        let whole: DerItem = top.expect(src, DER_SEQUENCE)?
+        top.finish()?
+        let fields: DerReader = top.enter(whole)?
+        if x509_next_is(fields, src, X509_VERSION) { let _ = fields.next(src)? }
+        for _ in 0..6 { let _ = fields.next(src)? }
+        if x509_next_is(fields, src, X509_ISSUER_UID) { let _ = fields.next(src)? }
+        if x509_next_is(fields, src, X509_SUBJECT_UID) { let _ = fields.next(src)? }
+        if fields.done() { return .None }
+        let wrap: DerItem = fields.next(src)?
+        fields.finish()?
+        if wrap.tag != X509_EXTENSIONS { fail CertWriteError.BadCa { fault: CertError.BadEncoding } }
+        let outer: DerReader = fields.enter(wrap)?
+        let list: DerItem = outer.expect(src, DER_SEQUENCE)?
+        outer.finish()?
+        let each: DerReader = outer.enter(list)?
+        while !each.done() {
+            let ext: DerItem = each.expect(src, DER_SEQUENCE)?
+            let ext_fields: DerReader = each.enter(ext)?
+            let id: DerItem = ext_fields.expect(src, DER_OID)?
+            let is_ski: bool = span_bytes(src, id.body).eq([0x55, 0x1d, 0x0e])
+            if x509_next_is(ext_fields, src, DER_BOOLEAN) { let _ = ext_fields.next(src)? }
+            let value: DerItem = ext_fields.expect(src, DER_OCTET_STRING)?
+            ext_fields.finish()?
+            if is_ski {
+                let inner: DerReader = ext_fields.over(value.body)?
+                let key_id: DerItem = inner.expect(src, DER_OCTET_STRING)?
+                inner.finish()?
+                return .Some(std.bytes.Span { off: ca.tbs.off + key_id.body.off, len: key_id.body.len })
+            }
+        }
+        Option.None
+    } catch {
+        BadDer { .. } => fail CertWriteError.BadCa { fault: CertError.BadEncoding },
+        err => fail err,
+    }
+}
+
+/// Closes the TBS at `tbs_body`, appends the P-256 SHA-256 signature, and closes `cert_body`.
+priv fn xw_finish_signed(mut out: std.bytes.Bytes, cert_body: u64, tbs_body: u64, key: [u8; 32]) {
+    xw_close(mut out, tbs_body)
+    let digest: [u8; 32] = [0; 32]
+    hash_into(HashAlg.Sha256, out.view_of()[cert_body..out.len()], mut digest)
+    out.push_bytes(XW_SIG_ALG)
+    let bit_body: u64 = xw_open(mut out, DER_BIT_STRING)
+    out.push_byte(0)
+    ecdsa_p256_sign_into(key, digest, mut out)
+    xw_close(mut out, bit_body)
+    xw_close(mut out, cert_body)
+}
+
+/// Issue a self-signed P-256 CA with SKI, critical CA constraints and keyCertSign usage. Serials
+/// must be unique within this issuer; the internal key copy is wiped on every return path.
+pub fn cert_ca_p256(move authority: CertAuthority) -> Vec<u8> fails { CertWriteError } {
+    defer authority.wipe()
+    xw_check_name(authority.common_name)?
+    xw_check_key(authority.key)?
+    let ser_at: u64 = xw_serial_start(authority.serial)?
+    if authority.validity.not_before.ns > authority.validity.not_after.ns { fail CertWriteError.InvalidValidity }
+    let pub_pt: [u8; 65] = [0; 65]
+    p256_public_into(authority.key, mut pub_pt)
+    let out = std.bytes.Bytes.with_capacity(512)
+    let cert_body = xw_open(mut out, DER_SEQUENCE)
+    let tbs_body = xw_open(mut out, DER_SEQUENCE)
+    out.push_bytes(XW_V3)
+    xw_push_serial(mut out, authority.serial, ser_at)
+    out.push_bytes(XW_SIG_ALG)
+    xw_push_name(mut out, authority.common_name)
+    xw_push_validity(mut out, authority.validity)
+    xw_push_name(mut out, authority.common_name)
+    xw_push_spki(mut out, pub_pt)
+    xw_push_extensions(mut out, true, Option.None, xw_key_id_from_point(pub_pt))
+    xw_finish_signed(mut out, cert_body, tbs_body, authority.key)
+    out.into_vec()
+}
+
+/// Issue a server leaf whose issuer and signature come from `ca_der`/`ca_key`. Its subject is
+/// empty and its one critical SAN is the normalized DNS name or binary IP literal from `host`.
+/// The CA must pass strict peer parsing, have a nonempty subject and permit certificate signing.
+pub fn cert_leaf_p256(host: str, validity: CertValidity, ca_der: [u8], ca_key: [u8; 32], leaf_key: [u8; 32], serial: [u8; 16]) -> Vec<u8> fails { CertWriteError } {
+    if validity.not_before.ns > validity.not_after.ns { fail CertWriteError.InvalidValidity }
+    xw_check_key(ca_key)?
+    xw_check_key(leaf_key)?
+    let ca_pub: [u8; 65] = [0; 65]
+    defer zeroize_bytes(mut ca_pub)
+    let ca: Cert = xw_check_ca(ca_der, ca_key, mut ca_pub)?
+    let ca_ski: Option<std.bytes.Span> = xw_ca_ski(ca, ca_der)?
+    let name: ServerName = try { ServerName.parse(host)? } catch { BadServerName { .. } => fail CertWriteError.BadHost }
+    let ser_at: u64 = xw_serial_start(serial)?
+    let fallback_kid: [u8; 20] = if ca_ski is .Some(_) { [0; 20] } else { xw_key_id_from_point(ca_pub) }
+    let key_id: [u8] = match ca_ski { .Some(sp) => span_bytes(ca_der, sp), .None => fallback_kid }
+    let leaf_pub: [u8; 65] = [0; 65]
+    p256_public_into(leaf_key, mut leaf_pub)
+    let out = std.bytes.Bytes.with_capacity(512 + ca.subject.len.to_u64() + key_id.len + host.len)
+    let cert_body = xw_open(mut out, DER_SEQUENCE)
+    let tbs_body = xw_open(mut out, DER_SEQUENCE)
+    out.push_bytes(XW_V3)
+    xw_push_serial(mut out, serial, ser_at)
+    out.push_bytes(XW_SIG_ALG)
+    out.push_bytes(span_bytes(ca_der, ca.subject))
+    xw_push_validity(mut out, validity)
+    out.push_bytes(XW_EMPTY_SEQ)
+    xw_push_spki(mut out, leaf_pub)
+    xw_push_extensions(mut out, false, Option.Some(name), key_id)
+    xw_finish_signed(mut out, cert_body, tbs_body, ca_key)
+    out.into_vec()
+}
+
+/// Unencrypted RFC 5958 PrivateKeyInfo for a P-256 scalar, including its RFC 5915 public key.
+/// The fixed 138-byte layout is written into one allocation so no intermediate holds the scalar.
+pub fn p256_pkcs8(key: [u8; 32]) -> Vec<u8> fails { CertWriteError } {
+    xw_check_key(key)?
+    let out = std.bytes.Bytes.with_capacity(138)
+    out.push_bytes([0x30, 0x81, 0x87, 0x02, 0x01, 0x00])
+    out.push_bytes(XW_KEY_ALG)
+    out.push_bytes([0x04, 0x6d, 0x30, 0x6b, 0x02, 0x01, 0x01, 0x04, 0x20])
+    out.push_bytes(key)
+    out.push_bytes([0xa1, 0x44, 0x03, 0x42, 0x00])
+    p256_public(key, mut out)
+    out.into_vec()
+}
+
+/// Base64 directly into the destination, with 64-column lines and no secret string temporary.
+priv fn xw_base64(mut out: std.bytes.Bytes, der: [u8]) {
+    let at: u64 = 0
+    while at < der.len {
+        let take: u64 = if der.len - at > 48 { 48 } else { der.len - at }
+        let need: u64 = std.enc.base64_encoded_len(take, std.enc.Base64.Standard)
+        let start: u64 = out.len()
+        out.resize(start + need, 0u8)
+        {
+            let dst: [u8] = out.slice_mut(start, start + need)
+            let _ = std.enc.base64_encode_into(der[at..at + take], std.enc.Base64.Standard, mut dst)
+        }
+        out.push_byte('\n')
+        at += take
+    }
+}
+
+/// PEM armor in one owned byte buffer. Callers can wipe both certificates and private keys.
+priv fn xw_pem(label: str, der: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(der.len * 2 + 128)
+    out.push_str("-----BEGIN $label-----\n")
+    xw_base64(mut out, der)
+    out.push_str("-----END $label-----\n")
+    out.into_vec()
+}
+
+pub fn cert_pem(der: [u8]) -> Vec<u8> { xw_pem("CERTIFICATE", der) }
+
+pub fn p256_pkcs8_pem(key: [u8; 32]) -> Vec<u8> fails { CertWriteError } {
+    let der = p256_pkcs8(key)?
+    let pem = xw_pem("PRIVATE KEY", der.view_of())
+    std.crypto.Wipe.wipe_in_place(mut der)
+    pem
+}

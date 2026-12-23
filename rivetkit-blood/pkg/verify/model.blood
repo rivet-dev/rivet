@@ -1,0 +1,709 @@
+namespace verify
+
+/// verify: model-based testing in pure Blood. One `Model` states a system once — its initial states,
+/// the actions legal in a state, the pure transition, and the safety audit — and every driver reads
+/// it: the breadth-first walk, the liveness check, edge conformance against real code. A tape
+/// campaign walks trials of actions from one `std.Tape`, and a failure comes back with a seed, a
+/// shrunken tape and one `FailureId`. Shrinking is locked to that id: a candidate only counts when
+/// it fails the same way, and other bugs met on the way are harvested, never adopted. Every driver
+/// answers in one `Proof<A>`.
+/// The kind of failure a `FailureId` names. Built-in drivers report typed variants; user-defined
+/// safety invariants (`Model.check`) and closure checks (`Check.Fail`) use `Custom`.
+@derive(Eq)
+pub enum FailureKind {
+    DiffDiverge,
+    ConformRefused,
+    ConformAccepted,
+    ConformDrift,
+    ConformOutput,
+    ConformReset,
+    ConformRestore,
+    HistoryMalformed,
+    Linearizability,
+    InitNone,
+    StepNone,
+    Deadlock,
+    Liveness,
+    DuplicateLawBit,
+    SymmetryNonIdempotent,
+    SymmetryUnsound,
+    Reach { kind: ReachKind, name: str },
+    ReachSiteMismatch { name: str },
+    ReachWatermarkMismatch { name: str },
+    Custom(str),
+}
+
+/// Canonical machine-stable label for a `FailureKind`, used by `FailureId.text` and summaries.
+/// `FailureKind.Custom` is prefixed with `custom:` so it never collides with built-in variants.
+pub fn FailureKind.text(k: FailureKind) -> str {
+    match k {
+        FailureKind.DiffDiverge => "diff.diverge",
+        FailureKind.ConformRefused => "conform.refused",
+        FailureKind.ConformAccepted => "conform.accepted",
+        FailureKind.ConformDrift => "conform.drift",
+        FailureKind.ConformOutput => "conform.output",
+        FailureKind.ConformReset => "conform.reset",
+        FailureKind.ConformRestore => "conform.restore",
+        FailureKind.HistoryMalformed => "malformed",
+        FailureKind.Linearizability => "linearizability",
+        FailureKind.InitNone => "init.none",
+        FailureKind.StepNone => "step.none",
+        FailureKind.Deadlock => "deadlock",
+        FailureKind.Liveness => "liveness",
+        FailureKind.DuplicateLawBit => "duplicate-law-bit",
+        FailureKind.SymmetryNonIdempotent => "non-idempotent",
+        FailureKind.SymmetryUnsound => "unsound",
+        FailureKind.Reach { kind, name } => "${reach_kind_name(kind)}.${name}",
+        FailureKind.ReachSiteMismatch { name } => "reach.site_mismatch.${name}",
+        FailureKind.ReachWatermarkMismatch { name } => "reach.watermark_mismatch.${name}",
+        FailureKind.Custom(name) => "custom:${name}",
+    }
+}
+
+impl std.Show for FailureKind {
+    fn show(k: FailureKind, mut out: str) {
+        out.push(FailureKind.text(k))
+    }
+}
+
+/// Normalizes a suite name so `""` never occupies `FailureId.suite` as a placeholder.
+priv fn non_empty_suite(suite: str) -> Option<str> {
+    if suite.len() == 0 { .None } else { .Some(suite.clone()) }
+}
+
+/// What failed: the suite (`.Some(name)` with a non-empty name when stamped by a runner, or
+/// `.None` for an unstamped model invariant from `Model.check`), the operation, and the typed kind
+/// of failure. One bug is one id; the shrinker locks the campaign's target and refuses ids that
+/// differ.
+@derive(Eq)
+pub struct FailureId {
+    priv suite: Option<str>,
+    pub op: str,
+    pub kind: FailureKind,
+}
+
+/// A suite-agnostic failure id for `Model.check` (tagged with a suite by the runner), with no
+/// empty-string `suite` placeholder.
+pub fn FailureId.invariant(op: str, move kind: FailureKind) -> FailureId {
+    // Public API borrows `op`; returned `FailureId` owns its copy.
+    FailureId { suite: .None, op: op.clone(), kind }
+}
+
+/// A failure id attached to `suite`. An empty `suite` becomes `.None` rather than `.Some("")`.
+pub fn FailureId.in_suite(suite: str, op: str, move kind: FailureKind) -> FailureId {
+    // Public API borrows `suite` and `op`; returned `FailureId` owns its copies.
+    FailureId { suite: non_empty_suite(suite), op: op.clone(), kind }
+}
+
+/// The non-empty suite name carried by `id`, or `.None` when unstamped.
+pub fn FailureId.suite_name(id: FailureId) -> Option<str> {
+    // Borrows `id`; returns an owned copy of the suite name when present.
+    id.suite.clone()
+}
+
+/// The id the runner reports: the model's, in this suite's name. A model states its id without
+/// knowing the suite it runs in; the runner adds that one fact (an empty `suite` yields `.None`).
+priv fn stamp(id: FailureId, suite: str) -> FailureId {
+    // Public API borrows `id` and `suite`; returned `FailureId` owns its fields.
+    FailureId { suite: non_empty_suite(suite), op: id.op.clone(), kind: id.kind.clone() }
+}
+
+/// The id as one line.
+pub fn FailureId.text(id: FailureId) -> str {
+    match id.suite {
+        .Some(suite) => "${suite} ${id.op} ${id.kind.text()}",
+        .None => "${id.op} ${id.kind.text()}",
+    }
+}
+
+/// Options for stateful campaign drivers (`campaign`, `sweep`, `simulate`, `Spec.campaign`,
+/// `Spec.try_campaign`, and `Spec.sweep`).
+///
+/// On free drivers (`campaign`, `sweep`, `simulate`, `simulate_with`), a non-empty `name` takes
+/// precedence over the positional `name` argument. When both are empty, `Spec` and free drivers
+/// fall back to `"campaign"` or `"sweep"` so emitted `bt1_` replay tokens carry a non-empty suite
+/// (call-site `file:line` naming awaits `std.Site` / `@caller` in `std`).
+pub struct CampaignOptions {
+    pub seed: u64 = 1u64,
+    pub trials: u64 = 128u64,
+    pub max_steps: u64 = 64u64,
+    pub shrink_replays: u64 = 256u64,
+    pub name: str = "",
+}
+
+/// Options for one randomized `Spec.walk` run driven by `std.Gen` (typically inside a `prop`).
+///
+/// - `max_steps` bounds the planned step count drawn in `0..=max_steps`.
+/// - When `deadlock` is true, reaching a step with no legal actions before `planned` steps
+///   finish fails the walk; a `0`-step walk checks only the initial state and its invariant.
+/// - `name` defaults to `"walk"` when empty for failure messages.
+pub struct WalkOptions {
+    pub max_steps: u64 = 64u64,
+    pub deadlock: bool = false,
+    pub name: str = "",
+}
+
+/// The failing step, named: where in the trial it sits, the bug, and one plain sentence.
+priv struct FailureHit {
+    pub at: u64,
+    pub id: FailureId,
+    pub detail: str,
+}
+
+/// A shrunk failure: the smallest tape that still fails with the locked id, the frames of its
+/// steps, what shrinking cost in replays, whether shrinking stopped early (replay budget exhausted
+/// or aborted on an internal tape error), and every different bug met on the way.
+pub struct Shrunk {
+    pub draws: Vec<u64>,
+    pub frames: Vec<StepFrame>,
+    pub replays: u64,
+    pub stopped: bool,
+    pub secondary: Vec<FailureId>,
+    priv internal_error: Option<str> = .None,
+}
+
+/// Internal runner error recorded if a judge misused `Trial.take_tape` / `Trial.put_tape` during
+/// shrinking, or `.None` when every replay returned its tape cleanly.
+pub fn Shrunk.internal_error(s: Shrunk) -> Option<str> {
+    s.internal_error.clone()
+}
+
+/// Index of `target` inside `Model.init(m)`, or `None` if absent.
+priv fn init_index_of<M: Model<S, A>, S: std.Eq, A>(m: M, target: S) -> Option<u64> {
+    let inits: Vec<S> = []
+    Model.init(m, mut inits)
+    for k in 0..inits.len() {
+        if std.Eq.eq(inits[k], target) { return Option.Some(k) }
+    }
+    Option.None
+}
+
+/// Replay protocol that produced a `Witness.Tape` / `FailureReport` `bt1_` token.
+/// Only `ModelJudge` tapes can be replayed directly through `Spec.replay_trace`.
+@derive(Copy, Eq)
+priv enum TapeProtocol {
+    Custom,
+    ModelJudge,
+    Simulate,
+    Compare,
+    History,
+}
+
+/// How far a tape witness shrunk and whether shrinking stopped early (either because its replay
+/// budget ran out or because a shrink replay aborted on an internal tape error).
+@derive(Copy, Eq)
+pub struct ShrinkReport {
+    pub draws_before: u64,
+    pub draws_after: u64,
+    pub replays: u64,
+    pub stopped: bool,
+}
+
+/// Rendered counterexample input carried by property and differential tape witnesses.
+@derive(Eq)
+pub enum RenderedInput {
+    Value(str),
+    Diff { input: str, fast: str, oracle: str },
+}
+
+/// Where a `TapeWitness` came from: a single failing trial (with separate `trial_seed` and
+/// `campaign_seed`, 0-based `attempt` index, prior `rejected_before` count, shrunk `draws`,
+/// optional `bt1_` replay `token`, and optional step count) or a campaign-end failure with no
+/// single-trial witness (carrying the campaign base `seed` and total `attempted` trials).
+@derive(Eq)
+pub enum WitnessOrigin {
+    Trial {
+        attempt: u64,
+        trial_seed: u64,
+        campaign_seed: u64,
+        rejected_before: u64,
+        draws: Vec<u64>,
+        token: Option<str>,
+        steps: Option<u64> = .None,
+    },
+    CampaignEnd { seed: u64, attempted: u64 },
+}
+
+/// Where a tape failure came from. Its id and detail live on `Proof.Violated`.
+pub struct TapeWitness {
+    pub origin: WitnessOrigin,
+    pub shrink: ShrinkReport,
+    /// Total masked trials/steps accumulated across the run, saturating at `std.u64.MAX`.
+    pub masked: u64,
+    pub rendered: Option<RenderedInput> = .None,
+    priv protocol: TapeProtocol,
+}
+
+/// Builds a `TapeWitness` tagged with `protocol`. Shared across `verify` drivers.
+priv fn make_tape_witness(
+    move origin: WitnessOrigin,
+    shrink: ShrinkReport,
+    masked: u64,
+    move rendered: Option<RenderedInput>,
+    protocol: TapeProtocol,
+) -> TapeWitness {
+    TapeWitness { origin, shrink, masked, rendered, protocol }
+}
+
+/// Encodes a `bt1_` replay token when `suite` is non-empty, or `.None` when empty.
+priv fn replay_token_opt(suite: str, seed: u64, draws: Vec<u64>) -> Option<str> {
+    if suite.len() == 0u64 { Option.None } else { Option.Some(std.tape.replay_token(suite, seed, draws)) }
+}
+
+/// The `bt1_` replay token carried by `w`, or `.None` for campaign-end failures or omitted tokens.
+pub fn TapeWitness.token(w: TapeWitness) -> Option<str> {
+    match w.origin {
+        // Borrows `w`; returned option owns a copy of the token string when present.
+        WitnessOrigin.Trial { token, .. } => token.clone(),
+        WitnessOrigin.CampaignEnd { .. } => Option.None,
+    }
+}
+
+/// One distinct failure collected by `sweep` inside `Harvest.reports`.
+pub struct FailureReport {
+    pub id: FailureId,
+    pub detail: str,
+    pub witness: TapeWitness,
+}
+
+/// Why a driver returned `Proof.Unknown` instead of a proof, bound, sample, or violation.
+@derive(Copy, Eq)
+pub enum UnknownReason {
+    NoTrials,
+    AllRejected,
+    EmptyProperties,
+    IncompleteSpace,
+    BudgetExceeded,
+    DriftedReplay,
+    FoldedLiveness,
+    InvalidSpec,
+    Internal,
+}
+
+priv fn unknown_reason_name(r: UnknownReason) -> str {
+    match r {
+        UnknownReason.NoTrials => "no trials",
+        UnknownReason.AllRejected => "all rejected",
+        UnknownReason.EmptyProperties => "empty properties",
+        UnknownReason.IncompleteSpace => "incomplete space",
+        UnknownReason.BudgetExceeded => "budget exceeded",
+        UnknownReason.DriftedReplay => "drifted replay",
+        UnknownReason.FoldedLiveness => "folded liveness",
+        UnknownReason.InvalidSpec => "invalid spec",
+        UnknownReason.Internal => "internal",
+    }
+}
+
+/// Why a strict replay refused a witness token instead of passing or reproducing a failure.
+@derive(Copy, Eq)
+pub enum RefusalKind {
+    EmptyToken,
+    MalformedToken,
+    Overflow,
+    Drifted,
+    DrawLimit,
+    Rejected,
+}
+
+/// Outcome of strictly replaying a saved witness token.
+pub enum Replay<F> {
+    Fails { draws: Vec<u64>, info: F },
+    Passes,
+    Refused { reason: RefusalKind, why: str },
+}
+
+/// One executed step, kept as it ran: where its draws sit in the tape, and the action's tag.
+pub struct StepFrame {
+    pub start: u64,
+    pub end: u64,
+    pub action_tag: str,
+}
+
+/// One stateful trial's tape, recorded step frames, and metadata.
+///
+/// The runner owns the underlying `std.Tape` inside `Trial`, drawing the planned step count at the
+/// trial's length slot (slot 0 in standalone trials) so deleting a recorded step span shrinks the
+/// count alongside its draws. Judges either draw directly with `Trial.pick`, or move the tape out
+/// with `Trial.take_tape` and return it with `Trial.put_tape` before returning from `Judge.run`.
+/// Forgetting `put_tape` or calling `take_tape` twice without returning is reported as
+/// `Proof.Unknown { reason: UnknownReason.Internal, .. }`.
+pub struct Trial {
+    priv tape: Option<std.Tape>,
+    priv frames: Vec<StepFrame>,
+    priv planned: u64,
+    priv len_slot: Option<u64> = Option.None,
+    priv masked: u64 = 0u64,
+    priv protocol: TapeProtocol = TapeProtocol.Custom,
+    /// When nonzero, strict shrink replays stop before drawing past this slot count (the current
+    /// best tape's length) because any longer trace cannot be ShortLex-smaller.
+    priv draw_limit: u64 = 0u64,
+    /// Sticky flag set when `draw_limit_hit` returned true under the current ceiling.
+    priv draw_limit_triggered: bool = false,
+    /// Sticky flag set when a judge misuses `take_tape` / `put_tape` (or draws while the tape is
+    /// absent), so the runner refuses the trial as an internal error rather than trapping.
+    priv tape_error: bool = false,
+}
+
+/// Internal outcome of finalizing one `Trial` after `Judge.run` returns.
+priv enum TrialOutcome {
+    Passed { tape: std.Tape, masked: u64, protocol: TapeProtocol },
+    Failed { tape: std.Tape, hit: FailureHit, frames: Vec<StepFrame>, masked: u64, protocol: TapeProtocol },
+    Rejected { tape: std.Tape, protocol: TapeProtocol },
+    TapeError,
+}
+
+/// Error message reported when a judge does not return its tape cleanly via `Trial.put_tape`.
+priv const TAPE_MISSING_DETAIL: str = "judge did not return tape via Trial.put_tape"
+
+priv fn trial_take_opt(mut tr: Trial) -> Option<std.Tape> {
+    std.mem.replace<Option<std.Tape>>(mut tr.tape, Option.None)
+}
+
+/// Planned step count drawn from the trial's length slot (slot 0 in standalone `Trial`
+/// constructors), in `0..=max_steps`.
+pub fn Trial.planned(tr: Trial) -> u64 {
+    tr.planned
+}
+
+/// Current read cursor (`std.Tape.at`) on the held tape, or `0` while the tape is taken out
+/// (while holding the tape directly, read `tape.at` on the moved-out `std.Tape` instead).
+pub fn Trial.cursor(tr: Trial) -> u64 {
+    match tr.tape {
+        .Some(t) => t.at,
+        .None => 0u64,
+    }
+}
+
+/// Moves the trial's `std.Tape` out so an inner harness can own it directly.
+///
+/// Must be paired with `Trial.put_tape` before `Judge.run` returns. Calling `take_tape` when the
+/// tape is already absent flags an internal tape error and returns a bounded strict-replay dummy
+/// tape (honoring the active draw ceiling) instead of trapping.
+pub fn Trial.take_tape(mut tr: Trial) -> std.Tape {
+    match trial_take_opt(mut tr) {
+        .Some(t) => t,
+        .None => {
+            tr.tape_error = true
+            strict_replay_bounded([], tr.draw_limit)
+        },
+    }
+}
+
+/// Returns the `std.Tape` previously removed via `Trial.take_tape`.
+///
+/// Calling `put_tape` while a tape is already held flags an internal tape error without
+/// overwriting the original tape.
+pub fn Trial.put_tape(mut tr: Trial, move tape: std.Tape) {
+    if tr.tape is .Some(_) {
+        tr.tape_error = true
+    } else {
+        tr.tape = Option.Some(tape)
+    }
+}
+
+/// Draws one choice in `0..bound` directly from the trial's held tape.
+pub fn Trial.pick(mut tr: Trial, bound: u64) -> u64 requires bound >= 1 {
+    let .Some(raw) = trial_take_opt(mut tr) else {
+        tr.tape_error = true
+        return 0u64
+    }
+    let t: std.Tape = raw
+    let v: u64 = t.pick(bound)
+    tr.tape = Option.Some(t)
+    v
+}
+
+/// Marks the trial's held tape rejected so drivers exclude it from accepted evidence and shrinking.
+pub fn Trial.reject(mut tr: Trial) {
+    let .Some(raw) = trial_take_opt(mut tr) else {
+        tr.tape_error = true
+        return
+    }
+    let t: std.Tape = raw
+    t.reject()
+    tr.tape = Option.Some(t)
+}
+
+/// Whether the trial's held tape has been marked rejected.
+pub fn Trial.rejected(tr: Trial) -> bool {
+    match tr.tape {
+        .Some(t) => t.rejected,
+        .None => false,
+    }
+}
+
+/// Records one executed step frame covering draws `start..end` so shrinking can delete or swap it.
+/// When the trial came from a `std.Gen` tape with a length slot, the tape must remain held (not
+/// taken out via `Trial.take_tape`) when `record_span` is called: it mirrors the span onto that
+/// tape via `t.mark(ls, start)` when the tape is still at `end` (matching `walk_model_judge`),
+/// so the shrinker can delete the step and step the planned count down with it.
+pub fn Trial.record_span(mut tr: Trial, start: u64, end: u64, action_tag: str) {
+    // Public API borrows `action_tag`; stored `StepFrame` owns its copy.
+    tr.frames.push(StepFrame { start, end, action_tag: action_tag.clone() })
+    if tr.len_slot is Option.Some(ls) {
+        match trial_take_opt(mut tr) {
+            .Some(raw) => {
+                let t: std.Tape = raw
+                if start <= end && ls < start && t.at == end { t.mark(ls, start) }
+                tr.tape = Option.Some(t)
+            },
+            .None => { tr.tape_error = true },
+        }
+    }
+}
+
+/// Records each `std.tape.Span` in `spans` as a step frame tagged with `action_tag`.
+pub fn Trial.record_spans(mut tr: Trial, spans: [std.tape.Span], action_tag: str) {
+    for sp in spans {
+        tr.frames.push(StepFrame { start: sp.start, end: sp.end, action_tag: action_tag.clone() })
+    }
+}
+
+/// Adds `n` known masked hits to this trial's saturating masked counter.
+pub fn Trial.add_masked(mut tr: Trial, n: u64) {
+    tr.masked = tr.masked.saturating_add(n)
+}
+
+/// Whether the next draw on `tr` would exceed its strict shrink replay draw ceiling. Custom
+/// `Judge` implementations with variable-width steps should check this immediately before drawing
+/// in loops; returning `true` marks the replay as truncated so the shrinker discards it.
+pub fn Trial.draw_limit_hit(mut tr: Trial) -> bool {
+    trial_draw_limit_hit(mut tr)
+}
+
+priv fn trial_draw_limit_hit(mut tr: Trial) -> bool {
+    let .Some(raw) = trial_take_opt(mut tr) else {
+        tr.tape_error = true
+        return true
+    }
+    let t: std.Tape = raw
+    let hit: bool = t.draw_limit_hit() || (tr.draw_limit > 0u64 && t.at >= tr.draw_limit)
+    if hit { tr.draw_limit_triggered = true }
+    tr.tape = Option.Some(t)
+    hit
+}
+
+priv fn trial_has_drift(tr: Trial) -> bool {
+    match tr.tape {
+        .Some(t) => t.bad is .Some(_),
+        .None => false,
+    }
+}
+
+/// Sets the per-replay draw ceiling for a strict shrink candidate (`0` disables the ceiling).
+priv fn trial_set_draw_limit(mut tr: Trial, lim: u64) {
+    tr.draw_limit = lim
+    tr.draw_limit_triggered = false
+    if trial_take_opt(mut tr) is .Some(raw) {
+        let t: std.Tape = raw
+        t.set_draw_limit(lim)
+        tr.tape = Option.Some(t)
+    }
+}
+
+/// Tags `tr` with the internal `TapeProtocol` of the built-in judge driving it.
+priv fn trial_set_protocol(mut tr: Trial, protocol: TapeProtocol) {
+    tr.protocol = protocol
+}
+
+/// Wraps a moved `std.Tape` whose planned step count was already drawn at `len_slot`, preserving
+/// any sticky `draw_limit_triggered` flag on the tape so the `Trial` and its tape agree. When
+/// `len_slot` is `Some`, the tape must remain held (not taken out via `Trial.take_tape`) when
+/// `Trial.record_span` is called so `record_span` can mirror each executed step's span via
+/// `t.mark(ls, start)` when the tape is still at `end` (matching `walk_model_judge`).
+priv fn trial_from_tape(move t: std.Tape, planned: u64, len_slot: u64) -> Trial {
+    let limit_hit: bool = t.draw_limit_triggered
+    Trial {
+        tape: Option.Some(move t),
+        frames: [],
+        planned,
+        len_slot: Option.Some(len_slot),
+        draw_limit_triggered: limit_hit,
+    }
+}
+
+/// A fresh trial from `seed`: the step count is the tape's first draw, in `0..=max_steps`
+/// (including `0` for initial-state-only trials and `std.u64.MAX` for the full `u64` range).
+priv fn trial_fresh(seed: u64, max_steps: u64) -> Trial {
+    let t: std.Tape = std.tape.fresh(seed)
+    let planned: u64 = t.uint_span(0u64, max_steps)
+    Trial { tape: Option.Some(t), frames: [], planned }
+}
+
+/// Replays a recorded trial deterministically, drawing past its record from seed 0 if needed.
+priv fn trial_replaying(draws: Vec<u64>, max_steps: u64) -> Trial {
+    let t: std.Tape = std.Tape.replaying(draws)
+    let planned: u64 = t.uint_span(0u64, max_steps)
+    Trial { tape: Option.Some(t), frames: [], planned }
+}
+
+/// Strict replay of a recorded trial: any draw past its width, past EOF, or left unread records
+/// drift checked by `std.tape.check_exact`.
+priv fn trial_replaying_strict(draws: Vec<u64>, max_steps: u64) -> Trial {
+    let t: std.Tape = std.Tape.replaying_strict(draws)
+    let planned: u64 = t.uint_span(0u64, max_steps)
+    Trial { tape: Option.Some(t), frames: [], planned }
+}
+
+/// Finalizes `tr` after `Judge.run` returns `chk`, moving the tape and step frames out without
+/// cloning and stamping any `Check.Fail` with `suite`.
+priv fn trial_finish(mut tr: Trial, suite: str, move chk: Check) -> TrialOutcome {
+    let .Some(tape) = trial_take_opt(mut tr) else {
+        return TrialOutcome.TapeError
+    }
+    if tr.tape_error {
+        return TrialOutcome.TapeError
+    }
+    let protocol: TapeProtocol = tr.protocol
+    if tape.rejected || (chk is Check.Reject) {
+        return TrialOutcome.Rejected { tape, protocol }
+    }
+    let masked: u64 = tr.masked
+    let frames: Vec<StepFrame> = std.mem.replace<Vec<StepFrame>>(mut tr.frames, [])
+    match chk {
+        Check.Pass => TrialOutcome.Passed { tape, masked, protocol },
+        Check.Reject => TrialOutcome.Rejected { tape, protocol },
+        Check.Fail { op, kind, detail } => {
+            let at: u64 = if frames.len() > 0u64 { frames.len() - 1u64 } else { 0u64 }
+            let id: FailureId = FailureId.in_suite(suite, op, move kind)
+            TrialOutcome.Failed {
+                tape,
+                hit: FailureHit { at, id, detail },
+                frames,
+                masked,
+                protocol,
+            }
+        },
+    }
+}
+
+/// A pure state machine, stated once: its initial states, the actions legal in a state, the state
+/// one action leads to, and the safety invariants a state breaks. `m` carries configuration only
+/// (`N`, a cap), never mutable state, and every method is a pure function of its arguments. `out`
+/// and `broken` are the caller's buffers, cleared and reused, so a walk of a million states
+/// allocates nothing inside its loop.
+pub trait Model<S, A> {
+    /// Every initial state.
+    fn init(m: Self, mut out: Vec<S>);
+    /// Every action legal in `s`.
+    fn actions(m: Self, s: S, mut out: Vec<A>);
+    /// The state `a` leads to from `s`, or `None` when `a` is not legal there.
+    fn step(m: Self, s: S, a: A) -> Option<S> from {};
+    /// Every invariant `s` breaks, appended to `broken` (default: none).
+    fn check(_m: Self, _s: S, mut _broken: Vec<FailureId>) {}
+}
+
+/// A model's symmetry, opted into: `s` in its canonical form, the representative of every state
+/// the model cannot tell apart. A model with no symmetry does not implement it, and its walks fold
+/// nothing.
+pub trait Symmetric<S> {
+    fn canonical(m: Self, s: S) -> S from {};
+}
+
+/// The one name an action goes by in a failure id, a witness and a printed trace.
+pub trait Named<A> {
+    fn action_name(m: Self, a: A) -> str;
+}
+
+/// Symmetry mode tag keeping every state in its own class.
+@derive(Copy, Eq)
+pub struct Exact<M, S> {}
+
+/// Symmetry mode tag folding every state to `Symmetric.canonical`.
+@derive(Copy, Eq)
+pub struct Folded<M, S> {}
+
+/// Engine dispatch. Callers never implement or name it.
+pub trait SymmetryMode<M, S> {
+    fn key(c: Self, m: M, s: S) -> Option<S> from {};
+    fn folds(c: Self) -> bool;
+    fn copy_mode(c: Self) -> Self;
+}
+
+impl<M, S> SymmetryMode<M, S> for Exact<M, S> {
+    fn key(_c: Self, _m: M, _s: S) -> Option<S> { Option.None }
+    fn folds(_c: Self) -> bool { false }
+    fn copy_mode(_c: Self) -> Self { Exact {} }
+}
+
+impl<M: Symmetric<S>, S> SymmetryMode<M, S> for Folded<M, S> {
+    fn key(_c: Self, m: M, s: S) -> Option<S> { Option.Some(Symmetric.canonical(m, s)) }
+    fn folds(_c: Self) -> bool { true }
+    fn copy_mode(_c: Self) -> Self { Folded {} }
+}
+
+/// The classes a walk keeps apart when it folds nothing.
+priv fn exact<M, S>() -> Exact<M, S> { Exact {} }
+
+/// One model, with its state, action and symmetry mode fixed.
+@derive(Copy)
+pub struct Spec<M, S, A, C> {
+    pub model: M,
+    priv mode: C,
+}
+
+/// Binds `m` with its state and action types once so subsequent driver calls infer them.
+pub fn spec<M, S, A>(move m: M) -> Spec<M, S, A, Exact<M, S>> {
+    Spec { model: m, mode: Exact {} }
+}
+
+/// Switches a spec to symmetry-folded mode using `M`'s `Symmetric<S>` implementation.
+pub fn Spec.fold<M: Symmetric<S>, S, A>(move s: Spec<M, S, A, Exact<M, S>>) -> Spec<M, S, A, Folded<M, S>> {
+    Spec { model: s.model, mode: Folded {} }
+}
+
+/// Why an exhaustive walk stopped before every state was seen. A walk that stops early is never a
+/// proof, and never reports one.
+@derive(Copy)
+pub enum StopReason {
+    MaxStates,
+    MaxDepth,
+}
+
+/// The counterexample a verdict carries: a safety invariant or a deadlock as the shortest actions
+/// from an initial state; a liveness failure as the run to a state and the cycle from it a fair run
+/// may repeat forever; a conformance drift as the actions through the edge the code got wrong; or a
+/// random trial, shrunk, with the token that replays it.
+pub enum Witness<A> {
+    Trace { steps: Vec<A>, root: Option<u64> = .None },
+    Lasso { stem: Vec<A>, cycle: Vec<A>, root: Option<u64> = .None },
+    Edge { steps: Vec<A>, stutters: Vec<u64> = [], root: Option<u64> = .None },
+    Tape { witness: TapeWitness },
+}
+
+/// Verified statistics carried by `Proof.Proved`, typed to the engine that produced the proof.
+@derive(Copy, Eq)
+pub enum ProofStats {
+    Graph { states: u64, edges: u64, depth: u32, folded: u64, sccs: u64, fair: u64 },
+    Linear { calls: u64, configs: u64, keys: u32 },
+}
+
+/// What any driver decided, in one lattice: every distinct state, edge and component checked; a
+/// bound it stopped at; random trials that all passed, which is evidence and never a proof; a bug
+/// with its counterexample and every other distinct bug the run met; or nothing decided, and why.
+pub enum Proof<A> {
+    Proved { stats: ProofStats },
+    Bounded { states: u64, edges: u64, depth: u32, reason: StopReason },
+    /// `masked` saturates at `std.u64.MAX`.
+    Sampled { accepted: u64, rejected: u64, masked: u64 },
+    Violated { id: FailureId, detail: str, witness: Witness<A>, secondary: Vec<FailureId> },
+    Unknown { reason: UnknownReason, detail: str },
+}
+
+/// The `bt1_` token that replays a witness, or `.None` when it carries none.
+priv fn witness_token<A>(w: Witness<A>) -> Option<str> {
+    match w { Witness.Tape { witness } => witness.token(), _ => Option.None }
+}
+
+/// The `bt1_` replay token carried by `proof`, or `.None` when its witness carries no token.
+pub fn Proof.token<A>(proof: Proof<A>) -> Option<str> {
+    match proof {
+        Proof.Violated { witness, .. } => witness_token(witness),
+        _ => Option.None,
+    }
+}
+
+/// Human-readable label for a `StopReason`.
+priv fn stop_name(r: StopReason) -> str {
+    match r { StopReason.MaxStates => "max states", StopReason.MaxDepth => "max depth" }
+}

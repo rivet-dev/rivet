@@ -1,0 +1,1921 @@
+/// Flat-arena 16-byte tape DOM (`Doc`) for high-throughput, low-allocation RFC 8949 CBOR
+/// parsing, inspection, and standard or deterministic re-encoding.
+///
+/// Every decoded item is stored as one 16-byte `Copy` `TapeNode` in a flat `Vec<TapeNode>`.
+/// Definite byte and text strings are stored as zero-copy `(offset, len)` spans into the caller's
+/// input `data` slice; `scratch` allocates zero bytes unless indefinite-length byte or text
+/// strings appear. Container nodes carry their `end` node index for `O(1)` subtree skipping.
+namespace cbor;
+
+/// Dense 32-bit index identifying one node inside a [[Doc]].
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct NodeId {
+    priv raw: u32
+}
+
+/// Returns the zero-based tape index of `id`.
+@inline(always)
+pub fn NodeId.index(id: NodeId) -> u64 { id.raw.to_u64() }
+
+/// The root node identifier (`0`).
+@inline(always)
+pub fn NodeId.root() -> NodeId { NodeId { raw: 0u32 } }
+
+// Low 5 bits of TapeNode.meta hold the internal node tag.
+priv const NODE_TAG_MASK: u64 = 0x1fu64;
+priv const NODE_UINT: u64 = 0u64;
+priv const NODE_NEG: u64 = 1u64;
+priv const NODE_BYTES_SPAN: u64 = 2u64;
+priv const NODE_BYTES_SCRATCH: u64 = 3u64;
+priv const NODE_TEXT_SPAN: u64 = 4u64;
+priv const NODE_TEXT_SCRATCH: u64 = 5u64;
+priv const NODE_ARRAY: u64 = 6u64;
+priv const NODE_MAP: u64 = 7u64;
+priv const NODE_TAG: u64 = 8u64;
+priv const NODE_FALSE: u64 = 9u64;
+priv const NODE_TRUE: u64 = 10u64;
+priv const NODE_NULL: u64 = 11u64;
+priv const NODE_UNDEFINED: u64 = 12u64;
+priv const NODE_SIMPLE: u64 = 13u64;
+priv const NODE_FLOAT16: u64 = 14u64;
+priv const NODE_FLOAT32: u64 = 15u64;
+priv const NODE_FLOAT64: u64 = 16u64;
+
+/// Maximum initial node pre-reservation so hostile inputs cannot trigger huge speculative allocs.
+priv const DOC_MAX_INITIAL_RESERVE: u64 = 1_048_576u64;
+
+/// One 16-byte flat node in a [[Doc]] tape.
+@derive(Copy, Eq)
+@repr(C)
+priv struct TapeNode {
+    priv meta: u64
+    priv payload: u64
+}
+
+/// Parsed flat-arena CBOR document. Reuse one `Doc` across parses via [[Doc.parse_into]] to
+/// amortize buffer allocations to zero in steady state.
+pub struct Doc {
+    priv nodes: Vec<TapeNode>
+    priv scratch: std.bytes.Bytes
+    priv src_len: u64
+    priv consumed: u64
+}
+
+/// An empty `Doc` ready for [[Doc.parse_into]].
+@inline(always)
+pub fn Doc.new() -> Doc {
+    Doc {
+        nodes: Vec.new<TapeNode>(),
+        scratch: std.bytes.Bytes.new(),
+        src_len: 0u64,
+        consumed: 0u64,
+    }
+}
+
+/// Parses one complete CBOR item from `data` under [[Options.standard]].
+@inline
+pub fn Doc.parse(data: [u8]) -> Doc fails { Error } {
+    Doc.parse_with(data, Options.standard())?
+}
+
+/// Parses one complete deterministic CBOR item from `data` under [[Options.deterministic]].
+@inline
+pub fn Doc.parse_deterministic(data: [u8]) -> Doc fails { Error } {
+    Doc.parse_with(data, Options.deterministic())?
+}
+
+/// Parses one complete CBOR item from `data` under `options`.
+pub fn Doc.parse_with(data: [u8], options: Options) -> Doc fails { Error } {
+    let doc: Doc = Doc.new()
+    doc.parse_into(data, options)?
+    doc
+}
+
+/// Stack frame used by the iterative [[Doc.parse_into]] engine.
+@derive(Copy)
+priv struct DocFrame {
+    priv kind: u8
+    priv expect_val: bool
+    priv has_prev_key: bool
+    priv node_idx: u32
+    priv key_node_idx: u32
+    priv dup_node_base: u64
+    priv dup_root: u64
+    priv canon_base: u64
+    priv count: u64
+    priv rem: u64
+    priv key_start: u64
+    priv prev_start: u64
+    priv prev_end: u64
+}
+
+@inline(always)
+priv fn empty_doc_frame() -> DocFrame {
+    DocFrame {
+        kind: 0u8,
+        expect_val: false,
+        has_prev_key: false,
+        node_idx: 0u32,
+        key_node_idx: 0u32,
+        dup_node_base: 0u64,
+        dup_root: DUP_NONE,
+        canon_base: 0u64,
+        count: 0u64,
+        rem: 0u64,
+        key_start: 0u64,
+        prev_start: 0u64,
+        prev_end: 0u64,
+    }
+}
+
+priv const DUP_NONE: u64 = 0xFFFF_FFFF_FFFF_FFFFu64
+
+/// One node in the shared arena-backed left-leaning red-black tree of canonical key byte
+/// ranges. Child links are arena indices or [[DUP_NONE]].
+@derive(Copy)
+priv struct DupNode {
+    priv start: u64
+    priv end: u64
+    priv left: u64
+    priv right: u64
+    priv red: bool
+}
+
+priv fn dup_is_red(nodes: Vec<DupNode>, idx: u64) -> bool {
+    idx != DUP_NONE && nodes[idx].red
+}
+
+priv fn dup_rotate_left(mut nodes: Vec<DupNode>, h: u64) -> u64 {
+    let x: u64 = nodes[h].right
+    let xl: u64 = nodes[x].left
+    let hn: DupNode = nodes[h]
+    nodes[h] = DupNode { start: hn.start, end: hn.end, left: hn.left, right: xl, red: true }
+    let xn: DupNode = nodes[x]
+    nodes[x] = DupNode { start: xn.start, end: xn.end, left: h, right: xn.right, red: hn.red }
+    x
+}
+
+priv fn dup_rotate_right(mut nodes: Vec<DupNode>, h: u64) -> u64 {
+    let x: u64 = nodes[h].left
+    let xr: u64 = nodes[x].right
+    let hn: DupNode = nodes[h]
+    nodes[h] = DupNode { start: hn.start, end: hn.end, left: xr, right: hn.right, red: true }
+    let xn: DupNode = nodes[x]
+    nodes[x] = DupNode { start: xn.start, end: xn.end, left: xn.left, right: h, red: hn.red }
+    x
+}
+
+priv fn dup_flip_colors(mut nodes: Vec<DupNode>, h: u64) {
+    let hn: DupNode = nodes[h]
+    nodes[h] = DupNode { start: hn.start, end: hn.end, left: hn.left, right: hn.right, red: !hn.red }
+    let l: u64 = hn.left
+    if l != DUP_NONE {
+        let ln: DupNode = nodes[l]
+        nodes[l] = DupNode { start: ln.start, end: ln.end, left: ln.left, right: ln.right, red: !ln.red }
+    }
+    let r: u64 = hn.right
+    if r != DUP_NONE {
+        let rn: DupNode = nodes[r]
+        nodes[r] = DupNode { start: rn.start, end: rn.end, left: rn.left, right: rn.right, red: !rn.red }
+    }
+}
+
+priv fn dup_insert_rec(mut nodes: Vec<DupNode>, h: u64, buf: [u8], start: u64, end: u64) -> (u64, bool) {
+    if h == DUP_NONE {
+        let idx: u64 = nodes.len()
+        nodes.push(DupNode { start: start, end: end, left: DUP_NONE, right: DUP_NONE, red: true })
+        return (idx, true)
+    }
+    let cur: DupNode = nodes[h]
+    let new_len: u64 = end - start
+    let cur_len: u64 = cur.end - cur.start
+    let ord: Ordering = if new_len < cur_len {
+        Ordering.Less
+    } else if new_len > cur_len {
+        Ordering.Greater
+    } else {
+        std.bytes.cmp(buf[start..end], buf[cur.start..cur.end])
+    }
+    if ord is Ordering.Equal { return (h, false) }
+    let cur_h: u64 = h
+    if ord is Ordering.Less {
+        let (nl, ins) = dup_insert_rec(mut nodes, cur.left, buf, start, end)
+        if !ins { return (h, false) }
+        nodes[cur_h] = DupNode { start: cur.start, end: cur.end, left: nl, right: cur.right, red: cur.red }
+    } else {
+        let (nr, ins) = dup_insert_rec(mut nodes, cur.right, buf, start, end)
+        if !ins { return (h, false) }
+        nodes[cur_h] = DupNode { start: cur.start, end: cur.end, left: cur.left, right: nr, red: cur.red }
+    }
+    let right0: u64 = nodes[cur_h].right
+    let left0: u64 = nodes[cur_h].left
+    if dup_is_red(nodes, right0) && !dup_is_red(nodes, left0) {
+        cur_h = dup_rotate_left(mut nodes, cur_h)
+    }
+    let lc: u64 = nodes[cur_h].left
+    if dup_is_red(nodes, lc) && dup_is_red(nodes, nodes[lc].left) {
+        cur_h = dup_rotate_right(mut nodes, cur_h)
+    }
+    let ll: u64 = nodes[cur_h].left
+    let rr: u64 = nodes[cur_h].right
+    if dup_is_red(nodes, ll) && dup_is_red(nodes, rr) {
+        dup_flip_colors(mut nodes, cur_h)
+    }
+    (cur_h, true)
+}
+
+priv fn dup_insert(mut nodes: Vec<DupNode>, root: u64, buf: [u8], start: u64, end: u64) -> Option<u64> {
+    let (nr, ins) = dup_insert_rec(mut nodes, root, buf, start, end)
+    if !ins { return .None }
+    let n: DupNode = nodes[nr]
+    nodes[nr] = DupNode { start: n.start, end: n.end, left: n.left, right: n.right, red: false }
+    .Some(nr)
+}
+
+/// Compact 16-byte frame for the fast definite-only parser path (`depth <= 16`).
+@derive(Copy)
+@repr(C)
+priv struct FastFrame {
+    priv node_idx: u32
+    priv kind: u8
+    priv _p0: u8
+    priv _p1: u16
+    priv rem: u64
+}
+
+priv const FAST_STACK_CAP: u64 = 16u64;
+
+/// Fast single-loop parser for definite-length CBOR documents (`depth <= 16`, standard options).
+/// Keeps the active container's remaining item count in a register and decodes the integer
+/// argument once per item. Returns `true` if completed, or `false` to fall back cleanly to
+/// `doc_parse_general` when an indefinite item or depth > 16 is encountered.
+@overflow(wrap)
+priv fn doc_parse_fast(mut doc: Doc, data: [u8], opts: Options) -> bool fails { Error } {
+    let n: u64 = data.len
+    if n == 0u64 { fail err_eof(0u64) }
+    let stack: [FastFrame; 16] = [FastFrame { node_idx: 0u32, kind: 0u8, _p0: 0u8, _p1: 0u16, rem: 0u64 }; 16]
+    let depth: u64 = 0u64
+    let cur_rem: u64 = 1u64
+    let cur_node: u32 = 0u32
+    let cur_kind: u8 = 0u8
+    let at: u64 = 0u64
+    let items: u64 = 0u64
+    let max_items: u64 = opts.max_items
+    let max_str: u64 = opts.max_string_bytes
+    let max_depth: u64 = opts.max_depth
+
+    loop {
+        if at >= n { fail err_eof(at) }
+        if items >= max_items { fail err_item_limit(at, max_items) }
+        let ib: u8 = data[at]
+        let major: u8 = ib >> 5u8
+        let ai: u8 = ib & 0x1fu8
+        items += 1u64
+
+        if major < 7u8 {
+            if ai == AI_INDEF {
+                if major == MAJOR_UNSIGNED || major == MAJOR_NEGATIVE || major == MAJOR_TAG {
+                    fail err_invalid_indef(at, major)
+                }
+                return false
+            }
+            let (arg, next) = decode_arg(data, at, ai, false)?
+            if major == MAJOR_UNSIGNED {
+                doc.nodes.push(TapeNode { meta: NODE_UINT, payload: arg })
+                at = next
+            } else if major == MAJOR_NEGATIVE {
+                doc.nodes.push(TapeNode { meta: NODE_NEG, payload: arg })
+                at = next
+            } else if major == MAJOR_TEXT {
+                if arg > max_str { fail err_string_too_large(at, arg, max_str) }
+                if arg > n - next { fail err_eof(at) }
+                check_utf8_slice(data, next, arg)?
+                doc.nodes.push(TapeNode { meta: NODE_TEXT_SPAN | (arg << 8u64), payload: next })
+                at = next + arg
+            } else if major == MAJOR_BYTES {
+                if arg > max_str { fail err_string_too_large(at, arg, max_str) }
+                if arg > n - next { fail err_eof(at) }
+                doc.nodes.push(TapeNode { meta: NODE_BYTES_SPAN | (arg << 8u64), payload: next })
+                at = next + arg
+            } else if major == MAJOR_ARRAY {
+                if arg > n - next { fail err_eof(at) }
+                if arg > max_items - items { fail err_item_limit(at, max_items) }
+                let idx: u64 = doc.nodes.len()
+                doc.nodes.push(TapeNode { meta: NODE_ARRAY | (arg << 8u64), payload: idx + 1u64 })
+                at = next
+                if arg > 0u64 {
+                    if depth >= max_depth { fail err_depth_limit(at, max_depth) }
+                    if depth >= FAST_STACK_CAP { return false }
+                    stack[depth] = FastFrame { node_idx: cur_node, kind: cur_kind, _p0: 0u8, _p1: 0u16, rem: cur_rem }
+                    depth += 1u64
+                    cur_node = idx.to_u32()
+                    cur_kind = FRAME_ARRAY_DEF
+                    cur_rem = arg
+                    continue
+                }
+            } else if major == MAJOR_MAP {
+                if arg > ((n - next) >> 1u64) { fail err_eof(at) }
+                if arg > ((max_items - items) >> 1u64) { fail err_item_limit(at, max_items) }
+                let idx: u64 = doc.nodes.len()
+                doc.nodes.push(TapeNode { meta: NODE_MAP | (arg << 8u64), payload: idx + 1u64 })
+                at = next
+                if arg > 0u64 {
+                    if depth >= max_depth { fail err_depth_limit(at, max_depth) }
+                    if depth >= FAST_STACK_CAP { return false }
+                    stack[depth] = FastFrame { node_idx: cur_node, kind: cur_kind, _p0: 0u8, _p1: 0u16, rem: cur_rem }
+                    depth += 1u64
+                    cur_node = idx.to_u32()
+                    cur_kind = FRAME_MAP_DEF
+                    cur_rem = arg << 1u64
+                    continue
+                }
+            } else {
+                // Tag
+                if depth >= max_depth { fail err_depth_limit(at, max_depth) }
+                if depth >= FAST_STACK_CAP { return false }
+                let idx: u64 = doc.nodes.len()
+                doc.nodes.push(TapeNode { meta: NODE_TAG, payload: arg })
+                at = next
+                stack[depth] = FastFrame { node_idx: cur_node, kind: cur_kind, _p0: 0u8, _p1: 0u16, rem: cur_rem }
+                depth += 1u64
+                cur_node = idx.to_u32()
+                cur_kind = FRAME_TAG
+                cur_rem = 1u64
+                continue
+            }
+        } else {
+            // Major type 7
+            if ai == SIMPLE_FALSE {
+                doc.nodes.push(TapeNode { meta: NODE_FALSE, payload: 0u64 })
+                at += 1u64
+            } else if ai == SIMPLE_TRUE {
+                doc.nodes.push(TapeNode { meta: NODE_TRUE, payload: 0u64 })
+                at += 1u64
+            } else if ai == SIMPLE_NULL {
+                doc.nodes.push(TapeNode { meta: NODE_NULL, payload: 0u64 })
+                at += 1u64
+            } else if ai == AI_UINT64 {
+                if n - at < 9u64 { fail err_eof(at) }
+                doc.nodes.push(TapeNode { meta: NODE_FLOAT64, payload: std.bytes.load_u64_be(data, at + 1u64) })
+                at += 9u64
+            } else if ai == AI_UINT16 {
+                if n - at < 3u64 { fail err_eof(at) }
+                doc.nodes.push(TapeNode { meta: NODE_FLOAT16, payload: std.bytes.load_u16_be(data, at + 1u64).to_u64() })
+                at += 3u64
+            } else if ai == AI_UINT32 {
+                if n - at < 5u64 { fail err_eof(at) }
+                doc.nodes.push(TapeNode { meta: NODE_FLOAT32, payload: std.bytes.load_u32_be(data, at + 1u64).to_u64() })
+                at += 5u64
+            } else if ai == SIMPLE_UNDEFINED {
+                doc.nodes.push(TapeNode { meta: NODE_UNDEFINED, payload: 0u64 })
+                at += 1u64
+            } else if ai < 20u8 {
+                doc.nodes.push(TapeNode { meta: NODE_SIMPLE, payload: ai.to_u64() })
+                at += 1u64
+            } else if ai == AI_UINT8 {
+                if n - at < 2u64 { fail err_eof(at) }
+                let v: u8 = data[at + 1u64]
+                if v < 32u8 { fail err_invalid_simple(at, v) }
+                doc.nodes.push(TapeNode { meta: NODE_SIMPLE, payload: v.to_u64() })
+                at += 2u64
+            } else if ai == AI_INDEF {
+                fail err_unexpected_break(at)
+            } else {
+                fail err_reserved_ai(at, ai)
+            }
+        }
+
+        // Decrement active container; unwind completed containers.
+        cur_rem -= 1u64
+        while cur_rem == 0u64 {
+            if depth == 0u64 {
+                if !opts.allow_trailing && at < n { fail err_trailing(at) }
+                doc.consumed = at
+                return true
+            }
+            let end_idx: u64 = doc.nodes.len()
+            let ni: u64 = cur_node.to_u64()
+            if cur_kind == FRAME_TAG {
+                let tn: TapeNode = doc.nodes[ni]
+                doc.nodes[ni] = TapeNode { meta: NODE_TAG | (end_idx << 8u64), payload: tn.payload }
+            } else {
+                let tn: TapeNode = doc.nodes[ni]
+                doc.nodes[ni] = TapeNode { meta: tn.meta, payload: end_idx }
+            }
+            depth -= 1u64
+            let pf: FastFrame = stack[depth]
+            cur_node = pf.node_idx
+            cur_kind = pf.kind
+            cur_rem = pf.rem - 1u64
+        }
+    }
+}
+
+/// Parses `data` into `doc`, clearing previous contents while reusing its backing capacity.
+/// On error, `doc` is cleared and the error is returned.
+@overflow(wrap)
+pub fn Doc.parse_into(mut doc: Doc, data: [u8], options: Options) fails { Error } {
+    let opts: Options = options
+    let n: u64 = data.len
+    if n > opts.max_bytes {
+        doc.nodes.clear()
+        doc.scratch.clear()
+        doc.src_len = 0u64
+        doc.consumed = 0u64
+        fail err_input_too_large(n, opts.max_bytes)
+    }
+    doc.nodes.clear()
+    doc.scratch.clear()
+    doc.src_len = n
+    doc.consumed = 0u64
+
+    // Conservative initial reservation (~4 B/node), or 1 slot for a single definite top-level
+    // byte/text string so large binary blobs do not over-allocate node storage.
+    let est0: u64 = if n > 0u64 && ((data[0] >> 5u8) == MAJOR_BYTES || (data[0] >> 5u8) == MAJOR_TEXT) && (data[0] & 0x1fu8) != AI_INDEF {
+        1u64
+    } else {
+        (n >> 2u64) + 16u64
+    }
+    let est1: u64 = if est0 < opts.max_items { est0 } else { opts.max_items }
+    let est: u64 = if est1 < DOC_MAX_INITIAL_RESERVE { est1 } else { DOC_MAX_INITIAL_RESERVE }
+    if doc.nodes.cap() < est {
+        doc.nodes.reserve(est - doc.nodes.len())
+    }
+
+    if !opts.require_canonical && !opts.require_sorted_keys && !opts.reject_duplicate_keys {
+        let fast_res: Result<bool, Error> = try { doc_parse_fast(mut doc, data, opts)? }
+        match fast_res {
+            .Ok(done) => {
+                if done { return }
+                doc.nodes.clear()
+                doc.scratch.clear()
+            },
+            .Err(e) => {
+                doc.nodes.clear()
+                doc.scratch.clear()
+                doc.src_len = 0u64
+                doc.consumed = 0u64
+                fail e
+            },
+        }
+    }
+    doc_parse_general(mut doc, data, opts)?
+}
+
+@cold
+@overflow(wrap)
+priv fn doc_parse_general(mut doc: Doc, data: [u8], opts: Options) fails { Error } {
+    let n: u64 = data.len
+
+    let res: Result<(), Error> = try {
+        let stack: [DocFrame; 64] = [empty_doc_frame(); 64]
+        let spill: Vec<DocFrame> = Vec.new<DocFrame>()
+        let dup_nodes: Vec<DupNode> = Vec.new<DupNode>()
+        let canon_keys: std.bytes.Bytes = std.bytes.Bytes.new()
+        let canon_enc: Encoder = Encoder.new()
+        let det_scratch: DetScratch = DetScratch.empty()
+        let depth: u64 = 0u64
+        let at: u64 = 0u64
+        let items: u64 = 0u64
+        let req_canon: bool = opts.require_canonical
+        let req_sorted: bool = opts.require_sorted_keys
+        let wire_unique: bool = req_canon && !opts.allow_indefinite
+        let track_unsorted_dups: bool = opts.reject_duplicate_keys && !(req_sorted && wire_unique)
+        let need_item: bool = true
+
+        while need_item || depth > 0u64 {
+            if depth > 0u64 && !need_item {
+                let top_idx: u64 = depth - 1u64
+                let f: DocFrame = if top_idx < INLINE_STACK_CAP { stack[top_idx] } else { spill[top_idx - INLINE_STACK_CAP] }
+                if f.kind == FRAME_BYTES_INDEF || f.kind == FRAME_TEXT_INDEF {
+                    if at >= n { fail err_eof(at) }
+                    let ib: u8 = data[at]
+                    if ib == BYTE_BREAK {
+                        at += 1u64
+                        let slen: u64 = doc.scratch.len() - f.rem
+                        let tag: u64 = if f.kind == FRAME_BYTES_INDEF { NODE_BYTES_SCRATCH } else { NODE_TEXT_SCRATCH }
+                        doc.nodes[f.node_idx.to_u64()] = TapeNode {
+                            meta: tag | (slen << 8u64),
+                            payload: f.rem,
+                        }
+                        depth -= 1u64
+                        if top_idx >= INLINE_STACK_CAP { spill.truncate(top_idx - INLINE_STACK_CAP) }
+                    } else {
+                        if items >= opts.max_items { fail err_item_limit(at, opts.max_items) }
+                        let major: u8 = ib >> 5u8
+                        let ai: u8 = ib & 0x1fu8
+                        let exp_major: u8 = if f.kind == FRAME_BYTES_INDEF { MAJOR_BYTES } else { MAJOR_TEXT }
+                        if major != exp_major || ai == AI_INDEF {
+                            fail err_invalid_chunk(at, exp_major, major)
+                        }
+                        let (clen, cstart) = decode_arg(data, at, ai, req_canon)?
+                        if clen > n - cstart { fail err_eof(at) }
+                        let cur_len: u64 = doc.scratch.len() - f.rem
+                        if clen > opts.max_string_bytes - cur_len {
+                            fail err_string_too_large(at, cur_len + clen, opts.max_string_bytes)
+                        }
+                        if exp_major == MAJOR_TEXT {
+                            check_utf8_slice(data, cstart, clen)?
+                        }
+                        if clen != 0u64 {
+                            doc.scratch.push_bytes(data[cstart..cstart + clen])
+                        }
+                        at = cstart + clen
+                        items += 1u64
+                        continue
+                    }
+                } else if (f.kind == FRAME_ARRAY_INDEF || f.kind == FRAME_MAP_INDEF) && at < n && data[at] == BYTE_BREAK {
+                    if f.kind == FRAME_MAP_INDEF && f.expect_val {
+                        fail err_odd_map(at)
+                    }
+                    at += 1u64
+                    let end_idx: u64 = doc.nodes.len()
+                    let tag: u64 = if f.kind == FRAME_ARRAY_INDEF { NODE_ARRAY } else { NODE_MAP }
+                    doc.nodes[f.node_idx.to_u64()] = TapeNode {
+                        meta: tag | (f.count << 8u64),
+                        payload: end_idx,
+                    }
+                    if track_unsorted_dups && f.kind == FRAME_MAP_INDEF {
+                        dup_nodes.truncate(f.dup_node_base)
+                        canon_keys.truncate(f.canon_base)
+                    }
+                    depth -= 1u64
+                    if top_idx >= INLINE_STACK_CAP { spill.truncate(top_idx - INLINE_STACK_CAP) }
+                } else {
+                    if (f.kind == FRAME_MAP_DEF || f.kind == FRAME_MAP_INDEF) && !f.expect_val {
+                        f.key_start = at
+                        f.key_node_idx = doc.nodes.len().to_u32()
+                        if top_idx < INLINE_STACK_CAP { stack[top_idx] = f } else { spill[top_idx - INLINE_STACK_CAP] = f }
+                    }
+                    need_item = true
+                    continue
+                }
+            } else {
+                // Parse one item header at `at`.
+                if at >= n { fail err_eof(at) }
+                let ib: u8 = data[at]
+                if ib == BYTE_BREAK { fail err_unexpected_break(at) }
+                if items >= opts.max_items { fail err_item_limit(at, opts.max_items) }
+                let major: u8 = ib >> 5u8
+                let ai: u8 = ib & 0x1fu8
+                need_item = false
+                items += 1u64
+
+                if major == MAJOR_UNSIGNED {
+                    if ai == AI_INDEF { fail err_invalid_indef(at, major) }
+                    let (v, next) = decode_arg(data, at, ai, req_canon)?
+                    doc.nodes.push(TapeNode { meta: NODE_UINT, payload: v })
+                    at = next
+                } else if major == MAJOR_NEGATIVE {
+                    if ai == AI_INDEF { fail err_invalid_indef(at, major) }
+                    let (v, next) = decode_arg(data, at, ai, req_canon)?
+                    doc.nodes.push(TapeNode { meta: NODE_NEG, payload: v })
+                    at = next
+                } else if major == MAJOR_BYTES {
+                    if ai == AI_INDEF {
+                        if !opts.allow_indefinite { fail err_indef_not_allowed(at) }
+                        if depth >= opts.max_depth { fail err_depth_limit(at, opts.max_depth) }
+                        let idx: u64 = doc.nodes.len()
+                        doc.nodes.push(TapeNode { meta: NODE_BYTES_SCRATCH, payload: doc.scratch.len() })
+                        let nf: DocFrame = DocFrame {
+                            kind: FRAME_BYTES_INDEF,
+                            expect_val: false,
+                            has_prev_key: false,
+                            node_idx: idx.to_u32(),
+                            dup_node_base: 0u64, dup_root: DUP_NONE, canon_base: 0u64,
+                            key_node_idx: 0u32,
+                            count: 0u64,
+                            rem: doc.scratch.len(),
+                            key_start: 0u64,
+                            prev_start: 0u64,
+                            prev_end: 0u64,
+                        }
+                        if depth < INLINE_STACK_CAP { stack[depth] = nf } else { spill.push(nf) }
+                        depth += 1u64
+                        at += 1u64
+                        continue
+                    }
+                    let (slen, start) = decode_arg(data, at, ai, req_canon)?
+                    if slen > opts.max_string_bytes { fail err_string_too_large(at, slen, opts.max_string_bytes) }
+                    if slen > n - start { fail err_eof(at) }
+                    doc.nodes.push(TapeNode { meta: NODE_BYTES_SPAN | (slen << 8u64), payload: start })
+                    at = start + slen
+                } else if major == MAJOR_TEXT {
+                    if ai == AI_INDEF {
+                        if !opts.allow_indefinite { fail err_indef_not_allowed(at) }
+                        if depth >= opts.max_depth { fail err_depth_limit(at, opts.max_depth) }
+                        let idx: u64 = doc.nodes.len()
+                        doc.nodes.push(TapeNode { meta: NODE_TEXT_SCRATCH, payload: doc.scratch.len() })
+                        let nf: DocFrame = DocFrame {
+                            kind: FRAME_TEXT_INDEF,
+                            expect_val: false,
+                            has_prev_key: false,
+                            node_idx: idx.to_u32(),
+                            dup_node_base: 0u64, dup_root: DUP_NONE, canon_base: 0u64,
+                            key_node_idx: 0u32,
+                            count: 0u64,
+                            rem: doc.scratch.len(),
+                            key_start: 0u64,
+                            prev_start: 0u64,
+                            prev_end: 0u64,
+                        }
+                        if depth < INLINE_STACK_CAP { stack[depth] = nf } else { spill.push(nf) }
+                        depth += 1u64
+                        at += 1u64
+                        continue
+                    }
+                    let (slen, start) = decode_arg(data, at, ai, req_canon)?
+                    if slen > opts.max_string_bytes { fail err_string_too_large(at, slen, opts.max_string_bytes) }
+                    if slen > n - start { fail err_eof(at) }
+                    check_utf8_slice(data, start, slen)?
+                    doc.nodes.push(TapeNode { meta: NODE_TEXT_SPAN | (slen << 8u64), payload: start })
+                    at = start + slen
+                } else if major == MAJOR_ARRAY {
+                    let idx: u64 = doc.nodes.len()
+                    if ai == AI_INDEF {
+                        if !opts.allow_indefinite { fail err_indef_not_allowed(at) }
+                        if depth >= opts.max_depth { fail err_depth_limit(at, opts.max_depth) }
+                        doc.nodes.push(TapeNode { meta: NODE_ARRAY, payload: idx + 1u64 })
+                        let nf: DocFrame = DocFrame {
+                            kind: FRAME_ARRAY_INDEF,
+                            expect_val: false,
+                            has_prev_key: false,
+                            node_idx: idx.to_u32(),
+                            dup_node_base: 0u64, dup_root: DUP_NONE, canon_base: 0u64,
+                            key_node_idx: 0u32,
+                            count: 0u64,
+                            rem: 0u64,
+                            key_start: 0u64,
+                            prev_start: 0u64,
+                            prev_end: 0u64,
+                        }
+                        if depth < INLINE_STACK_CAP { stack[depth] = nf } else { spill.push(nf) }
+                        depth += 1u64
+                        at += 1u64
+                        continue
+                    }
+                    let (alen, next) = decode_arg(data, at, ai, req_canon)?
+                    if alen > n - next { fail err_eof(at) }
+                    if alen > opts.max_items - items { fail err_item_limit(at, opts.max_items) }
+                    doc.nodes.push(TapeNode { meta: NODE_ARRAY | (alen << 8u64), payload: idx + 1u64 })
+                    at = next
+                    if alen > 0u64 {
+                        if depth >= opts.max_depth { fail err_depth_limit(at, opts.max_depth) }
+                        let nf: DocFrame = DocFrame {
+                            kind: FRAME_ARRAY_DEF,
+                            expect_val: false,
+                            has_prev_key: false,
+                            node_idx: idx.to_u32(),
+                            dup_node_base: 0u64, dup_root: DUP_NONE, canon_base: 0u64,
+                            key_node_idx: 0u32,
+                            count: alen,
+                            rem: alen,
+                            key_start: 0u64,
+                            prev_start: 0u64,
+                            prev_end: 0u64,
+                        }
+                        if depth < INLINE_STACK_CAP { stack[depth] = nf } else { spill.push(nf) }
+                        depth += 1u64
+                        continue
+                    }
+                } else if major == MAJOR_MAP {
+                    let idx: u64 = doc.nodes.len()
+                    if ai == AI_INDEF {
+                        if !opts.allow_indefinite { fail err_indef_not_allowed(at) }
+                        if depth >= opts.max_depth { fail err_depth_limit(at, opts.max_depth) }
+                        doc.nodes.push(TapeNode { meta: NODE_MAP, payload: idx + 1u64 })
+                        let nf: DocFrame = DocFrame {
+                            kind: FRAME_MAP_INDEF,
+                            expect_val: false,
+                            has_prev_key: false,
+                            node_idx: idx.to_u32(),
+                            dup_node_base: dup_nodes.len(), dup_root: DUP_NONE, canon_base: canon_keys.len(),
+                            key_node_idx: 0u32,
+                            count: 0u64,
+                            rem: 0u64,
+                            key_start: 0u64,
+                            prev_start: 0u64,
+                            prev_end: 0u64,
+                        }
+                        if depth < INLINE_STACK_CAP { stack[depth] = nf } else { spill.push(nf) }
+                        depth += 1u64
+                        at += 1u64
+                        continue
+                    }
+                    let (mlen, next) = decode_arg(data, at, ai, req_canon)?
+                    if mlen > ((n - next) >> 1u64) { fail err_eof(at) }
+                    if mlen > ((opts.max_items - items) >> 1u64) { fail err_item_limit(at, opts.max_items) }
+                    doc.nodes.push(TapeNode { meta: NODE_MAP | (mlen << 8u64), payload: idx + 1u64 })
+                    at = next
+                    if mlen > 0u64 {
+                        if depth >= opts.max_depth { fail err_depth_limit(at, opts.max_depth) }
+                        let nf: DocFrame = DocFrame {
+                            kind: FRAME_MAP_DEF,
+                            expect_val: false,
+                            has_prev_key: false,
+                            node_idx: idx.to_u32(),
+                            dup_node_base: dup_nodes.len(), dup_root: DUP_NONE, canon_base: canon_keys.len(),
+                            key_node_idx: 0u32,
+                            count: mlen,
+                            rem: mlen,
+                            key_start: 0u64,
+                            prev_start: 0u64,
+                            prev_end: 0u64,
+                        }
+                        if depth < INLINE_STACK_CAP { stack[depth] = nf } else { spill.push(nf) }
+                        depth += 1u64
+                        continue
+                    }
+                } else if major == MAJOR_TAG {
+                    if ai == AI_INDEF { fail err_invalid_indef(at, major) }
+                    if depth >= opts.max_depth { fail err_depth_limit(at, opts.max_depth) }
+                    let (tnum, next) = decode_arg(data, at, ai, req_canon)?
+                    let idx: u64 = doc.nodes.len()
+                    doc.nodes.push(TapeNode { meta: NODE_TAG, payload: tnum })
+                    let nf: DocFrame = DocFrame {
+                        kind: FRAME_TAG,
+                        expect_val: false,
+                        has_prev_key: false,
+                        node_idx: idx.to_u32(),
+                        dup_node_base: 0u64, dup_root: DUP_NONE, canon_base: 0u64,
+                        key_node_idx: 0u32,
+                        count: 0u64,
+                        rem: 1u64,
+                        key_start: 0u64,
+                        prev_start: 0u64,
+                        prev_end: 0u64,
+                    }
+                    if depth < INLINE_STACK_CAP { stack[depth] = nf } else { spill.push(nf) }
+                    depth += 1u64
+                    at = next
+                    need_item = true
+                    continue
+                } else {
+                    // Major type 7: simple values and IEEE 754 floats.
+                    if ai < 20u8 {
+                        doc.nodes.push(TapeNode { meta: NODE_SIMPLE, payload: ai.to_u64() })
+                        at += 1u64
+                    } else if ai == SIMPLE_FALSE {
+                        doc.nodes.push(TapeNode { meta: NODE_FALSE, payload: 0u64 })
+                        at += 1u64
+                    } else if ai == SIMPLE_TRUE {
+                        doc.nodes.push(TapeNode { meta: NODE_TRUE, payload: 0u64 })
+                        at += 1u64
+                    } else if ai == SIMPLE_NULL {
+                        doc.nodes.push(TapeNode { meta: NODE_NULL, payload: 0u64 })
+                        at += 1u64
+                    } else if ai == SIMPLE_UNDEFINED {
+                        doc.nodes.push(TapeNode { meta: NODE_UNDEFINED, payload: 0u64 })
+                        at += 1u64
+                    } else if ai == AI_UINT8 {
+                        if n - at < 2u64 { fail err_eof(at) }
+                        let v: u8 = data[at + 1u64]
+                        if v < 32u8 { fail err_invalid_simple(at, v) }
+                        doc.nodes.push(TapeNode { meta: NODE_SIMPLE, payload: v.to_u64() })
+                        at += 2u64
+                    } else if ai == AI_UINT16 {
+                        if n - at < 3u64 { fail err_eof(at) }
+                        let bits: u16 = std.bytes.load_u16_be(data, at + 1u64)
+                        if req_canon && !f16_is_canonical(bits) { fail err_non_canonical_float(at) }
+                        doc.nodes.push(TapeNode { meta: NODE_FLOAT16, payload: bits.to_u64() })
+                        at += 3u64
+                    } else if ai == AI_UINT32 {
+                        if n - at < 5u64 { fail err_eof(at) }
+                        let bits: u32 = std.bytes.load_u32_be(data, at + 1u64)
+                        if req_canon && !f32_is_canonical(std.f32.from_bits(bits)) { fail err_non_canonical_float(at) }
+                        doc.nodes.push(TapeNode { meta: NODE_FLOAT32, payload: bits.to_u64() })
+                        at += 5u64
+                    } else if ai == AI_UINT64 {
+                        if n - at < 9u64 { fail err_eof(at) }
+                        let bits: u64 = std.bytes.load_u64_be(data, at + 1u64)
+                        if req_canon && !f64_is_canonical(std.f64.from_bits(bits)) { fail err_non_canonical_float(at) }
+                        doc.nodes.push(TapeNode { meta: NODE_FLOAT64, payload: bits })
+                        at += 9u64
+                    } else {
+                        fail err_reserved_ai(at, ai)
+                    }
+                }
+            }
+
+            // Unwind any completed parent containers/tags and patch their end_idx.
+            while depth > 0u64 {
+                let p_idx: u64 = depth - 1u64
+                let pf: DocFrame = if p_idx < INLINE_STACK_CAP { stack[p_idx] } else { spill[p_idx - INLINE_STACK_CAP] }
+                if pf.kind == FRAME_TAG {
+                    let end_idx: u64 = doc.nodes.len()
+                    let tn: TapeNode = doc.nodes[pf.node_idx.to_u64()]
+                    doc.nodes[pf.node_idx.to_u64()] = TapeNode {
+                        meta: NODE_TAG | (end_idx << 8u64),
+                        payload: tn.payload,
+                    }
+                    depth -= 1u64
+                    if p_idx >= INLINE_STACK_CAP { spill.truncate(p_idx - INLINE_STACK_CAP) }
+                } else if pf.kind == FRAME_ARRAY_DEF {
+                    pf.rem -= 1u64
+                    if pf.rem == 0u64 {
+                        let end_idx: u64 = doc.nodes.len()
+                        doc.nodes[pf.node_idx.to_u64()] = TapeNode {
+                            meta: NODE_ARRAY | (pf.count << 8u64),
+                            payload: end_idx,
+                        }
+                        depth -= 1u64
+                        if p_idx >= INLINE_STACK_CAP { spill.truncate(p_idx - INLINE_STACK_CAP) }
+                    } else {
+                        if p_idx < INLINE_STACK_CAP { stack[p_idx] = pf } else { spill[p_idx - INLINE_STACK_CAP] = pf }
+                        break
+                    }
+                } else if pf.kind == FRAME_ARRAY_INDEF {
+                    pf.count += 1u64
+                    if p_idx < INLINE_STACK_CAP { stack[p_idx] = pf } else { spill[p_idx - INLINE_STACK_CAP] = pf }
+                    break
+                } else if pf.kind == FRAME_MAP_DEF || pf.kind == FRAME_MAP_INDEF {
+                    if !pf.expect_val {
+                        let ks: u64 = pf.key_start
+                        let ke: u64 = at
+                        if req_sorted {
+                            if pf.has_prev_key {
+                                let ord: Ordering = std.bytes.cmp(data[pf.prev_start..pf.prev_end], data[ks..ke])
+                                if ord is Ordering.Equal { fail err_duplicate_key(ks) }
+                                if ord is Ordering.Greater { fail err_unsorted_keys(ks) }
+                            }
+                            pf.prev_start = ks
+                            pf.prev_end = ke
+                            pf.has_prev_key = true
+                        }
+                        // A 1-entry definite map cannot have duplicate keys.
+                        if track_unsorted_dups && !(pf.kind == FRAME_MAP_DEF && pf.count <= 1u64) {
+                            let c_off: u64 = canon_keys.len()
+                            if !try_append_canonical_scalar(data[ks..ke], mut canon_keys) {
+                                let cur_id: NodeId = NodeId { raw: pf.key_node_idx }
+                                canon_enc.clear()
+                                det_scratch.clear()
+                                doc_encode_det_with_scratch(doc, cur_id, data, mut canon_enc, mut det_scratch)?
+                                canon_keys.push_bytes(canon_enc.view_of())
+                            }
+                            let c_end: u64 = canon_keys.len()
+                            let .Some(new_root) = dup_insert(mut dup_nodes, pf.dup_root, canon_keys.view_of(), c_off, c_end) else {
+                                fail err_duplicate_key(ks)
+                            }
+                            pf.dup_root = new_root
+                        }
+                        pf.expect_val = true
+                        if p_idx < INLINE_STACK_CAP { stack[p_idx] = pf } else { spill[p_idx - INLINE_STACK_CAP] = pf }
+                        break
+                    } else {
+                        pf.expect_val = false
+                        if pf.kind == FRAME_MAP_DEF {
+                            pf.rem -= 1u64
+                            if pf.rem == 0u64 {
+                                let end_idx: u64 = doc.nodes.len()
+                                doc.nodes[pf.node_idx.to_u64()] = TapeNode {
+                                    meta: NODE_MAP | (pf.count << 8u64),
+                                    payload: end_idx,
+                                }
+                                if track_unsorted_dups {
+                                    dup_nodes.truncate(pf.dup_node_base)
+                                    canon_keys.truncate(pf.canon_base)
+                                }
+                                depth -= 1u64
+                                if p_idx >= INLINE_STACK_CAP { spill.truncate(p_idx - INLINE_STACK_CAP) }
+                                continue
+                            }
+                        } else {
+                            pf.count += 1u64
+                        }
+                        if p_idx < INLINE_STACK_CAP { stack[p_idx] = pf } else { spill[p_idx - INLINE_STACK_CAP] = pf }
+                        break
+                    }
+                } else {
+                    break
+                }
+            }
+        }
+
+        if !opts.allow_trailing && at < n {
+            fail err_trailing(at)
+        }
+        doc.consumed = at
+    }
+    if res is .Err(e) {
+        doc.nodes.clear()
+        doc.scratch.clear()
+        doc.src_len = 0u64
+        doc.consumed = 0u64
+        fail e
+    }
+}
+
+/// Number of input bytes consumed by the last successful parse (useful with `allow_trailing`).
+@inline(always)
+pub fn Doc.consumed_bytes(doc: Doc) -> u64 { doc.consumed }
+
+/// Number of tape nodes stored in `doc`.
+@inline(always)
+pub fn Doc.node_count(doc: Doc) -> u64 { doc.nodes.len() }
+
+/// True when `doc` has no parsed root node.
+@inline(always)
+pub fn Doc.is_empty(doc: Doc) -> bool { doc.nodes.len() == 0u64 }
+
+/// Root node id (index 0).
+@inline(always)
+pub fn Doc.root(doc: Doc) -> NodeId {
+    let _ = doc.nodes.len()
+    NodeId { raw: 0u32 }
+}
+
+/// Returns the [[Kind]] of node `id`, or `.Null` if out of range.
+@inline
+pub fn Doc.kind(doc: Doc, id: NodeId) -> Kind {
+    let i: u64 = id.raw.to_u64()
+    if i >= doc.nodes.len() { return .Null }
+    match doc.nodes[i].meta & NODE_TAG_MASK {
+        0 => .Unsigned,
+        1 => .Negative,
+        2 | 3 => .Bytes,
+        4 | 5 => .Text,
+        6 => .Array,
+        7 => .Map,
+        8 => .Tag,
+        9 | 10 => .Bool,
+        11 => .Null,
+        12 => .Undefined,
+        13 => .Simple,
+        14 => .Float16,
+        15 => .Float32,
+        _ => .Float64,
+    }
+}
+
+/// Returns the tape index immediately past the subtree rooted at `id` in `O(1)`.
+@inline(always)
+pub fn Doc.subtree_end(doc: Doc, id: NodeId) -> u64 {
+    let i: u64 = id.raw.to_u64()
+    if i >= doc.nodes.len() { return doc.nodes.len() }
+    let tn: TapeNode = doc.nodes[i]
+    let tag: u64 = tn.meta & NODE_TAG_MASK
+    if tag == NODE_ARRAY || tag == NODE_MAP {
+        tn.payload
+    } else if tag == NODE_TAG {
+        tn.meta >> 8u64
+    } else {
+        i + 1u64
+    }
+}
+
+/// Returns the next sibling [[NodeId]] after `id` in `O(1)`.
+@inline(always)
+pub fn Doc.next_sibling(doc: Doc, id: NodeId) -> NodeId {
+    NodeId { raw: doc.subtree_end(id).to_u32() }
+}
+
+/// Element count for arrays, pair count for maps, byte length for byte/text strings, else 0.
+@inline(always)
+pub fn Doc.len(doc: Doc, id: NodeId) -> u64 {
+    let i: u64 = id.raw.to_u64()
+    if i >= doc.nodes.len() { return 0u64 }
+    let tn: TapeNode = doc.nodes[i]
+    let tag: u64 = tn.meta & NODE_TAG_MASK
+    if tag == NODE_BYTES_SPAN || tag == NODE_BYTES_SCRATCH || tag == NODE_TEXT_SPAN || tag == NODE_TEXT_SCRATCH || tag == NODE_ARRAY || tag == NODE_MAP {
+        tn.meta >> 8u64
+    } else {
+        0u64
+    }
+}
+
+/// Unsigned 64-bit integer value if `id` is major type 0.
+@inline(always)
+pub fn Doc.as_u64(doc: Doc, id: NodeId) -> Option<u64> {
+    let i: u64 = id.raw.to_u64()
+    if i >= doc.nodes.len() { return .None }
+    let tn: TapeNode = doc.nodes[i]
+    if (tn.meta & NODE_TAG_MASK) == NODE_UINT { .Some(tn.payload) } else { .None }
+}
+
+/// Negative integer argument `n` (value `-1 - n`) if `id` is major type 1.
+@inline(always)
+pub fn Doc.as_neg(doc: Doc, id: NodeId) -> Option<u64> {
+    let i: u64 = id.raw.to_u64()
+    if i >= doc.nodes.len() { return .None }
+    let tn: TapeNode = doc.nodes[i]
+    if (tn.meta & NODE_TAG_MASK) == NODE_NEG { .Some(tn.payload) } else { .None }
+}
+
+/// Signed 64-bit integer if `id` is major type 0 or 1 and fits in `i64`.
+@inline
+@overflow(wrap)
+pub fn Doc.as_i64(doc: Doc, id: NodeId) -> Option<i64> {
+    let i: u64 = id.raw.to_u64()
+    if i >= doc.nodes.len() { return .None }
+    let tn: TapeNode = doc.nodes[i]
+    let tag: u64 = tn.meta & NODE_TAG_MASK
+    if tag == NODE_UINT && tn.payload <= 0x7fff_ffff_ffff_ffffu64 {
+        .Some(tn.payload.to_i64())
+    } else if tag == NODE_NEG && tn.payload <= 0x7fff_ffff_ffff_ffffu64 {
+        .Some((tn.payload ^ 0xffff_ffff_ffff_ffffu64).to_i64())
+    } else {
+        .None
+    }
+}
+
+/// Boolean value if `id` is `false` or `true`.
+@inline(always)
+pub fn Doc.as_bool(doc: Doc, id: NodeId) -> Option<bool> {
+    let i: u64 = id.raw.to_u64()
+    if i >= doc.nodes.len() { return .None }
+    let tag: u64 = doc.nodes[i].meta & NODE_TAG_MASK
+    if tag == NODE_FALSE { .Some(false) } else if tag == NODE_TRUE { .Some(true) } else { .None }
+}
+
+/// True iff `id` is CBOR `null`.
+@inline(always)
+pub fn Doc.is_null(doc: Doc, id: NodeId) -> bool {
+    let i: u64 = id.raw.to_u64()
+    i < doc.nodes.len() && (doc.nodes[i].meta & NODE_TAG_MASK) == NODE_NULL
+}
+
+/// True iff `id` is CBOR `undefined`.
+@inline(always)
+pub fn Doc.is_undefined(doc: Doc, id: NodeId) -> bool {
+    let i: u64 = id.raw.to_u64()
+    i < doc.nodes.len() && (doc.nodes[i].meta & NODE_TAG_MASK) == NODE_UNDEFINED
+}
+
+/// Simple value byte if `id` is an unassigned simple value.
+@inline(always)
+pub fn Doc.as_simple(doc: Doc, id: NodeId) -> Option<u8> {
+    let i: u64 = id.raw.to_u64()
+    if i >= doc.nodes.len() { return .None }
+    let tn: TapeNode = doc.nodes[i]
+    if (tn.meta & NODE_TAG_MASK) == NODE_SIMPLE { .Some(tn.payload.to_u8()) } else { .None }
+}
+
+/// Raw binary16 bits if `id` is a 16-bit float.
+@inline(always)
+pub fn Doc.as_f16_bits(doc: Doc, id: NodeId) -> Option<u16> {
+    let i: u64 = id.raw.to_u64()
+    if i >= doc.nodes.len() { return .None }
+    let tn: TapeNode = doc.nodes[i]
+    if (tn.meta & NODE_TAG_MASK) == NODE_FLOAT16 { .Some(tn.payload.to_u16()) } else { .None }
+}
+
+/// `f32` value if `id` is a 16-bit or 32-bit float.
+@inline(always)
+pub fn Doc.as_f32(doc: Doc, id: NodeId) -> Option<f32> {
+    let i: u64 = id.raw.to_u64()
+    if i >= doc.nodes.len() { return .None }
+    let tn: TapeNode = doc.nodes[i]
+    let tag: u64 = tn.meta & NODE_TAG_MASK
+    if tag == NODE_FLOAT16 { .Some(f16_to_f32(tn.payload.to_u16())) }
+    else if tag == NODE_FLOAT32 { .Some(std.f32.from_bits(tn.payload.to_u32())) }
+    else { .None }
+}
+
+/// `f64` value if `id` is any IEEE 754 float (f16, f32, or f64).
+@inline(always)
+pub fn Doc.as_f64(doc: Doc, id: NodeId) -> Option<f64> {
+    let i: u64 = id.raw.to_u64()
+    if i >= doc.nodes.len() { return .None }
+    let tn: TapeNode = doc.nodes[i]
+    let tag: u64 = tn.meta & NODE_TAG_MASK
+    if tag == NODE_FLOAT16 { .Some(f16_to_f64(tn.payload.to_u16())) }
+    else if tag == NODE_FLOAT32 { .Some(std.f32.from_bits(tn.payload.to_u32()).to_f64()) }
+    else if tag == NODE_FLOAT64 { .Some(std.f64.from_bits(tn.payload)) }
+    else { .None }
+}
+
+/// Zero-copy borrowed byte slice for a byte-string node (into `data` for definite strings or
+/// `doc`'s internal scratch buffer for assembled indefinite strings).
+@inline
+pub fn Doc.as_bytes(doc: Doc, id: NodeId, data: [u8]) -> Option<[u8]> from { doc, data } {
+    let i: u64 = id.raw.to_u64()
+    if i >= doc.nodes.len() { return .None }
+    let tn: TapeNode = doc.nodes[i]
+    let tag: u64 = tn.meta & NODE_TAG_MASK
+    let slen: u64 = tn.meta >> 8u64
+    let start: u64 = tn.payload
+    if tag == NODE_BYTES_SPAN {
+        if start <= data.len && slen <= data.len - start {
+            .Some(data[start..start + slen])
+        } else {
+            .None
+        }
+    } else if tag == NODE_BYTES_SCRATCH {
+        let sb: [u8] = doc.scratch.view_of()
+        if start <= sb.len && slen <= sb.len - start {
+            .Some(sb[start..start + slen])
+        } else {
+            .None
+        }
+    } else {
+        .None
+    }
+}
+
+/// Zero-copy borrowed validated UTF-8 slice for a text-string node.
+@inline
+pub fn Doc.as_str_bytes(doc: Doc, id: NodeId, data: [u8]) -> Option<[u8]> from { doc, data } {
+    let i: u64 = id.raw.to_u64()
+    if i >= doc.nodes.len() { return .None }
+    let tn: TapeNode = doc.nodes[i]
+    let tag: u64 = tn.meta & NODE_TAG_MASK
+    let slen: u64 = tn.meta >> 8u64
+    let start: u64 = tn.payload
+    if tag == NODE_TEXT_SPAN {
+        if start <= data.len && slen <= data.len - start {
+            .Some(data[start..start + slen])
+        } else {
+            .None
+        }
+    } else if tag == NODE_TEXT_SCRATCH {
+        let sb: [u8] = doc.scratch.view_of()
+        if start <= sb.len && slen <= sb.len - start {
+            .Some(sb[start..start + slen])
+        } else {
+            .None
+        }
+    } else {
+        .None
+    }
+}
+
+/// Copies a text-string node into an owned `str`.
+@inline
+pub fn Doc.as_str(doc: Doc, id: NodeId, data: [u8]) -> Option<str> {
+    let .Some(bytes) = doc.as_str_bytes(id, data) else { return .None }
+    try { .Some(std.bytes.to_str(bytes)?) } catch { std.Malformed { .. } => .None }
+}
+
+/// Tag number if `id` is a semantic tag (major type 6).
+@inline(always)
+pub fn Doc.tag_number(doc: Doc, id: NodeId) -> Option<u64> {
+    let i: u64 = id.raw.to_u64()
+    if i >= doc.nodes.len() { return .None }
+    let tn: TapeNode = doc.nodes[i]
+    if (tn.meta & NODE_TAG_MASK) == NODE_TAG { .Some(tn.payload) } else { .None }
+}
+
+/// The child node wrapped by semantic tag `id`.
+@inline(always)
+pub fn Doc.tag_child(doc: Doc, id: NodeId) -> Option<NodeId> {
+    let i: u64 = id.raw.to_u64()
+    if i + 1u64 >= doc.nodes.len() { return .None }
+    if (doc.nodes[i].meta & NODE_TAG_MASK) == NODE_TAG {
+        .Some(NodeId { raw: (i + 1u64).to_u32() })
+    } else {
+        .None
+    }
+}
+
+/// Forward iterator over the direct elements of an array node.
+@derive(Copy)
+pub struct ArrayIter {
+    priv cur: u64
+    priv end: u64
+}
+
+/// Starts an iterator over the elements of array node `id` (empty iterator if not an array).
+@inline(always)
+pub fn Doc.array_iter(doc: Doc, id: NodeId) -> ArrayIter {
+    let i: u64 = id.raw.to_u64()
+    if i >= doc.nodes.len() || (doc.nodes[i].meta & NODE_TAG_MASK) != NODE_ARRAY {
+        return ArrayIter { cur: 0u64, end: 0u64 }
+    }
+    ArrayIter { cur: i + 1u64, end: doc.nodes[i].payload }
+}
+
+/// Advances `it`, returning the next element's [[NodeId]].
+@inline(always)
+pub fn ArrayIter.next(mut it: ArrayIter, doc: Doc) -> Option<NodeId> {
+    if it.cur >= it.end { return .None }
+    let id: NodeId = NodeId { raw: it.cur.to_u32() }
+    it.cur = doc.subtree_end(id)
+    .Some(id)
+}
+
+/// Forward iterator over the `(key, value)` pairs of a map node.
+@derive(Copy)
+pub struct MapIter {
+    priv cur: u64
+    priv end: u64
+}
+
+/// Starts an iterator over the `(key, value)` pairs of map node `id` (empty if not a map).
+@inline(always)
+pub fn Doc.map_iter(doc: Doc, id: NodeId) -> MapIter {
+    let i: u64 = id.raw.to_u64()
+    if i >= doc.nodes.len() || (doc.nodes[i].meta & NODE_TAG_MASK) != NODE_MAP {
+        return MapIter { cur: 0u64, end: 0u64 }
+    }
+    MapIter { cur: i + 1u64, end: doc.nodes[i].payload }
+}
+
+/// Advances `it`, returning the next `(key_id, value_id)` pair.
+@inline(always)
+pub fn MapIter.next(mut it: MapIter, doc: Doc) -> Option<(NodeId, NodeId)> {
+    if it.cur >= it.end { return .None }
+    let k: NodeId = NodeId { raw: it.cur.to_u32() }
+    let v_idx: u64 = doc.subtree_end(k)
+    if v_idx >= it.end { return .None }
+    let v: NodeId = NodeId { raw: v_idx.to_u32() }
+    it.cur = doc.subtree_end(v)
+    .Some((k, v))
+}
+
+/// Looks up the first entry in map `id` whose text key equals `key`.
+pub fn Doc.get_text(doc: Doc, id: NodeId, data: [u8], key: str) -> Option<NodeId> {
+    let kb: [u8] = key
+    let it: MapIter = doc.map_iter(id)
+    while it.next(doc) is .Some(pair) {
+        if doc.as_str_bytes(pair.0, data) is .Some(eb) {
+            if std.bytes.eq(eb, kb) { return .Some(pair.1) }
+        }
+    }
+    .None
+}
+
+/// Looks up the first entry in map `id` whose unsigned integer key equals `key`.
+pub fn Doc.get_u64(doc: Doc, id: NodeId, key: u64) -> Option<NodeId> {
+    let it: MapIter = doc.map_iter(id)
+    while it.next(doc) is .Some(pair) {
+        if doc.as_u64(pair.0) is .Some(k) {
+            if k == key { return .Some(pair.1) }
+        }
+    }
+    .None
+}
+
+@cold
+priv fn encode_node_rare(doc: Doc, tn: TapeNode, tag: u64, mut enc: Encoder) {
+    match tag {
+        3 => {
+            let slen: u64 = tn.meta >> 8u64
+            let sb: [u8] = doc.scratch.view_of()
+            push_head_and_slice(mut enc.out, 0x40u8, sb[tn.payload..tn.payload + slen])
+        },
+        5 => {
+            let slen: u64 = tn.meta >> 8u64
+            let sb: [u8] = doc.scratch.view_of()
+            push_head_and_slice(mut enc.out, 0x60u8, sb[tn.payload..tn.payload + slen])
+        },
+        8 => push_head(mut enc.out, 0xc0u8, tn.payload),
+        12 => enc.out.push_byte(0xf7u8),
+        13 => {
+            let v: u8 = tn.payload.to_u8()
+            if v < 24u8 { enc.out.push_byte(0xe0u8 | v) }
+            else { enc.out.push_u16_be(0xf800u16 | v.to_u16()) }
+        },
+        14 => enc.f16_bits(tn.payload.to_u16()),
+        _ => enc.f32(std.f32.from_bits(tn.payload.to_u32())),
+    }
+}
+
+/// Encodes `doc` (starting at `id`) into `enc` using minimal integers, definite containers,
+/// and original float widths (preserving wire float widths from `doc`).
+@overflow(wrap)
+pub fn Doc.encode_node_into(doc: Doc, id: NodeId, data: [u8], mut enc: Encoder) {
+    let i: u64 = id.raw.to_u64()
+    let total: u64 = doc.nodes.len()
+    if i >= total { return }
+    let end: u64 = doc.subtree_end(id)
+    let nodes: [TapeNode] = doc.nodes.view_of()[0..end]
+    let dlen: u64 = data.len
+    let cur: u64 = i
+    while cur < end {
+        let tn: TapeNode = nodes[cur]
+        let tag: u64 = tn.meta & NODE_TAG_MASK
+        if tag == NODE_UINT {
+            push_head(mut enc.out, 0x00u8, tn.payload)
+        } else if tag == NODE_TEXT_SPAN {
+            let slen: u64 = tn.meta >> 8u64
+            if tn.payload <= dlen && slen <= dlen - tn.payload {
+                push_head_and_slice(mut enc.out, 0x60u8, data[tn.payload..tn.payload + slen])
+            } else {
+                enc.out.push_byte(0x60u8)
+            }
+        } else if tag == NODE_FLOAT64 {
+            if enc.out.cap() - enc.out.len() < 9u64 { enc.out.reserve(9u64) }
+            enc.out.push_byte(0xfbu8)
+            enc.out.push_u64_be(tn.payload)
+        } else if tag == NODE_NEG {
+            push_head(mut enc.out, 0x20u8, tn.payload)
+        } else if tag == NODE_MAP {
+            push_head(mut enc.out, 0xa0u8, tn.meta >> 8u64)
+        } else if tag == NODE_ARRAY {
+            push_head(mut enc.out, 0x80u8, tn.meta >> 8u64)
+        } else if tag == NODE_BYTES_SPAN {
+            let slen: u64 = tn.meta >> 8u64
+            if tn.payload <= dlen && slen <= dlen - tn.payload {
+                push_head_and_slice(mut enc.out, 0x40u8, data[tn.payload..tn.payload + slen])
+            } else {
+                enc.out.push_byte(0x40u8)
+            }
+        } else if tag == NODE_TRUE {
+            enc.out.push_byte(0xf5u8)
+        } else if tag == NODE_FALSE {
+            enc.out.push_byte(0xf4u8)
+        } else if tag == NODE_NULL {
+            enc.out.push_byte(0xf6u8)
+        } else {
+            encode_node_rare(doc, tn, tag, mut enc)
+        }
+        cur += 1u64
+    }
+}
+
+/// Encodes the entire `doc` into a fresh `Vec<u8>`.
+pub fn Doc.encode(doc: Doc, data: [u8]) -> Vec<u8> {
+    let enc: Encoder = Encoder.with_capacity(doc.src_len)
+    if !doc.is_empty() {
+        doc.encode_node_into(doc.root(), data, mut enc)
+    }
+    enc.finish()
+}
+
+/// Key span record for in-place sorting of deterministic CBOR map keys.
+/// `prefix` stores the first up to 8 bytes of the encoded key in big-endian order (zero-padded
+/// on the right), enabling single-instruction bytewise lexicographic comparisons for common keys.
+@derive(Copy)
+@repr(C)
+priv struct DetKeyEntry {
+    priv prefix: u64
+    priv key_off: u32
+    priv key_len: u32
+    priv val_idx: u32
+    priv _pad: u32
+}
+
+priv const DET_KEY_SPAN_MAX: u64 = 0xFFFF_FFFFu64
+
+/// Builds the 8-byte big-endian lexicographic prefix for `buf[off..off + len]`.
+@inline(always)
+@overflow(wrap)
+priv fn key_prefix_be(buf: [u8], off: u64, len: u64) -> u64 {
+    if len >= 8u64 {
+        return std.bytes.load_u64_be(buf, off)
+    }
+    let acc: u64 = 0u64
+    let i: u64 = 0u64
+    let shift: u64 = 56u64
+    while i < len {
+        acc = acc | (buf[off + i].to_u64() << shift)
+        i += 1u64
+        shift -= 8u64
+    }
+    acc
+}
+
+/// Compares two `DetKeyEntry` slices inside `buf` bytewise lexicographically (RFC 8949 §4.2.1).
+@inline(always)
+@overflow(wrap)
+priv fn cmp_det_key(buf: [u8], a: DetKeyEntry, b: DetKeyEntry) -> Ordering {
+    if a.prefix < b.prefix { return Ordering.Less }
+    if a.prefix > b.prefix { return Ordering.Greater }
+    if a.key_len <= 8u32 && b.key_len <= 8u32 {
+        if a.key_len < b.key_len { return Ordering.Less }
+        if a.key_len > b.key_len { return Ordering.Greater }
+        return Ordering.Equal
+    }
+    let ao: u64 = a.key_off.to_u64()
+    let al: u64 = a.key_len.to_u64()
+    let bo: u64 = b.key_off.to_u64()
+    let bl: u64 = b.key_len.to_u64()
+    std.bytes.cmp(buf[ao + 8u64..ao + al], buf[bo + 8u64..bo + bl])
+}
+
+/// Reusable scratch buffers shared across all maps during one deterministic encoding pass.
+priv struct DetScratch {
+    priv key_enc: Encoder
+    priv entries: Vec<DetKeyEntry>
+    priv frames: Vec<DetEncFrame>
+    priv key_bufs: Vec<Encoder>
+}
+
+priv const DET_SPAN: u8 = 0u8
+priv const DET_MAP_KEY: u8 = 1u8
+priv const DET_MAP_EMIT: u8 = 2u8
+
+@derive(Copy)
+priv struct DetEncFrame {
+    priv kind: u8
+    priv pending_key: bool
+    priv val_idx: u32
+    priv target: u64
+    priv cur: u64
+    priv end: u64
+    priv key_base: u64
+    priv ent_base: u64
+    priv koff: u64
+}
+
+priv fn DetScratch.new() -> DetScratch {
+    DetScratch {
+        key_enc: Encoder.with_capacity(256u64),
+        entries: Vec.with_capacity<DetKeyEntry>(32u64),
+        frames: Vec.new<DetEncFrame>(),
+        key_bufs: Vec.new<Encoder>(),
+    }
+}
+
+priv fn DetScratch.empty() -> DetScratch {
+    DetScratch {
+        key_enc: Encoder.new(),
+        entries: Vec.new<DetKeyEntry>(),
+        frames: Vec.new<DetEncFrame>(),
+        key_bufs: Vec.new<Encoder>(),
+    }
+}
+
+priv fn DetScratch.clear(mut s: DetScratch) {
+    s.key_enc.clear()
+    s.entries.clear()
+    s.frames.clear()
+    s.key_bufs.clear()
+}
+
+/// Sorts `entries[base..end]` by bytewise lexicographic order of their encoded keys in `buf`.
+/// Uses insertion sort for small maps (`<= 24`) and bottom-up heapsort for larger maps so
+/// worst-case time is guaranteed `O(n log n)` with zero recursion.
+priv fn sort_det_keys_range(mut entries: Vec<DetKeyEntry>, base: u64, end: u64, buf: [u8]) {
+    let n: u64 = end - base
+    if n <= 1u64 { return }
+    if n <= 24u64 {
+        for i in (base + 1u64)..end {
+            let cur: DetKeyEntry = entries[i]
+            let j: u64 = i
+            while j > base && (cmp_det_key(buf, cur, entries[j - 1u64]) is Ordering.Less) {
+                entries[j] = entries[j - 1u64]
+                j -= 1u64
+            }
+            entries[j] = cur
+        }
+        return
+    }
+    let start: u64 = n >> 1u64
+    while start > 0u64 {
+        start -= 1u64
+        sift_down_det(mut entries, base, buf, start, n)
+    }
+    let len: u64 = n
+    while len > 1u64 {
+        len -= 1u64
+        let tmp: DetKeyEntry = entries[base]
+        entries[base] = entries[base + len]
+        entries[base + len] = tmp
+        sift_down_det(mut entries, base, buf, 0u64, len)
+    }
+}
+
+priv fn sift_down_det(mut entries: Vec<DetKeyEntry>, base: u64, buf: [u8], root0: u64, len: u64) {
+    let root: u64 = root0
+    loop {
+        let left: u64 = (root << 1u64) + 1u64
+        if left >= len { break }
+        let largest: u64 = root
+        if cmp_det_key(buf, entries[base + largest], entries[base + left]) is Ordering.Less {
+            largest = left
+        }
+        let right: u64 = left + 1u64
+        if right < len && (cmp_det_key(buf, entries[base + largest], entries[base + right]) is Ordering.Less) {
+            largest = right
+        }
+        if largest == root { break }
+        let tmp: DetKeyEntry = entries[base + root]
+        entries[base + root] = entries[base + largest]
+        entries[base + largest] = tmp
+        root = largest
+    }
+}
+
+priv fn doc_encode_det_scan(doc: Doc, start: u64, end: u64, data: [u8], mut enc: Encoder) -> u64 {
+    let cur: u64 = start
+    while cur < end {
+        let tn: TapeNode = doc.nodes[cur]
+        let tag: u64 = tn.meta & NODE_TAG_MASK
+        match tag {
+            0 => enc.u64(tn.payload),
+            1 => enc.neg(tn.payload),
+            4 => {
+                let slen: u64 = tn.meta >> 8u64
+                if tn.payload <= data.len && slen <= data.len - tn.payload {
+                    push_head_and_slice(mut enc.out, 0x60u8, data[tn.payload..tn.payload + slen])
+                } else {
+                    enc.out.push_byte(0x60u8)
+                }
+            },
+            6 => enc.array(tn.meta >> 8u64),
+            7 => {
+                let pc: u64 = tn.meta >> 8u64
+                if pc >= 2u64 { return cur }
+                enc.map(pc)
+            },
+            8 => enc.tag(tn.payload),
+            9 => enc.out.push_byte(0xf4u8),
+            10 => enc.out.push_byte(0xf5u8),
+            11 => enc.out.push_byte(0xf6u8),
+            _ => doc_encode_det_rare(doc, tn, tag, data, mut enc),
+        }
+        cur += 1u64
+    }
+    cur
+}
+
+priv fn doc_encode_det_with_scratch(
+    doc: Doc,
+    id: NodeId,
+    data: [u8],
+    mut enc: Encoder,
+    mut scratch: DetScratch,
+) fails { Error } {
+    let i: u64 = id.raw.to_u64()
+    if i >= doc.nodes.len() { return }
+    let root_end: u64 = doc.subtree_end(id)
+    if root_end > DET_KEY_SPAN_MAX {
+        fail err_item_limit(0u64, DET_KEY_SPAN_MAX)
+    }
+    let first_stop: u64 = doc_encode_det_scan(doc, i, root_end, data, mut enc)
+    if first_stop >= root_end { return }
+    let init_frames: u64 = scratch.frames.len()
+    let init_keys: u64 = scratch.key_enc.len()
+    let init_entries: u64 = scratch.entries.len()
+    let init_bufs: u64 = scratch.key_bufs.len()
+    scratch.frames.push(DetEncFrame {
+        kind: DET_SPAN,
+        pending_key: false,
+        val_idx: 0u32,
+        target: 0u64,
+        cur: first_stop,
+        end: root_end,
+        key_base: 0u64,
+        ent_base: 0u64,
+        koff: 0u64,
+    })
+    while scratch.frames.len() > init_frames {
+        let top: u64 = scratch.frames.len() - 1u64
+        let f: DetEncFrame = scratch.frames[top]
+        scratch.frames.truncate(top)
+        if f.kind == DET_SPAN {
+            let stop: u64 = if f.target == 0u64 {
+                doc_encode_det_scan(doc, f.cur, f.end, data, mut enc)
+            } else {
+                doc_encode_det_scan(doc, f.cur, f.end, data, mut scratch.key_bufs[f.target - 1u64])
+            }
+            if stop >= f.end { continue }
+            let mtn: TapeNode = doc.nodes[stop]
+            let pc: u64 = mtn.meta >> 8u64
+            let mend: u64 = mtn.payload
+            if mend > f.end { mend = f.end }
+            if mend < f.end {
+                scratch.frames.push(DetEncFrame {
+                    kind: DET_SPAN,
+                    pending_key: false,
+                    val_idx: 0u32,
+                    target: f.target,
+                    cur: mend,
+                    end: f.end,
+                    key_base: 0u64,
+                    ent_base: 0u64,
+                    koff: 0u64,
+                })
+            }
+            if f.target == 0u64 { enc.map(pc) } else { scratch.key_bufs[f.target - 1u64].map(pc) }
+            scratch.frames.push(DetEncFrame {
+                kind: DET_MAP_KEY,
+                pending_key: false,
+                val_idx: 0u32,
+                target: f.target,
+                cur: stop + 1u64,
+                end: mend,
+                key_base: scratch.key_enc.len(),
+                ent_base: scratch.entries.len(),
+                koff: 0u64,
+            })
+        } else if f.kind == DET_MAP_KEY {
+            if f.pending_key {
+                let buf_idx: u64 = scratch.key_bufs.len() - 1u64
+                let kb: [u8] = scratch.key_bufs[buf_idx].view_of()
+                scratch.key_enc.raw(kb)
+                // Drops the popped Encoder immediately instead of retaining O(depth) inactive key buffers.
+                scratch.key_bufs.truncate(buf_idx)
+                let klen: u64 = scratch.key_enc.len() - f.koff
+                let pfx: u64 = key_prefix_be(scratch.key_enc.view_of(), f.koff, klen)
+                if f.koff > DET_KEY_SPAN_MAX || klen > DET_KEY_SPAN_MAX {
+                    let total: u64 = scratch.key_enc.len()
+                    scratch.entries.truncate(init_entries)
+                    scratch.key_enc.out.truncate(init_keys)
+                    scratch.frames.truncate(init_frames)
+                    scratch.key_bufs.truncate(init_bufs)
+                    fail err_input_too_large(total, DET_KEY_SPAN_MAX)
+                }
+                scratch.entries.push(DetKeyEntry {
+                    prefix: pfx,
+                    key_off: f.koff.to_u32(),
+                    key_len: klen.to_u32(),
+                    val_idx: f.val_idx,
+                    _pad: 0u32,
+                })
+                f.pending_key = false
+            }
+            let paused: bool = false
+            while f.cur < f.end {
+                let k_idx: u64 = f.cur
+                let k_end: u64 = doc.subtree_end(NodeId { raw: k_idx.to_u32() })
+                if k_end <= k_idx || k_end >= f.end { break }
+                let v_end: u64 = doc.subtree_end(NodeId { raw: k_end.to_u32() })
+                if v_end <= k_end { break }
+                f.cur = v_end
+                let koff: u64 = scratch.key_enc.len()
+                let ktn: TapeNode = doc.nodes[k_idx]
+                let ktag: u64 = ktn.meta & NODE_TAG_MASK
+                if ktag == NODE_TEXT_SPAN {
+                    let kslen: u64 = ktn.meta >> 8u64
+                    if ktn.payload <= data.len && kslen <= data.len - ktn.payload {
+                        push_head_and_slice(mut scratch.key_enc.out, 0x60u8, data[ktn.payload..ktn.payload + kslen])
+                    } else {
+                        scratch.key_enc.out.push_byte(0x60u8)
+                    }
+                } else if ktag == NODE_UINT {
+                    scratch.key_enc.u64(ktn.payload)
+                } else {
+                    let kstop: u64 = doc_encode_det_scan(doc, k_idx, k_end, data, mut scratch.key_enc)
+                    if kstop < k_end {
+                        let buf_idx: u64 = scratch.key_bufs.len()
+                        scratch.key_bufs.push(Encoder.new())
+                        let cur_len: u64 = scratch.key_enc.len()
+                        if cur_len > koff {
+                            let pfx_bytes: [u8] = scratch.key_enc.view_of()[koff..cur_len]
+                            scratch.key_bufs[buf_idx].raw(pfx_bytes)
+                        }
+                        scratch.key_enc.out.truncate(koff)
+                        let b_target: u64 = buf_idx + 1u64
+                        f.pending_key = true
+                        f.koff = koff
+                        f.val_idx = k_end.to_u32()
+                        scratch.frames.push(f)
+                        scratch.frames.push(DetEncFrame {
+                            kind: DET_SPAN,
+                            pending_key: false,
+                            val_idx: 0u32,
+                            target: b_target,
+                            cur: kstop,
+                            end: k_end,
+                            key_base: 0u64,
+                            ent_base: 0u64,
+                            koff: 0u64,
+                        })
+                        paused = true
+                        break
+                    }
+                }
+                let klen: u64 = scratch.key_enc.len() - koff
+                let pfx: u64 = key_prefix_be(scratch.key_enc.view_of(), koff, klen)
+                if koff > DET_KEY_SPAN_MAX || klen > DET_KEY_SPAN_MAX {
+                    let total: u64 = scratch.key_enc.len()
+                    scratch.entries.truncate(init_entries)
+                    scratch.key_enc.out.truncate(init_keys)
+                    scratch.frames.truncate(init_frames)
+                    scratch.key_bufs.truncate(init_bufs)
+                    fail err_input_too_large(total, DET_KEY_SPAN_MAX)
+                }
+                scratch.entries.push(DetKeyEntry {
+                    prefix: pfx,
+                    key_off: koff.to_u32(),
+                    key_len: klen.to_u32(),
+                    val_idx: k_end.to_u32(),
+                    _pad: 0u32,
+                })
+            }
+            if paused { continue }
+            let ent_end: u64 = scratch.entries.len()
+            let kbuf: [u8] = scratch.key_enc.view_of()
+            sort_det_keys_range(mut scratch.entries, f.ent_base, ent_end, kbuf)
+            let dup: bool = for j in (f.ent_base + 1u64)..ent_end {
+                if cmp_det_key(kbuf, scratch.entries[j - 1u64], scratch.entries[j]) is Ordering.Equal {
+                    break true
+                }
+            } else {
+                false
+            }
+            if dup {
+                scratch.entries.truncate(init_entries)
+                scratch.key_enc.out.truncate(init_keys)
+                scratch.frames.truncate(init_frames)
+                scratch.key_bufs.truncate(init_bufs)
+                fail err_duplicate_key(0u64)
+            }
+            scratch.frames.push(DetEncFrame {
+                kind: DET_MAP_EMIT,
+                pending_key: false,
+                val_idx: 0u32,
+                target: f.target,
+                cur: f.ent_base,
+                end: ent_end,
+                key_base: f.key_base,
+                ent_base: f.ent_base,
+                koff: 0u64,
+            })
+        } else {
+            let paused: bool = false
+            while f.cur < f.end {
+                let e: DetKeyEntry = scratch.entries[f.cur]
+                f.cur += 1u64
+                let ks: [u8] = scratch.key_enc.view_of()[e.key_off.to_u64()..e.key_off.to_u64() + e.key_len.to_u64()]
+                if f.target == 0u64 {
+                    push_slice_fast(mut enc.out, ks)
+                } else {
+                    push_slice_fast(mut scratch.key_bufs[f.target - 1u64].out, ks)
+                }
+                let vi: u64 = e.val_idx.to_u64()
+                let v_end: u64 = doc.subtree_end(NodeId { raw: e.val_idx })
+                let vstop: u64 = if f.target == 0u64 {
+                    doc_encode_det_scan(doc, vi, v_end, data, mut enc)
+                } else {
+                    doc_encode_det_scan(doc, vi, v_end, data, mut scratch.key_bufs[f.target - 1u64])
+                }
+                if vstop < v_end {
+                    scratch.frames.push(f)
+                    scratch.frames.push(DetEncFrame {
+                        kind: DET_SPAN,
+                        pending_key: false,
+                        val_idx: 0u32,
+                        target: f.target,
+                        cur: vstop,
+                        end: v_end,
+                        key_base: 0u64,
+                        ent_base: 0u64,
+                        koff: 0u64,
+                    })
+                    paused = true
+                    break
+                }
+            }
+            if !paused {
+                scratch.entries.truncate(f.ent_base)
+                scratch.key_enc.out.truncate(f.key_base)
+            }
+        }
+    }
+}
+
+@cold
+priv fn doc_encode_det_rare(doc: Doc, tn: TapeNode, tag: u64, data: [u8], mut enc: Encoder) {
+    match tag {
+        2 => {
+            let slen: u64 = tn.meta >> 8u64
+            if tn.payload <= data.len && slen <= data.len - tn.payload {
+                push_head_and_slice(mut enc.out, 0x40u8, data[tn.payload..tn.payload + slen])
+            } else {
+                enc.out.push_byte(0x40u8)
+            }
+        },
+        3 => {
+            let slen: u64 = tn.meta >> 8u64
+            let sb: [u8] = doc.scratch.view_of()
+            push_head_and_slice(mut enc.out, 0x40u8, sb[tn.payload..tn.payload + slen])
+        },
+        5 => {
+            let slen: u64 = tn.meta >> 8u64
+            let sb: [u8] = doc.scratch.view_of()
+            push_head_and_slice(mut enc.out, 0x60u8, sb[tn.payload..tn.payload + slen])
+        },
+        12 => enc.out.push_byte(0xf7u8),
+        13 => {
+            let v: u8 = tn.payload.to_u8()
+            if v < 24u8 { enc.out.push_byte(0xe0u8 | v) }
+            else { enc.out.push_u16_be(0xf800u16 | v.to_u16()) }
+        },
+        14 => {
+            let bits: u16 = tn.payload.to_u16()
+            if (bits & 0x7fffu16) > 0x7c00u16 {
+                enc.f16_bits(CANONICAL_NAN_F16)
+            } else {
+                enc.f16_bits(bits)
+            }
+        },
+        15 => enc.float_preferred(std.f32.from_bits(tn.payload.to_u32()).to_f64()),
+        _ => enc.float_preferred(std.f64.from_bits(tn.payload)),
+    }
+}
+
+/// Encodes subtree `id` of `doc` in RFC 8949 Section 4.2 Core Deterministic Encoding form
+/// (definite containers, shortest integers/lengths/tags/floats, canonical NaN `0xf9 0x7e 0x00`,
+/// map keys sorted bytewise lexicographically, rejecting duplicate map keys).
+pub fn Doc.encode_deterministic_node_into(doc: Doc, id: NodeId, data: [u8], mut enc: Encoder) fails { Error } {
+    let scratch: DetScratch = DetScratch.new()
+    doc_encode_det_with_scratch(doc, id, data, mut enc, mut scratch)?
+}
+
+/// Encodes the entire `doc` in RFC 8949 Section 4.2 Core Deterministic Encoding form.
+pub fn Doc.encode_deterministic(doc: Doc, data: [u8]) -> Vec<u8> fails { Error } {
+    let enc: Encoder = Encoder.with_capacity(doc.src_len)
+    if !doc.is_empty() {
+        doc.encode_deterministic_node_into(doc.root(), data, mut enc)?
+    }
+    enc.finish()
+}
+
+/// Appends an already-validated exact single-item CBOR wire slice in place when its deterministic
+/// encoding is byte-identical to the input (minimal integers, minimal definite string lengths,
+/// simple values, and canonical NaN).
+priv fn try_append_canonical_scalar(wire: [u8], mut out: std.bytes.Bytes) -> bool {
+    let n: u64 = wire.len
+    if n == 0u64 { return false }
+    let ib: u8 = wire[0u64]
+    let major: u8 = ib >> 5u8
+    let ai: u8 = ib & 0x1fu8
+    if major == MAJOR_UNSIGNED || major == MAJOR_NEGATIVE {
+        let ok: bool = if ai < 24u8 {
+            n == 1u64
+        } else if ai == 24u8 {
+            n == 2u64 && wire[1u64] >= 24u8
+        } else if ai == 25u8 {
+            n == 3u64 && wire[1u64] != 0u8
+        } else if ai == 26u8 {
+            n == 5u64 && (wire[1u64] | wire[2u64]) != 0u8
+        } else if ai == 27u8 {
+            n == 9u64 && (wire[1u64] | wire[2u64] | wire[3u64] | wire[4u64]) != 0u8
+        } else {
+            false
+        }
+        if !ok { return false }
+        out.push_bytes(wire)
+        return true
+    }
+    if major == MAJOR_BYTES || major == MAJOR_TEXT {
+        let ok: bool = if ai < 24u8 {
+            n >= 1u64 && n - 1u64 == ai.to_u64()
+        } else if ai == 24u8 {
+            n >= 2u64 && wire[1u64] >= 24u8 && n - 2u64 == wire[1u64].to_u64()
+        } else if ai == 25u8 {
+            n >= 3u64 && wire[1u64] != 0u8 && n - 3u64 == ((wire[1u64].to_u64() << 8u64) | wire[2u64].to_u64())
+        } else if ai == 26u8 {
+            n >= 5u64 && (wire[1u64] | wire[2u64]) != 0u8 && n - 5u64 == std.bytes.load_u32_be(wire, 1u64).to_u64()
+        } else if ai == 27u8 {
+            n >= 9u64 && (wire[1u64] | wire[2u64] | wire[3u64] | wire[4u64]) != 0u8 && n - 9u64 == std.bytes.load_u64_be(wire, 1u64)
+        } else {
+            false
+        }
+        if !ok { return false }
+        out.push_bytes(wire)
+        return true
+    }
+    if major == MAJOR_SIMPLE {
+        let ok: bool = if ai <= 23u8 {
+            n == 1u64
+        } else if ai == 24u8 {
+            n == 2u64 && wire[1u64] >= 32u8
+        } else if ai == 25u8 {
+            n == 3u64 && wire[1u64] == 0x7eu8 && wire[2u64] == 0x00u8
+        } else {
+            false
+        }
+        if !ok { return false }
+        out.push_bytes(wire)
+        return true
+    }
+    false
+}
+
+/// Reusable scratch state for canonicalizing one validated CBOR key slice at a time.
+priv struct KeyCanonScratch {
+    priv doc: Doc
+    priv enc: Encoder
+    priv det: DetScratch
+}
+
+priv fn key_canon_scratch_empty() -> KeyCanonScratch {
+    KeyCanonScratch {
+        doc: Doc.new(),
+        enc: Encoder.new(),
+        det: DetScratch.empty(),
+    }
+}
+
+/// Canonicalizes a validated CBOR wire slice into RFC 8949 Section 4.2 deterministic bytes for
+/// semantic duplicate-key comparison when reject_duplicate_keys is enabled without full
+/// canonical, definite, and sorted ordering.
+@cold
+priv fn canonicalize_key_wire_with(wire: [u8], opts: Options, mut scratch: KeyCanonScratch, mut out: std.bytes.Bytes) fails { Error } {
+    if try_append_canonical_scalar(wire, mut out) { return }
+    let key_opts: Options = Options {
+        max_bytes: opts.max_bytes,
+        max_depth: opts.max_depth,
+        max_items: opts.max_items,
+        max_string_bytes: opts.max_string_bytes,
+        allow_indefinite: opts.allow_indefinite,
+        require_canonical: false,
+        require_sorted_keys: false,
+        reject_duplicate_keys: false,
+        allow_trailing: false,
+    }
+    scratch.doc.nodes.clear()
+    scratch.doc.scratch.clear()
+    scratch.doc.src_len = wire.len
+    scratch.doc.consumed = 0u64
+    doc_parse_general(mut scratch.doc, wire, key_opts)?
+    scratch.enc.clear()
+    scratch.det.clear()
+    let root_id: NodeId = scratch.doc.root()
+    doc_encode_det_with_scratch(scratch.doc, root_id, wire, mut scratch.enc, mut scratch.det)?
+    out.push_bytes(scratch.enc.view_of())
+}

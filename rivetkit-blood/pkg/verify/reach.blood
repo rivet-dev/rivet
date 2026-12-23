@@ -1,0 +1,600 @@
+/// Antithesis-style reachability assertions (`always`, `always_or_unreachable`, `sometimes`,
+/// `reachable`, `unreachable`), guidance watermarks (`maximize`, `minimize`), and Groce swarm
+/// masks (`SwarmMask`, `swarm_mask`, `swarm_fault_mask`).
+///
+/// Zero ambient state (`caps: []`): every assertion writes into an explicit `mut ReachTracker`,
+/// so campaigns run identically inside the deterministic BIR VM and natively, and cache cleanly
+/// under `TestTier.Pure`.
+namespace verify
+
+/// Which Antithesis contract a named reachability site enforces across a campaign:
+/// - `Always`: fails immediately if ever false, AND fails at campaign end if never evaluated (no
+///   vacuous passes).
+/// - `AlwaysOrUnreachable`: fails immediately if ever false; passes when never reached.
+/// - `Sometimes`: records hits across a campaign and fails at campaign end if never true.
+/// - `Reachable`: records hits across a campaign and fails at campaign end if never reached.
+/// - `Unreachable`: fails immediately if ever reached.
+@derive(std.Eq, std.Ord, Copy)
+pub enum ReachKind {
+    Always,
+    AlwaysOrUnreachable,
+    Sometimes,
+    Reachable,
+    Unreachable,
+}
+
+/// Short machine-stable label for a `ReachKind`, used in `FailureId.kind` and summaries.
+priv fn reach_kind_name(k: ReachKind) -> str {
+    match k {
+        ReachKind.Always => "always",
+        ReachKind.AlwaysOrUnreachable => "always_or_unreachable",
+        ReachKind.Sometimes => "sometimes",
+        ReachKind.Reachable => "reachable",
+        ReachKind.Unreachable => "unreachable",
+    }
+}
+
+/// Accumulated observations for one named assertion site.
+pub struct ReachSite {
+    pub name: str,
+    pub kind: ReachKind,
+    pub hits: u64,
+    pub true_hits: u64,
+}
+
+/// Number of evaluations on `s` that were false (derived from `hits - true_hits`).
+pub fn ReachSite.false_hits(s: ReachSite) -> u64 {
+    s.hits - s.true_hits
+}
+
+/// Direction of a guidance watermark.
+@derive(std.Eq, std.Ord, Copy)
+pub enum WatermarkDir {
+    Maximize,
+    Minimize,
+}
+
+/// Accumulated extreme value for one named guidance metric (`maximize` or `minimize`).
+pub struct Watermark {
+    pub name: str,
+    pub dir: WatermarkDir,
+    pub hits: u64,
+    pub best: i64,
+    pub last: i64,
+}
+
+/// Configuration mismatch recorded by `ReachTracker` when a name is reused with a conflicting
+/// contract kind or watermark direction. Kept separate from `ReachKind` so tracker-misuse errors
+/// carry distinct `FailureKind` identities and never collide with Antithesis site contracts.
+@derive(std.Eq, std.Ord, Copy)
+pub enum ReachMismatch {
+    SiteKind,
+    WatermarkDir,
+}
+
+/// When a `ReachFailure.Contract` violation fires: mid-trial (`Immediate`, for a false `always` /
+/// `always_or_unreachable` or a hit `unreachable`) or only at campaign end (`EndOfRun`, for an
+/// unreached `always`, never-true `sometimes`, or never-hit `reachable`).
+@derive(Copy, std.Eq, std.Show)
+pub enum ReachBreach {
+    Immediate,
+    EndOfRun,
+}
+
+/// One violated reachability contract or tracker-configuration mismatch, either immediate
+/// (`always` false, `unreachable` hit, or any `Mismatch`) or campaign-end (`always` unreached,
+/// `sometimes` never true, `reachable` never hit).
+@derive(std.Eq)
+pub enum ReachFailure {
+    Contract { name: str, kind: ReachKind, detail: str, breach: ReachBreach },
+    Mismatch { name: str, mismatch: ReachMismatch, detail: str },
+}
+
+/// Human-readable explanation of `f`.
+pub fn ReachFailure.detail(f: ReachFailure) -> str {
+    match f {
+        // Borrows `f`; returns an owned copy of its explanation.
+        ReachFailure.Contract { detail, .. } => detail.clone(),
+        ReachFailure.Mismatch { detail, .. } => detail.clone(),
+    }
+}
+
+/// Zero-ambient-state tracker of reachability sites and guidance watermarks across a run or
+/// campaign. Per-trial trackers merge into a campaign tracker via `ReachTracker.merge`.
+pub struct ReachTracker {
+    priv sites: Vec<ReachSite>,
+    priv site_ix: std.Map<str, u64>,
+    priv marks: Vec<Watermark>,
+    priv mark_ix: std.Map<str, u64>,
+    priv first_failure: Option<ReachFailure>,
+    priv mismatches: Vec<ReachFailure>,
+}
+
+/// Number of distinct reachability sites registered on `rt`.
+pub fn ReachTracker.sites_len(rt: ReachTracker) -> u64 {
+    rt.sites.len()
+}
+
+/// An empty reachability tracker.
+pub fn ReachTracker.new() -> ReachTracker {
+    ReachTracker {
+        sites: [],
+        site_ix: std.Map.new<str, u64>(),
+        marks: [],
+        mark_ix: std.Map.new<str, u64>(),
+        first_failure: Option.None,
+        mismatches: [],
+    }
+}
+
+priv fn note_immediate(mut rt: ReachTracker, move f: ReachFailure) {
+    if rt.first_failure is .None {
+        rt.first_failure = Option.Some(f)
+    }
+}
+
+priv fn reach_fail(name: str, kind: ReachKind, move detail: str, breach: ReachBreach) -> ReachFailure {
+    // Borrows site `name` into an owned `ReachFailure`.
+    ReachFailure.Contract { name: name.clone(), kind, detail, breach }
+}
+
+priv fn reach_mismatch(name: str, mismatch: ReachMismatch, move detail: str) -> ReachFailure {
+    // Borrows site/watermark `name` into an owned `ReachFailure`.
+    ReachFailure.Mismatch { name: name.clone(), mismatch, detail }
+}
+
+priv fn same_reach_failure_key(a: ReachFailure, b: ReachFailure) -> bool {
+    match (a, b) {
+        (ReachFailure.Contract { name: na, kind: ka, .. }, ReachFailure.Contract { name: nb, kind: kb, .. }) => na == nb && ka == kb,
+        (ReachFailure.Mismatch { name: na, mismatch: ma, .. }, ReachFailure.Mismatch { name: nb, mismatch: mb, .. }) => na == nb && ma == mb,
+        _ => false,
+    }
+}
+
+priv fn note_mismatch(mut rt: ReachTracker, move mf: ReachFailure) {
+    let dup: bool = for m in rt.mismatches {
+        if m == mf { break true }
+    } else { false }
+    if !dup {
+        if rt.first_failure is .None {
+            // Both `first_failure` and `mismatches` own a copy of the first mismatch.
+            rt.first_failure = Option.Some(mf.clone())
+        }
+        rt.mismatches.push(mf)
+    } else {
+        note_immediate(mut rt, move mf)
+    }
+}
+
+priv fn watermark_dir_name(d: WatermarkDir) -> str {
+    match d {
+        WatermarkDir.Maximize => "max",
+        WatermarkDir.Minimize => "min",
+    }
+}
+
+priv fn ensure_site(mut rt: ReachTracker, name: str, kind: ReachKind) -> Option<u64> {
+    match rt.site_ix.get_cloned(name) {
+        .Some(idx) => {
+            let prev: ReachKind = rt.sites[idx].kind
+            if prev != kind {
+                note_mismatch(mut rt, reach_mismatch(
+                    name,
+                    ReachMismatch.SiteKind,
+                    "reach site '${name}' declared as ${reach_kind_name(prev)} then used as ${reach_kind_name(kind)}",
+                ))
+                Option.None
+            } else {
+                Option.Some(idx)
+            }
+        },
+        .None => {
+            let idx: u64 = rt.sites.len()
+            // Both `site_ix` key and `ReachSite.name` own a copy of borrowed `name`.
+            rt.site_ix.insert_str_view(name, idx)
+            rt.sites.push(ReachSite { name: name.clone(), kind, hits: 0, true_hits: 0 })
+            Option.Some(idx)
+        },
+    }
+}
+
+/// Pre-declares a reachability contract `kind` for `name` so `check_all` / `assert_all` checks it
+/// even if no trial ever enters the branch recording it (preventing vacuous passes on dead code).
+pub fn ReachTracker.expect(mut rt: ReachTracker, kind: ReachKind, name: str) {
+    let _idx: Option<u64> = ensure_site(mut rt, name, kind)
+}
+
+/// Saturating accumulator shared by all site-recording methods and `ReachTracker.merge`;
+/// preserves `true_hits <= hits - 1` whenever any false observation has been recorded.
+priv fn add_site_counts(mut rt: ReachTracker, idx: u64, add_hits: u64, add_true: u64) -> (u64, u64) {
+    let prev_hits: u64 = rt.sites[idx].hits
+    let prev_true: u64 = rt.sites[idx].true_hits
+    let prev_false: u64 = if prev_hits >= prev_true { prev_hits - prev_true } else { 0u64 }
+    let add_false: u64 = if add_hits >= add_true { add_hits - add_true } else { 0u64 }
+    let had_false: bool = prev_false > 0u64 || add_false > 0u64
+    let new_hits: u64 = prev_hits.saturating_add(add_hits)
+    let raw_true: u64 = prev_true.saturating_add(add_true)
+    let new_true: u64 = if had_false && raw_true >= new_hits && new_hits > 0u64 {
+        new_hits - 1u64
+    } else if raw_true > new_hits {
+        new_hits
+    } else {
+        raw_true
+    }
+    rt.sites[idx].hits = new_hits
+    rt.sites[idx].true_hits = new_true
+    (new_hits, new_true)
+}
+
+/// Records an `Always` check: fails immediately when `cond` is false, and requires at least one
+/// evaluation when `check_all` / `assert_all` runs. Returns `cond`.
+pub fn ReachTracker.always(mut rt: ReachTracker, name: str, cond: bool) -> bool {
+    let .Some(idx) = ensure_site(mut rt, name, ReachKind.Always) else { return cond }
+    let (hits, true_hits) = add_site_counts(mut rt, idx, 1u64, if cond { 1u64 } else { 0u64 })
+    let false_hits: u64 = hits - true_hits
+    if !cond {
+        note_immediate(mut rt, reach_fail(
+            name,
+            ReachKind.Always,
+            "always '${name}' failed (true=${true_hits}, false=${false_hits})",
+            ReachBreach.Immediate,
+        ))
+    }
+    cond
+}
+
+/// Records an `AlwaysOrUnreachable` check: fails immediately when `cond` is false, passes if never
+/// evaluated. Returns `cond`.
+pub fn ReachTracker.always_or_unreachable(mut rt: ReachTracker, name: str, cond: bool) -> bool {
+    let .Some(idx) = ensure_site(mut rt, name, ReachKind.AlwaysOrUnreachable) else { return cond }
+    let (hits, true_hits) = add_site_counts(mut rt, idx, 1u64, if cond { 1u64 } else { 0u64 })
+    let false_hits: u64 = hits - true_hits
+    if !cond {
+        note_immediate(mut rt, reach_fail(
+            name,
+            ReachKind.AlwaysOrUnreachable,
+            "always_or_unreachable '${name}' failed (true=${true_hits}, false=${false_hits})",
+            ReachBreach.Immediate,
+        ))
+    }
+    cond
+}
+
+/// Records a `Sometimes` observation: never fails mid-trial, but fails at campaign end unless
+/// `cond` was true at least once across the campaign. Returns `cond`.
+pub fn ReachTracker.sometimes(mut rt: ReachTracker, name: str, cond: bool) -> bool {
+    let .Some(idx) = ensure_site(mut rt, name, ReachKind.Sometimes) else { return cond }
+    let _ = add_site_counts(mut rt, idx, 1u64, if cond { 1u64 } else { 0u64 })
+    cond
+}
+
+/// Marks a `Reachable` checkpoint as reached.
+pub fn ReachTracker.reachable(mut rt: ReachTracker, name: str) {
+    let .Some(idx) = ensure_site(mut rt, name, ReachKind.Reachable) else { return }
+    let _ = add_site_counts(mut rt, idx, 1u64, 1u64)
+}
+
+/// Marks an `Unreachable` checkpoint: fails immediately because execution reached it.
+pub fn ReachTracker.unreachable(mut rt: ReachTracker, name: str) {
+    let .Some(idx) = ensure_site(mut rt, name, ReachKind.Unreachable) else { return }
+    let (hits, _) = add_site_counts(mut rt, idx, 1u64, 0u64)
+    note_immediate(mut rt, reach_fail(
+        name,
+        ReachKind.Unreachable,
+        "unreachable '${name}' was reached (${hits} time(s))",
+        ReachBreach.Immediate,
+    ))
+}
+
+priv fn record_watermark(mut rt: ReachTracker, name: str, dir: WatermarkDir, val: i64) -> bool {
+    match rt.mark_ix.get_cloned(name) {
+        .Some(idx) => {
+            let prev: WatermarkDir = rt.marks[idx].dir
+            if prev != dir {
+                note_mismatch(mut rt, reach_mismatch(
+                    name,
+                    ReachMismatch.WatermarkDir,
+                    "watermark '${name}' declared as ${watermark_dir_name(prev)} then used as ${watermark_dir_name(dir)}",
+                ))
+                return false
+            }
+            let improved: bool = match dir {
+                WatermarkDir.Maximize => val > rt.marks[idx].best,
+                WatermarkDir.Minimize => val < rt.marks[idx].best,
+            }
+            rt.marks[idx].hits = rt.marks[idx].hits.saturating_add(1u64)
+            rt.marks[idx].last = val
+            if improved { rt.marks[idx].best = val }
+            improved
+        },
+        .None => {
+            let idx: u64 = rt.marks.len()
+            // Both `mark_ix` key and `Watermark.name` own a copy of borrowed `name`.
+            rt.mark_ix.insert_str_view(name, idx)
+            rt.marks.push(Watermark { name: name.clone(), dir, hits: 1, best: val, last: val })
+            true
+        },
+    }
+}
+
+/// Tracks the maximum observed `val` for `name`. Returns `true` when `val` sets a new high record
+/// (or is the first observation).
+pub fn ReachTracker.maximize(mut rt: ReachTracker, name: str, val: i64) -> bool {
+    record_watermark(mut rt, name, WatermarkDir.Maximize, val)
+}
+
+/// Tracks the minimum observed `val` for `name`. Returns `true` when `val` sets a new low record
+/// (or is the first observation).
+pub fn ReachTracker.minimize(mut rt: ReachTracker, name: str, val: i64) -> bool {
+    record_watermark(mut rt, name, WatermarkDir.Minimize, val)
+}
+
+/// Whether an immediate failure (`always` false, `always_or_unreachable` false, `unreachable` hit,
+/// or conflicting site kinds) has already fired on `rt`.
+pub fn ReachTracker.failed(rt: ReachTracker) -> bool {
+    rt.first_failure is .Some(_)
+}
+
+/// The first immediate failure recorded on `rt`, if any.
+pub fn ReachTracker.immediate_failure(rt: ReachTracker) -> Option<ReachFailure> {
+    match rt.first_failure {
+        // Public getter borrows `rt`; caller receives an owned copy.
+        .Some(value) => Option.Some(value.clone()),
+        .None => Option.None,
+    }
+}
+
+/// Looks up accumulated observations for site `name`.
+pub fn ReachTracker.site(rt: ReachTracker, name: str) -> Option<ReachSite> {
+    match rt.site_ix.get_cloned(name) {
+        // Public getter borrows `rt`; caller receives an owned copy.
+        .Some(idx) => Option.Some(rt.sites[idx].clone()),
+        .None => Option.None,
+    }
+}
+
+/// Looks up accumulated watermark statistics for `name`.
+pub fn ReachTracker.watermark(rt: ReachTracker, name: str) -> Option<Watermark> {
+    match rt.mark_ix.get_cloned(name) {
+        // Public getter borrows `rt`; caller receives an owned copy.
+        .Some(idx) => Option.Some(rt.marks[idx].clone()),
+        .None => Option.None,
+    }
+}
+
+/// Merges all observations and watermarks from one trial's `src` into campaign tracker `dst`.
+pub fn ReachTracker.merge(mut dst: ReachTracker, src: ReachTracker) {
+    if dst.first_failure is .None {
+        if src.first_failure is .Some(value) {
+            // `merge` borrows `src`; `dst` owns its copy of `first_failure`.
+            dst.first_failure = Option.Some(value.clone())
+        }
+    }
+    for m in src.mismatches {
+        // `merge` borrows `src`; `dst` owns each copied mismatch.
+        note_mismatch(mut dst, m.clone())
+    }
+    for s in src.sites {
+        if ensure_site(mut dst, s.name, s.kind) is .Some(idx) {
+            let _ = add_site_counts(mut dst, idx, s.hits, s.true_hits)
+        }
+    }
+    for w in src.marks {
+        if w.hits == 0 { continue }
+        match dst.mark_ix.get_cloned(w.name) {
+            .Some(idx) => {
+                let prev: WatermarkDir = dst.marks[idx].dir
+                if prev != w.dir {
+                    note_mismatch(mut dst, reach_mismatch(
+                        w.name,
+                        ReachMismatch.WatermarkDir,
+                        "watermark '${w.name}' declared as ${watermark_dir_name(prev)} then used as ${watermark_dir_name(w.dir)}",
+                    ))
+                } else {
+                    dst.marks[idx].hits = dst.marks[idx].hits.saturating_add(w.hits)
+                    dst.marks[idx].last = w.last
+                    let better: bool = match prev {
+                        WatermarkDir.Maximize => w.best > dst.marks[idx].best,
+                        WatermarkDir.Minimize => w.best < dst.marks[idx].best,
+                    }
+                    if better { dst.marks[idx].best = w.best }
+                }
+            },
+            .None => {
+                let idx: u64 = dst.marks.len()
+                // `merge` borrows `src`; `dst` owns both the index key and watermark entry.
+                dst.mark_ix.insert_str_view(w.name, idx)
+                dst.marks.push(w.clone())
+            },
+        }
+    }
+}
+
+/// Evaluates every site's contract across `rt`, returning all violated sites in registration order.
+/// Catches immediate failures (`always` false, `unreachable` hit, kind mismatch) as well as
+/// campaign-end vacuous/dead-code failures (`always` never evaluated, `sometimes` never true,
+/// `reachable` never reached).
+pub fn ReachTracker.check_all(rt: ReachTracker) -> Vec<ReachFailure> {
+    let out: Vec<ReachFailure> = []
+    for m in rt.mismatches {
+        // `check_all` borrows `rt`; returned list owns each mismatch copy.
+        out.push(m.clone())
+    }
+    for s in rt.sites {
+        match s.kind {
+            ReachKind.Always => {
+                let false_hits: u64 = s.false_hits()
+                if false_hits > 0 {
+                    out.push(reach_fail(s.name, ReachKind.Always, "always '${s.name}' failed ${false_hits}/${s.hits} times", ReachBreach.Immediate))
+                } else if s.hits == 0 {
+                    out.push(reach_fail(s.name, ReachKind.Always, "always '${s.name}' was never evaluated (vacuous pass prevented)", ReachBreach.EndOfRun))
+                }
+            },
+            ReachKind.AlwaysOrUnreachable => {
+                let false_hits: u64 = s.false_hits()
+                if false_hits > 0 {
+                    out.push(reach_fail(s.name, ReachKind.AlwaysOrUnreachable, "always_or_unreachable '${s.name}' failed ${false_hits}/${s.hits} times", ReachBreach.Immediate))
+                }
+            },
+            ReachKind.Sometimes => {
+                if s.hits == 0 {
+                    out.push(reach_fail(s.name, ReachKind.Sometimes, "sometimes '${s.name}' was never evaluated across the campaign", ReachBreach.EndOfRun))
+                } else if s.true_hits == 0 {
+                    out.push(reach_fail(s.name, ReachKind.Sometimes, "sometimes '${s.name}' was never true across ${s.hits} evaluation(s)", ReachBreach.EndOfRun))
+                }
+            },
+            ReachKind.Reachable => {
+                if s.hits == 0 {
+                    out.push(reach_fail(s.name, ReachKind.Reachable, "reachable '${s.name}' was never reached across the campaign", ReachBreach.EndOfRun))
+                }
+            },
+            ReachKind.Unreachable => {
+                if s.hits > 0 {
+                    out.push(reach_fail(s.name, ReachKind.Unreachable, "unreachable '${s.name}' was reached ${s.hits} time(s)", ReachBreach.Immediate))
+                }
+            },
+        }
+    }
+    if rt.first_failure is .Some(value) {
+        let seen: bool = for f in out {
+            if same_reach_failure_key(f, value) { break true }
+        } else { false }
+        if !seen {
+            // `check_all` borrows `rt`; returned list owns its copy of `first_failure`.
+            out.push(value.clone())
+        }
+    }
+    out
+}
+
+/// Plain-text report of all tracked reachability sites and guidance watermarks.
+pub fn ReachTracker.summary(rt: ReachTracker) -> str {
+    let out: str = ""
+    for s in rt.sites {
+        out.push("${reach_kind_name(s.kind)} ${s.name}: hits=${s.hits} true=${s.true_hits} false=${s.false_hits()}\n")
+    }
+    for w in rt.marks {
+        let tag: str = watermark_dir_name(w.dir)
+        out.push("${tag} ${w.name}: best=${w.best} last=${w.last} hits=${w.hits}\n")
+    }
+    out
+}
+
+/// Internal helper turning a `ReachFailure` into its distinct typed `FailureKind`.
+priv fn reach_failure_kind(rf: ReachFailure) -> FailureKind {
+    // Borrows `rf`; the returned `FailureKind` owns its site/watermark name copy.
+    match rf {
+        ReachFailure.Mismatch { name, mismatch: ReachMismatch.SiteKind, .. } => FailureKind.ReachSiteMismatch { name: name.clone() },
+        ReachFailure.Mismatch { name, mismatch: ReachMismatch.WatermarkDir, .. } => FailureKind.ReachWatermarkMismatch { name: name.clone() },
+        ReachFailure.Contract { name, kind, .. } => FailureKind.Reach { kind, name: name.clone() },
+    }
+}
+
+/// Internal helper turning a `ReachFailure` into a stable `FailureId`.
+priv fn reach_failure_id(suite: str, rf: ReachFailure) -> FailureId {
+    FailureId.in_suite(suite, "reach", reach_failure_kind(rf))
+}
+
+/// A per-seed Groce swarm subset over up to 64 actions, features, or fault classes.
+///
+/// Disabling random subsets per seed prevents mutually interfering actions (e.g. `Del` undoing
+/// `Put`, or `Compact` hiding a `Wal` bug) from masking deep states, while encoding `0` = off and
+/// `1` = on lets ShortLex shrinking strip unnecessary features automatically.
+@derive(std.Eq, std.Hash, Copy)
+pub struct SwarmMask {
+    priv bits: u64,
+    priv count: u8,
+}
+
+/// Raw bitmask of enabled features (bits at or above `count()` are always cleared).
+pub fn SwarmMask.bits(m: SwarmMask) -> u64 {
+    m.bits
+}
+
+/// Number of features tracked by `m` (always `<= 64`).
+pub fn SwarmMask.count(m: SwarmMask) -> u64 {
+    m.count.to_u64()
+}
+
+priv fn mask_of_width(n: u64) -> u64 {
+    if n == 0u64 {
+        0u64
+    } else if n >= 64u64 {
+        std.u64.MAX
+    } else {
+        (1u64 << n) - 1u64
+    }
+}
+
+/// A `SwarmMask` with all `count` features (clamped to `0..=64`) enabled.
+pub fn SwarmMask.all(count: u64) -> SwarmMask {
+    let n: u64 = std.num.min<u64>(count, 64u64)
+    SwarmMask { bits: mask_of_width(n), count: n.to_u8() }
+}
+
+/// A `SwarmMask` constructed from raw `bits`, masked to `count` features (clamped to `0..=64`).
+pub fn SwarmMask.from_bits(bits: u64, count: u64) -> SwarmMask {
+    let n: u64 = std.num.min<u64>(count, 64u64)
+    SwarmMask { bits: bits & mask_of_width(n), count: n.to_u8() }
+}
+
+/// Whether feature `idx` is enabled in `m`.
+pub fn SwarmMask.enabled(m: SwarmMask, idx: u64) -> bool {
+    idx < m.count.to_u64() && ((m.bits >> idx) & 1u64) != 0u64
+}
+
+/// Number of enabled features in `m`.
+pub fn SwarmMask.active_count(m: SwarmMask) -> u64 {
+    m.bits.popcount()
+}
+
+/// Picks one enabled feature index `0..m.count()` uniformly from `t`, or `None` when no feature is
+/// enabled.
+pub fn SwarmMask.pick_enabled(m: SwarmMask, mut t: std.Tape) -> Option<u64> {
+    let n: u64 = m.count.to_u64()
+    let bits: u64 = m.bits
+    let active: u64 = bits.popcount()
+    if active == 0u64 { return .None }
+    let target: u64 = t.pick(active)
+    let seen: u64 = 0u64
+    for i in 0..n {
+        if ((bits >> i) & 1u64) != 0u64 {
+            if seen == target { return .Some(i) }
+            seen = seen + 1u64
+        }
+    }
+    Option.None
+}
+
+/// Groce swarm testing mask for `count` actions/features (clamped to `0..=64`), drawn from `t`.
+/// Always enables at least one feature whenever `count > 0` by drawing one guaranteed feature
+/// index first (`0` = simplest) and an independent `0`/`1` coin for every other feature, keeping
+/// tape length constant (`count` draws) and allowing ShortLex shrinking to disable unused features.
+pub fn swarm_mask(mut t: std.Tape, count: u64) -> SwarmMask {
+    let n: u64 = std.num.min<u64>(count, 64u64)
+    if n == 0u64 { return SwarmMask { bits: 0u64, count: 0u8 } }
+    let first: u64 = t.pick(n)
+    let bits: u64 = 1u64 << first
+    for i in 0..n {
+        if i != first {
+            if t.pick(2u64) == 1u64 {
+                bits = bits | (1u64 << i)
+            }
+        }
+    }
+    SwarmMask { bits, count: n.to_u8() }
+}
+
+/// Groce swarm mask for `count` optional fault classes (clamped to `0..=64`), allowing the
+/// all-disabled healthy baseline (`bits == 0`). Each fault draws `0` (off) or `1` (on), so
+/// ShortLex shrinking turns off every fault unnecessary for a failure.
+pub fn swarm_fault_mask(mut t: std.Tape, count: u64) -> SwarmMask {
+    let n: u64 = std.num.min<u64>(count, 64u64)
+    let bits: u64 = 0u64
+    for i in 0..n {
+        if t.pick(2u64) == 1u64 {
+            bits = bits | (1u64 << i)
+        }
+    }
+    SwarmMask { bits, count: n.to_u8() }
+}

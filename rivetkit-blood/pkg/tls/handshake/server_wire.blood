@@ -1,0 +1,593 @@
+/// EARLY PRE-ALPHA and UNAUDITED. Do not use in production.
+/// APIs will change.
+///
+/// TLS 1.3 server wire messages (RFC 8446 §4): ClientHello negotiation, one HelloRetryRequest,
+/// and the authenticated server flight. Unknown ClientHello extensions are ignored, never selected.
+namespace tls
+
+priv struct ServerClientHello {
+    /// Range in this ClientHello (`0..=32` bytes), avoiding a per-ClientHello heap copy.
+    priv session_id: HsReader
+    priv suite: CipherSuite
+    priv group: Group
+    /// Range in this ClientHello, or absent when this group needs a HelloRetryRequest.
+    priv share: Option<HsReader>
+    /// The exact fields CH2 must preserve (populated only when retrying or sending HRR), plus PSK identities.
+    priv fingerprint: Vec<u8>
+    priv psk_fingerprint: Vec<u8>
+    priv identity: u64
+    priv scheme: SigScheme
+    priv sni_matched: bool
+    priv alpn: Option<str>
+    priv early_data: bool
+}
+
+priv fn srv_read_alpn_offer(src: [u8], body: HsReader) -> Option<HsReader> fails { RuleBroken } {
+    let b: HsReader = body
+    let list: HsReader = hs_vec(mut b, src, 2)?
+    hs_done(b)?
+    if hs_left(list) == 0 { fail RuleBroken { rule: Rule.Decode } }
+    let scan: HsReader = list
+    while scan.at < scan.end {
+        let proto: HsReader = hs_vec(mut scan, src, 1)?
+        if hs_left(proto) == 0 { fail RuleBroken { rule: Rule.Decode } }
+    }
+    .Some(list)
+}
+
+priv fn srv_read_server_name(src: [u8], body: HsReader) -> Option<HsReader> fails { RuleBroken } {
+    let b: HsReader = body
+    let list: HsReader = hs_vec(mut b, src, 2)?
+    hs_done(b)?
+    if hs_left(list) == 0 { fail RuleBroken { rule: Rule.Decode } }
+    let host: Option<HsReader> = Option.None
+    while list.at < list.end {
+        let kind: u8 = hs_u8(mut list, src)?
+        let name: HsReader = hs_vec(mut list, src, 2)?
+        if hs_left(name) == 0 { fail RuleBroken { rule: Rule.Decode } }
+        if kind == 0 {
+            if host is Option.Some { fail RuleBroken { rule: Rule.IllegalParameter } }
+            let raw: [u8] = src[name.at..name.end]
+            if raw.len > 253 || raw[raw.len - 1] == '.' || x509_host_labels(raw, 0) == 0 {
+                fail RuleBroken { rule: Rule.IllegalParameter }
+            }
+            host = Option.Some(name)
+        } else {
+            fail RuleBroken { rule: Rule.IllegalParameter }
+        }
+    }
+    host
+}
+
+/// RFC 7685 §3: zero or more zero bytes.
+priv fn srv_padding(src: [u8], body: HsReader) fails { RuleBroken } {
+    for at in body.at..body.end {
+        if src[at] != 0 { fail RuleBroken { rule: Rule.Decode } }
+    }
+}
+
+@derive(Copy)
+priv struct ServerShares {
+    priv x25519: Option<HsReader> = .None
+    priv p256: Option<HsReader> = .None
+}
+
+/// RFC 8446 §4.2.8. Shares form an ordered subset of supported_groups. Keep one
+/// forward cursor over the offered codes, even when the two extensions arrive reversed.
+priv fn srv_take_group(src: [u8], mut offered: HsReader, group: u16) fails { RuleBroken } {
+    while offered.at < offered.end {
+        if hs_u16(mut offered, src)? == group { return }
+    }
+    fail RuleBroken { rule: .IllegalParameter }
+}
+
+priv fn srv_read_shares(src: [u8], body: HsReader, offered: HsReader, retrying: bool) -> ServerShares fails { RuleBroken } {
+    let b = body
+    let list = hs_vec(mut b, src, 2)?
+    hs_done(b)?
+    let shares = ServerShares {}
+    let cursor = offered
+    // An empty list can request an HRR. CH2 must supply exactly the requested share.
+    if retrying && hs_left(list) == 0 { fail RuleBroken { rule: .IllegalParameter } }
+    let seen_small: [u16; 32] = [0u16; 32]
+    let seen_count: u64 = 0
+    let seen_big: Vec<u8> = Vec.new<u8>()
+    while list.at < list.end {
+        let group = hs_u16(mut list, src)?
+        hs_seen_record(mut seen_small, mut seen_count, mut seen_big, group)?
+        let share = hs_vec(mut list, src, 2)?
+        if hs_left(share) == 0 { fail RuleBroken { rule: .Decode } }
+        if retrying && list.at != list.end { fail RuleBroken { rule: .IllegalParameter } }
+        srv_take_group(src, mut cursor, group)?
+        if group == Group.X25519.code() {
+            if hs_left(share) != Group.X25519.share_len() { fail RuleBroken { rule: .BadKeyShare } }
+            shares.x25519 = .Some(share)
+        } else if group == Group.Secp256r1.code() {
+            if hs_left(share) != Group.Secp256r1.share_len() { fail RuleBroken { rule: .BadKeyShare } }
+            shares.p256 = .Some(share)
+        }
+    }
+    shares
+}
+
+/// Validate the two parallel vectors in pre_shared_key (§4.2.11) in lockstep.
+/// Keep each length-prefixed identity and the size of its binder. Neither age nor
+/// binder contents survive a transcript change. We never select a PSK.
+priv fn srv_psk_identities(src: [u8], body: HsReader, keep: bool) -> Vec<u8> fails { RuleBroken } {
+    let b = body
+    let identities = hs_vec(mut b, src, 2)?
+    let binders = hs_vec(mut b, src, 2)?
+    hs_done(b)?
+    if hs_left(identities) == 0 { fail RuleBroken { rule: .Decode } }
+    let out = if keep { std.bytes.Bytes.with_capacity(hs_left(identities)) } else { std.bytes.Bytes.new() }
+    loop {
+        match srv_next_psk(src, mut identities, mut binders)? {
+            .Some(entry) => {
+                if keep {
+                    out.push_bytes(src[entry.0..entry.1])
+                    out.push_byte(entry.2.to_u8())
+                }
+            }
+            .None => break
+        }
+    }
+    out.into_vec()
+}
+
+/// Advances `(identities, binders)` by one PSK entry, returning `(start, ticket_end, binder_len)`
+/// in `src`, or `.None` once all CH2 identities have been consumed.
+priv fn srv_next_psk(src: [u8], mut identities: HsReader, mut binders: HsReader) -> Option<(u64, u64, u64)> fails { RuleBroken } {
+    if identities.at >= identities.end {
+        hs_done(binders)?
+        return .None
+    }
+    let start = identities.at
+    let ticket = hs_vec(mut identities, src, 2)?
+    let _age = hs_take(mut identities, 4)?
+    let binder = hs_vec(mut binders, src, 1)?
+    if hs_left(ticket) == 0 || hs_left(binder) < 32 { fail RuleBroken { rule: .Decode } }
+    .Some((start, ticket.end, hs_left(binder)))
+}
+
+/// RFC 8446 §4.1.2: CH2 can omit any subset of identities incompatible with the selected hash.
+/// Retained entries, including their binder lengths, stay in order. Streams the saved CH1
+/// fingerprint directly against CH2's wire `pre_shared_key` body without allocating a second copy.
+@cold
+priv fn srv_retry_psks_match(first: [u8], src: [u8], psk_body: Option<HsReader>, hash_len: u64) -> bool fails { RuleBroken } {
+    let identities = HsReader { at: 0, end: 0 }
+    let binders = HsReader { at: 0, end: 0 }
+    let cur: Option<(u64, u64, u64)> = match psk_body {
+        .Some(body) => {
+            let b = body
+            identities = hs_vec(mut b, src, 2)?
+            binders = hs_vec(mut b, src, 2)?
+            hs_done(b)?
+            if hs_left(identities) == 0 { fail RuleBroken { rule: .Decode } }
+            srv_next_psk(src, mut identities, mut binders)?
+        }
+        .None => .None
+    }
+    let old = HsReader { at: 0, end: first.len }
+    let ok: bool = true
+    while ok && old.at < old.end {
+        let start = old.at
+        let _identity = hs_vec(mut old, first, 2)?
+        let id_end = old.at
+        let len = hs_u8(mut old, first)?.to_u64()
+        let matched: bool = match cur {
+            .Some(entry) => len == entry.2 && first[start..id_end].eq(src[entry.0..entry.1])
+            .None => false
+        }
+        if matched {
+            cur = srv_next_psk(src, mut identities, mut binders)?
+        } else if len == hash_len {
+            ok = false
+        }
+    }
+    // Always finish draining CH2's PSK body (including `hs_done(binders)`) so malformed suffixes
+    // raise `.Decode` rather than collapsing into a `false` mismatch even on direct helper calls.
+    if cur is .Some(_) {
+        ok = false
+        loop {
+            match srv_next_psk(src, mut identities, mut binders)? {
+                .Some(_) => ()
+                .None => break
+            }
+        }
+    }
+    ok
+}
+
+/// First client-offered scheme matching each supported key kind, avoiding a heap `Vec`.
+@derive(Copy)
+priv struct ServerSchemes {
+    priv any: bool = false
+    priv ed25519: Option<SigScheme> = .None
+    priv p256: Option<SigScheme> = .None
+    priv p384: Option<SigScheme> = .None
+    priv rsa: Option<SigScheme> = .None
+}
+
+priv fn srv_record_scheme(mut schemes: ServerSchemes, scheme: SigScheme) {
+    schemes.any = true
+    match scheme {
+        SigScheme.Ed25519 => if schemes.ed25519 is .None { schemes.ed25519 = .Some(scheme) }
+        SigScheme.EcdsaP256Sha256 => if schemes.p256 is .None { schemes.p256 = .Some(scheme) }
+        SigScheme.EcdsaP384Sha384 => if schemes.p384 is .None { schemes.p384 = .Some(scheme) }
+        SigScheme.RsaPssRsaeSha256 | SigScheme.RsaPssRsaeSha384 | SigScheme.RsaPssRsaeSha512 => {
+            if schemes.rsa is .None { schemes.rsa = .Some(scheme) }
+        }
+        _ => ()
+    }
+}
+
+priv fn srv_pick_scheme(kind: ServerKeyKind, schemes: ServerSchemes) -> Option<SigScheme> {
+    match kind {
+        ServerKeyKind.Ed25519 => schemes.ed25519
+        ServerKeyKind.P256 => schemes.p256
+        ServerKeyKind.P384 => schemes.p384
+        ServerKeyKind.Rsa => schemes.rsa
+    }
+}
+
+/// Prefer an exact SNI match to a wildcard. Only unmatched names may use fallback.
+/// Returns `(identity, scheme, sni_matched)`.
+priv fn srv_choose_identity_scheme(cfg: SharedServerConfig, src: [u8], sni: Option<HsReader>, schemes: ServerSchemes) -> (u64, SigScheme, bool) fails { RuleBroken } {
+    if sni is .Some(span) {
+        let name: [u8] = src[span.at..span.end]
+        let matched: bool = false
+        for wildcard in [false, true] {
+            for i in 0..cfg.identities.len() {
+                for pattern in cfg.identities[i].names {
+                    if pattern.starts_with("*.") != wildcard { continue }
+                    if !dns_name_matches(pattern, name) { continue }
+                    matched = true
+                    if srv_pick_scheme(cfg.identities[i].key.kind, schemes) is .Some(scheme) {
+                        return (i, scheme, true)
+                    }
+                }
+            }
+        }
+        if matched { fail RuleBroken { rule: Rule.NoCommonSignature } }
+        let fallback: u64 = cfg.fallback ?? fail RuleBroken { rule: Rule.UnrecognizedName }
+        if srv_pick_scheme(cfg.identities[fallback].key.kind, schemes) is .Some(scheme) {
+            return (fallback, scheme, false)
+        }
+        fail RuleBroken { rule: Rule.NoCommonSignature }
+    }
+    let selected: u64 = cfg.fallback ?? 0
+    if srv_pick_scheme(cfg.identities[selected].key.kind, schemes) is .Some(scheme) {
+        return (selected, scheme, false)
+    }
+    fail RuleBroken { rule: Rule.NoCommonSignature }
+}
+
+/// RFC 7301 server preference, not client order. An offered extension with no overlap is fatal.
+priv fn srv_choose_alpn(cfg: SharedServerConfig, src: [u8], offered: Option<HsReader>) -> Option<str> fails { RuleBroken } {
+    let .Some(list) = offered else { return .None }
+    if cfg.alpn.len() == 0 { return .None }
+    for preferred in cfg.alpn {
+        let wanted: [u8] = preferred
+        let scan: HsReader = list
+        while scan.at < scan.end {
+            let proto: HsReader = hs_vec(mut scan, src, 1)?
+            if std.slice.eq(wanted, src[proto.at..proto.end]) { return .Some(preferred.clone()) }
+        }
+    }
+    fail RuleBroken { rule: Rule.NoApplicationProtocol }
+}
+
+/// Extensions omitted from the RFC 8446 §4.1.2 retry fingerprint (allowed to change in CH2).
+priv fn srv_fp_skip_ext(ty: u16) -> bool {
+    hs_ext(ty) is .Some(e) && (e is .EarlyData || e is .KeyShare || e is .Padding || e is .PreSharedKey)
+}
+
+/// Builds the RFC 8446 §4.1.2 retry fingerprint only when issuing a HelloRetryRequest, keeping
+/// both 1-RTT ClientHello and CH2 verification free of fingerprint allocation and copies.
+@cold
+priv fn srv_client_hello_fingerprint(msg: [u8], exts_init: HsReader, ext_cap: u64) -> Vec<u8> fails { RuleBroken } {
+    let fp = std.bytes.Bytes.with_capacity((exts_init.at - 6) + ext_cap)
+    fp.push_bytes(msg[4..exts_init.at - 2])
+    let exts: HsReader = exts_init
+    while exts.at < exts.end {
+        let ty: u16 = hs_u16(mut exts, msg)?
+        let body: HsReader = hs_vec(mut exts, msg, 2)?
+        if srv_fp_skip_ext(ty) { continue }
+        fp.push_bytes(msg[body.at - 4..body.end])
+    }
+    fp.into_vec()
+}
+
+/// Consumes `chunk` from `expected[pos..]` if present, returning whether it matched.
+priv fn srv_fp_consume(expected: [u8], mut pos: u64, chunk: [u8]) -> bool {
+    if chunk.len > expected.len - pos || !expected[pos..pos + chunk.len].eq(chunk) { return false }
+    pos += chunk.len
+    true
+}
+
+/// Compares CH2 directly against the saved CH1 retry fingerprint without allocating a buffer.
+@cold
+priv fn srv_client_hello_matches(msg: [u8], exts_init: HsReader, expected: [u8]) -> bool fails { RuleBroken } {
+    let pos: u64 = 0
+    let ok: bool = srv_fp_consume(expected, mut pos, msg[4..exts_init.at - 2])
+    let exts: HsReader = exts_init
+    while exts.at < exts.end {
+        let ty: u16 = hs_u16(mut exts, msg)?
+        let body: HsReader = hs_vec(mut exts, msg, 2)?
+        if ok && !srv_fp_skip_ext(ty) {
+            ok = srv_fp_consume(expected, mut pos, msg[body.at - 4..body.end])
+        }
+    }
+    ok && pos == expected.len
+}
+
+/// Server preference among the suites the client actually offered.
+priv fn srv_choose_suite(cfg: SharedServerConfig, offered: [bool; 3]) -> CipherSuite fails { RuleBroken } {
+    let ranked: [CipherSuite] = if cfg.suites.len() == 0 { SUITES } else { cfg.suites }
+    for suite in ranked {
+        for i in 0..SUITES.len { if offered[i] && suite == SUITES[i] { return suite } }
+    }
+    fail RuleBroken { rule: Rule.NoCommonSuite }
+}
+
+/// Pick the first configured share. Save the first mutually supported group for a
+/// HelloRetryRequest only if the client supplied no usable share.
+priv fn srv_choose_group(cfg: SharedServerConfig, supported_x: bool, supported_p: bool, shares: ServerShares) -> (Group, Option<HsReader>) fails { RuleBroken } {
+    let configured: [Group] = if cfg.groups.len() == 0 { GROUPS } else { cfg.groups }
+    let retry: Option<Group> = .None
+    for group in configured {
+        let (supported, share) = match group {
+            .X25519 => (supported_x, shares.x25519)
+            .Secp256r1 => (supported_p, shares.p256)
+            .Secp384r1 => (false, Option<HsReader>.None)
+        }
+        if !supported { continue }
+        if share is .Some(_) { return (group, share) }
+        if retry is .None { retry = .Some(group) }
+    }
+    if retry is .Some(group) { return (group, .None) }
+    fail RuleBroken { rule: .NoCommonGroup }
+}
+
+/// Parses one complete ClientHello and, for CH2, enforces every RFC-permitted change and no others.
+priv fn srv_read_client_hello(cfg: SharedServerConfig, msg: [u8], retry: Option<ServerRetry>) -> ServerClientHello fails { RuleBroken } {
+    let retrying = retry is .Some(_)
+    if msg.len < 4 || msg[0] != HS_CLIENT_HELLO { fail RuleBroken { rule: Rule.UnexpectedMessage } }
+    let r: HsReader = hs_body(msg)
+    // RFC 8446 §4.2.1: ignore ClientHello.legacy_version when supported_versions is present;
+    // missing supported_versions or lists without TLS 1.3 (0x0304) fail VersionDowngrade below.
+    let _legacy_version: u16 = hs_u16(mut r, msg)?
+    let _random: u64 = hs_take(mut r, 32)?
+    let session: HsReader = hs_vec(mut r, msg, 1)?
+    if hs_left(session) > 32 { fail RuleBroken { rule: Rule.Decode } }
+    let suites: HsReader = hs_vec(mut r, msg, 2)?
+    if hs_left(suites) == 0 || hs_left(suites) % 2 != 0 { fail RuleBroken { rule: Rule.Decode } }
+    let compression: HsReader = hs_vec(mut r, msg, 1)?
+    if hs_left(compression) == 0 { fail RuleBroken { rule: Rule.Decode } }
+    let bad_compression: bool = hs_left(compression) != 1 || msg[compression.at] != 0
+    // RFC 8446 §D.1: a TLS 1.2 ClientHello may omit the extensions vector entirely; report
+    // protocol_version rather than decode_error, and defer the null-only compression check
+    // until supported_versions confirms TLS 1.3.
+    if hs_left(r) == 0 { fail RuleBroken { rule: Rule.VersionDowngrade } }
+    let exts: HsReader = hs_vec(mut r, msg, 2)?
+    hs_done(r)?
+    let exts_init: HsReader = exts
+    let psk_body: Option<HsReader> = .None
+
+    let offered: [bool; 3] = [false; 3]
+    while suites.at < suites.end {
+        let code = hs_u16(mut suites, msg)?
+        for i in 0..SUITES.len { if SUITES[i].code() == code { offered[i] = true } }
+    }
+    let versions = false
+    let tls13 = false
+    let offered_groups: Option<HsReader> = .None
+    let supported_x: bool = false
+    let supported_p: bool = false
+    let signatures: bool = false
+    let schemes: ServerSchemes = ServerSchemes {}
+    let share_body: Option<HsReader> = .None
+    let sni: Option<HsReader> = Option.None
+    let alpn_offer: Option<HsReader> = Option.None
+    let early_data: bool = false
+    let psk_modes: bool = false
+    let seen_small: [u16; 32] = [0u16; 32]
+    let seen_count: u64 = 0
+    let seen_big: Vec<u8> = Vec.new<u8>()
+    let fp_ext_len: u64 = 0
+    while exts.at < exts.end {
+        let ty: u16 = hs_u16(mut exts, msg)?
+        let body: HsReader = hs_vec(mut exts, msg, 2)?
+        hs_seen_record(mut seen_small, mut seen_count, mut seen_big, ty)?
+        // CH2 may change key_share and padding, must omit early_data, and can
+        // update PSK binders. All other extensions join the retry fingerprint.
+        match hs_ext(ty) {
+            .Some(.SupportedVersions) => {
+                versions = true
+                let list = hs_read_codes(msg, body, 1)?
+                while list.at < list.end { if hs_u16(mut list, msg)? == HS_TLS13 { tls13 = true } }
+            }
+            .Some(.SupportedGroups) => {
+                let list = hs_read_codes(msg, body, 2)?
+                offered_groups = .Some(list)
+                while list.at < list.end {
+                    let group = hs_u16(mut list, msg)?
+                    if group == Group.X25519.code() { supported_x = true }
+                    if group == Group.Secp256r1.code() { supported_p = true }
+                }
+            }
+            .Some(.SignatureAlgorithms) => {
+                signatures = true
+                let list = hs_read_codes(msg, body, 2)?
+                while list.at < list.end {
+                    let code = hs_u16(mut list, msg)?
+                    if SigScheme.from_code(code) is .Some(scheme) { srv_record_scheme(mut schemes, scheme) }
+                }
+            }
+            .Some(.ServerName) => sni = srv_read_server_name(msg, body)?
+            .Some(.Alpn) => alpn_offer = srv_read_alpn_offer(msg, body)?
+            .Some(.PskModes) => {
+                psk_modes = true
+                let b = body
+                let modes = hs_vec(mut b, msg, 1)?
+                hs_done(b)?
+                if hs_left(modes) == 0 { fail RuleBroken { rule: .Decode } }
+            }
+            .Some(.Cookie) => fail RuleBroken { rule: .IllegalParameter }
+            .Some(.EarlyData) => {
+                if hs_left(body) != 0 { fail RuleBroken { rule: .Decode } }
+                if retrying { fail RuleBroken { rule: .IllegalParameter } }
+                early_data = true
+                continue
+            }
+            .Some(.KeyShare) => {
+                share_body = .Some(body)
+                continue
+            }
+            .Some(.Padding) => {
+                srv_padding(msg, body)?
+                continue
+            }
+            .Some(.PreSharedKey) => {
+                if exts.at != exts.end { fail RuleBroken { rule: .IllegalParameter } }
+                // Validate wire format now without allocating; copy identities only on HRR/retry.
+                let _ = srv_psk_identities(msg, body, false)?
+                psk_body = .Some(body)
+                continue
+            }
+            .None => ()
+        }
+        fp_ext_len += 4 + hs_left(body)
+    }
+    if !versions || !tls13 { fail RuleBroken { rule: .VersionDowngrade } }
+    if bad_compression { fail RuleBroken { rule: .IllegalParameter } }
+    if !signatures { fail RuleBroken { rule: .MissingExtension } }
+    let groups = offered_groups ?? fail RuleBroken { rule: .MissingExtension }
+    let body = share_body ?? fail RuleBroken { rule: .MissingExtension }
+    let shares = srv_read_shares(msg, body, groups, retrying)?
+    if !schemes.any { fail RuleBroken { rule: Rule.NoCommonSignature } }
+    if psk_body is .Some(_) && !psk_modes { fail RuleBroken { rule: .MissingExtension } }
+    if early_data && psk_body is .None { fail RuleBroken { rule: .IllegalParameter } }
+    let suite = srv_choose_suite(cfg, offered)?
+    let (group, share) = srv_choose_group(cfg, supported_x, supported_p, shares)?
+    let save_fp: bool = retry is .None && share is .None
+    let fingerprint: Vec<u8> = if save_fp { srv_client_hello_fingerprint(msg, exts_init, fp_ext_len)? } else { [] }
+    let psk_fingerprint: Vec<u8> = match psk_body {
+        .Some(pb) => if save_fp { srv_psk_identities(msg, pb, true)? } else { [] }
+        .None => []
+    }
+    if retry is .Some(expected) {
+        if suite != expected.suite || group != expected.group || share is .None
+            || !srv_client_hello_matches(msg, exts_init, expected.fingerprint.view_of())?
+            || !srv_retry_psks_match(expected.psk_fingerprint.view_of(), msg, psk_body, suite.hash().len())? {
+            fail RuleBroken { rule: .IllegalParameter }
+        }
+    }
+    let (identity, scheme, sni_matched) = srv_choose_identity_scheme(cfg, msg, sni, schemes)?
+    let alpn = srv_choose_alpn(cfg, msg, alpn_offer)?
+    ServerClientHello {
+        session_id: session, suite, group, share,
+        fingerprint, psk_fingerprint, identity, scheme, sni_matched, alpn, early_data,
+    }
+}
+
+priv fn srv_push_hello(ch: ServerClientHello, session_id: [u8], random: [u8; 32], public: [u8], retry: bool, mut out: std.bytes.Bytes) {
+    out.push_byte(HS_SERVER_HELLO)
+    let body: u64 = hs_open_len(mut out, 3)
+    push_be16(mut out, HS_LEGACY_VERSION)
+    out.push_bytes(random)
+    let session: u64 = hs_open_len(mut out, 1)
+    out.push_bytes(session_id)
+    hs_close_len(mut out, session, 1)
+    push_be16(mut out, ch.suite.code())
+    out.push_byte(0)
+    let exts: u64 = hs_open_len(mut out, 2)
+    push_be16(mut out, hs_ext_code(.SupportedVersions))
+    push_be16(mut out, 2)
+    push_be16(mut out, HS_TLS13)
+    push_be16(mut out, hs_ext_code(.KeyShare))
+    if retry {
+        push_be16(mut out, 2)
+        push_be16(mut out, ch.group.code())
+    } else {
+        push_be16(mut out, (4 + public.len).to_u16())
+        push_be16(mut out, ch.group.code())
+        push_be16(mut out, public.len.to_u16())
+        out.push_bytes(public)
+    }
+    hs_close_len(mut out, exts, 2)
+    hs_close_len(mut out, body, 3)
+}
+
+priv fn srv_push_server_hello(ch: ServerClientHello, session_id: [u8], random: [u8; 32], public: [u8], mut out: std.bytes.Bytes) {
+    srv_push_hello(ch, session_id, random, public, false, mut out)
+}
+
+priv fn srv_push_retry(ch: ServerClientHello, session_id: [u8], mut out: std.bytes.Bytes) {
+    srv_push_hello(ch, session_id, HS_RETRY_RANDOM, [], true, mut out)
+}
+
+/// RFC 8446 §4.3.1: emits an empty `server_name` acknowledgment when SNI selected the certificate
+/// (RFC 6066 §3), followed by the negotiated ALPN protocol if any.
+priv fn srv_push_encrypted_extensions(sni_matched: bool, alpn: Option<str>, mut out: std.bytes.Bytes) {
+    out.push_byte(HS_ENCRYPTED_EXTENSIONS)
+    let body: u64 = hs_open_len(mut out, 3)
+    let exts: u64 = hs_open_len(mut out, 2)
+    if sni_matched {
+        push_be16(mut out, hs_ext_code(.ServerName))
+        push_be16(mut out, 0)
+    }
+    if alpn is .Some(protocol) {
+        push_be16(mut out, hs_ext_code(.Alpn))
+        let ext: u64 = hs_open_len(mut out, 2)
+        let list: u64 = hs_open_len(mut out, 2)
+        let one: u64 = hs_open_len(mut out, 1)
+        out.push_str(protocol)
+        hs_close_len(mut out, one, 1)
+        hs_close_len(mut out, list, 2)
+        hs_close_len(mut out, ext, 2)
+    }
+    hs_close_len(mut out, exts, 2)
+    hs_close_len(mut out, body, 3)
+}
+
+priv fn srv_push_certificate(cfg: SharedServerConfig, identity: u64, mut out: std.bytes.Bytes) {
+    // 1 type + 3 body len + 1 context len + 3 list len = 8; each entry adds 3 len + 2 empty ext len.
+    let total: u64 = 8
+    for cert in cfg.identities[identity].chain { total += 5 + cert.len() }
+    out.reserve(total)
+    out.push_byte(HS_CERTIFICATE)
+    let body: u64 = hs_open_len(mut out, 3)
+    let context: u64 = hs_open_len(mut out, 1)
+    hs_close_len(mut out, context, 1)
+    let list: u64 = hs_open_len(mut out, 3)
+    for cert in cfg.identities[identity].chain {
+        let entry: u64 = hs_open_len(mut out, 3)
+        out.push_bytes(cert.view_of())
+        hs_close_len(mut out, entry, 3)
+        let exts: u64 = hs_open_len(mut out, 2)
+        hs_close_len(mut out, exts, 2)
+    }
+    hs_close_len(mut out, list, 3)
+    hs_close_len(mut out, body, 3)
+}
+
+priv fn srv_push_certificate_verify_signed(cfg: SharedServerConfig, identity: u64, scheme: SigScheme, signed: [u8], seed: [u8; 32], mut out: std.bytes.Bytes) fails { BadSignature } {
+    let mark: u64 = out.len()
+    out.push_byte(HS_CERTIFICATE_VERIFY)
+    let body: u64 = hs_open_len(mut out, 3)
+    push_be16(mut out, scheme.code())
+    let sig: u64 = hs_open_len(mut out, 2)
+    let ok: bool = try {
+        sign_scheme_raw_into(cfg.identities[identity].key.kind, cfg.identities[identity].key.secret.view_of(), scheme, signed, seed, mut out)?
+        out.len() - sig <= 0xffff && out.len() - body <= 0xffffff
+    } catch {
+        BadSignature {} => false
+    }
+    if !ok {
+        out.truncate(mark)
+        fail BadSignature {}
+    }
+    hs_close_len(mut out, sig, 2)
+    hs_close_len(mut out, body, 3)
+}

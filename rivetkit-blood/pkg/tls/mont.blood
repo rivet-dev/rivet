@@ -1,0 +1,366 @@
+/// EARLY PRE-ALPHA and UNAUDITED. Do not use in production.
+/// APIs will change.
+///
+/// Shared constant-time 64-bit-limb Montgomery arithmetic (CIOS; Koç, Acar and Kaliski 1996)
+/// over caller-supplied slices, shared by `ecdsa.blood`, `rsa.blood`, and `rsa_sign.blood`.
+///
+/// Allocates no heap memory and holds no secret-bearing scratch buffers of its own; callers pass
+/// scratch storage (`t`) and are responsible for wiping it when holding secret material (for
+/// example `rsa_ct_wipe` in `rsa_sign.blood`).
+namespace tls
+
+/// `a + b + carry` for a carry of `0` or `1`: sum in `lo`, carry out in `hi`.
+/// Callers must pass only `0` or `1` for `carry` (nonzero `carry` is treated as `1` via
+/// `carry != 0u64`; no runtime `requires` guard on a secret carry).
+/// Lowers through [[std.u64.carrying_add]] (`BirOp.CarryArith`, matching
+/// [[std.crypto.ct_add_carry_u64]]) instead of an extra cross-shard `@inline(always)` hop,
+/// widening `cout` via `std.u64.carrying_add(0u64, 0u64, cout)`, with zero conditional branches
+/// even under `--opt 0`/`--dev` and the direct native backends (`--release` folds to
+/// `add`/`adc`/`setb` and `adds`/`adcs`/`cset`).
+@inline(always)
+priv fn mont_adc(a: u64, b: u64, carry: u64) -> std.u64.Wide {
+    let (lo, cout) = std.u64.carrying_add(a, b, carry != 0u64)
+    let (hi, _) = std.u64.carrying_add(0u64, 0u64, cout)
+    std.u64.Wide { hi, lo }
+}
+
+/// `a - b - borrow` for a borrow of `0` or `1`: difference in `lo`, borrow out in `hi`.
+/// Callers must pass only `0` or `1` for `borrow` (nonzero `borrow` is treated as `1` via
+/// `borrow != 0u64`; no runtime `requires` guard on a secret borrow).
+/// Lowers through [[std.u64.borrowing_sub]] (`BirOp.CarryArith`), widening `bout` via
+/// `std.u64.carrying_add(0u64, 0u64, bout)`, with zero conditional branches even under
+/// `--opt 0`/`--dev` and the direct native backends (`--release` folds to `sub`/`sbb`/`setb` and
+/// `subs`/`sbcs`/`cset`).
+@inline(always)
+priv fn mont_sbb(a: u64, b: u64, borrow: u64) -> std.u64.Wide {
+    let (lo, bout) = std.u64.borrowing_sub(a, b, borrow != 0u64)
+    let (hi, _) = std.u64.carrying_add(0u64, 0u64, bout)
+    std.u64.Wide { hi, lo }
+}
+
+/// `acc + a * b + carry` as a 128-bit result with branchless carries.
+/// Always fits: `(2^64 - 1)^2 + 2(2^64 - 1) = 2^128 - 1`.
+/// Runs two separate zero-carry adds because `carry` is a full 64-bit limb (both adds may carry).
+@inline(always)
+@overflow(wrap)
+priv fn mont_mac(acc: u64, a: u64, b: u64, carry: u64) -> std.u64.Wide {
+    let prod: std.u64.Wide = a.mul_wide(b)
+    let (sum, c1) = std.u64.carrying_add(prod.lo, acc, false)
+    let (out, c2) = std.u64.carrying_add(sum, carry, false)
+    let (hi0, _) = std.u64.carrying_add(prod.hi, 0u64, c1)
+    let (hi, _) = std.u64.carrying_add(hi0, 0u64, c2)
+    std.u64.Wide { hi, lo: out }
+}
+
+/// `-1 / n0 mod 2^64` for an odd `n0`, via five branchless Newton steps `x <- x(2 - n0 * x)`.
+/// Since `n0^2 = 1 (mod 8)`, `x = n0` starts with 3 accurate bits and five doublings pass 64.
+priv fn mont_n0inv(n0: u64) -> u64 requires n0 & 1 == 1 {
+    let x: u64 = n0
+    for _: u64 in 0..5 { x = x.wrapping_mul(2u64.wrapping_sub(n0.wrapping_mul(x))) }
+    0u64.wrapping_sub(x)
+}
+
+/// `out[0..k] = a[0..k] + b[0..k]`, returning the carry out (`0` or `1`).
+@inline
+priv fn mont_add_into(mut out: [u64], a: [u64], b: [u64], k: u64) -> u64
+    requires out.len >= k && a.len >= k && b.len >= k {
+    let carry: u64 = 0
+    for i in 0..k {
+        let w: std.u64.Wide = mont_adc(a[i], b[i], carry)
+        out[i] = w.lo
+        carry = w.hi
+    }
+    carry
+}
+
+/// `out[0..k] = a[0..k] - b[0..k]`, returning the borrow out (`0` or `1`; `1` iff `a < b`).
+@inline
+priv fn mont_sub_into(mut out: [u64], a: [u64], b: [u64], k: u64) -> u64
+    requires out.len >= k && a.len >= k && b.len >= k {
+    let borrow: u64 = 0
+    for i in 0..k {
+        let w: std.u64.Wide = mont_sbb(a[i], b[i], borrow)
+        out[i] = w.lo
+        borrow = w.hi
+    }
+    borrow
+}
+
+/// Copies `src[0..k]` over `dst[0..k]` when `bit` is `1`, leaving `dst` unchanged when `0`.
+@inline
+priv fn mont_copy_if(bit: u64, mut dst: [u64], src: [u64], k: u64)
+    requires dst.len >= k && src.len >= k {
+    let mask: u64 = std.crypto.ct_mask_u64(bit)
+    for i in 0..k { dst[i] = std.crypto.ct_pick_u64(mask, src[i], dst[i]) }
+}
+
+/// Writes `a[0..k]` when `bit` is `1` and `b[0..k]` when `0` into `out[0..k]`.
+@inline
+priv fn mont_select_into(bit: u64, mut out: [u64], a: [u64], b: [u64], k: u64)
+    requires out.len >= k && a.len >= k && b.len >= k {
+    let mask: u64 = std.crypto.ct_mask_u64(bit)
+    for i in 0..k { out[i] = std.crypto.ct_pick_u64(mask, a[i], b[i]) }
+}
+
+/// `1` when all of `a[0..k]` are zero, `0` otherwise, without branching.
+priv fn mont_is_zero(a: [u64], k: u64) -> u64 requires a.len >= k {
+    let acc: u64 = 0
+    for i in 0..k { acc = acc | a[i] }
+    std.crypto.ct_is_zero_u64(acc)
+}
+
+/// Whether `a[0..k]` and `b[0..k]` are equal, without early exit.
+priv fn mont_eq(a: [u64], b: [u64], k: u64) -> bool requires a.len >= k && b.len >= k {
+    let diff: u64 = 0
+    for i in 0..k { diff = diff | (a[i] ^ b[i]) }
+    std.crypto.ct_is_zero_u64(diff) == 1
+}
+
+/// Whether `a[0..k] < b[0..k]`, scanning all `k` limbs with branchless borrows.
+priv fn mont_less(a: [u64], b: [u64], k: u64) -> bool requires a.len >= k && b.len >= k {
+    let borrow: u64 = 0
+    for i in 0..k { borrow = mont_sbb(a[i], b[i], borrow).hi }
+    std.crypto.ct_is_zero_u64(borrow ^ 1) == 1
+}
+
+/// Clears `x` and loads the big-endian unsigned magnitude `be` into `x`, least-significant limb first.
+priv fn mont_load_be(mut x: [u64], be: [u8]) requires be.len <= 8 * x.len {
+    let full: u64 = be.len >> 3
+    let rem: u64 = be.len & 7
+    let used: u64 = full + if rem != 0 { 1u64 } else { 0u64 }
+    for i in used..x.len { x[i] = 0 }
+    for w in 0..full {
+        x[w] = std.bytes.load_u64_be(be, be.len - 8 * (w + 1))
+    }
+    if rem != 0 {
+        let top: u64 = 0
+        for i in 0..rem { top = (top << 8) | be[i].to_u64() }
+        x[full] = top
+    }
+}
+
+/// Writes the low `out.len` bytes of `x`, most-significant byte first.
+priv fn mont_store_be_slice(x: [u64], mut out: [u8]) requires out.len <= 8 * x.len {
+    let full: u64 = out.len >> 3
+    let rem: u64 = out.len & 7
+    if rem != 0 {
+        // `out.len <= 8 * x.len` with `rem != 0` implies `full < x.len`.
+        let top: u64 = x[full]
+        for i in 0..rem { out[i] = ((top >> (8 * (rem - 1 - i))) & 0xff).to_u8() }
+    }
+    for w in 0..full {
+        std.bytes.store_u64_be_slice(mut out, out.len - 8 * (w + 1), x[w])
+    }
+}
+
+/// Appends the low `len` bytes of `x`, most-significant byte first.
+priv fn mont_store_be(x: [u64], len: u64, mut out: std.bytes.Bytes) requires len <= 8 * x.len {
+    out.reserve(len)
+    let full: u64 = len >> 3
+    let rem: u64 = len & 7
+    if rem != 0 {
+        // `len <= 8 * x.len` with `rem != 0` implies `full < x.len`.
+        let top: u64 = x[full]
+        for i in 0..rem { out.push_byte(((top >> (8 * (rem - 1 - i))) & 0xff).to_u8()) }
+    }
+    let tmp: [u8; 8] = [0; 8]
+    let w: u64 = full
+    while w > 0 {
+        w -= 1
+        std.bytes.store_u64_be_slice(mut tmp, 0, x[w])
+        out.push_bytes(tmp)
+    }
+    std.mem.volatile_zero(mut tmp)
+}
+
+/// Inline add-with-carry returning `(lo, carry)` without cross-shard hops; shared across `tls`.
+/// Callers must pass only `0` or `1` for `carry` (nonzero `carry` is treated as `1` via
+/// `carry != 0u64`; no runtime `requires` guard on a secret carry).
+/// Lowers through [[std.u64.carrying_add]] (`BirOp.CarryArith`), widening `cout` via
+/// `std.u64.carrying_add(0u64, 0u64, cout)` (matching [[mont_adc]] and
+/// [[std.crypto.ct_add_carry_u64]]), with zero conditional branches even under `--opt 0`/`--dev`
+/// and the direct native backends (`--release` folds to `add`/`adc`/`setb` and `adds`/`adcs`/`cset`).
+@inline(always)
+priv fn mont_adc2(a: u64, b: u64, carry: u64) -> (u64, u64) {
+    let (lo, cout) = std.u64.carrying_add(a, b, carry != 0u64)
+    let (c, _) = std.u64.carrying_add(0u64, 0u64, cout);
+    (lo, c)
+}
+
+/// Inline subtract-with-borrow returning `(lo, borrow)` without cross-shard hops; shared across `tls`.
+/// Callers must pass only `0` or `1` for `borrow` (nonzero `borrow` is treated as `1` via
+/// `borrow != 0u64`; no runtime `requires` guard on a secret borrow).
+/// Lowers through [[std.u64.borrowing_sub]] (`BirOp.CarryArith`), widening `bout` via
+/// `std.u64.carrying_add(0u64, 0u64, bout)` (matching [[mont_sbb]]), with zero conditional
+/// branches even under `--opt 0`/`--dev` and the direct native backends (`--release` folds to
+/// `sub`/`sbb`/`setb` and `subs`/`sbcs`/`cset`).
+@inline(always)
+priv fn mont_sbb2(a: u64, b: u64, borrow: u64) -> (u64, u64) {
+    let (lo, bout) = std.u64.borrowing_sub(a, b, borrow != 0u64)
+    let (bw, _) = std.u64.carrying_add(0u64, 0u64, bout);
+    (lo, bw)
+}
+
+/// One branchless 4-limb two-pass multiply-accumulate step using `std.u64.carrying_add`
+/// (`BirOp.CarryArith`, zero conditional branches even under `--opt 0`/`--dev`).
+/// Writes `dst[at..at + 4] + m * src[at..at + 4] + carry` into `dst[out..out + 4]` (where `out <= at`)
+/// and returns the carry limb `< 2^64`.
+@inline(always) @overflow(wrap)
+priv fn mont_addmul4(mut dst: [u64], out: u64, at: u64, src: [u64], m: u64, carry: u64) -> u64
+    requires out <= at && at + 4 <= dst.len && at + 4 <= src.len {
+    // Read all four limbs before writing so shifted out < at never observes a store from this step.
+    let d0 = dst[at]; let d1 = dst[at + 1]; let d2 = dst[at + 2]; let d3 = dst[at + 3]
+    let p0 = m.mul_wide(src[at]); let p1 = m.mul_wide(src[at + 1])
+    let p2 = m.mul_wide(src[at + 2]); let p3 = m.mul_wide(src[at + 3])
+    let (r0, c) = std.u64.carrying_add(d0, p0.lo, false)
+    let (r1, c) = std.u64.carrying_add(d1, p1.lo, c)
+    let (r2, c) = std.u64.carrying_add(d2, p2.lo, c)
+    let (r3, c) = std.u64.carrying_add(d3, p3.lo, c)
+    let (r4, _) = std.u64.carrying_add(p3.hi, 0u64, c)
+    let (u0, c) = std.u64.carrying_add(r0, carry, false)
+    let (u1, c) = std.u64.carrying_add(r1, p0.hi, c)
+    let (u2, c) = std.u64.carrying_add(r2, p1.hi, c)
+    let (u3, c) = std.u64.carrying_add(r3, p2.hi, c)
+    let (next, _) = std.u64.carrying_add(r4, 0u64, c)
+    dst[out] = u0; dst[out + 1] = u1; dst[out + 2] = u2; dst[out + 3] = u3
+    next
+}
+
+/// Constant-time `dst[0..k] += m * src[0..k]` in 4-limb two-pass chunks, returning carry `< 2^64`.
+@inline(always) @overflow(wrap)
+priv fn mont_addmul_row(mut dst: [u64], src: [u64], m: u64, k: u64) -> u64
+    requires dst.len >= k && src.len >= k {
+    let carry: u64 = 0; let j: u64 = 0
+    while j + 4 <= k { carry = mont_addmul4(mut dst, j, j, src, m, carry); j += 4 }
+    while j < k { let w = mont_mac(dst[j], src[j], m, carry); dst[j] = w.lo; carry = w.hi; j += 1 }
+    carry
+}
+
+/// Constant-time `(t[0..k] + q * n[0..k]) >> 64` (low word cancels to 0), writing `t[0..k - 1]`.
+@inline(always) @overflow(wrap)
+priv fn mont_red_shift_row(mut t: [u64], n: [u64], q: u64, k: u64) -> u64
+    requires t.len >= k && n.len >= k && k >= 1 {
+    let carry: u64 = mont_mac(t[0], q, n[0], 0u64).hi; let j: u64 = 1
+    while j + 4 <= k { carry = mont_addmul4(mut t, j - 1, j, n, q, carry); j += 4 }
+    while j < k { let w = mont_mac(t[j], q, n[j], carry); t[j - 1] = w.lo; carry = w.hi; j += 1 }
+    carry
+}
+
+/// Constant-time CIOS Montgomery product: `t[0..=k] = a * b / R mod n` (unreduced, `< 2n`) for
+/// `R = 2^(64k)`, `n0inv = mont_n0inv(n[0])`, and at least one of `a`, `b` below `n`.
+/// Finish with [[mont_reduce]]. `t` must not alias `a`, `b`, or `n`.
+@inline
+@overflow(wrap)
+priv fn mont_mul_raw(mut t: [u64], a: [u64], b: [u64], n: [u64], k: u64, n0inv: u64)
+    requires k >= 1 && a.len >= k && b.len >= k && n.len >= k && t.len > k {
+    let b0: u64 = b[0]
+    let c0: u64 = 0
+    for j in 0..k {
+        let p = a[j].mul_wide(b0)
+        let (lo, c) = mont_adc2(p.lo, c0, 0u64)
+        t[j] = lo
+        c0 = p.hi + c
+    }
+    let q0: u64 = t[0] * n0inv
+    let rc0: u64 = mont_red_shift_row(mut t, n, q0, k)
+    let (e0, eh0) = mont_adc2(c0, rc0, 0u64)
+    t[k - 1] = e0
+    t[k] = eh0
+    for i in 1..k {
+        let carry: u64 = mont_addmul_row(mut t, a, b[i], k)
+        let (top_lo, top_hi) = mont_adc2(t[k], carry, 0u64)
+        let q: u64 = t[0] * n0inv
+        let rc: u64 = mont_red_shift_row(mut t, n, q, k)
+        let (end_lo, end_hi) = mont_adc2(top_lo, rc, 0u64)
+        t[k - 1] = end_lo
+        t[k] = top_hi + end_hi
+    }
+}
+
+/// Constant-time SOS Montgomery square: `w[k..=2k] = a^2 / R mod n` (unreduced, `< 2n`) for
+/// `a < n`, using caller scratch `w` (`w.len >= 2 * k + 1`). Finish with `mont_reduce` on `w[k..]`.
+@overflow(wrap)
+priv fn mont_sqr_raw(mut w: [u64], a: [u64], n: [u64], k: u64, n0inv: u64)
+    requires k >= 1 && a.len >= k && n.len >= k && w.len > 2 * k {
+    w[0] = 0
+    if k > 1 {
+        let a0: u64 = a[0]
+        let c: u64 = 0
+        for j in 1..k {
+            let p = a0.mul_wide(a[j])
+            let (lo, k1) = mont_adc2(p.lo, c, 0u64)
+            w[j] = lo
+            c = p.hi + k1
+        }
+        w[k] = c
+        for i in 1..k - 1 {
+            let rem: u64 = k - i - 1
+            let ci: u64 = mont_addmul_row(mut w[2 * i + 1..2 * i + 1 + rem], a[i + 1..k], a[i], rem)
+            w[i + k] = ci
+        }
+    }
+    w[2 * k - 1] = 0
+    let sh: u64 = 0
+    let dc: u64 = 0
+    for i in 0..k {
+        let d = a[i].mul_wide(a[i])
+        let v0: u64 = w[2 * i]
+        let (l0, c1) = mont_adc2((v0 << 1) | sh, d.lo, dc)
+        sh = v0 >> 63
+        let v1: u64 = w[2 * i + 1]
+        let (l1, c2) = mont_adc2((v1 << 1) | sh, d.hi, c1)
+        sh = v1 >> 63
+        w[2 * i] = l0
+        w[2 * i + 1] = l1
+        dc = c2
+    }
+    let ov: u64 = 0
+    for i in 0..k {
+        let q: u64 = w[i] * n0inv
+        let c: u64 = mont_addmul_row(mut w[i..i + k], n, q, k)
+        let (s, o1) = mont_adc2(w[i + k], c, ov)
+        w[i + k] = s
+        ov = o1
+    }
+    w[2 * k] = ov
+}
+
+/// Constant-time Montgomery exit: `t[0..=k] = a / R mod n` (unreduced, `< 2n`) for `a < n`.
+@overflow(wrap)
+priv fn mont_reduce_one(mut t: [u64], a: [u64], n: [u64], k: u64, n0inv: u64)
+    requires k >= 1 && a.len >= k && n.len >= k && t.len > k {
+    for i in 0..k { t[i] = a[i] }
+    t[k] = 0
+    for _: u64 in 0..k {
+        let q: u64 = t[0] * n0inv
+        let rc: u64 = mont_red_shift_row(mut t, n, q, k)
+        let (lo, hi) = mont_adc2(t[k], rc, 0u64)
+        t[k - 1] = lo
+        t[k] = hi
+    }
+}
+
+/// Branchless reduction `out = t[0..=k] mod n` for `t < 2n`, clearing `out[k..out.len]`.
+/// `out` must not alias `t` or `n`.
+@inline
+priv fn mont_reduce(mut out: [u64], t: [u64], n: [u64], k: u64)
+    requires out.len >= k && t.len > k && n.len >= k {
+    let borrow: u64 = mont_sub_into(mut out, t, n, k)
+    let keep_t: u64 = std.crypto.ct_is_zero_u64(t[k]) & borrow
+    mont_copy_if(keep_t, mut out, t, k)
+    for i in k..out.len { out[i] = 0 }
+}
+
+/// Branchless `x = 2x mod n` for `x < n`, using caller scratch `t` (`t.len > k`).
+@inline
+priv fn mont_double_mod(mut x: [u64], n: [u64], mut t: [u64], k: u64)
+    requires x.len >= k && n.len >= k && t.len > k {
+    let carry: u64 = 0
+    for i in 0..k {
+        let hi: u64 = x[i] >> 63
+        t[i] = (x[i] << 1) | carry
+        carry = hi
+    }
+    t[k] = carry
+    mont_reduce(mut x, t, n, k)
+}

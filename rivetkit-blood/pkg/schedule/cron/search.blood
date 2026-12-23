@@ -1,0 +1,732 @@
+/// Next-matching UTC/offset bit search and `ZoneSearch` DST gap/fold state machine.
+namespace schedule
+
+@inline(always)
+@overflow(wrap)
+priv fn next_bit(mask: u64, from: u8) -> u8 {
+    let shift: u64 = from.to_u64()
+    if shift >= 64u64 { return 64u8 }
+    let shifted: u64 = mask >> shift
+    if shifted == 0u64 { 64u8 } else { (shift + shifted.trailing_zeros()).to_u8() }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn month_dim(m: u8, leap: u8) -> u8 {
+    if m == 2u8 { 28u8 + leap } else { 30u8 | (m ^ (m >> 3u8)) }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn month_valid_days_mask(s: CronSchedule, dim: u8, dow1: u32) -> u32 {
+    let combined: u32 = if s.weekdays == ALL_WEEKDAYS {
+        if s.day_match is DayMatch.All { s.days } else { ALL_DAYS }
+    } else {
+        let wd: u32 = s.weekdays.to_u32()
+        let rot: u32 = ((wd >> dow1) | (wd << (7u32 - dow1))) & 0x7fu32
+        let dow_days: u32 = rot * 0x2040_8102u32
+        if s.day_match is DayMatch.All { s.days & dow_days } else { s.days | dow_days }
+    }
+    combined & ((0xffff_ffffu32 >> (31u32 - dim.to_u32())) & ALL_DAYS)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn advance_hm(s: CronSchedule, hour: u32, min: u32, first_hour: u8, first_min: u8) -> (u64, u8, u8) {
+    if ((s.hours >> hour) & 1u32) != 0u32 && min < 59u32 {
+        let nm: u8 = next_bit(s.minutes, (min + 1u32).to_u8())
+        if nm != 64u8 { return (0u64, hour.to_u8(), nm) }
+    }
+    let nh: u8 = next_bit(s.hours.to_u64(), (hour + 1u32).to_u8())
+    if nh != 64u8 { (0u64, nh, first_min) } else { (1u64, first_hour, first_min) }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn fast_day_hm_to_ns(local_days: i64, hour: u8, min: u8, offset_secs: i64) -> Option<i64> {
+    if local_days > SHIFT_DAYS_OFF || local_days < -SHIFT_DAYS_OFF { return Option.None }
+    let utc_sec: i64 = local_days * SECS_PER_DAY + hour.to_i64() * SECS_PER_HOUR + min.to_i64() * SECS_PER_MIN - offset_secs
+    if utc_sec < MIN_UTC_SEC || utc_sec > MAX_UTC_SEC { return Option.None }
+    Option.Some(utc_sec * NS_PER_SEC)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn dow_delta(wd: u8, cur_dow: u32) -> u8 {
+    let w: u32 = wd.to_u32()
+    let rot: u64 = (((w | (w << 7u32)) >> cur_dow) & 0x7fu32).to_u64()
+    if rot == 0u64 { 64u8 } else { rot.trailing_zeros().to_u8() }
+}
+
+@inline(always)
+priv fn is_feb29_only(s: CronSchedule) -> bool { s.months == 0x0004u16 && (s.days & 0xdfff_ffffu32) == 0u32 && s.day_match is DayMatch.All }
+
+@inline(always)
+@overflow(wrap)
+priv fn is_leap_u8(y: i32) -> u8 { if std.time.is_leap(y) { 1u8 } else { 0u8 } }
+
+@inline(always)
+@overflow(wrap)
+priv fn month_start_day(yd0: i64, m: u8, leap: u8) -> i64 {
+    yd0 + MONTH_OFFSET[(m - 1u8).to_u64()].to_i64() + (if m > 2u8 { leap.to_i64() } else { 0i64 })
+}
+
+@overflow(wrap)
+priv fn next_feb29_day(s: CronSchedule, init_y: i32, init_m: u8, init_d: u8, init_yd0: i64) -> (bool, i32, u8, u8, i64, u32) {
+    if s.weekdays == 0u8 { return (false, 0, 0, 0, 0, 0) }
+    let (y0, f0): (i32, i64) = if std.time.is_leap(init_y) && (init_m < 2u8 || (init_m == 2u8 && init_d <= 29u8)) {
+        (init_y, init_yd0 + 59i64)
+    } else {
+        let ny0: i32 = (init_y + 4i32) & -4i32
+        let ny: i32 = if std.time.is_leap(ny0) { ny0 } else { ny0 + 4i32 }
+        (ny, std.time.days_from_civil(std.time.Date { year: ny, month: std.time.Month(2), day: std.time.Day(29) }))
+    }
+    loop (y: i32 = y0, feb29: i64 = f0) {
+        if feb29 > SHIFT_DAYS_OFF || y - init_y >= 401i32 { break (false, 0, 0, 0, 0, 0) }
+        if ((s.weekdays.to_u32() >> ((feb29 + 107_104i64).to_u64() % 7u64).to_u32()) & 1u32) != 0u32 {
+            break (true, y, 2u8, 29u8, feb29 - 59i64, 1u32 << 29u32)
+        }
+        let ny: i32 = y + 4i32
+        if std.time.is_leap(ny) { continue(ny, feb29 + 1461i64) }
+        continue(ny + 4i32, feb29 + 2921i64)
+    }
+}
+
+@inline
+@overflow(wrap)
+priv fn next_matching_day_fast(
+    s: CronSchedule,
+    init_y: i32,
+    init_m: u8,
+    init_d: u8,
+    init_yd0: i64,
+    first_month: u8,
+) -> (bool, i32, u8, u8, i64, u32) {
+    if is_feb29_only(s) { return next_feb29_day(s, init_y, init_m, init_d, init_yd0) }
+    loop (y: i32 = init_y, m: u8 = init_m, d: u8 = init_d, yd0: i64 = init_yd0, yl: u16 = MAX_SEARCH_YEARS) {
+        if yd0 > SHIFT_DAYS_OFF { break (false, 0, 0, 0, 0, 0) }
+        let leap: u8 = is_leap_u8(y)
+        let nm: u8 = next_bit(s.months.to_u64(), m)
+        if nm != 64u8 {
+            let cd: u8 = if nm != m { 1u8 } else { d }
+            let md0: i64 = month_start_day(yd0, nm, leap)
+            let dow1: u32 = ((md0 + 107_104i64).to_u64() % 7u64).to_u32()
+            let vmask: u32 = month_valid_days_mask(s, month_dim(nm, leap), dow1)
+            let nd: u8 = next_bit(vmask.to_u64(), cd)
+            if nd != 64u8 { break (true, y, nm, nd, yd0, vmask) }
+            if nm < 12u8 { continue(y, nm + 1u8, 1u8, yd0, yl) }
+        }
+        if yl <= 1u16 || y == std.i32.MAX { break (false, 0, 0, 0, 0, 0) }
+        continue(y + 1i32, first_month, 1u8, yd0 + 365i64 + leap.to_i64(), yl - 1u16)
+    }
+}
+
+@cold
+priv fn next_after_wide(s: CronSchedule, epoch_ns: i64, offset_secs: i64) -> Option<i64> {
+    let dt: std.time.DateTime = match civil_at_offset_wide(epoch_ns, offset_secs) {
+        Option.Some(v) => v,
+        Option.None => return Option.None,
+    }
+    let first_month: u8 = next_bit(s.months.to_u64(), 1)
+    let first_hour: u8 = next_bit(s.hours.to_u64(), 0)
+    let first_min: u8 = next_bit(s.minutes, 0)
+    if first_month == 64 || first_hour == 64 || first_min == 64 { return Option.None }
+    let (carry, nh0, nmin0): (u64, u8, u8) = advance_hm(s, dt.time.hour.to_u32(), dt.time.minute.to_u32(), first_hour, first_min)
+    let y0: i32 = dt.date.year; let m0: u8 = dt.date.month; let d0: u8 = dt.date.day + carry.to_u8()
+    if d0 > month_dim(m0, is_leap_u8(y0)) {
+        d0 = 1; m0 = m0 + 1
+        if m0 == 13 { if y0 == std.i32.MAX { return Option.None }; m0 = 1; y0 = y0 + 1 }
+    }
+    let (ok, fy, fm, fd): (bool, i32, u8, u8) = loop (y: i32 = y0, m: u8 = m0, d: u8 = d0, yl: u16 = MAX_SEARCH_YEARS) {
+        let nm: u8 = next_bit(s.months.to_u64(), m)
+        if nm != 64 {
+            let dow1: u32 = cron_weekday(std.time.weekday(std.time.Date { year: y, month: std.time.Month(nm), day: std.time.Day(1) }))
+            let nd: u8 = next_bit(month_valid_days_mask(s, month_dim(nm, is_leap_u8(y)), dow1).to_u64(), if nm != m { 1 } else { d })
+            if nd != 64 { break (true, y, nm, nd) }
+            if nm < 12 { continue(y, nm + 1, 1, yl) }
+        }
+        if yl <= 1 || y == std.i32.MAX { break (false, 0, 0, 0) }
+        continue(y + 1, first_month, 1, yl - 1)
+    }
+    if !ok { return Option.None }
+    let same: bool = fy == y0 && fm == m0 && fd == d0
+    let fh: i64 = (if same { nh0 } else { first_hour }).to_i64()
+    let fmin: i64 = (if same { nmin0 } else { first_min }).to_i64()
+    let dt_days: i64 = std.time.days_from_civil(std.time.Date { year: fy, month: std.time.Month(fm), day: std.time.Day(fd) })
+    let day_diff: i64 = dt_days - std.i64.div_floor(offset_secs, SECS_PER_DAY)
+    let sec_in_day: i64 = fh * SECS_PER_HOUR + fmin * SECS_PER_MIN - std.i64.rem_floor(offset_secs, SECS_PER_DAY)
+    try { Option.Some(day_diff.checked_mul(SECS_PER_DAY)?.checked_add(sec_in_day)?.checked_mul(NS_PER_SEC)?) }
+    catch { std.Overflow { .. } => Option.None }
+}
+
+@inline
+@overflow(wrap)
+priv fn next_after_fast(s: CronSchedule, epoch_ns: i64, offset_secs: i64) -> Option<i64> {
+    let (first_min, first_hour, first_month): (u8, u8, u8) = (next_bit(s.minutes, 0), next_bit(s.hours.to_u64(), 0), next_bit(s.months.to_u64(), 1))
+    if first_min == 64u8 || first_hour == 64u8 || first_month == 64u8 { return Option.None }
+    let (d0, h0, m0, _): (u64, u32, u32, bool) = split_local_fast(epoch_ns, offset_secs)
+    let (carry, nh, nmin): (u64, u8, u8) = advance_hm(s, h0, m0, first_hour, first_min)
+    let d: u64 = d0 + carry
+    if s.months == ALL_MONTHS && (s.days == ALL_DAYS || (s.day_match is DayMatch.Either && s.weekdays == ALL_WEEKDAYS)) {
+        if s.day_match is DayMatch.All && s.weekdays != ALL_WEEKDAYS {
+            let delta: u8 = dow_delta(s.weekdays, ((d + 1u64) % 7u64).to_u32())
+            if delta == 64u8 { return Option.None }
+            if delta != 0u8 { return fast_day_hm_to_ns((d + delta.to_u64()).to_i64() - SHIFT_DAYS_OFF, first_hour, first_min, offset_secs) }
+        }
+        return fast_day_hm_to_ns(d.to_i64() - SHIFT_DAYS_OFF, nh, nmin, offset_secs)
+    }
+    let local_days: i64 = d.to_i64() - SHIFT_DAYS_OFF
+    if local_days > SHIFT_DAYS_OFF { return Option.None }
+    let dt: std.time.Date = std.time.civil_from_days(local_days)
+    let yd0: i64 = local_days - (dt.day.to_i64() - 1i64) - month_start_day(0i64, dt.month, is_leap_u8(dt.year))
+    let (ok, fy, fm, fd, fyd0, _): (bool, i32, u8, u8, i64, u32) = next_matching_day_fast(s, dt.year, dt.month, dt.day, yd0, first_month)
+    if !ok { return Option.None }
+    let fdays: i64 = month_start_day(fyd0, fm, is_leap_u8(fy)) + (fd - 1u8).to_i64()
+    let same: bool = fdays == local_days
+    fast_day_hm_to_ns(fdays, if same { nh } else { first_hour }, if same { nmin } else { first_min }, offset_secs)
+}
+
+@inline(always)
+priv fn clamp_zone_offset(off: i32) -> i64 {
+    let v: i64 = off.to_i64()
+    if v < -MAX_ZONE_OFFSET_SECS {
+        -MAX_ZONE_OFFSET_SECS
+    } else if v > MAX_ZONE_OFFSET_SECS {
+        MAX_ZONE_OFFSET_SECS
+    } else {
+        v
+    }
+}
+
+@inline(always)
+priv fn is_matching_exact_minute(s: CronSchedule, epoch_ns: i64, offset_secs: i64) -> bool {
+    let (d, hour, min, exact): (u64, u32, u32, bool) = split_local_fast(epoch_ns, offset_secs)
+    exact && matches_local_parts(s, d, hour, min)
+}
+
+@derive(Copy)
+priv enum ZonePhase {
+    Init,
+    CheckProbeLo,
+    ScanFwd,
+    ScanBwd,
+    BinFirstDiff,
+    BinFirstEq,
+    FoldScan,
+    FoldVerifyAlt,
+    Done,
+}
+
+@derive(Copy)
+priv enum BinTarget {
+    Transition,
+    FoldAlt,
+}
+
+@derive(Copy)
+priv enum ZoneStep {
+    Probe { ns: i64 },
+    Done { result: Option<i64> },
+}
+
+// Stack-only state machine for `CronSchedule.next_after_with_offset` so the `@inline` entry point
+// keeps a single call site for the `offset_at_utc` closure (matching `pkg/schedule/run.blood`).
+priv struct ZoneSearch {
+    priv phase: ZonePhase,
+    priv after_ns: i64,
+    priv cur_ns: i64,
+    priv off: i64,
+    priv probe_lo_sec: i64,
+    priv has_cand: bool,
+    priv cand_sec: i64,
+    priv scan_idx: u8,
+    priv scan_hi_sec: i64,
+    priv has_prev_p: bool,
+    priv prev_p_sec: i64,
+    priv last_p_sec: i64,
+    priv bin_target: BinTarget,
+    priv bin_lo: i64,
+    priv bin_hi: i64,
+    priv bin_ref_off: i64,
+    priv bin_edge_off: i64,
+    priv fold_hit_sec: i64,
+    priv fold_hit_off: i64,
+    priv fold_idx: u8,
+    priv fold_probe_sec: i64,
+    priv fold_probe_op: i64,
+    priv fold_expected_op: i64,
+    priv fold_tried_bin: bool,
+    priv iters_left: u32,
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zone_search_new(after_ns: i64) -> ZoneSearch {
+    ZoneSearch {
+        phase: if after_ns >= MAX_UTC_SEC * NS_PER_SEC { ZonePhase.Done } else { ZonePhase.Init },
+        after_ns,
+        cur_ns: after_ns,
+        off: 0,
+        probe_lo_sec: 0,
+        has_cand: false,
+        cand_sec: MAX_UTC_SEC,
+        scan_idx: 0,
+        scan_hi_sec: MAX_UTC_SEC,
+        has_prev_p: false,
+        prev_p_sec: 0,
+        last_p_sec: 0,
+        bin_target: BinTarget.Transition,
+        bin_lo: 0,
+        bin_hi: 0,
+        bin_ref_off: 0,
+        bin_edge_off: 0,
+        fold_hit_sec: 0,
+        fold_hit_off: 0,
+        fold_idx: 0,
+        fold_probe_sec: 0,
+        fold_probe_op: 0,
+        fold_expected_op: 0,
+        fold_tried_bin: false,
+        iters_left: MAX_ZONE_ITERS,
+    }
+}
+
+@inline
+priv fn zone_next_fold_scan(mut st: ZoneSearch, fold: FoldPolicy) -> ZoneStep {
+    let want_earlier: bool = fold is FoldPolicy.First
+    while st.fold_idx < 6 {
+        let idx: u8 = st.fold_idx
+        st.fold_idx = idx + 1
+        if idx > 0 {
+            let prev_d: i64 = PROBE_DELTAS[(idx - 1u8).to_u64()]
+            if want_earlier && st.fold_hit_sec - MIN_UTC_SEC <= prev_d {
+                break
+            }
+            if !want_earlier && MAX_UTC_SEC - st.fold_hit_sec <= prev_d {
+                break
+            }
+        }
+        let d: i64 = PROBE_DELTAS[idx.to_u64()]
+        let p: i64 = if want_earlier {
+            if st.fold_hit_sec - MIN_UTC_SEC < d { MIN_UTC_SEC } else { st.fold_hit_sec - d }
+        } else {
+            if MAX_UTC_SEC - st.fold_hit_sec < d { MAX_UTC_SEC } else { st.fold_hit_sec + d }
+        }
+        if p == st.fold_hit_sec {
+            break
+        }
+        st.fold_probe_sec = p
+        st.fold_tried_bin = false
+        st.phase = ZonePhase.FoldScan
+        return ZoneStep.Probe { ns: p * NS_PER_SEC }
+    }
+    st.phase = ZonePhase.Done
+    ZoneStep.Done { result: Option.Some(st.fold_hit_sec * NS_PER_SEC) }
+}
+
+@inline
+priv fn zone_start_fold_check(
+    mut st: ZoneSearch,
+    fold: FoldPolicy,
+    hit_sec: i64,
+    hit_off: i64,
+) -> ZoneStep {
+    if fold is FoldPolicy.Both {
+        st.phase = ZonePhase.Done
+        return ZoneStep.Done { result: Option.Some(hit_sec * NS_PER_SEC) }
+    }
+    st.fold_hit_sec = hit_sec
+    st.fold_hit_off = hit_off
+    st.fold_idx = 0
+    zone_next_fold_scan(mut st, fold)
+}
+
+@inline
+priv fn zone_next_scan_bwd(mut st: ZoneSearch, fold: FoldPolicy) -> ZoneStep {
+    // Always probe `d = 0` (`scan_hi_sec`, i.e. `cand_sec` when present) last so `cand_sec` is
+    // verified only after both the forward and backward 36-hour transition windows are clear.
+    while st.scan_idx < 7 {
+        let idx: u8 = st.scan_idx
+        st.scan_idx = idx + 1
+        let d: i64 = if idx < 6 { PROBE_DELTAS[(5u8 - idx).to_u64()] } else { 0 }
+        if st.scan_hi_sec - st.probe_lo_sec <= d {
+            st.has_prev_p = true
+            st.prev_p_sec = st.probe_lo_sec
+            continue
+        }
+        let p: i64 = st.scan_hi_sec - d
+        st.last_p_sec = p
+        st.phase = ZonePhase.ScanBwd
+        return ZoneStep.Probe { ns: p * NS_PER_SEC }
+    }
+    if !st.has_cand {
+        st.phase = ZonePhase.Done
+        return ZoneStep.Done { result: Option.None }
+    }
+    zone_start_fold_check(mut st, fold, st.cand_sec, st.off)
+}
+
+@inline
+priv fn zone_start_scan_bwd(mut st: ZoneSearch, fold: FoldPolicy) -> ZoneStep {
+    st.scan_idx = 0
+    st.scan_hi_sec = if st.has_cand { st.cand_sec } else { MAX_UTC_SEC }
+    st.has_prev_p = false
+    st.prev_p_sec = st.probe_lo_sec
+    zone_next_scan_bwd(mut st, fold)
+}
+
+@inline
+priv fn zone_next_scan_fwd(mut st: ZoneSearch, fold: FoldPolicy) -> ZoneStep {
+    while st.scan_idx < 6 {
+        let d: i64 = PROBE_DELTAS[st.scan_idx.to_u64()]
+        st.scan_idx = st.scan_idx + 1
+        if st.scan_hi_sec - st.probe_lo_sec <= d {
+            break
+        }
+        let p: i64 = st.probe_lo_sec + d
+        st.last_p_sec = p
+        st.phase = ZonePhase.ScanFwd
+        return ZoneStep.Probe { ns: p * NS_PER_SEC }
+    }
+    zone_start_scan_bwd(mut st, fold)
+}
+
+// Scan forward from `probe_lo_sec` before checking backward toward `scan_hi_sec` (ending at
+// `cand_sec`). Since offsets are clamped to `[-18h, +18h]`, no firing instant can lie strictly
+// between `probe_lo_sec + 36h` and `cand_sec - 36h`, and scanning forward first guarantees a
+// far `cand_sec` spanning 3+ transitions never bisects past an earlier nearby transition.
+@inline
+priv fn zone_start_scan_fwd(mut st: ZoneSearch, fold: FoldPolicy) -> ZoneStep {
+    st.scan_idx = 0
+    st.scan_hi_sec = if st.has_cand { st.cand_sec } else { MAX_UTC_SEC }
+    st.prev_p_sec = st.probe_lo_sec
+    zone_next_scan_fwd(mut st, fold)
+}
+
+@inline
+priv fn zone_plan_from_cur(s: CronSchedule, mut st: ZoneSearch, fold: FoldPolicy) -> ZoneStep {
+    if st.iters_left == 0 {
+        st.phase = ZonePhase.Done
+        return ZoneStep.Done { result: Option.None }
+    }
+    st.iters_left = st.iters_left - 1
+    let (floor_sec, rem_ns): (i64, u32) = split_ns_secs(st.cur_ns)
+    let needs_probe_lo: bool = rem_ns != 0u32
+    let probe_lo: i64 = if needs_probe_lo { floor_sec + 1 } else { floor_sec }
+    if probe_lo > MAX_UTC_SEC {
+        st.phase = ZonePhase.Done
+        return ZoneStep.Done { result: Option.None }
+    }
+    st.probe_lo_sec = probe_lo
+    match next_after_fast(s, st.cur_ns, st.off) {
+        Option.Some(cand_ns) => {
+            let (cs, _): (i64, u32) = split_ns_secs(cand_ns)
+            st.has_cand = true
+            st.cand_sec = cs
+        },
+        Option.None => {
+            st.has_cand = false
+            st.cand_sec = MAX_UTC_SEC
+        },
+    }
+    if needs_probe_lo {
+        st.phase = ZonePhase.CheckProbeLo
+        return ZoneStep.Probe { ns: probe_lo * NS_PER_SEC }
+    }
+    zone_start_scan_fwd(mut st, fold)
+}
+
+@inline
+priv fn zone_advance_to(
+    s: CronSchedule,
+    mut st: ZoneSearch,
+    fold: FoldPolicy,
+    sec: i64,
+    new_off: i64,
+) -> ZoneStep {
+    let t_ns: i64 = sec * NS_PER_SEC
+    st.cur_ns = t_ns
+    st.off = new_off
+    if t_ns > st.after_ns && is_matching_exact_minute(s, t_ns, new_off) {
+        zone_start_fold_check(mut st, fold, sec, new_off)
+    } else {
+        zone_plan_from_cur(s, mut st, fold)
+    }
+}
+
+@cold
+priv fn gap_skips_past_max(
+    s: CronSchedule,
+    cur_ns: i64,
+    tr_sec: i64,
+    off_after: i64,
+    delta: i64,
+) -> bool {
+    if cur_ns < (MIN_UTC_SEC + delta) * NS_PER_SEC {
+        return false
+    }
+    // `next_after_fast(s, cur_ns, st.off)` only returns `None` here when the next pre-transition
+    // match exceeds `MAX_UTC_SEC`. Shifting `cur_ns` back by `delta = off_after - st.off` and
+    // evaluating at `off_after` preserves local wall time while pulling any skipped minute in
+    // `[tr_sec, tr_sec + delta)` back into signed `i64` nanoseconds.
+    match next_after_fast(s, cur_ns - delta * NS_PER_SEC, off_after) {
+        Option.Some(shifted_ns) => {
+            let (shifted_sec, _): (i64, u32) = split_ns_secs(shifted_ns)
+            shifted_sec < tr_sec && shifted_sec + delta >= tr_sec
+        },
+        Option.None => false,
+    }
+}
+
+@inline
+priv fn zone_handle_transition(
+    s: CronSchedule,
+    mut st: ZoneSearch,
+    gap: GapPolicy,
+    fold: FoldPolicy,
+    tr_sec: i64,
+    off_after: i64,
+) -> ZoneStep {
+    if off_after > st.off && gap is GapPolicy.ShiftForward {
+        let tr_ns: i64 = tr_sec * NS_PER_SEC
+        if tr_ns > st.after_ns {
+            let delta: i64 = off_after - st.off
+            let skipped: bool = if st.has_cand {
+                tr_sec <= st.cand_sec && st.cand_sec - tr_sec < delta
+            } else {
+                gap_skips_past_max(s, st.cur_ns, tr_sec, off_after, delta)
+            }
+            if skipped {
+                st.phase = ZonePhase.Done
+                return ZoneStep.Done { result: Option.Some(tr_ns) }
+            }
+        }
+    }
+    zone_advance_to(s, mut st, fold, tr_sec, off_after)
+}
+
+@inline
+priv fn zone_try_fold_alt(mut st: ZoneSearch, fold: FoldPolicy, cand_op: i64) -> Option<ZoneStep> {
+    let want_earlier: bool = fold is FoldPolicy.First
+    let useful: bool = if want_earlier {
+        cand_op > st.fold_hit_off
+    } else {
+        cand_op < st.fold_hit_off
+    }
+    if !useful {
+        return Option.None
+    }
+    let t_alt: i64 = st.fold_hit_sec + st.fold_hit_off - cand_op
+    let valid_side: bool = if want_earlier {
+        t_alt >= MIN_UTC_SEC && t_alt < st.fold_hit_sec
+    } else {
+        t_alt > st.fold_hit_sec && t_alt <= MAX_UTC_SEC
+    }
+    if !valid_side {
+        return Option.None
+    }
+    st.fold_expected_op = cand_op
+    st.phase = ZonePhase.FoldVerifyAlt
+    Option.Some(ZoneStep.Probe { ns: t_alt * NS_PER_SEC })
+}
+
+@inline
+priv fn zone_finish_bin(
+    s: CronSchedule,
+    mut st: ZoneSearch,
+    gap: GapPolicy,
+    fold: FoldPolicy,
+) -> ZoneStep {
+    match st.bin_target {
+        BinTarget.Transition => {
+            zone_handle_transition(s, mut st, gap, fold, st.bin_hi, st.bin_edge_off)
+        },
+        BinTarget.FoldAlt => {
+            match zone_try_fold_alt(mut st, fold, st.bin_edge_off) {
+                Option.Some(step) => step,
+                Option.None => zone_next_fold_scan(mut st, fold),
+            }
+        },
+    }
+}
+
+@inline
+priv fn zone_start_bin(
+    s: CronSchedule,
+    mut st: ZoneSearch,
+    gap: GapPolicy,
+    fold: FoldPolicy,
+    phase: ZonePhase,
+    target: BinTarget,
+    lo: i64,
+    hi: i64,
+    ref_off: i64,
+    edge_off: i64,
+) -> ZoneStep {
+    st.bin_target = target
+    st.bin_lo = lo
+    st.bin_hi = hi
+    st.bin_ref_off = ref_off
+    st.bin_edge_off = edge_off
+    if hi - lo <= 1 {
+        return zone_finish_bin(s, mut st, gap, fold)
+    }
+    st.phase = phase
+    let mid: i64 = lo + (hi - lo) / 2
+    ZoneStep.Probe { ns: mid * NS_PER_SEC }
+}
+
+@inline
+priv fn zone_start_fold_bin(
+    s: CronSchedule,
+    mut st: ZoneSearch,
+    gap: GapPolicy,
+    fold: FoldPolicy,
+) -> ZoneStep {
+    st.fold_tried_bin = true
+    if fold is FoldPolicy.First {
+        zone_start_bin(
+            s,
+            mut st,
+            gap,
+            fold,
+            ZonePhase.BinFirstEq,
+            BinTarget.FoldAlt,
+            st.fold_probe_sec,
+            st.fold_hit_sec,
+            st.fold_hit_off,
+            st.fold_probe_op,
+        )
+    } else {
+        zone_start_bin(
+            s,
+            mut st,
+            gap,
+            fold,
+            ZonePhase.BinFirstDiff,
+            BinTarget.FoldAlt,
+            st.fold_hit_sec,
+            st.fold_probe_sec,
+            st.fold_hit_off,
+            st.fold_probe_op,
+        )
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zone_search_step(
+    s: CronSchedule,
+    mut st: ZoneSearch,
+    gap: GapPolicy,
+    fold: FoldPolicy,
+    probed_off: i64,
+) -> ZoneStep {
+    match st.phase {
+        ZonePhase.Init => {
+            st.off = probed_off
+            zone_plan_from_cur(s, mut st, fold)
+        },
+        ZonePhase.CheckProbeLo => {
+            if probed_off != st.off {
+                zone_handle_transition(s, mut st, gap, fold, st.probe_lo_sec, probed_off)
+            } else {
+                zone_start_scan_fwd(mut st, fold)
+            }
+        },
+        ZonePhase.ScanFwd => {
+            if probed_off != st.off {
+                zone_start_bin(
+                    s,
+                    mut st,
+                    gap,
+                    fold,
+                    ZonePhase.BinFirstDiff,
+                    BinTarget.Transition,
+                    st.prev_p_sec,
+                    st.last_p_sec,
+                    st.off,
+                    probed_off,
+                )
+            } else {
+                st.prev_p_sec = st.last_p_sec
+                zone_next_scan_fwd(mut st, fold)
+            }
+        },
+        ZonePhase.ScanBwd => {
+            if probed_off != st.off {
+                if !st.has_prev_p {
+                    zone_advance_to(s, mut st, fold, st.last_p_sec, probed_off)
+                } else {
+                    zone_start_bin(
+                        s,
+                        mut st,
+                        gap,
+                        fold,
+                        ZonePhase.BinFirstDiff,
+                        BinTarget.Transition,
+                        st.prev_p_sec,
+                        st.last_p_sec,
+                        st.off,
+                        probed_off,
+                    )
+                }
+            } else {
+                st.has_prev_p = true
+                st.prev_p_sec = st.last_p_sec
+                zone_next_scan_bwd(mut st, fold)
+            }
+        },
+        ZonePhase.BinFirstDiff => {
+            let mid: i64 = st.bin_lo + (st.bin_hi - st.bin_lo) / 2
+            if probed_off == st.bin_ref_off {
+                st.bin_lo = mid
+            } else {
+                st.bin_hi = mid
+                st.bin_edge_off = probed_off
+            }
+            if st.bin_hi - st.bin_lo <= 1 {
+                zone_finish_bin(s, mut st, gap, fold)
+            } else {
+                let next_mid: i64 = st.bin_lo + (st.bin_hi - st.bin_lo) / 2
+                ZoneStep.Probe { ns: next_mid * NS_PER_SEC }
+            }
+        },
+        ZonePhase.BinFirstEq => {
+            let mid: i64 = st.bin_lo + (st.bin_hi - st.bin_lo) / 2
+            if probed_off == st.bin_ref_off {
+                st.bin_hi = mid
+            } else {
+                st.bin_lo = mid
+                st.bin_edge_off = probed_off
+            }
+            if st.bin_hi - st.bin_lo <= 1 {
+                zone_finish_bin(s, mut st, gap, fold)
+            } else {
+                let next_mid: i64 = st.bin_lo + (st.bin_hi - st.bin_lo) / 2
+                ZoneStep.Probe { ns: next_mid * NS_PER_SEC }
+            }
+        },
+        ZonePhase.FoldScan => {
+            if probed_off == st.fold_hit_off {
+                zone_next_fold_scan(mut st, fold)
+            } else {
+                st.fold_probe_op = probed_off
+                match zone_try_fold_alt(mut st, fold, probed_off) {
+                    Option.Some(step) => step,
+                    Option.None => zone_start_fold_bin(s, mut st, gap, fold),
+                }
+            }
+        },
+        ZonePhase.FoldVerifyAlt => {
+            if probed_off == st.fold_expected_op {
+                st.cur_ns = st.fold_hit_sec * NS_PER_SEC
+                st.off = st.fold_hit_off
+                zone_plan_from_cur(s, mut st, fold)
+            } else if !st.fold_tried_bin {
+                zone_start_fold_bin(s, mut st, gap, fold)
+            } else {
+                zone_next_fold_scan(mut st, fold)
+            }
+        },
+        ZonePhase.Done => ZoneStep.Done { result: Option.None },
+    }
+}

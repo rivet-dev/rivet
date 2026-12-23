@@ -1,0 +1,341 @@
+/// Ergonomic owned CBOR `Value` tree with top-level `decode*` and `encode*` entry points
+/// (including RFC 8949 Section 4.2 Core Deterministic Encoding).
+namespace cbor;
+
+/// One key-value pair inside [[Value.Map]].
+pub struct MapEntry {
+    pub key: Value
+    pub value: Value
+}
+
+/// An owned RFC 8949 CBOR data item.
+///
+/// Negative integers store the unsigned CBOR argument `n` representing `-1 - n`, preserving the
+/// full RFC 8949 range `-18446744073709551616 ..= -1`. Use [[Value.from_i64]] and [[Value.as_i64]]
+/// for ordinary signed 64-bit integers.
+pub enum Value {
+    Unsigned { v: u64 }
+    /// Represents `-1 - v`.
+    Negative { v: u64 }
+    Bytes { v: Vec<u8> }
+    Text { v: str }
+    Array { items: Vec<Value> }
+    Map { entries: Vec<MapEntry> }
+    Tag { tag: u64, value: Box<Value> }
+    Bool { v: bool }
+    Null
+    Undefined
+    Simple { v: u8 }
+    Float { v: f64 }
+}
+
+/// Bitwise-exact structural equality on [[Value]] (distinguishing `-0.0` from `+0.0` and
+/// matching identical NaN bit patterns, consistent with CBOR deterministic encoding).
+impl std.Eq for Value {
+    fn eq(a: Value, b: Value) -> bool {
+        match a {
+            .Unsigned { v: av } => if b is .Unsigned { v: bv } { av == bv } else { false },
+            .Negative { v: av } => if b is .Negative { v: bv } { av == bv } else { false },
+            .Bytes { v: av } => if b is .Bytes { v: bv } { std.bytes.eq(av.view_of(), bv.view_of()) } else { false },
+            .Text { v: av } => if b is .Text { v: bv } { av == bv } else { false },
+            .Array { items: ai } => {
+                let .Array { items: bi } = b else { return false }
+                if ai.len() != bi.len() { return false }
+                for i in 0u64..ai.len() {
+                    if !(ai[i] == bi[i]) { return false }
+                }
+                true
+            },
+            .Map { entries: ae } => {
+                let .Map { entries: be } = b else { return false }
+                if ae.len() != be.len() { return false }
+                for i in 0u64..ae.len() {
+                    if !(ae[i].key == be[i].key) || !(ae[i].value == be[i].value) { return false }
+                }
+                true
+            },
+            .Tag { tag: at, value: av } => {
+                let .Tag { tag: bt, value: bv } = b else { return false }
+                at == bt && (av.view() == bv.view())
+            },
+            .Bool { v: av } => if b is .Bool { v: bv } { av == bv } else { false },
+            .Null => b is .Null,
+            .Undefined => b is .Undefined,
+            .Simple { v: av } => if b is .Simple { v: bv } { av == bv } else { false },
+            .Float { v: av } => if b is .Float { v: bv } { av.to_bits() == bv.to_bits() } else { false },
+        }
+    }
+}
+
+/// Builds a [[Value]] from a signed 64-bit integer.
+@inline
+@overflow(wrap)
+pub fn Value.from_i64(n: i64) -> Value {
+    if n >= 0i64 {
+        .Unsigned { v: n.to_u64() }
+    } else {
+        .Negative { v: n.to_u64() ^ 0xffff_ffff_ffff_ffffu64 }
+    }
+}
+
+/// Builds a [[Value.Tag]] wrapping `value`.
+@inline
+pub fn Value.tagged(tag: u64, move value: Value) -> Value {
+    .Tag { tag, value: Box.new(move value) }
+}
+
+/// Logical [[Kind]] of `v`.
+@inline
+pub fn Value.kind(v: Value) -> Kind {
+    match v {
+        .Unsigned { .. } => .Unsigned,
+        .Negative { .. } => .Negative,
+        .Bytes { .. } => .Bytes,
+        .Text { .. } => .Text,
+        .Array { .. } => .Array,
+        .Map { .. } => .Map,
+        .Tag { .. } => .Tag,
+        .Bool { .. } => .Bool,
+        .Null => .Null,
+        .Undefined => .Undefined,
+        .Simple { .. } => .Simple,
+        .Float { .. } => .Float64,
+    }
+}
+
+/// Signed 64-bit integer value if `v` is an integer fitting in `i64`.
+@inline
+@overflow(wrap)
+pub fn Value.as_i64(v: Value) -> Option<i64> {
+    match v {
+        .Unsigned { v: u } => if u <= 0x7fff_ffff_ffff_ffffu64 { .Some(u.to_i64()) } else { .None },
+        .Negative { v: u } => if u <= 0x7fff_ffff_ffff_ffffu64 { .Some((u ^ 0xffff_ffff_ffff_ffffu64).to_i64()) } else { .None },
+        _ => .None,
+    }
+}
+
+/// Looks up the first entry in a [[Value.Map]] with text key `key`.
+pub fn Value.get_text(v: Value, key: str) -> Option<Value> {
+    let .Map { entries } = v else { return .None }
+    for i in 0u64..entries.len() {
+        if entries[i].key is .Text { v: k } {
+            if k == key { return .Some(entries[i].value.clone()) }
+        }
+    }
+    .None
+}
+
+/// Looks up the first entry in a [[Value.Map]] with unsigned integer key `key`.
+pub fn Value.get_u64(v: Value, key: u64) -> Option<Value> {
+    let .Map { entries } = v else { return .None }
+    for i in 0u64..entries.len() {
+        if entries[i].key is .Unsigned { v: k } {
+            if k == key { return .Some(entries[i].value.clone()) }
+        }
+    }
+    .None
+}
+
+/// Converts node `id` of a parsed [[Doc]] into an owned [[Value]].
+pub fn Doc.to_value(doc: Doc, id: NodeId, data: [u8]) -> Value {
+    let i: u64 = id.raw.to_u64()
+    if i >= doc.nodes.len() { return .Null }
+    let tn: TapeNode = doc.nodes[i]
+    match tn.meta & NODE_TAG_MASK {
+        0 => .Unsigned { v: tn.payload },
+        1 => .Negative { v: tn.payload },
+        2 | 3 => {
+            let out: std.bytes.Bytes = std.bytes.Bytes.new()
+            if doc.as_bytes(id, data) is .Some(bs) {
+                if bs.len != 0u64 { out.push_bytes(bs) }
+            }
+            .Bytes { v: out.into_vec() }
+        },
+        4 | 5 => {
+            let s: str = if doc.as_str(id, data) is .Some(t) { t } else { "" }
+            .Text { v: s }
+        },
+        6 => {
+            let items: Vec<Value> = Vec.with_capacity<Value>(tn.meta >> 8u64)
+            let it: ArrayIter = doc.array_iter(id)
+            while it.next(doc) is .Some(elem) {
+                items.push(doc.to_value(elem, data))
+            }
+            .Array { items }
+        },
+        7 => {
+            let entries: Vec<MapEntry> = Vec.with_capacity<MapEntry>(tn.meta >> 8u64)
+            let it: MapIter = doc.map_iter(id)
+            while it.next(doc) is .Some(pair) {
+                entries.push(MapEntry {
+                    key: doc.to_value(pair.0, data),
+                    value: doc.to_value(pair.1, data),
+                })
+            }
+            .Map { entries }
+        },
+        8 => {
+            let child: Value = if i + 1u64 < doc.nodes.len() {
+                doc.to_value(NodeId { raw: (i + 1u64).to_u32() }, data)
+            } else {
+                .Null
+            }
+            .Tag { tag: tn.payload, value: Box.new(move child) }
+        },
+        9 => .Bool { v: false },
+        10 => .Bool { v: true },
+        11 => .Null,
+        12 => .Undefined,
+        13 => .Simple { v: tn.payload.to_u8() },
+        14 => .Float { v: f16_to_f64(tn.payload.to_u16()) },
+        15 => .Float { v: std.f32.from_bits(tn.payload.to_u32()).to_f64() },
+        _ => .Float { v: std.f64.from_bits(tn.payload) },
+    }
+}
+
+/// Decodes one complete CBOR item from `data` into an owned [[Value]] under [[Options.standard]].
+pub fn decode(data: [u8]) -> Value fails { Error } {
+    decode_with(data, Options.standard())?
+}
+
+/// Decodes one complete CBOR item from `data` into an owned [[Value]] under `options`.
+pub fn decode_with(data: [u8], options: Options) -> Value fails { Error } {
+    let doc: Doc = Doc.parse_with(data, options)?
+    doc.to_value(doc.root(), data)
+}
+
+/// Decodes one complete deterministic CBOR item (RFC 8949 Section 4.2) into an owned [[Value]].
+pub fn decode_deterministic(data: [u8]) -> Value fails { Error } {
+    decode_with(data, Options.deterministic())?
+}
+
+/// Encodes `v` into `enc` using minimal integers, definite containers, and preferred floats
+/// (preserving map entry order without sorting).
+pub fn Encoder.value(mut enc: Encoder, v: Value) fails { Error } {
+    match v {
+        .Unsigned { v: u } => enc.u64(u),
+        .Negative { v: u } => enc.neg(u),
+        .Bytes { v: bs } => enc.bytes(bs.view_of()),
+        .Text { v: s } => enc.text(s),
+        .Array { items } => {
+            enc.array(items.len())
+            for i in 0u64..items.len() {
+                enc.value(items[i])?
+            }
+        },
+        .Map { entries } => {
+            enc.map(entries.len())
+            for i in 0u64..entries.len() {
+                enc.value(entries[i].key)?
+                enc.value(entries[i].value)?
+            }
+        },
+        .Tag { tag, value } => {
+            enc.tag(tag)
+            enc.value(value.view())?
+        },
+        .Bool { v: b } => enc.bool(b),
+        .Null => enc.null(),
+        .Undefined => enc.undefined(),
+        .Simple { v: s } => enc.simple(s)?,
+        .Float { v: f } => enc.float_preferred(f),
+    }
+}
+
+priv fn check_det_map_len(n: u64) fails { Error } {
+    if n > DET_KEY_SPAN_MAX {
+        fail err_item_limit(0u64, DET_KEY_SPAN_MAX)
+    }
+}
+
+priv fn check_det_key_span(koff: u64, klen: u64, total: u64) fails { Error } {
+    if koff > DET_KEY_SPAN_MAX || klen > DET_KEY_SPAN_MAX {
+        fail err_input_too_large(total, DET_KEY_SPAN_MAX)
+    }
+}
+
+/// Encodes `v` into `enc` in RFC 8949 Section 4.2 Core Deterministic Encoding form:
+/// minimal integers/lengths/tags, preferred shortest floats with canonical NaN `0xf9 0x7e 0x00`,
+/// definite containers, and map keys sorted in bytewise lexicographic order (rejecting duplicates).
+pub fn Encoder.value_deterministic(mut enc: Encoder, v: Value) fails { Error } {
+    match v {
+        .Unsigned { v: u } => enc.u64(u),
+        .Negative { v: u } => enc.neg(u),
+        .Bytes { v: bs } => enc.bytes(bs.view_of()),
+        .Text { v: s } => enc.text(s),
+        .Array { items } => {
+            enc.array(items.len())
+            for i in 0u64..items.len() {
+                enc.value_deterministic(items[i])?
+            }
+        },
+        .Map { entries } => {
+            let n: u64 = entries.len()
+            if n == 0u64 {
+                enc.map(0u64)
+                return
+            }
+            if n == 1u64 {
+                enc.map(1u64)
+                enc.value_deterministic(entries[0u64].key)?
+                enc.value_deterministic(entries[0u64].value)?
+                return
+            }
+            check_det_map_len(n)?
+            enc.map(n)
+            let key_enc: Encoder = Encoder.with_capacity(n * 12u64)
+            let order: Vec<DetKeyEntry> = Vec.with_capacity<DetKeyEntry>(n)
+            for i in 0u64..n {
+                let koff: u64 = key_enc.len()
+                key_enc.value_deterministic(entries[i].key)?
+                let klen: u64 = key_enc.len() - koff
+                check_det_key_span(koff, klen, key_enc.len())?
+                let pfx: u64 = key_prefix_be(key_enc.view_of(), koff, klen)
+                order.push(DetKeyEntry {
+                    prefix: pfx,
+                    key_off: koff.to_u32(),
+                    key_len: klen.to_u32(),
+                    val_idx: i.to_u32(),
+                    _pad: 0u32,
+                })
+            }
+            let kbuf: [u8] = key_enc.view_of()
+            sort_det_keys_range(mut order, 0u64, order.len(), kbuf)
+            for j in 1u64..n {
+                if cmp_det_key(kbuf, order[j - 1u64], order[j]) is Ordering.Equal {
+                    fail err_duplicate_key(0u64)
+                }
+            }
+            for j in 0u64..n {
+                let e: DetKeyEntry = order[j]
+                let eo: u64 = e.key_off.to_u64()
+                let el: u64 = e.key_len.to_u64()
+                push_slice_fast(mut enc.out, kbuf[eo..eo + el])
+                enc.value_deterministic(entries[e.val_idx.to_u64()].value)?
+            }
+        },
+        .Tag { tag, value } => {
+            enc.tag(tag)
+            enc.value_deterministic(value.view())?
+        },
+        .Bool { v: b } => enc.bool(b),
+        .Null => enc.null(),
+        .Undefined => enc.undefined(),
+        .Simple { v: s } => enc.simple(s)?,
+        .Float { v: f } => enc.float_preferred(f),
+    }
+}
+
+/// Encodes `v` to CBOR bytes (preserving map order).
+pub fn encode(v: Value) -> Vec<u8> fails { Error } {
+    let enc: Encoder = Encoder.new()
+    enc.value(v)?
+    enc.finish()
+}
+
+/// Encodes `v` in RFC 8949 Section 4.2 Core Deterministic Encoding form.
+pub fn encode_deterministic(v: Value) -> Vec<u8> fails { Error } {
+    let enc: Encoder = Encoder.new()
+    enc.value_deterministic(v)?
+    enc.finish()
+}

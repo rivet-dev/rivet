@@ -1,0 +1,31 @@
+/// EARLY PRE-ALPHA and UNAUDITED. Do not use in production.
+/// APIs will change.
+///
+/// Thin AES-GCM wrappers over `std.crypto` enforcing TLS's `GCM_MAX_LEN` record budget and
+/// mapping `std.crypto.AeadError` to `tls.BadTag`. Preserved for external callers of `tls.aes_gcm_*`
+/// and TLS's record-budget / scalar-parity tests; record protection uses [[AeadKey]] directly.
+namespace tls
+
+/// AES-GCM (NIST SP 800-38D) seal under a one-shot 16- or 32-byte key (delegates to
+/// `std.crypto.aes_gcm_seal`, bounded by [[GCM_MAX_LEN]]).
+@inline
+pub fn aes_gcm_seal(key: [u8], nonce: [u8; 12], aad: [u8], plain: [u8], mut out: std.bytes.Bytes) {
+    gcm_took((key.len == 16 || key.len == 32) && plain.len <= GCM_MAX_LEN && aad.len <= (std.u64.MAX >> 3))
+    try {
+        std.crypto.aes_gcm_seal(key, nonce, aad, plain, mut out)?
+    } catch {
+        std.crypto.AeadError.BadTag | std.crypto.AeadError.InvalidKeyLength | std.crypto.AeadError.InvalidNonceLength | std.crypto.AeadError.InputTooLong => gcm_took(false)
+    }
+}
+
+/// AES-GCM (NIST SP 800-38D) open under a one-shot 16- or 32-byte key (delegates to
+/// `std.crypto.aes_gcm_open`, bounded by `AEAD_MAX_SEALED`).
+@inline
+pub fn aes_gcm_open(key: [u8], nonce: [u8; 12], aad: [u8], sealed: [u8], mut out: std.bytes.Bytes) fails { BadTag } {
+    if sealed.len < AEAD_TAG_LEN || sealed.len > AEAD_MAX_SEALED { fail BadTag {} }
+    try {
+        std.crypto.aes_gcm_open(key, nonce, aad, sealed, mut out)?
+    } catch {
+        _ => fail BadTag {}
+    }
+}

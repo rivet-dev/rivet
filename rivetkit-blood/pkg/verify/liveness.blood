@@ -1,0 +1,926 @@
+namespace verify
+
+/// What a liveness check asks of every run that lasts forever. `pred` is the machine's own
+/// predicate enum, so a specification is data and `Temporal` is its only reader: `<>P`, `[]<>P`
+/// (starvation freedom, resource reclamation), `<>[]P` (convergence) and `P ~> Q`. `[]P` is a safety
+/// invariant, and `Model.check` states it.
+@derive(Copy)
+pub enum Property<P> {
+    Eventually { pred: P },
+    AlwaysEventually { pred: P },
+    EventuallyAlways { pred: P },
+    LeadsTo { trigger: P, response: P },
+}
+
+/// The name a property goes by in a failure id and a detail line.
+priv fn property_name<P>(p: Property<P>) -> str {
+    match (p) {
+        Property.Eventually { .. } => "<>",
+        Property.AlwaysEventually { .. } => "[]<>",
+        Property.EventuallyAlways { .. } => "<>[]",
+        Property.LeadsTo { .. } => "~>",
+    }
+}
+
+/// Evaluates the property's target predicate on `s` without cloning `p` (`pred` for `<>P`,
+/// `[]<>P`, `<>[]P`; `response` for `P ~> Q`).
+priv fn prop_holds_target<M: Temporal<S, A, P, K>, S, A, P, K>(m: M, p: Property<P>, s: S) -> bool {
+    match (p) {
+        Property.Eventually { pred } => Temporal.holds(m, pred, s),
+        Property.AlwaysEventually { pred } => Temporal.holds(m, pred, s),
+        Property.EventuallyAlways { pred } => Temporal.holds(m, pred, s),
+        Property.LeadsTo { response, .. } => Temporal.holds(m, response, s),
+    }
+}
+
+/// One fairness law over the model's own law enum `K`. `Weak` binds an action enabled in every
+/// state of a run and `Strong` one enabled in any of them, so `SF` is the law a scheduler must keep
+/// for a waiter it can always reach and `WF` only for one it can never pass by. A law is a variant,
+/// never a string, so a misspelt one does not compile.
+@derive(Copy)
+pub enum Fairness<K> {
+    Weak { law: K },
+    Strong { law: K },
+}
+
+/// The machine's temporal specification over its own predicate enum `P` and law enum `K`.
+pub trait Temporal<S, A, P, K> {
+    /// Whether `p` holds in `s`.
+    fn holds(m: Self, p: P, s: S) -> bool;
+    /// The fairness law `a` answers to, if any (default: `Option.None`).
+    fn law(_m: Self, _a: A) -> Option<K> from {} { Option.None }
+    /// `law`'s own bit of a `u64` mask, `0..63`: a different one per law (default: `0u8`,
+    /// covering unfair and single-law models; distinct laws sharing a bit in `fair` or checked
+    /// graph edges fail closed with `FailureKind.DuplicateLawBit`).
+    fn law_bit(_m: Self, _law: K) -> u8 { 0u8 }
+    /// The properties every run must keep, and the fairness laws the runs are held to (default:
+    /// none — useful with `Spec.{try_,}liveness_of`; `Spec.{try_,}liveness` returns
+    /// `Unknown(.EmptyProperties)` when omitted).
+    fn properties(_m: Self, mut _props: Vec<Property<P>>, mut _fair: Vec<Fairness<K>>) {}
+}
+
+/// The smallest counterexample to a liveness property: a finite run from an initial state, then a
+/// cycle back to the state it ends in, which a fair run may repeat forever.
+priv struct Lasso<A> {
+    priv stem: Vec<A>,
+    priv cycle: Vec<A>,
+}
+
+/// The mask of the law `a` answers to: its one bit, or none.
+priv fn law_bits<M: Temporal<S, A, P, K>, S, A, P, K>(m: M, a: A) -> u64 {
+    if Temporal.law(m, a) is .Some(value) {
+        let b: u64 = Temporal.law_bit(m, value).to_u64()
+        if b < 64u64 { 1u64 << b } else { 0u64 }
+    } else {
+        0u64
+    }
+}
+
+/// A walk's graph, read once: state `i`'s out-edges are `off[i]..off[i + 1]` of `dst` and
+/// `acts`, in the order `Model.actions` offers them, each landing on the class `c` names. Every
+/// later pass walks these arrays, so a check calls `actions`, `step` and the index probe once
+/// per edge in all, never once per Tarjan pass, component and witness leg.
+priv struct Csr<A> {
+    priv off: buf<u64>,
+    priv dst: buf<StateId>,
+    priv acts: Vec<A>,
+}
+
+/// Where `v`'s out-edges start in `c`.
+priv fn out_start<A>(c: Csr<A>, v: StateId) -> u64 { c.off.get(v.raw.to_u64()) }
+
+/// Where `v`'s out-edges stop in `c`.
+priv fn out_stop<A>(c: Csr<A>, v: StateId) -> u64 { c.off.get(v.raw.to_u64() + 1u64) }
+
+/// Every edge of `g`, each successor named through `c` as the walk named it. `None` when an
+/// edge leaves the states the walk recorded: a graph with a hole in it proves nothing, so the
+/// caller must fail closed rather than decide a property over the edges that happen to be there.
+priv fn csr_of<M: Model<S, A>, C: SymmetryMode<M, S>, S: std.Clone + std.Eq + std.Hash, A: std.Clone, G>(m: M, c: C, g: Space<S, A, G>) -> Option<Csr<A>> {
+    let n: u64 = g.states.len()
+    // Verify the model's initial states match `g`'s recorded `Arrival.Root` set bijectively so a
+    // Space explored for one model cannot prove temporal or conformance properties of another.
+    let is_root: buf<u8> = std.buf.filled<u8>(n, 0u8)
+    let inits: Vec<S> = []
+    Model.init(m, mut inits)
+    for r in 0..inits.len() {
+        let hit: Option<StateId> = match (SymmetryMode.key(c, m, inits[r])) {
+            .Some(k) => g.seen.get_cloned(k),
+            .None => g.seen.get_cloned(inits[r]),
+        }
+        let .Some(w) = hit else { return .None }
+        let wi: u64 = w.raw.to_u64()
+        if wi >= n { return .None }
+        if !g.symmetry && !std.Eq.eq(g.states.at(w), inits[r]) { return .None }
+        is_root.set(wi, 1u8)
+    }
+    for i in 0..n {
+        let recorded: bool = g.arrivals.at(state_id(i)) is Arrival.Root
+        if recorded != (is_root.get(i) != 0u8) { return .None }
+    }
+    let off: buf<u64> = std.buf.filled<u64>(n + 1u64, 0u64)
+    let dst: buf<StateId> = std.buf.new<StateId>()
+    let acts: Vec<A> = []
+    let offered: Vec<A> = []
+    for i in 0..n {
+        off.set(i, acts.len())
+        let s: S = g.states.at(state_id(i))
+        offered.clear()
+        Model.actions(m, s, mut offered)
+        offered.reverse()
+        while offered.len() > 0 {
+            let a: A = try { offered.pop()? } catch { NotFound {} => break }
+            if Model.step(m, s, a) is .Some(value) {
+                match (g.seen.get_cloned(SymmetryMode.key(c, m, value) ?? value)) {
+                    .Some(w) => {
+                        dst.push(w)
+                        acts.push(a)
+                    },
+                    .None => return .None,
+                }
+            }
+        }
+    }
+    off.set(n, acts.len())
+    .Some(Csr { off: off, dst: dst, acts: acts })
+}
+
+/// A search tree over a `Csr`: each reached state's `prev` is the state it was entered from, along
+/// edge `via`, and a root is its own `prev`.
+priv struct Tree {
+    priv prev: buf<StateId>,
+    priv via: buf<u64>,
+}
+
+/// The root `id` descends from.
+priv fn tree_root(prev: buf<StateId>, id: StateId) -> StateId {
+    loop (at: StateId = id) {
+        let up: StateId = prev.get(at.raw.to_u64())
+        if up.raw == at.raw { break at } else { continue(up) }
+    }
+}
+
+/// The actions the tree took from its root down to `to`, appended to `path` in order.
+priv fn trace_back<A: std.Clone>(prev: buf<StateId>, via: buf<u64>, acts: Vec<A>, to: StateId, mut path: Vec<A>) {
+    let rev: Vec<u64> = []
+    loop (at: StateId = to) {
+        let up: StateId = prev.get(at.raw.to_u64())
+        if up.raw == at.raw {
+            break ()
+        } else {
+            rev.push(via.get(at.raw.to_u64()))
+            continue(up)
+        }
+    }
+    let n: u64 = rev.len()
+    // Witness path owns actions copied from borrowed `Csr.acts`.
+    for i in 0..n { path.push(acts[rev[n - 1u64 - i]].clone()) }
+}
+
+/// One liveness check's working state, shared by every property's pass: the graph, the law bit
+/// each edge answers to and every law a state enables, the masks of weak and strong laws, the
+/// counts a proof reports, and the one search tree every witness leg reuses, its states stamped
+/// with the search's epoch so nothing is cleared and nothing allocated per leg.
+priv struct Live<A> {
+    priv csr: Csr<A>,
+    priv law: buf<u64>,
+    priv en: buf<u64>,
+    priv weak: u64,
+    priv strong: u64,
+    priv sccs: u64,
+    priv fair: u64,
+    priv fair_seen: std.Set<str>,
+    priv fair_scratch: Vec<u64>,
+    priv seen: buf<u32>,
+    priv epoch: u32,
+    priv prev: buf<StateId>,
+    priv via: buf<u64>,
+    priv queue: Vec<StateId>,
+    /// Multi-source BFS over `csr` from `g`'s roots so stems never trust stale `g.arrivals` edges.
+    priv reach: buf<u8>,
+    priv reach_depth_buf: buf<u32>,
+    priv stem_prev: buf<StateId>,
+    priv stem_via: buf<u64>,
+    priv reach_states: u64,
+    priv reach_edges: u64,
+    priv reach_depth: u32,
+}
+
+/// The check's state over `csr`, held to the laws `weak` and `strong` name, plus a shortest-path
+/// reachability tree from `g`'s roots over `csr`.
+priv fn live_of<M: Temporal<S, A, P, K>, S, A: std.Clone, P, K, C>(m: M, g: Space<S, A, C>, move csr: Csr<A>, n: u64, weak: u64, strong: u64) -> Live<A> {
+    let law: buf<u64> = std.buf.filled<u64>(csr.acts.len(), 0u64)
+    let en: buf<u64> = std.buf.filled<u64>(n, 0u64)
+    for i in 0..n {
+        for e in csr.off.get(i)..csr.off.get(i + 1u64) {
+            law.set(e, law_bits<M, S, A, P, K>(m, csr.acts[e]) & (weak | strong))
+            en.set(i, en.get(i) | law.get(e))
+        }
+    }
+    let reach: buf<u8> = std.buf.filled<u8>(n, 0u8)
+    let reach_depth_buf: buf<u32> = std.buf.filled<u32>(n, 0u32)
+    let stem_prev: buf<StateId> = std.buf.filled<StateId>(n, state_id(0))
+    let stem_via: buf<u64> = std.buf.filled<u64>(n, 0u64)
+    let bfs_q: Vec<StateId> = []
+    let reach_states: u64 = 0u64
+    let reach_edges: u64 = 0u64
+    let reach_depth: u32 = 0u32
+    for i in 0..n {
+        let sid: StateId = state_id(i)
+        if g.arrivals.at(sid) is Arrival.Root {
+            reach.set(i, 1u8)
+            reach_depth_buf.set(i, 0u32)
+            stem_prev.set(i, sid)
+            bfs_q.push(sid)
+            reach_states = reach_states + 1u64
+        }
+    }
+    let qh: u64 = 0u64
+    while qh < bfs_q.len() {
+        let u: StateId = bfs_q[qh]
+        qh = qh + 1u64
+        let ud: u32 = reach_depth_buf.get(u.raw.to_u64())
+        let lo_e: u64 = out_start(csr, u)
+        let hi_e: u64 = out_stop(csr, u)
+        reach_edges = reach_edges.saturating_add(hi_e - lo_e)
+        for e in lo_e..hi_e {
+            let w: StateId = csr.dst.get(e)
+            let wi: u64 = w.raw.to_u64()
+            if reach.get(wi) == 0u8 {
+                let wd: u32 = ud.saturating_add(1u32)
+                reach.set(wi, 1u8)
+                reach_depth_buf.set(wi, wd)
+                if wd > reach_depth { reach_depth = wd }
+                stem_prev.set(wi, u)
+                stem_via.set(wi, e)
+                bfs_q.push(w)
+                reach_states = reach_states + 1u64
+            }
+        }
+    }
+    Live {
+        csr: csr, law: law, en: en, weak: weak, strong: strong, sccs: 0u64, fair: 0u64,
+        fair_seen: std.Set.new<str>(), fair_scratch: [],
+        seen: std.buf.filled<u32>(n, 0u32), epoch: 0u32,
+        prev: std.buf.filled<StateId>(n, state_id(0)), via: std.buf.filled<u64>(n, 0u64), queue: [],
+        reach: reach, reach_depth_buf: reach_depth_buf, stem_prev: stem_prev, stem_via: stem_via,
+        reach_states: reach_states, reach_edges: reach_edges, reach_depth: reach_depth,
+    }
+}
+
+/// One state on Tarjan's explicit stack: the state, and the next of its out-edges to walk. The
+/// stack is a `Vec`, never the call stack, so a graph a million states deep cannot overflow it.
+@derive(Copy)
+priv struct LivenessFrame {
+    priv at: StateId,
+    priv cursor: u64,
+}
+
+/// One property's pass: the states it may walk and, for `<>P` or `P ~> Q`, the search tree its
+/// lasso's stem walks. Strong fairness shrinks `allow` as it rules states out of a component.
+priv struct PassPlan {
+    priv allow: buf<bool>,
+    priv lead: Option<Tree>,
+}
+
+/// Breadth first from every state `start` names where `prop`'s target predicate is false, only
+/// ever entering states where it stays false: the run a `<>P` failure walks from an initial state,
+/// and a `P ~> Q` failure from a trigger state. `allow` comes back true at every state reached,
+/// and the tree says how each was first entered, so a stem starts at the very state the property
+/// names.
+priv fn lead_in<M: Temporal<S, A, P, K>, S: std.Clone, A: std.Clone, P, K, C>(m: M, g: Space<S, A, C>, csr: Csr<A>, start: buf<bool>, prop: Property<P>, mut allow: buf<bool>) -> Tree {
+    let n: u64 = g.states.len()
+    let t: Tree = Tree { prev: std.buf.filled<StateId>(n, state_id(0)), via: std.buf.filled<u64>(n, 0u64) }
+    let queue: Vec<StateId> = []
+    for i in 0..n {
+        if start.get(i) && !prop_holds_target<M, S, A, P, K>(m, prop, g.states.at(state_id(i))) {
+            allow.set(i, true)
+            t.prev.set(i, state_id(i))
+            queue.push(state_id(i))
+        }
+    }
+    loop (head: u64 = 0u64) {
+        if head >= queue.len() { break () }
+        let v: StateId = queue[head]
+        for e in out_start(csr, v)..out_stop(csr, v) {
+            let w: StateId = csr.dst.get(e)
+            if !allow.get(w.raw.to_u64()) && !prop_holds_target<M, S, A, P, K>(m, prop, g.states.at(w)) {
+                allow.set(w.raw.to_u64(), true)
+                t.prev.set(w.raw.to_u64(), v)
+                t.via.set(w.raw.to_u64(), e)
+                queue.push(w)
+            }
+        }
+        continue(head + 1u64)
+    }
+    t
+}
+
+/// The member of one component a lasso's cycle turns on: the one nearest an initial state, and, when
+/// the property needs a state where `prop`'s target predicate is false, one of those.
+priv fn pick_entry<M: Temporal<S, A, P, K>, S: std.Clone, A, P, K, C>(m: M, g: Space<S, A, C>, depths: buf<u32>, members: Vec<StateId>, must_violate: bool, prop: Property<P>) -> StateId {
+    let pick: StateId = members[0]
+    let best: Option<u32> = .None
+    for i in 0..members.len() {
+        let s: StateId = members[i]
+        let ok: bool = !must_violate || !prop_holds_target<M, S, A, P, K>(m, prop, g.states.at(s))
+        let d: u32 = depths.get(s.raw.to_u64())
+        let closer: bool = match best { .None => true, .Some(b) => d < b }
+        if ok && closer {
+            pick = s
+            best = .Some(d)
+        }
+    }
+    pick
+}
+
+/// One leg of a fair cycle inside a component.
+@derive(Copy)
+priv enum Goal {
+    /// Reach a state where no action of law `bit` is enabled: how a run keeps a weak law it never
+    /// takes.
+    Disabled { bit: u64 },
+    /// Take an action of law `bit` along an edge that stays in the component.
+    Takes { bit: u64 },
+    /// Step back into `entry`, at least one step: what closes the cycle.
+    Into { entry: StateId },
+}
+
+/// The shortest run inside the component stamped `stamp` from `from` to `goal`, appended to `path`;
+/// answers the state it ends at. Breadth first over edges that stay in the component, so the run is
+/// a sequence of real steps and never a path through another component.
+priv fn seek<A: std.Clone>(mut lv: Live<A>, scc: buf<u32>, stamp: u32, from: StateId, goal: Goal, mut path: Vec<A>) -> Option<StateId> {
+    lv.epoch = lv.epoch + 1u32
+    lv.queue.clear()
+    lv.queue.push(from)
+    lv.seen.set(from.raw.to_u64(), lv.epoch)
+    lv.prev.set(from.raw.to_u64(), from)
+    loop (head: u64 = 0u64) {
+        if head >= lv.queue.len() { break Option.None }
+        let v: StateId = lv.queue[head]
+        if goal is Goal.Disabled { bit } {
+            if (lv.en.get(v.raw.to_u64()) & bit) == 0u64 {
+                trace_back<A>(lv.prev, lv.via, lv.csr.acts, v, mut path)
+                break Option.Some(v)
+            }
+        }
+        let hit: Option<u64> = for e in out_start(lv.csr, v)..out_stop(lv.csr, v) {
+            let w: StateId = lv.csr.dst.get(e)
+            if scc.get(w.raw.to_u64()) == stamp {
+                let done: bool = match (goal) {
+                    Goal.Takes { bit } => (lv.law.get(e) & bit) != 0u64,
+                    Goal.Into { entry } => w.raw == entry.raw,
+                    Goal.Disabled { .. } => false,
+                }
+                if done { break .Some(e) }
+                if lv.seen.get(w.raw.to_u64()) != lv.epoch {
+                    lv.seen.set(w.raw.to_u64(), lv.epoch)
+                    lv.prev.set(w.raw.to_u64(), v)
+                    lv.via.set(w.raw.to_u64(), e)
+                    lv.queue.push(w)
+                }
+            }
+        } else {
+            .None
+        }
+        if hit is .Some(edge) {
+            trace_back<A>(lv.prev, lv.via, lv.csr.acts, v, mut path)
+            // Witness path owns the edge action copied from borrowed `lv.csr.acts`.
+            path.push(lv.csr.acts[edge].clone())
+            break .Some(lv.csr.dst.get(edge))
+        }
+        continue(head + 1u64)
+    }
+}
+
+/// A cycle inside one component from `entry` back to it that a fair run may repeat forever: one leg
+/// per fairness law the component's states enable, taking the law's action where an edge inside
+/// the component takes it and passing a state where it is disabled where none does, then the
+/// shortest way back. A plain shortest cycle could keep an action enabled and never take it, which
+/// is exactly the run a fairness law rules out. `None` only when the component is not strongly
+/// connected, which Tarjan never hands over.
+priv fn fair_cycle<A: std.Clone>(mut lv: Live<A>, scc: buf<u32>, stamp: u32, entry: StateId, enabled: u64, taken: u64) -> Option<Vec<A>> {
+    let cycle: Vec<A> = []
+    let at: StateId = entry
+    for f in 0..64u64 {
+        let bit: u64 = 1u64 << f
+        if (enabled & bit) != 0u64 {
+            let goal: Goal = if (taken & bit) != 0u64 { Goal.Takes { bit: bit } } else { Goal.Disabled { bit: bit } }
+            match (seek<A>(mut lv, scc, stamp, at, goal, mut cycle)) {
+                .Some(value) => { at = value },
+                .None => return .None,
+            }
+        }
+    }
+    if at.raw != entry.raw || cycle.len() == 0u64 {
+        if seek<A>(mut lv, scc, stamp, at, Goal.Into { entry: entry }, mut cycle) is .None { return .None }
+    }
+    .Some(cycle)
+}
+
+/// Whether no legal action leaves `s`: a deadlock, the one state a run may stutter in forever with
+/// an empty cycle.
+priv fn stuck<M: Model<S, A>, S: std.Clone, A: std.Clone>(m: M, s: S) -> bool {
+    let offered: Vec<A> = []
+    Model.actions(m, s, mut offered)
+    for k in 0..offered.len() {
+        if Model.step(m, s, offered[k]) is .Some(_) { break false }
+    } else {
+        true
+    }
+}
+
+/// The states a lasso passes on the concrete machine, `start` first: the stem's, then the cycle's
+/// from the state it turns on at index `l.stem.len()`, leaving off the last landing, which is that
+/// state again. `None` when a step is illegal or the cycle does not close. An empty cycle closes only
+/// at a deadlock, and the one state the run stutters in is then the whole cycle.
+priv fn replay<M: Model<S, A>, S: std.Clone + std.Eq, A: std.Clone>(m: M, start: S, l: Lasso<A>) -> Option<Vec<S>> {
+    // Borrows `start` into the owned concrete state trace `seen`.
+    let seen: Vec<S> = [start.clone()]
+    for i in 0..l.stem.len() {
+        match (Model.step(m, seen[seen.len() - 1u64], l.stem[i])) {
+            .Some(value) => seen.push(value),
+            .None => return .None,
+        }
+    }
+    if l.cycle.len() == 0u64 {
+        return if stuck<M, S, A>(m, seen[seen.len() - 1u64]) { Option.Some(seen) } else { Option.None }
+    }
+    let turn: u64 = seen.len() - 1u64
+    let cy_last: u64 = l.cycle.len() - 1u64
+    for i in 0..cy_last {
+        match (Model.step(m, seen[seen.len() - 1u64], l.cycle[i])) {
+            .Some(value) => seen.push(value),
+            .None => return .None,
+        }
+    }
+    match (Model.step(m, seen[seen.len() - 1u64], l.cycle[cy_last])) {
+        .Some(end_s) => if std.Eq.eq(end_s, seen[turn]) { Option.Some(seen) } else { Option.None },
+        .None => Option.None,
+    }
+}
+
+/// Replays a lasso's stem from its initial state and then its cycle, and answers whether the cycle
+/// lands exactly where it started. A folded space's edges name classes, and a cycle of classes only
+/// lifts to a real run when the concrete replay closes: the check Ip and Dill's quotient automata
+/// need, and the reason a folded liveness verdict is never trusted on its own. An empty cycle lifts
+/// only at a deadlock, the one place a run stutters forever without a step.
+priv fn lasso_lifts<M: Model<S, A>, S: std.Clone + std.Eq, A: std.Clone>(m: M, start: S, l: Lasso<A>) -> bool {
+    replay<M, S, A>(m, start, l) is .Some(_)
+}
+
+/// Whether the concrete cycle a replayed lasso repeats keeps every fairness law: a weak law enabled
+/// in all of its states, or a strong one in any of them, is taken on one of its steps. The cycle is
+/// `seen` from `turn` on, so enabledness is the machine's own at the states the run really visits,
+/// never a class representative's: a folded cycle can pass the mirror of the state where its law
+/// looked disabled. A deadlock enables and takes nothing.
+priv fn cycle_fair<M: Model<S, A> + Temporal<S, A, P, K>, S: std.Clone, A: std.Clone, P, K>(m: M, weak: u64, strong: u64, seen: Vec<S>, turn: u64, cycle: Vec<A>) -> bool {
+    let all: u64 = weak | strong
+    let any: u64 = 0u64
+    let taken: u64 = 0u64
+    let offered: Vec<A> = []
+    for i in turn..seen.len() {
+        offered.clear()
+        Model.actions(m, seen[i], mut offered)
+        let en: u64 = 0u64
+        for k in 0..offered.len() {
+            if Model.step(m, seen[i], offered[k]) is .Some(_) { en = en | law_bits<M, S, A, P, K>(m, offered[k]) }
+        }
+        all = all & en
+        any = any | en
+    }
+    for k in 0..cycle.len() { taken = taken | law_bits<M, S, A, P, K>(m, cycle[k]) }
+    (all & ~taken & weak) == 0u64 && (any & ~taken & strong) == 0u64
+}
+
+/// How many of `seen` from `from` on `pred` is false at.
+priv fn count_false<M: Temporal<S, A, P, K>, S: std.Clone, A, P, K>(m: M, pred: P, seen: Vec<S>, from: u64) -> u64 {
+    let bad: u64 = 0u64
+    for i in from..seen.len() {
+        if !Temporal.holds(m, pred, seen[i]) { bad = bad + 1u64 }
+    }
+    bad
+}
+
+/// Whether the concrete run a replayed lasso shows breaks `prop`: `seen` is every state it passes,
+/// and the ones from `turn` on repeat forever. `[]<>P` needs `P` false on all of the cycle, `<>[]P`
+/// on one state of it, `<>P` on the whole run, and `P ~> Q` a `P` state after which `Q` stays
+/// false through the cycle.
+priv fn run_breaks<M: Temporal<S, A, P, K>, S: std.Clone, A, P, K>(m: M, prop: Property<P>, seen: Vec<S>, turn: u64) -> bool {
+    let n: u64 = seen.len()
+    match (prop) {
+        Property.Eventually { pred } => count_false<M, S, A, P, K>(m, pred, seen, 0u64) == n,
+        Property.AlwaysEventually { pred } => count_false<M, S, A, P, K>(m, pred, seen, turn) == n - turn,
+        Property.EventuallyAlways { pred } => count_false<M, S, A, P, K>(m, pred, seen, turn) > 0u64,
+        Property.LeadsTo { trigger, response } => {
+            let quiet: u64 = n
+            for i in 0..n {
+                let k: u64 = n - 1u64 - i
+                if Temporal.holds(m, response, seen[k]) { break }
+                quiet = k
+            }
+            quiet <= turn && count_false<M, S, A, P, K>(m, trigger, seen, quiet) < n - quiet
+        },
+    }
+}
+
+/// The verdict for the component that breaks a property: the lasso that shows it, replayed on the
+/// concrete machine before it is called a counterexample. The replay must close, keep every
+/// fairness law at the states it really visits, and break the property there; a lasso whose replay
+/// fails any of the three is `Unknown`, never a violation. A `<>P` or `LeadsTo` lasso leaves from the
+/// state the run starts at, walks the lead-in search's tree, and closes on the cycle.
+priv fn violate<M: Model<S, A> + Temporal<S, A, P, K>, S: std.Clone + std.Eq, A: std.Clone, P, K, C>(name: str, m: M, g: Space<S, A, C>, lv: Live<A>, prop: Property<P>, spec: PassPlan, entry: StateId, move cycle: Vec<A>) -> Proof<A> {
+    let root: StateId = if spec.lead is .Some(value) { tree_root(value.prev, entry) } else { entry }
+    let stem: Vec<A> = []
+    trace_back<A>(lv.stem_prev, lv.stem_via, lv.csr.acts, root, mut stem)
+    if spec.lead is .Some(value) { trace_back<A>(value.prev, value.via, lv.csr.acts, entry, mut stem) }
+    let l: Lasso<A> = Lasso { stem: stem, cycle: cycle }
+    let op: str = property_name(prop)
+    let root_state: S = g.states.at(tree_root(lv.stem_prev, root))
+    let r_idx: Option<u64> = init_index_of<M, S, A>(m, root_state)
+    if r_idx is Option.None {
+        let (reason, why): (UnknownReason, str) = if g.symmetry {
+            (UnknownReason.FoldedLiveness, "${name} ${op} breaks only from a folded root representative absent from Model.init")
+        } else {
+            (UnknownReason.IncompleteSpace, "${name} ${op} breaks from a root state absent from Model.init")
+        }
+        return Proof.Unknown { reason, detail: why }
+    }
+    let seen: Vec<S> = match (replay<M, S, A>(m, root_state, l)) {
+        .Some(value) => value,
+        .None => {
+            let (reason, why): (UnknownReason, str) = if g.symmetry {
+                (UnknownReason.FoldedLiveness, "${name} ${op} breaks only after folding symmetric states: the quotient cycle has no concrete run")
+            } else {
+                (UnknownReason.DriftedReplay, "${name} ${op} witness lasso could not be replayed concretely against the model")
+            }
+            return Proof.Unknown { reason, detail: why }
+        },
+    }
+    let turn: u64 = l.stem.len()
+    if !cycle_fair<M, S, A, P, K>(m, lv.weak, lv.strong, seen, turn, l.cycle) || !run_breaks<M, S, A, P, K>(m, prop, seen, turn) {
+        let (reason, why): (UnknownReason, str) = if g.symmetry {
+            (UnknownReason.FoldedLiveness, "${name} ${op} breaks only after folding symmetric states: the quotient cycle's concrete run is unfair or keeps the property")
+        } else {
+            (UnknownReason.DriftedReplay, "${name} ${op} witness lasso's concrete run is unfair or keeps the property")
+        }
+        return Proof.Unknown { reason, detail: why }
+    }
+    let detail: str = if l.cycle.len() == 0u64 {
+        "${name} ${op} breaks: a run deadlocks ${l.stem.len()} steps in and stutters forever"
+    } else {
+        "${name} ${op} breaks: a ${l.cycle.len()}-step cycle entered ${l.stem.len()} steps in runs forever"
+    }
+    let id: FailureId = FailureId.in_suite(name, op, FailureKind.Liveness)
+    Proof.Violated { id: id, witness: Witness.Lasso { stem: l.stem, cycle: l.cycle, root: r_idx }, detail: detail, secondary: [] }
+}
+
+/// Records `members` in `lv.fair_seen` keyed by its canonical sorted `StateId` list so the same
+/// fair SCC visited across multiple property passes is counted once in `lv.fair`.
+priv fn record_fair_scc<A>(mut lv: Live<A>, members: Vec<StateId>) {
+    lv.fair_scratch.clear()
+    for i in 0..members.len() {
+        lv.fair_scratch.push(members[i].raw.to_u64())
+    }
+    lv.fair_scratch.sort_u64()
+    let key: str = std.text.with_capacity(members.len() * 4u64)
+    for i in 0..lv.fair_scratch.len() {
+        if i > 0u64 { key.push(",") }
+        key.push("${lv.fair_scratch[i]}")
+    }
+    if !lv.fair_seen.contains(key) {
+        let _ = lv.fair_seen.insert(key)
+        lv.fair = lv.fair + 1u64
+    }
+}
+
+/// Decides one closed component of the region, answering the verdict when it breaks the property.
+/// Only a component that can run forever witnesses a liveness failure: one with an edge that stays
+/// inside it, or a deadlock that stutters in place. A weak law enabled in every state and taken on
+/// no edge inside rules the whole component out, and so every part of it. A strong law enabled
+/// somewhere and taken on no edge inside rules out only the states that enable it: Streett's
+/// refinement, which sends the rest back on `fresh` to be searched again, so the fair cycles in
+/// what is left are still found. Fairness is `u64` masks, two bit tests a law.
+priv fn decide_scc<M: Model<S, A> + Temporal<S, A, P, K>, S: std.Clone + std.Eq, A: std.Clone, P, K, C>(name: str, m: M, g: Space<S, A, C>, mut lv: Live<A>, prop: Property<P>, mut spec: PassPlan, members: Vec<StateId>, scc: buf<u32>, stamp: u32, mut fresh: Vec<StateId>) -> Option<Proof<A>> {
+    let settles: bool = prop is Property.EventuallyAlways { .. }
+    let all: u64 = lv.weak | lv.strong
+    let any: u64 = 0u64
+    let taken: u64 = 0u64
+    let internal: bool = false
+    let legal: u64 = 0u64
+    let unsettled: bool = false
+    for i in 0..members.len() {
+        let v: StateId = members[i]
+        if settles && !prop_holds_target<M, S, A, P, K>(m, prop, g.states.at(v)) { unsettled = true }
+        legal = legal + out_stop(lv.csr, v) - out_start(lv.csr, v)
+        for e in out_start(lv.csr, v)..out_stop(lv.csr, v) {
+            if scc.get(lv.csr.dst.get(e).raw.to_u64()) == stamp {
+                taken = taken | lv.law.get(e)
+                internal = true
+            }
+        }
+        all = all & lv.en.get(v.raw.to_u64())
+        any = any | lv.en.get(v.raw.to_u64())
+    }
+    if !internal && legal != 0u64 { return .None }
+    if (all & ~taken & lv.weak) != 0u64 { return .None }
+    let starved: u64 = any & ~taken & lv.strong
+    if starved != 0u64 {
+        for i in 0..members.len() {
+            let v: StateId = members[i]
+            if (lv.en.get(v.raw.to_u64()) & starved) != 0u64 { spec.allow.set(v.raw.to_u64(), false) } else { fresh.push(v) }
+        }
+        return .None
+    }
+    // Count before the `settles && !unsettled` return: every state in a settled `<>[]P` SCC still
+    // forms a genuine fair component (and lines below unconditionally return `.Some(Violated/Unknown)`,
+    // which carry no `ProofStats`, so moving this after the check would leave `fair == 0` on every
+    // `Proved` verdict).
+    record_fair_scc<A>(mut lv, members)
+    if settles && !unsettled { return .None }
+    let entry: StateId = pick_entry<M, S, A, P, K, C>(m, g, lv.reach_depth_buf, members, settles, prop)
+    let cycle: Vec<A> = []
+    if internal {
+        match (fair_cycle<A>(mut lv, scc, stamp, entry, any, taken)) {
+            .Some(value) => { cycle = value },
+            .None => {
+                let op: str = property_name(prop)
+                return .Some(Proof.Unknown { reason: UnknownReason.Internal, detail: "${name} ${op}: a fair component has no fair cycle through its entry state" })
+            },
+        }
+    }
+    .Some(violate<M, S, A, P, K, C>(name, m, g, lv, prop, spec, entry, cycle))
+}
+
+/// One Tarjan pass over the states `allow` names, started at every one of them: each state of the
+/// region entered once, each component closed once, and the first fair component that breaks the
+/// property comes back as a lasso. What strong fairness leaves of a component is numbered afresh
+/// and goes back on `roots` to be searched again: a closed component reaches no open state, so its
+/// states can be entered again from anywhere on the stack. A property that holds leaves `None`.
+priv fn run_pass<M: Model<S, A> + Temporal<S, A, P, K>, S: std.Clone + std.Eq, A: std.Clone, P, K, C>(name: str, m: M, g: Space<S, A, C>, mut lv: Live<A>, prop: Property<P>, mut spec: PassPlan) -> Option<Proof<A>> {
+    let n: u64 = g.states.len()
+    let index: buf<Option<u32>> = std.buf.filled<Option<u32>>(n, .None)
+    let low: buf<u32> = std.buf.filled<u32>(n, 0u32)
+    let open: buf<bool> = std.buf.filled<bool>(n, false)
+    let scc: buf<u32> = std.buf.filled<u32>(n, 0u32)
+    let frames: Vec<LivenessFrame> = []
+    let active: Vec<StateId> = []
+    let members: Vec<StateId> = []
+    let fresh: Vec<StateId> = []
+    let roots: Vec<StateId> = []
+    for i in 0..n {
+        if spec.allow.get(n - 1u64 - i) { roots.push(state_id(n - 1u64 - i)) }
+    }
+    let clock: u32 = 0u32
+    let stamps: u32 = 0u32
+    loop (steps: u64 = 0u64) {
+        let visit: u64 = n
+        if frames.len() == 0u64 {
+            if roots.len() == 0u64 { break Option.None }
+            let s: u64 = roots[roots.len() - 1u64].raw.to_u64()
+            roots.truncate(roots.len() - 1u64)
+            if index.get(s) is .None && spec.allow.get(s) { visit = s }
+        } else {
+            let top: u64 = frames.len() - 1u64
+            let f: LivenessFrame = frames[top]
+            let at: u64 = f.at.raw.to_u64()
+            if f.cursor < out_stop(lv.csr, f.at) {
+                frames[top].cursor = f.cursor + 1u64
+                let w: u64 = lv.csr.dst.get(f.cursor).raw.to_u64()
+                if spec.allow.get(w) {
+                    match index.get(w) {
+                        .None => { visit = w },
+                        .Some(wi) => if open.get(w) && wi < low.get(at) { low.set(at, wi) },
+                    }
+                }
+            } else {
+                if index.get(at) is .Some(ai) && low.get(at) == ai {
+                    stamps = stamps + 1u32
+                    lv.sccs = lv.sccs + 1u64
+                    members.clear()
+                    let stop: u64 = loop (k: u64 = active.len() - 1u64) {
+                        let s: StateId = active[k]
+                        open.set(s.raw.to_u64(), false)
+                        scc.set(s.raw.to_u64(), stamps)
+                        members.push(s)
+                        if s.raw == f.at.raw { break k } else { continue(k - 1u64) }
+                    }
+                    active.truncate(stop)
+                    if decide_scc<M, S, A, P, K, C>(name, m, g, mut lv, prop, mut spec, members, scc, stamps, mut fresh) is .Some(value) {
+                        break Option.Some(value)
+                    }
+                    for i in 0..fresh.len() {
+                        index.set(fresh[i].raw.to_u64(), .None)
+                        roots.push(fresh[i])
+                    }
+                    fresh.clear()
+                }
+                frames.truncate(top)
+                if top > 0u64 {
+                    let p: u64 = frames[top - 1u64].at.raw.to_u64()
+                    if low.get(at) < low.get(p) { low.set(p, low.get(at)) }
+                }
+            }
+        }
+        if visit < n {
+            index.set(visit, .Some(clock))
+            low.set(visit, clock)
+            clock = clock + 1u32
+            open.set(visit, true)
+            active.push(state_id(visit))
+            frames.push(LivenessFrame { at: state_id(visit), cursor: out_start(lv.csr, state_id(visit)) })
+        }
+        continue(steps + 1u64)
+    }
+}
+
+/// One property decided over the check's graph: `[]<>P` over the states where `P` is false, `<>P` over the ones an initial state reaches without `P`, `<>[]P` over
+/// every component that keeps a state where it is false, and `P ~> Q` over the states a trigger
+/// state reaches without `Q`. `None` when it holds.
+priv fn decide_property<M: Model<S, A> + Temporal<S, A, P, K>, S: std.Clone + std.Eq, A: std.Clone, P, K, C>(name: str, m: M, g: Space<S, A, C>, mut lv: Live<A>, prop: Property<P>) -> Option<Proof<A>> {
+    let n: u64 = g.states.len()
+    let allow: buf<bool> = std.buf.filled<bool>(n, false)
+    let start: buf<bool> = std.buf.filled<bool>(n, false)
+    for i in 0..n {
+        if lv.reach.get(i) == 0u8 { continue }
+        let s: S = g.states.at(state_id(i))
+        match (prop) {
+            Property.Eventually { .. } => start.set(i, g.arrivals.at(state_id(i)) is Arrival.Root),
+            Property.LeadsTo { trigger, .. } => start.set(i, Temporal.holds(m, trigger, s)),
+            Property.AlwaysEventually { pred } => allow.set(i, !Temporal.holds(m, pred, s)),
+            Property.EventuallyAlways { .. } => allow.set(i, true),
+        }
+    }
+    let lead: Option<Tree> = if (prop is Property.Eventually { .. }) || (prop is Property.LeadsTo { .. }) {
+        Option.Some { value: lead_in<M, S, A, P, K, C>(m, g, lv.csr, start, prop, mut allow) }
+    } else {
+        Option.None
+    }
+    let spec: PassPlan = PassPlan { allow: allow, lead: lead }
+    run_pass<M, S, A, P, K, C>(name, m, g, mut lv, prop, mut spec)
+}
+
+/// Options for `Spec.liveness`, `Spec.try_liveness`, `Spec.liveness_of`, and `Spec.try_liveness_of`.
+///
+/// - `name`: suite name stamped onto failure ids and verdict details. When empty, defaults to
+///   `"liveness"`.
+pub struct LivenessOptions {
+    pub name: str = "",
+}
+
+priv fn dup_law_bit<A>(name: str, b: u64, msg: str) -> Proof<A> {
+    Proof.Violated {
+        id: FailureId.in_suite(name, "fairness", FailureKind.DuplicateLawBit),
+        witness: Witness.Lasso { stem: [], cycle: [] },
+        detail: "${name}: ${msg} (bit ${b}); every fairness law must use a distinct bit in 0..63",
+        secondary: [],
+    }
+}
+
+/// The one decision every liveness entry shares: the graph read once through `c`, the fairness
+/// laws as two masks, and each property's pass over that graph.
+priv fn liveness_in<M: Model<S, A> + Temporal<S, A, P, K>, C: SymmetryMode<M, S>, S: std.Clone + std.Eq + std.Hash, A: std.Clone, P: std.Clone, K: std.Clone + std.Eq>(name: str, m: M, c: C, g: Space<S, A, C>, props: Vec<Property<P>>, fair: Vec<Fairness<K>>) -> Proof<A> {
+    if props.len() == 0u64 {
+        return Proof.Unknown { reason: UnknownReason.EmptyProperties, detail: "${name}: no temporal properties supplied, so nothing is proved" }
+    }
+    if !g.exhausted {
+        return Proof.Unknown { reason: UnknownReason.IncompleteSpace, detail: "${name}: the walk stopped before every state was seen, so nothing is proved" }
+    }
+    let owners: Vec<Option<K>> = []
+    for _i in 0..64u64 { owners.push(Option<K>.None) }
+    let weak: u64 = 0u64
+    let strong: u64 = 0u64
+    for f in 0..fair.len() {
+        let b: u64 = match (fair[f]) {
+            Fairness.Weak { law } => Temporal.law_bit(m, law).to_u64(),
+            Fairness.Strong { law } => Temporal.law_bit(m, law).to_u64(),
+        }
+        if b > 63u64 {
+            return Proof.Unknown { reason: UnknownReason.InvalidSpec, detail: "${name}: fairness law bit ${b} is past bit 63, the last a check can hold" }
+        }
+        let bit: u64 = 1u64 << b
+        if ((weak | strong) & bit) != 0u64 {
+            return dup_law_bit<A>(name, b, "duplicate fairness law bit in declared fairness list")
+        }
+        // `owners` keeps an owned copy of each declared law key from borrowed `fair`.
+        match (fair[f]) {
+            Fairness.Weak { law } => { owners[b] = Option.Some(law.clone()); weak = weak | bit },
+            Fairness.Strong { law } => { owners[b] = Option.Some(law.clone()); strong = strong | bit },
+        }
+    }
+    let csr: Csr<A> = match (csr_of<M, C, S, A, C>(m, c, g)) {
+        .Some(value) => value,
+        .None => return Proof.Unknown { reason: UnknownReason.IncompleteSpace, detail: "${name}: the walk's initial states differ from the model or a transition lands on a state the walk never recorded, so the graph is incomplete and nothing is proved" },
+    }
+    for e in 0..csr.acts.len() {
+        if Temporal.law(m, csr.acts[e]) is .Some(lk) {
+            let b: u64 = Temporal.law_bit(m, lk).to_u64()
+            if b > 63u64 {
+                return Proof.Unknown { reason: UnknownReason.InvalidSpec, detail: "${name}: fairness law bit ${b} is past bit 63, the last a check can hold" }
+            }
+            match (owners[b]) {
+                .Some(prev) => if !std.Eq.eq(prev, lk) {
+                    return dup_law_bit<A>(name, b, "distinct fairness laws share the same law_bit")
+                },
+                .None => { owners[b] = Option.Some(lk) },
+            }
+        }
+    }
+    let n: u64 = g.states.len()
+    let lv: Live<A> = live_of<M, S, A, P, K, C>(m, g, csr, n, weak, strong)
+    for j in 0..props.len() {
+        if decide_property<M, S, A, P, K, C>(name, m, g, mut lv, props[j]) is .Some(value) { return value }
+    }
+    if !g.symmetry {
+        Proof.Proved { stats: ProofStats.Graph { states: lv.reach_states, edges: lv.reach_edges, depth: lv.reach_depth, folded: 0, sccs: lv.sccs, fair: lv.fair } }
+    } else if fair.len() > 0u64 {
+        Proof.Unknown { reason: UnknownReason.FoldedLiveness, detail: "${name}: a folded walk under fairness proves nothing: no fair cycle lifted to the machine, and the quotient cannot rule one out" }
+    } else {
+        Proof.Unknown { reason: UnknownReason.FoldedLiveness, detail: "${name}: a folded walk proves nothing: each class stands for states it never expanded, so no property is proved" }
+    }
+}
+
+priv fn try_liveness_of_spec<M: Model<S, A> + Temporal<S, A, P, K>, S: std.Clone + std.Eq + std.Hash, A: std.Clone, P: std.Clone, K: std.Clone + std.Eq, C: SymmetryMode<M, S>>(
+    m: M,
+    c: C,
+    g: Space<S, A, C>,
+    props: Vec<Property<P>>,
+    fair: Vec<Fairness<K>>,
+    options: LivenessOptions,
+) -> Proof<A> {
+    let suite: str = resolve_trial_suite(options.name, "liveness")
+    liveness_in<M, C, S, A, P, K>(suite, m, c, g, props, fair)
+}
+
+priv fn try_liveness_spec<M: Model<S, A> + Temporal<S, A, P, K>, S: std.Clone + std.Eq + std.Hash, A: std.Clone, P: std.Clone, K: std.Clone + std.Eq, C: SymmetryMode<M, S>>(
+    m: M,
+    c: C,
+    g: Space<S, A, C>,
+    options: LivenessOptions,
+) -> Proof<A> {
+    let props: Vec<Property<P>> = []
+    let fair: Vec<Fairness<K>> = []
+    Temporal.properties(m, mut props, mut fair)
+    try_liveness_of_spec<M, S, A, P, K, C>(m, c, g, props, fair, options)
+}
+
+/// Decides explicit temporal properties `props` under fairness laws `fair` over an already
+/// explored `Space` matching `s`'s symmetry mode `C`, returning the pure `Proof`.
+///
+/// Precondition failures return `Unknown` (`.EmptyProperties`, `.IncompleteSpace`, or
+/// `.InvalidSpec` for fairness law bits above 63) or `Violated` (`FailureKind.DuplicateLawBit`
+/// when two fairness laws share a bit or the same fairness law appears twice in `fair`). A folded
+/// walk never proves a property, with or without fairness: a class stands for states the walk
+/// never expanded, so once preconditions pass a folded check returns only `Violated` (when a
+/// quotient lasso replays concretely), `Unknown(.FoldedLiveness)`, or the defensive
+/// `Unknown(.Internal)` fallback if a fair component yields no cycle through its entry state.
+pub fn Spec.try_liveness_of<M: Model<S, A> + Temporal<S, A, P, K>, S: std.Clone + std.Eq + std.Hash, A: std.Clone, P: std.Clone, K: std.Clone + std.Eq, C: SymmetryMode<M, S>>(
+    s: Spec<M, S, A, C>,
+    g: Space<S, A, C>,
+    props: Vec<Property<P>>,
+    fair: Vec<Fairness<K>>,
+    options: LivenessOptions,
+) -> Proof<A> {
+    try_liveness_of_spec<M, S, A, P, K, C>(s.model, s.mode, g, props, fair, options)
+}
+
+/// Decides every liveness property declared by `Temporal.properties` over an already explored
+/// `Space` matching `s`'s symmetry mode `C`, returning the pure `Proof`.
+///
+/// Precondition failures match `Spec.try_liveness_of` (`Unknown` for `.EmptyProperties`,
+/// `.IncompleteSpace`, or `.InvalidSpec`, and `Violated` for `FailureKind.DuplicateLawBit` on
+/// duplicate entries or shared bits). A folded walk never proves a property; once preconditions
+/// pass it returns only `Violated`, `Unknown(.FoldedLiveness)`, or the defensive
+/// `Unknown(.Internal)` fallback.
+pub fn Spec.try_liveness<M: Model<S, A> + Temporal<S, A, P, K>, S: std.Clone + std.Eq + std.Hash, A: std.Clone, P: std.Clone, K: std.Clone + std.Eq, C: SymmetryMode<M, S>>(
+    s: Spec<M, S, A, C>,
+    g: Space<S, A, C>,
+    options: LivenessOptions,
+) -> Proof<A> {
+    try_liveness_spec<M, S, A, P, K, C>(s.model, s.mode, g, options)
+}
+
+/// Fail-by-default shell over `Spec.try_liveness_of`, asserting `Proof.assert_proved()`.
+///
+/// Restricted to `Exact<M, S>` because a folded liveness check can never return `Proved`; folded
+/// callers must use `Spec.try_liveness_of`.
+pub fn Spec.liveness_of<M: Model<S, A> + Temporal<S, A, P, K>, S: std.Clone + std.Eq + std.Hash, A: std.Clone, P: std.Clone, K: std.Clone + std.Eq>(
+    s: Spec<M, S, A, Exact<M, S>>,
+    g: Space<S, A, Exact<M, S>>,
+    props: Vec<Property<P>>,
+    fair: Vec<Fairness<K>>,
+    options: LivenessOptions,
+) needs { std.test.Asserts } {
+    try_liveness_of_spec<M, S, A, P, K, Exact<M, S>>(s.model, s.mode, g, props, fair, options).assert_proved()
+}
+
+/// Fail-by-default shell over `Spec.try_liveness`, asserting `Proof.assert_proved()`.
+///
+/// Restricted to `Exact<M, S>` because a folded liveness check can never return `Proved`; folded
+/// callers must use `Spec.try_liveness`.
+pub fn Spec.liveness<M: Model<S, A> + Temporal<S, A, P, K>, S: std.Clone + std.Eq + std.Hash, A: std.Clone, P: std.Clone, K: std.Clone + std.Eq>(
+    s: Spec<M, S, A, Exact<M, S>>,
+    g: Space<S, A, Exact<M, S>>,
+    options: LivenessOptions,
+) needs { std.test.Asserts } {
+    try_liveness_spec<M, S, A, P, K, Exact<M, S>>(s.model, s.mode, g, options).assert_proved()
+}

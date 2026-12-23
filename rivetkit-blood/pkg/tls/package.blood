@@ -1,0 +1,12 @@
+/// EARLY PRE-ALPHA and UNAUDITED. Do not use in production.
+/// APIs will change.
+///
+/// `tls`: TLS 1.3 (RFC 8446) and X.509 path validation (RFC 5280), sans-I/O, over `std` alone.
+/// All record ciphers are Blood. Only tests request access to the host.
+Package {
+    name: "tls"
+    caps: [.Fs]
+    batches: [
+        Batch { name: "tls", include: ["pkg/tls/*.blood"], exclude: ["pkg/tls/*_tests.blood"] }
+    ]
+}

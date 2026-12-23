@@ -1,0 +1,1077 @@
+/// Unit, boundary, DoS-limit, exhaustive binary16, streaming, and zero-allocation budget tests
+/// for `pkg/cbor`.
+namespace cbor;
+
+priv fn hex_bytes(hex: str) -> Vec<u8> {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let _ = try { out.push_hex_decoded(hex)? } catch { std.Malformed { .. } => { assert false; 0u64 } }
+    out.into_vec()
+}
+
+test "exhaustive IEEE 754 binary16 round-trip across all 65,536 bit patterns" {
+    for raw in 0u64..65536u64 {
+        let bits: u16 = raw.to_u16()
+        let v64: f64 = f16_to_f64(bits)
+        let v32: f32 = f16_to_f32(bits)
+        let is_nan: bool = (bits & 0x7fffu16) > 0x7c00u16
+        if is_nan {
+            assert v64.is_nan()
+            assert v32.is_nan()
+            assert f64_to_f16_exact(v64) == .Some(CANONICAL_NAN_F16)
+            assert f32_fits_f16(v32)
+        } else {
+            assert v32.to_f64().to_bits() == v64.to_bits()
+            assert f64_to_f16_exact(v64) == .Some(bits)
+            assert f32_fits_f16(v32)
+        }
+    }
+    // Non-f16 values must return None from f64_to_f16_exact
+    assert f64_to_f16_exact(1.1) == .None
+    assert f64_to_f16_exact(100000.0) == .None
+    assert f64_to_f16_exact(65505.0) == .None
+    assert f64_to_f16_exact(std.f64.from_bits(1u64)) == .None
+    assert f64_to_f32_exact(100000.0) == .Some(100000.0f32)
+    assert f64_to_f32_exact(1.1) == .None
+}
+
+test "Encoder and Decoder typed fast paths, i64 boundaries, and simple values" {
+    let enc: Encoder = Encoder.new()
+    enc.array(11u64)
+    enc.u64(0u64)
+    enc.u64(18_446_744_073_709_551_615u64)
+    enc.i64(0i64)
+    enc.i64(-1i64)
+    enc.i64(9_223_372_036_854_775_807i64)
+    enc.i64(-9_223_372_036_854_775_808i64)
+    enc.bool(false)
+    enc.bool(true)
+    enc.null()
+    enc.undefined()
+    enc.simple(200u8)?
+    let wire: Vec<u8> = enc.finish()
+    let data: [u8] = wire.view_of()
+
+    // Pull decoder typed readers
+    let d: Decoder = Decoder.standard(data)?
+    assert d.peek_kind(data)? == .Array
+    assert d.array(data)? == .Some(11u64)
+    assert d.u64(data)? == 0u64
+    assert d.u64(data)? == 18_446_744_073_709_551_615u64
+    assert d.i64(data)? == 0i64
+    assert d.i64(data)? == -1i64
+    assert d.i64(data)? == 9_223_372_036_854_775_807i64
+    assert d.i64(data)? == -9_223_372_036_854_775_808i64
+    assert d.bool(data)? == false
+    assert d.bool(data)? == true
+    d.null(data)?
+    assert d.next(data)? == .Undefined
+    assert d.next(data)? == .Simple { value: 200u8 }
+    assert d.is_empty()
+    d.expect_end()?
+
+    // Encoding reserved simple values 24..=31 must fail
+    let enc2: Encoder = Encoder.new()
+    for bad in 24u8..=31u8 {
+        let failed: bool = try { enc2.simple(bad)?; false } catch {
+            Error { fault: .InvalidSimpleValue { .. }, .. } => true,
+            Error { .. } => false,
+        }
+        assert failed
+    }
+
+    // Overflowing i64 on u64.MAX and -2^64 fails IntegerOverflow without advancing cursor
+    let ov_u: Vec<u8> = hex_bytes("1bffffffffffffffff")
+    let du: Decoder = Decoder.standard(ov_u.view_of())?
+    let ov_u_err: bool = try { let _ = du.i64(ov_u.view_of())?; false } catch {
+        Error { fault: .IntegerOverflow, .. } => true,
+        Error { .. } => false,
+    }
+    assert ov_u_err && du.at() == 0u64
+
+    let ov_n: Vec<u8> = hex_bytes("3bffffffffffffffff")
+    let dn: Decoder = Decoder.standard(ov_n.view_of())?
+    let ov_n_err: bool = try { let _ = dn.i64(ov_n.view_of())?; false } catch {
+        Error { fault: .IntegerOverflow, .. } => true,
+        Error { .. } => false,
+    }
+    assert ov_n_err && dn.at() == 0u64
+}
+
+test "bounded decoding: allocation bombs, depth limits, spill stack (>64), item & string caps" {
+    // Hostile giant container/string headers in tiny buffers must fail immediately with zero OOM
+    let bombs: [str; 8] = [
+        "9affffffff",
+        "baffffffff",
+        "5affffffff",
+        "7affffffff",
+        "9bffffffffffffffff",
+        "bbffffffffffffffff",
+        "5bffffffffffffffff",
+        "7bffffffffffffffff",
+    ]
+    for h in bombs {
+        let raw: Vec<u8> = hex_bytes(h)
+        let f1: bool = try { validate(raw.view_of(), Options.standard())?; false } catch { Error { .. } => true }
+        let f2: bool = try { let _ = Doc.parse(raw.view_of())?; false } catch { Error { .. } => true }
+        assert f1 && f2
+    }
+
+    // Depth limit: 64 nested arrays succeed under default max_depth=64, 65 fails DepthLimit
+    let ok64: std.bytes.Bytes = std.bytes.Bytes.with_capacity(65u64)
+    for _ in 0u64..64u64 { ok64.push_byte(0x81u8) }
+    ok64.push_byte(0x00u8)
+    validate(ok64.view_of(), Options.standard())?
+    let d64: Doc = Doc.parse(ok64.view_of())?
+    assert d64.node_count() == 65u64
+
+    let bad65: std.bytes.Bytes = std.bytes.Bytes.with_capacity(66u64)
+    for _ in 0u64..65u64 { bad65.push_byte(0x81u8) }
+    bad65.push_byte(0x00u8)
+    let hit_depth: bool = try { let _ = Doc.parse(bad65.view_of())?; false } catch {
+        Error { fault: .DepthLimit { max: 64u64 }, .. } => true,
+        Error { .. } => false,
+    }
+    assert hit_depth
+
+    // Heap spill stack (> 64): depth 90 succeeds when max_depth = 100 across validate, Doc, StreamDecoder
+    let deep90: std.bytes.Bytes = std.bytes.Bytes.with_capacity(91u64)
+    for _ in 0u64..90u64 { deep90.push_byte(0x81u8) }
+    deep90.push_byte(0x07u8)
+    let deep_opts: Options = Options { max_depth: 100u64 }
+    validate(deep90.view_of(), deep_opts)?
+    let d90: Doc = Doc.parse_with(deep90.view_of(), deep_opts)?
+    assert d90.node_count() == 91u64
+
+    // Nested tag bomb: 65 chained tags fail DepthLimit
+    let tags65: std.bytes.Bytes = std.bytes.Bytes.with_capacity(66u64)
+    for _ in 0u64..65u64 { tags65.push_byte(0xc0u8) }
+    tags65.push_byte(0x00u8)
+    let hit_tag_depth: bool = try { validate(tags65.view_of(), Options.standard())?; false } catch {
+        Error { fault: .DepthLimit { max: 64u64 }, .. } => true,
+        Error { .. } => false,
+    }
+    assert hit_tag_depth
+
+    // Item limit
+    let arr5: Vec<u8> = hex_bytes("8401020304")
+    let hit_items: bool = try {
+        let _ = Doc.parse_with(arr5.view_of(), Options { max_items: 4u64 })?
+        false
+    } catch {
+        Error { fault: .ItemLimit { max: 4u64 }, .. } => true,
+        Error { .. } => false,
+    }
+    assert hit_items
+
+    // String byte cap on both definite and assembled indefinite strings
+    let s10: Vec<u8> = hex_bytes("6a6162636465666768696a")
+    let hit_str: bool = try {
+        let _ = Doc.parse_with(s10.view_of(), Options { max_string_bytes: 8u64 })?
+        false
+    } catch {
+        Error { fault: .StringTooLarge { .. }, .. } => true,
+        Error { .. } => false,
+    }
+    assert hit_str
+
+    let s_indef10: Vec<u8> = hex_bytes("7f65616263646565666768696aff")
+    let hit_istr: bool = try {
+        let _ = Doc.parse_with(s_indef10.view_of(), Options { max_string_bytes: 8u64 })?
+        false
+    } catch {
+        Error { fault: .StringTooLarge { .. }, .. } => true,
+        Error { .. } => false,
+    }
+    assert hit_istr
+
+    // Input max_bytes cap
+    let hit_bytes: bool = try {
+        let _ = Doc.parse_with(s10.view_of(), Options { max_bytes: 4u64 })?
+        false
+    } catch {
+        Error { fault: .InputTooLarge { .. }, .. } => true,
+        Error { .. } => false,
+    }
+    assert hit_bytes
+}
+
+test "Doc semantic duplicate-key rejection, reuse via parse_into, and CBOR sequences" {
+    let dup_opts: Options = Options { reject_duplicate_keys: true }
+    // {1 (minimal): 0, 1 (1-byte non-minimal): 1} -> semantic duplicate!
+    let noncanon_dup: Vec<u8> = hex_bytes("a20100180101")
+    let dup1: bool = try { let _ = Doc.parse_with(noncanon_dup.view_of(), dup_opts)?; false } catch {
+        Error { fault: .DuplicateMapKey, .. } => true,
+        Error { .. } => false,
+    }
+    assert dup1
+
+    // {"a": 1, (_ "a"): 2} -> semantic duplicate across definite and indefinite text!
+    let indef_dup: Vec<u8> = hex_bytes("a26161017f6161ff02")
+    let dup2: bool = try { let _ = Doc.parse_with(indef_dup.view_of(), dup_opts)?; false } catch {
+        Error { fault: .DuplicateMapKey, .. } => true,
+        Error { .. } => false,
+    }
+    assert dup2
+
+    // {1.0_f16: 1, 1.0_f64: 2} -> semantic duplicate float key!
+    let flt_dup: Vec<u8> = hex_bytes("a2f93c0001fb3ff000000000000002")
+    let dup3: bool = try { let _ = Doc.parse_with(flt_dup.view_of(), dup_opts)?; false } catch {
+        Error { fault: .DuplicateMapKey, .. } => true,
+        Error { .. } => false,
+    }
+    assert dup3
+
+    // Doc.parse_into reuse & CBOR sequence (RFC 8742)
+    let seq: Vec<u8> = hex_bytes("0163666f6fa102f5")
+    let doc: Doc = Doc.new()
+    let pos: u64 = 0u64
+    let items: u64 = 0u64
+    while pos < seq.len() {
+        let slice: [u8] = seq.view_of()[pos..seq.len()]
+        doc.parse_into(slice, Options.sequence())?
+        if items == 0u64 {
+            assert doc.as_u64(doc.root()) == .Some(1u64)
+        } else if items == 1u64 {
+            assert doc.as_str(doc.root(), slice) == .Some("foo")
+        } else {
+            let v_node: NodeId = match doc.get_u64(doc.root(), 2u64) {
+                .Some(id) => id,
+                .None => { assert false; doc.root() },
+            }
+            assert doc.as_bool(v_node) == .Some(true)
+        }
+        pos += doc.consumed_bytes()
+        items += 1u64
+    }
+    assert items == 3u64 && pos == seq.len()
+}
+
+test "StreamDecoder try_push non-poisoning backpressure and CBOR sequences" {
+    let payload: Vec<u8> = hex_bytes("a261610161626568656c6c6f")
+    let s: StreamDecoder = StreamDecoder.with_buffer_limit(Options.standard(), 4u64)
+    // Pushing 6 bytes at once exceeds buffer limit 4 -> BufferTooLarge without poisoning
+    let over: bool = try { s.try_push(payload.view_of()[0..6])?; false } catch {
+        Error { fault: .BufferTooLarge { .. }, .. } => true,
+        Error { .. } => false,
+    }
+    assert over && s.buffered_bytes() == 0u64
+
+    // Feed 3 bytes at a time and drain as we go (note: 5-byte text "hello" needs 6 bytes -> raise cap to 8)
+    let s2: StreamDecoder = StreamDecoder.with_buffer_limit(Options.standard(), 8u64)
+    let at: u64 = 0u64
+    let count: u64 = 0u64
+    while at < payload.len() {
+        let end: u64 = if at + 3u64 < payload.len() { at + 3u64 } else { payload.len() }
+        s2.try_push(payload.view_of()[at..end])?
+        at = end
+        loop {
+            match s2.next()? {
+                .Event { .. } => count += 1u64,
+                .NeedMore | .Eof => break,
+            }
+        }
+    }
+    s2.finish()
+    assert s2.next()? == .Eof
+    assert count == 5u64
+}
+
+test "large deterministic map sorting (> 24 entries exercises heapsort) and nested map keys" {
+    let entries: Vec<MapEntry> = Vec.new<MapEntry>()
+    // Insert 40 keys in reverse order (mix of ints, neg ints, strings)
+    for i in 0u64..40u64 {
+        let k: u64 = 39u64 - i
+        entries.push(MapEntry { key: .Unsigned { v: k * 7u64 }, value: .Unsigned { v: k } })
+    }
+    let big: Value = .Map { entries }
+    let det: Vec<u8> = encode_deterministic(big)?
+    validate(det.view_of(), Options.deterministic())?
+    let doc: Doc = Doc.parse_deterministic(det.view_of())?
+    assert doc.len(doc.root()) == 40u64
+    // Verify ascending unsigned order (for u64 keys, CBOR bytewise order matches numeric order!)
+    let prev: u64 = 0u64
+    let first: bool = true
+    let it: MapIter = doc.map_iter(doc.root())
+    while it.next(doc) is .Some(pair) {
+        let .Some(k) = doc.as_u64(pair.0) else { assert false; break }
+        if !first { assert prev < k }
+        prev = k
+        first = false
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_validate_and_pull(data: [u8]) -> u64 fails { Error } {
+    validate(data, Options.deterministic())?
+    let d: Decoder = Decoder.new(data, Options.deterministic())?
+    let _ = d.map(data)?
+    let k1: [u8] = d.str_slice(data)?
+    let v1: u64 = d.u64(data)?
+    let k2: [u8] = d.str_slice(data)?
+    let f2: f64 = d.f64(data)?
+    let bits: u16 = match f64_to_f16_exact(f2) { .Some(h) => h, .None => 0u16 }
+    let rt: f64 = f16_to_f64(bits)
+    d.expect_end()?
+    k1.len + k2.len + v1 + (if rt == 1.5 { 1u64 } else { 0u64 })
+}
+
+test "RFC 3629 UTF-8 boundary edge cases across short scalar and >64B SIMD paths" {
+    // Valid boundary scalars: U+007F, U+0080, U+07FF, U+0800, U+D7FF, U+E000, U+FFFF, U+10000, U+10FFFF
+    let valid_hex: [str; 9] = [
+        "617f",
+        "62c280",
+        "62dfbf",
+        "63e0a080",
+        "63ed9fbf",
+        "63ee8080",
+        "63efbfbf",
+        "64f0908080",
+        "64f48fbfbf",
+    ]
+    for h in valid_hex {
+        let raw: Vec<u8> = hex_bytes(h)
+        validate(raw.view_of(), Options.standard())?
+        let _ = Doc.parse(raw.view_of())?
+        let d: Decoder = Decoder.standard(raw.view_of())?
+        let _ = d.str_slice(raw.view_of())?
+    }
+    // Invalid boundary sequences: overlong 2/3/4, surrogates U+D800/U+DFFF, >U+10FFFF, truncated, bad lead
+    let invalid_hex: [str; 12] = [
+        "62c080",
+        "62c1bf",
+        "63e09fbf",
+        "63eda080",
+        "63edbfbf",
+        "64f08fbfbf",
+        "64f4908080",
+        "64f5808080",
+        "61c2",
+        "62e0a0",
+        "63f09080",
+        "62c27f",
+    ]
+    for h in invalid_hex {
+        let raw: Vec<u8> = hex_bytes(h)
+        let f1: bool = try { validate(raw.view_of(), Options.standard())?; false } catch { Error { fault: .InvalidUtf8, .. } => true, Error { .. } => false }
+        let f2: bool = try { let _ = Doc.parse(raw.view_of())?; false } catch { Error { fault: .InvalidUtf8, .. } => true, Error { .. } => false }
+        assert f1 && f2
+    }
+    // > 64 byte valid & invalid UTF-8 exercises the std SIMD delegation path
+    let long_ok: std.bytes.Bytes = std.bytes.Bytes.with_capacity(80u64)
+    long_ok.push_byte(0x78u8)
+    long_ok.push_byte(72u8)
+    for _ in 0u64..18u64 { long_ok.push_str("αβ") }
+    validate(long_ok.view_of(), Options.standard())?
+    let _ = Doc.parse(long_ok.view_of())?
+
+    let long_bad: std.bytes.Bytes = std.bytes.Bytes.with_capacity(80u64)
+    long_bad.push_byte(0x78u8)
+    long_bad.push_byte(70u8)
+    for _ in 0u64..67u64 { long_bad.push_byte('a') }
+    long_bad.push_bytes([0xedu8, 0xa0u8, 0x80u8])
+    let bad_long_err: bool = try { validate(long_bad.view_of(), Options.standard())?; false } catch {
+        Error { fault: .InvalidUtf8, .. } => true,
+        Error { .. } => false,
+    }
+    assert bad_long_err
+
+    // StreamDecoder fast-to-slow migration: definite map containing an indefinite array and deep nesting
+    let nested_indef: Vec<u8> = hex_bytes("a261619f0102ff616203")
+    let s: StreamDecoder = StreamDecoder.new()
+    s.push(nested_indef.view_of())?
+    s.finish()
+    let evs: u64 = 0u64
+    loop {
+        match s.next()? {
+            .Event { .. } => evs += 1u64,
+            .NeedMore => { assert false; break },
+            .Eof => break,
+        }
+    }
+    assert evs == 8u64
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_for_each(data: [u8]) -> u64 fails { Error } {
+    let d: Decoder = Decoder.new(data, Options.deterministic())?
+    let count: u64 = 0u64
+    d.for_each(data) { ev =>
+        let _ = ev
+        count += 1u64
+    }?
+    d.expect_end()?
+    count
+}
+
+test "zero heap allocations verified by @budget on validate, pull Decoder, for_each, and float16" {
+    let sample: Vec<u8> = hex_bytes("a26161182a6162f93e00")
+    let sum: u64 = zero_alloc_validate_and_pull(sample.view_of())?
+    assert sum == 45u64
+    let cnt: u64 = zero_alloc_for_each(sample.view_of())?
+    assert cnt == 5u64
+}
+
+test "skip and validate reject semantic duplicate keys when require_canonical is true" {
+    let opts: Options = Options { require_canonical: true, reject_duplicate_keys: true }
+    let strict_def: Options = Options { allow_indefinite: false, require_canonical: true, reject_duplicate_keys: true }
+
+    // Definite vs indefinite text key: {"a": 1, (_ "a"): 2}
+    let indef_text: Vec<u8> = hex_bytes("a26161017f6161ff02")
+    let text_dup: bool = try { validate(indef_text.view_of(), opts)?; false } catch {
+        Error { fault: .DuplicateMapKey, .. } => true,
+        Error { .. } => false,
+    }
+    assert text_dup
+    let dt: Decoder = Decoder.new(indef_text.view_of(), opts)?
+    let text_skip_dup: bool = try { dt.skip(indef_text.view_of())?; false } catch {
+        Error { fault: .DuplicateMapKey, .. } => true,
+        Error { .. } => false,
+    }
+    assert text_skip_dup && dt.at() == 0u64
+
+    // Definite vs indefinite byte-string key: {h'6162': 1, (_ h'61', h'62'): 2}
+    let indef_bytes: Vec<u8> = hex_bytes("a2426162015f41614162ff02")
+    let bytes_dup: bool = try { validate(indef_bytes.view_of(), opts)?; false } catch {
+        Error { fault: .DuplicateMapKey, .. } => true,
+        Error { .. } => false,
+    }
+    assert bytes_dup
+    let db: Decoder = Decoder.new(indef_bytes.view_of(), opts)?
+    let bytes_skip_dup: bool = try { db.skip(indef_bytes.view_of())?; false } catch {
+        Error { fault: .DuplicateMapKey, .. } => true,
+        Error { .. } => false,
+    }
+    assert bytes_skip_dup && db.at() == 0u64
+
+    // Reordered map-as-key duplicate under a definite outer map, including allow_indefinite: false
+    let reordered: Vec<u8> = hex_bytes("a2a20101020200a20202010101")
+    let ord_dup: bool = try { validate(reordered.view_of(), opts)?; false } catch {
+        Error { fault: .DuplicateMapKey, .. } => true,
+        Error { .. } => false,
+    }
+    let ord_strict: bool = try { validate(reordered.view_of(), strict_def)?; false } catch {
+        Error { fault: .DuplicateMapKey, .. } => true,
+        Error { .. } => false,
+    }
+    assert ord_dup && ord_strict
+    let dr: Decoder = Decoder.new(reordered.view_of(), strict_def)?
+    let ord_skip: bool = try { dr.skip(reordered.view_of())?; false } catch {
+        Error { fault: .DuplicateMapKey, .. } => true,
+        Error { .. } => false,
+    }
+    assert ord_skip && dr.at() == 0u64
+
+    // Distinct nested values stay accepted: {{1: 1, 2: 2}: 0, {1: 1, 2: 3}: 1}
+    let distinct: Vec<u8> = hex_bytes("a2a20101020200a20101020301")
+    validate(distinct.view_of(), opts)?
+    validate(distinct.view_of(), strict_def)?
+    let ds: Decoder = Decoder.new(distinct.view_of(), opts)?
+    ds.skip(distinct.view_of())?
+    assert ds.at() == distinct.view_of().len
+
+    // Reordered map-as-key duplicate under an indefinite outer map
+    let reord_indef: Vec<u8> = hex_bytes("bfa20101020200a20202010101ff")
+    let ind_dup: bool = try { validate(reord_indef.view_of(), opts)?; false } catch {
+        Error { fault: .DuplicateMapKey, .. } => true,
+        Error { .. } => false,
+    }
+    assert ind_dup
+    let di: Decoder = Decoder.new(reord_indef.view_of(), opts)?
+    let ind_skip: bool = try { di.skip(reord_indef.view_of())?; false } catch {
+        Error { fault: .DuplicateMapKey, .. } => true,
+        Error { .. } => false,
+    }
+    assert ind_skip && di.at() == 0u64
+}
+
+test "Decoder.skip truncates canon_keys on definite and indefinite map close" {
+    let raw_opts: Options = Options { reject_duplicate_keys: true }
+    let canon_opts: Options = Options { require_canonical: true, reject_duplicate_keys: true }
+
+    // 32-level nested 1-entry definite map-as-key around a 4096-byte bstr key
+    let def: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4163u64)
+    for _ in 0u64..32u64 { def.push_byte(0xa1u8) }
+    def.push_byte(0x59u8)
+    def.push_byte(0x10u8)
+    def.push_byte(0x00u8)
+    for _ in 0u64..4096u64 { def.push_byte(0x78u8) }
+    for _ in 0u64..32u64 { def.push_byte(0x00u8) }
+    assert def.len() == 4163u64
+    let dd: Decoder = Decoder.new(def.view_of(), raw_opts)?
+    let (def_peak, def_final) = skip_track_canon(mut dd, def.view_of())?
+    assert def_final == 0u64 && def_peak <= 4200u64 && dd.at() == 4163u64
+    let ddc: Decoder = Decoder.new(def.view_of(), canon_opts)?
+    let (def_c_peak, def_c_final) = skip_track_canon(mut ddc, def.view_of())?
+    assert def_c_final == 0u64 && def_c_peak <= 4200u64 && ddc.at() == 4163u64
+
+    // 32-level nested 1-entry indefinite map-as-key (canonicalizes to definite)
+    let indef: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4195u64)
+    for _ in 0u64..32u64 { indef.push_byte(0xbfu8) }
+    indef.push_byte(0x59u8)
+    indef.push_byte(0x10u8)
+    indef.push_byte(0x00u8)
+    for _ in 0u64..4096u64 { indef.push_byte(0x78u8) }
+    for _ in 0u64..32u64 {
+        indef.push_byte(0x00u8)
+        indef.push_byte(0xffu8)
+    }
+    assert indef.len() == 4195u64
+    let di: Decoder = Decoder.new(indef.view_of(), raw_opts)?
+    let (ind_peak, ind_final) = skip_track_canon(mut di, indef.view_of())?
+    assert ind_final == 0u64 && ind_peak <= 4200u64 && di.at() == 4195u64
+
+    // Two distinct 16-level nested map-as-key keys keep at most two canonical copies live
+    let two: std.bytes.Bytes = std.bytes.Bytes.with_capacity(8300u64)
+    two.push_byte(0xa2u8)
+    for payload in [0x61u8, 0x62u8] {
+        for _ in 0u64..16u64 { two.push_byte(0xa1u8) }
+        two.push_byte(0x59u8)
+        two.push_byte(0x10u8)
+        two.push_byte(0x00u8)
+        for _ in 0u64..4096u64 { two.push_byte(payload) }
+        for _ in 0u64..16u64 { two.push_byte(0x00u8) }
+        two.push_byte(0x00u8)
+    }
+    assert two.len() == 8265u64
+    let dt: Decoder = Decoder.new(two.view_of(), raw_opts)?
+    let (two_peak, two_final) = skip_track_canon(mut dt, two.view_of())?
+    assert two_final == 0u64 && two_peak <= 9000u64 && dt.at() == 8265u64
+
+    // Inner key/value maps truncate without losing the outer map's first key
+    let kept: Vec<u8> = hex_bytes("a2a10102a10304a1010205")
+    let dk: Decoder = Decoder.new(kept.view_of(), canon_opts)?
+    let kept_dup: bool = try { dk.skip(kept.view_of())?; false } catch {
+        Error { fault: .DuplicateMapKey, .. } => true,
+        Error { .. } => false,
+    }
+    assert kept_dup && dk.at() == 0u64
+
+    // Deterministic options never canonicalize or retain key bytes
+    let sorted: Vec<u8> = hex_bytes("a2616101616202")
+    let det: Decoder = Decoder.new(sorted.view_of(), Options.deterministic())?
+    let (det_peak, det_final) = skip_track_canon(mut det, sorted.view_of())?
+    assert det_peak == 0u64 && det_final == 0u64
+}
+
+priv fn stream_drain_all(data: [u8], opts: Options) fails { Error } {
+    let s: StreamDecoder = StreamDecoder.with_options(opts)
+    s.push(data)?
+    s.finish()
+    loop {
+        match s.next()? {
+            .Event { .. } => (),
+            .NeedMore => { assert false; break },
+            .Eof => break,
+        }
+    }
+}
+
+priv fn accepts_all_three(data: [u8], opts: Options) -> bool {
+    let doc_ok: bool = try { let _ = Doc.parse_with(data, opts)?; true } catch { Error { .. } => false }
+    let val_ok: bool = try { validate(data, opts)?; true } catch { Error { .. } => false }
+    let stream_ok: bool = try { stream_drain_all(data, opts)?; true } catch { Error { .. } => false }
+    doc_ok && val_ok && stream_ok
+}
+
+priv fn duplicate_key_rejected_by_all_three(data: [u8], opts: Options) -> bool {
+    let doc_dup: bool = try { let _ = Doc.parse_with(data, opts)?; false } catch {
+        Error { fault: .DuplicateMapKey, .. } => true,
+        Error { .. } => false,
+    }
+    let val_dup: bool = try { validate(data, opts)?; false } catch {
+        Error { fault: .DuplicateMapKey, .. } => true,
+        Error { .. } => false,
+    }
+    let stream_dup: bool = try { stream_drain_all(data, opts)?; false } catch {
+        Error { fault: .DuplicateMapKey, .. } => true,
+        Error { .. } => false,
+    }
+    doc_dup && val_dup && stream_dup
+}
+
+priv fn hex_accepts_all_three(hex: str, opts: Options) -> bool {
+    let raw: Vec<u8> = hex_bytes(hex)
+    accepts_all_three(raw.view_of(), opts)
+}
+
+priv fn hex_duplicate_key_rejected_by_all_three(hex: str, opts: Options) -> bool {
+    let raw: Vec<u8> = hex_bytes(hex)
+    duplicate_key_rejected_by_all_three(raw.view_of(), opts)
+}
+
+priv fn hex_invalid_simple_rejected_by_all_three(hex: str, opts: Options) -> bool {
+    let raw: Vec<u8> = hex_bytes(hex)
+    invalid_simple_rejected_by_all_three(raw.view_of(), opts)
+}
+
+priv fn invalid_simple_rejected_by_all_three(data: [u8], opts: Options) -> bool {
+    let doc_bad: bool = try { let _ = Doc.parse_with(data, opts)?; false } catch {
+        Error { fault: .InvalidSimpleValue { value }, .. } => value == 31u8,
+        Error { .. } => false,
+    }
+    let val_bad: bool = try { validate(data, opts)?; false } catch {
+        Error { fault: .InvalidSimpleValue { value }, .. } => value == 31u8,
+        Error { .. } => false,
+    }
+    let stream_bad: bool = try { stream_drain_all(data, opts)?; false } catch {
+        Error { fault: .InvalidSimpleValue { value }, .. } => value == 31u8,
+        Error { .. } => false,
+    }
+    doc_bad && val_bad && stream_bad
+}
+
+test "unsorted duplicate-key detection scales with many ascending, descending, and map keys" {
+    let opts: Options = Options { reject_duplicate_keys: true }
+
+    // 4,096 distinct 1-entry map keys {{0: 0}: 0, ..., {4095: 0}: 0}
+    let map_keys: Encoder = Encoder.with_capacity(32768u64)
+    map_keys.map(4096u64)
+    for i in 0u64..4096u64 {
+        map_keys.map(1u64)
+        map_keys.u64(i)
+        map_keys.u64(0u64)
+        map_keys.u64(0u64)
+    }
+    assert accepts_all_three(map_keys.view_of(), opts)
+
+    // Append duplicate {0: 0} as the 4,097th entry
+    let map_dup: Encoder = Encoder.with_capacity(32768u64)
+    map_dup.map(4097u64)
+    for i in 0u64..4096u64 {
+        map_dup.map(1u64)
+        map_dup.u64(i)
+        map_dup.u64(0u64)
+        map_dup.u64(0u64)
+    }
+    map_dup.map(1u64)
+    map_dup.u64(0u64)
+    map_dup.u64(0u64)
+    map_dup.u64(0u64)
+    assert duplicate_key_rejected_by_all_three(map_dup.view_of(), opts)
+
+    // Reordered 2-entry map key {2: 0, 1: 0} duplicates earlier canonical {1: 0, 2: 0}
+    let map_reorder: Encoder = Encoder.with_capacity(32768u64)
+    map_reorder.map(4096u64)
+    for i in 0u64..4094u64 {
+        map_reorder.map(1u64)
+        map_reorder.u64(i)
+        map_reorder.u64(0u64)
+        map_reorder.u64(0u64)
+    }
+    map_reorder.map(2u64)
+    map_reorder.u64(1u64)
+    map_reorder.u64(0u64)
+    map_reorder.u64(2u64)
+    map_reorder.u64(0u64)
+    map_reorder.u64(0u64)
+    map_reorder.map(2u64)
+    map_reorder.u64(2u64)
+    map_reorder.u64(0u64)
+    map_reorder.u64(1u64)
+    map_reorder.u64(0u64)
+    map_reorder.u64(0u64)
+    assert duplicate_key_rejected_by_all_three(map_reorder.view_of(), opts)
+
+    // 4,096 distinct integer keys in ascending order 0..4095
+    let asc: Encoder = Encoder.with_capacity(12288u64)
+    asc.map(4096u64)
+    for i in 0u64..4096u64 {
+        asc.u64(i)
+        asc.u64(0u64)
+    }
+    assert accepts_all_three(asc.view_of(), opts)
+
+    // Ascending with appended duplicate key 0
+    let asc_dup: Encoder = Encoder.with_capacity(12288u64)
+    asc_dup.map(4097u64)
+    for i in 0u64..4096u64 {
+        asc_dup.u64(i)
+        asc_dup.u64(0u64)
+    }
+    asc_dup.u64(0u64)
+    asc_dup.u64(0u64)
+    assert duplicate_key_rejected_by_all_three(asc_dup.view_of(), opts)
+
+    // Ascending with appended non-minimal duplicate 0x18 0x00 for key 0
+    let asc_nonmin: Encoder = Encoder.with_capacity(12288u64)
+    asc_nonmin.map(4097u64)
+    for i in 0u64..4096u64 {
+        asc_nonmin.u64(i)
+        asc_nonmin.u64(0u64)
+    }
+    asc_nonmin.raw([0x18u8, 0x00u8])
+    asc_nonmin.u64(0u64)
+    assert duplicate_key_rejected_by_all_three(asc_nonmin.view_of(), opts)
+
+    // 4,096 distinct integer keys in descending order 4095..0
+    let desc: Encoder = Encoder.with_capacity(12288u64)
+    desc.map(4096u64)
+    for j in 0u64..4096u64 {
+        desc.u64(4095u64 - j)
+        desc.u64(0u64)
+    }
+    assert accepts_all_three(desc.view_of(), opts)
+
+    // Descending with appended duplicate key 0
+    let desc_dup: Encoder = Encoder.with_capacity(12288u64)
+    desc_dup.map(4097u64)
+    for j in 0u64..4096u64 {
+        desc_dup.u64(4095u64 - j)
+        desc_dup.u64(0u64)
+    }
+    desc_dup.u64(0u64)
+    desc_dup.u64(0u64)
+    assert duplicate_key_rejected_by_all_three(desc_dup.view_of(), opts)
+
+    // Scalar fast-path boundary cases under reject_duplicate_keys
+    assert hex_duplicate_key_rejected_by_all_three("a21817001700", opts)
+    assert hex_duplicate_key_rejected_by_all_three("a21900ff0018ff00", opts)
+    assert hex_duplicate_key_rejected_by_all_three("a278016100616100", opts)
+    assert hex_invalid_simple_rejected_by_all_three("a1f81f00", opts)
+    assert hex_duplicate_key_rejected_by_all_three("a2f93c0000fb3ff000000000000000", opts)
+    assert hex_duplicate_key_rejected_by_all_three("a2f97e0000fa7fc0000000", opts)
+    assert hex_accepts_all_three("a2f9000000f9800000", opts)
+    assert hex_accepts_all_three("a4f500f400f600f700", opts)
+    assert hex_duplicate_key_rejected_by_all_three("a21a0000ffff0019ffff00", opts)
+    assert hex_duplicate_key_rejected_by_all_three("a21b00000000ffffffff001affffffff00", opts)
+    assert hex_duplicate_key_rejected_by_all_three("a23800002000", opts)
+    assert hex_duplicate_key_rejected_by_all_three("a25801aa0041aa00", opts)
+    assert hex_duplicate_key_rejected_by_all_three("a2f82000f82000", opts)
+    assert hex_accepts_all_three("a2f82000f82100", opts)
+    assert hex_duplicate_key_rejected_by_all_three("a2a1a202000100a20400030009a1a201000200a2030004000a", opts)
+    let det_src: Vec<u8> = hex_bytes("a2a202000100a2040003000506")
+    let det_doc: Doc = Doc.parse_with(det_src.view_of(), opts)?
+    let det_out: Vec<u8> = det_doc.encode_deterministic(det_src.view_of())?
+    let det_expect: Vec<u8> = hex_bytes("a20506a201000200a203000400")
+    assert std.bytes.eq(det_out.view_of(), det_expect.view_of())
+    let det_doc2: Doc = Doc.parse_with(det_expect.view_of(), opts)?
+    let det_out2: Vec<u8> = det_doc2.encode_deterministic(det_expect.view_of())?
+    assert std.bytes.eq(det_out2.view_of(), det_expect.view_of())
+
+    // Nested map-as-key and map-as-value truncation
+    assert hex_accepts_all_three("a2a10102a10304a1050607", opts)
+    assert hex_duplicate_key_rejected_by_all_three("a2a10102a10304a1010205", opts)
+    let nest: std.bytes.Bytes = std.bytes.Bytes.with_capacity(67u64)
+    nest.push_byte(0xa1u8)
+    for _ in 0u64..32u64 { nest.push_byte(0xa1u8) }
+    nest.push_byte(0x00u8)
+    for _ in 0u64..32u64 { nest.push_byte(0x00u8) }
+    nest.push_byte(0x00u8)
+    assert accepts_all_three(nest.view_of(), opts)
+
+    // Spill-stack depth (70 > 64): nested maps with map keys under max_depth = 128
+    let spill_opts: Options = Options { reject_duplicate_keys: true, max_depth: 128u64 }
+    let spill_ok_body: Vec<u8> = hex_bytes("a2a201020304a10506a1070809")
+    let spill_ok: std.bytes.Bytes = std.bytes.Bytes.with_capacity(80u64)
+    for _ in 0u64..70u64 { spill_ok.push_byte(0x81u8) }
+    spill_ok.push_bytes(spill_ok_body.view_of())
+    assert accepts_all_three(spill_ok.view_of(), spill_opts)
+
+    let spill_dup_body: Vec<u8> = hex_bytes("a2a201020304a10506a20304010209")
+    let spill_dup: std.bytes.Bytes = std.bytes.Bytes.with_capacity(80u64)
+    for _ in 0u64..70u64 { spill_dup.push_byte(0x81u8) }
+    spill_dup.push_bytes(spill_dup_body.view_of())
+    assert duplicate_key_rejected_by_all_three(spill_dup.view_of(), spill_opts)
+
+    // Deep nesting iterative deterministic encoder regression (no native recursion)
+    let deep_opts: Options = Options {
+        reject_duplicate_keys: true,
+        max_depth: 150000u64,
+        max_items: 250000u64,
+        max_bytes: 250000u64,
+    }
+    let deep1: std.bytes.Bytes = std.bytes.Bytes.with_capacity(100003u64)
+    deep1.push_byte(0xa1u8)
+    for _ in 0u64..100_000u64 { deep1.push_byte(0x81u8) }
+    deep1.push_byte(0x00u8)
+    deep1.push_byte(0x00u8)
+    assert accepts_all_three(deep1.view_of(), deep_opts)
+    let deep1_doc: Doc = Doc.parse_with(deep1.view_of(), deep_opts)?
+    let deep1_out: Vec<u8> = deep1_doc.encode_deterministic(deep1.view_of())?
+    assert std.bytes.eq(deep1_out.view_of(), deep1.view_of())
+
+    let deep2: std.bytes.Bytes = std.bytes.Bytes.with_capacity(100006u64)
+    deep2.push_byte(0xa2u8)
+    for _ in 0u64..100_000u64 { deep2.push_byte(0x81u8) }
+    deep2.push_byte(0x00u8)
+    deep2.push_byte(0x00u8)
+    deep2.push_byte(0x01u8)
+    deep2.push_byte(0x00u8)
+    assert accepts_all_three(deep2.view_of(), deep_opts)
+
+    let deep_dup: std.bytes.Bytes = std.bytes.Bytes.with_capacity(40006u64)
+    deep_dup.push_byte(0xa2u8)
+    for _ in 0u64..20_000u64 { deep_dup.push_byte(0x81u8) }
+    deep_dup.push_byte(0x00u8)
+    deep_dup.push_byte(0x01u8)
+    for _ in 0u64..20_000u64 { deep_dup.push_byte(0x81u8) }
+    deep_dup.push_byte(0x00u8)
+    deep_dup.push_byte(0x02u8)
+    assert duplicate_key_rejected_by_all_three(deep_dup.view_of(), deep_opts)
+
+    let deep_indef: std.bytes.Bytes = std.bytes.Bytes.with_capacity(100005u64)
+    deep_indef.push_byte(0xbfu8)
+    for _ in 0u64..100_000u64 { deep_indef.push_byte(0x81u8) }
+    deep_indef.push_byte(0x00u8)
+    deep_indef.push_byte(0x00u8)
+    deep_indef.push_byte(0xffu8)
+    assert accepts_all_three(deep_indef.view_of(), deep_opts)
+}
+
+test "deterministic encoder drops nested map-key buffers and cleans scratch on failure" {
+    // Nested multi-entry map keys M_0 = 0x02, M_i = a2 || M_{i-1} || 00 || 01 || 00 (depth 8)
+    let m8_opts: Options = Options { reject_duplicate_keys: true }
+    let m8: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64u64)
+    m8.push_byte(0x02u8)
+    for _ in 0u64..8u64 {
+        let next: std.bytes.Bytes = std.bytes.Bytes.with_capacity(m8.view_of().len + 4u64)
+        next.push_byte(0xa2u8)
+        next.push_bytes(m8.view_of())
+        next.push_byte(0x00u8)
+        next.push_byte(0x01u8)
+        next.push_byte(0x00u8)
+        m8 = next
+    }
+    let m8_expect: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64u64)
+    m8_expect.push_byte(0x02u8)
+    for _ in 0u64..8u64 {
+        let next: std.bytes.Bytes = std.bytes.Bytes.with_capacity(m8_expect.view_of().len + 4u64)
+        next.push_byte(0xa2u8)
+        next.push_byte(0x01u8)
+        next.push_byte(0x00u8)
+        next.push_bytes(m8_expect.view_of())
+        next.push_byte(0x00u8)
+        m8_expect = next
+    }
+    let m8_doc: Doc = Doc.parse_with(m8.view_of(), m8_opts)?
+    let m8_ks: KeyCanonScratch = key_canon_scratch_empty()
+    let m8_enc: Encoder = Encoder.new()
+    doc_encode_det_with_scratch(m8_doc, m8_doc.root(), m8.view_of(), mut m8_enc, mut m8_ks.det)?
+    assert m8_ks.det.key_bufs.len() == 0u64
+    assert m8_ks.det.frames.len() == 0u64
+    assert m8_ks.det.entries.len() == 0u64
+    assert m8_ks.det.key_enc.len() == 0u64
+    assert std.bytes.eq(m8_enc.view_of(), m8_expect.view_of())
+    assert accepts_all_three(m8.view_of(), m8_opts)
+
+    // 64 KiB byte-string key nested 16 deep: intermediate 64 KiB key buffers are dropped, not retained
+    let big_opts: Options = Options { reject_duplicate_keys: true, max_depth: 64u64 }
+    let m16: std.bytes.Bytes = std.bytes.Bytes.with_capacity(65_605u64)
+    m16.push_byte(0x5au8)
+    m16.push_byte(0x00u8)
+    m16.push_byte(0x01u8)
+    m16.push_byte(0x00u8)
+    m16.push_byte(0x00u8)
+    for _ in 0u64..65_536u64 { m16.push_byte(0x61u8) }
+    for _ in 0u64..16u64 {
+        let next: std.bytes.Bytes = std.bytes.Bytes.with_capacity(m16.view_of().len + 4u64)
+        next.push_byte(0xa2u8)
+        next.push_bytes(m16.view_of())
+        next.push_byte(0x00u8)
+        next.push_byte(0x01u8)
+        next.push_byte(0x00u8)
+        m16 = next
+    }
+    let m16_doc: Doc = Doc.parse_with(m16.view_of(), big_opts)?
+    let m16_ks: KeyCanonScratch = key_canon_scratch_empty()
+    let m16_enc: Encoder = Encoder.new()
+    doc_encode_det_with_scratch(m16_doc, m16_doc.root(), m16.view_of(), mut m16_enc, mut m16_ks.det)?
+    assert m16_ks.det.key_bufs.len() == 0u64
+    assert m16_ks.det.frames.len() == 0u64
+    assert m16_ks.det.entries.len() == 0u64
+    assert m16_ks.det.key_enc.len() == 0u64
+    assert m16_enc.len() == m16.view_of().len
+    let m16_expect: std.bytes.Bytes = std.bytes.Bytes.with_capacity(65_605u64)
+    for _ in 0u64..16u64 {
+        m16_expect.push_byte(0xa2u8)
+        m16_expect.push_byte(0x01u8)
+        m16_expect.push_byte(0x00u8)
+    }
+    m16_expect.push_byte(0x5au8)
+    m16_expect.push_byte(0x00u8)
+    m16_expect.push_byte(0x01u8)
+    m16_expect.push_byte(0x00u8)
+    m16_expect.push_byte(0x00u8)
+    for _ in 0u64..65_536u64 { m16_expect.push_byte(0x61u8) }
+    for _ in 0u64..16u64 { m16_expect.push_byte(0x00u8) }
+    assert std.bytes.eq(m16_enc.view_of(), m16_expect.view_of())
+    assert accepts_all_three(m16.view_of(), big_opts)
+
+    // Error-path cleanup: outer map key {1: 0, 1: 0} fails with DuplicateMapKey while a key buffer is live
+    let dup_opts: Options = Options { reject_duplicate_keys: false }
+    let dup_src: Vec<u8> = hex_bytes("a2a201000100000200")
+    let dup_doc: Doc = Doc.parse_with(dup_src.view_of(), dup_opts)?
+    let dup_ks: KeyCanonScratch = key_canon_scratch_empty()
+    let dup_enc: Encoder = Encoder.new()
+    let dup_failed: bool = try {
+        doc_encode_det_with_scratch(dup_doc, dup_doc.root(), dup_src.view_of(), mut dup_enc, mut dup_ks.det)?
+        false
+    } catch {
+        Error { fault: .DuplicateMapKey, .. } => true,
+        Error { .. } => false,
+    }
+    assert dup_failed
+    assert dup_ks.det.key_bufs.len() == 0u64
+    assert dup_ks.det.frames.len() == 0u64
+    assert dup_ks.det.entries.len() == 0u64
+    assert dup_ks.det.key_enc.len() == 0u64
+
+    // Deep chain M_64 (257 bytes) parses and encodes cleanly with an empty scratch
+    let m64: std.bytes.Bytes = std.bytes.Bytes.with_capacity(257u64)
+    m64.push_byte(0x02u8)
+    for _ in 0u64..64u64 {
+        let next: std.bytes.Bytes = std.bytes.Bytes.with_capacity(m64.view_of().len + 4u64)
+        next.push_byte(0xa2u8)
+        next.push_bytes(m64.view_of())
+        next.push_byte(0x00u8)
+        next.push_byte(0x01u8)
+        next.push_byte(0x00u8)
+        m64 = next
+    }
+    let m64_opts: Options = Options { reject_duplicate_keys: true, max_depth: 128u64 }
+    let m64_doc: Doc = Doc.parse_with(m64.view_of(), m64_opts)?
+    let m64_ks: KeyCanonScratch = key_canon_scratch_empty()
+    let m64_enc: Encoder = Encoder.new()
+    doc_encode_det_with_scratch(m64_doc, m64_doc.root(), m64.view_of(), mut m64_enc, mut m64_ks.det)?
+    assert m64_ks.det.key_bufs.len() == 0u64
+    assert m64_ks.det.frames.len() == 0u64
+    assert m64_ks.det.entries.len() == 0u64
+    assert m64_ks.det.key_enc.len() == 0u64
+    assert m64_enc.len() == m64.view_of().len
+    let m64_expect: std.bytes.Bytes = std.bytes.Bytes.with_capacity(257u64)
+    for _ in 0u64..64u64 {
+        m64_expect.push_byte(0xa2u8)
+        m64_expect.push_byte(0x01u8)
+        m64_expect.push_byte(0x00u8)
+    }
+    m64_expect.push_byte(0x02u8)
+    for _ in 0u64..64u64 { m64_expect.push_byte(0x00u8) }
+    assert std.bytes.eq(m64_enc.view_of(), m64_expect.view_of())
+    assert accepts_all_three(m64.view_of(), m64_opts)
+}
+
+test "value_deterministic span bounds and 1-entry fast path" {
+    check_det_map_len(0u64)?
+    check_det_map_len(1u64)?
+    check_det_map_len(DET_KEY_SPAN_MAX)?
+    let map_len_over: bool = try {
+        check_det_map_len(DET_KEY_SPAN_MAX + 1u64)?
+        false
+    } catch {
+        Error { at, fault: .ItemLimit { max } } => at == 0u64 && max == DET_KEY_SPAN_MAX,
+        Error { .. } => false,
+    }
+    assert map_len_over
+    let map_len_u64max: bool = try {
+        check_det_map_len(std.u64.MAX)?
+        false
+    } catch {
+        Error { at, fault: .ItemLimit { max } } => at == 0u64 && max == DET_KEY_SPAN_MAX,
+        Error { .. } => false,
+    }
+    assert map_len_u64max
+
+    check_det_key_span(0u64, 0u64, 0u64)?
+    check_det_key_span(DET_KEY_SPAN_MAX, 0u64, DET_KEY_SPAN_MAX)?
+    check_det_key_span(0u64, DET_KEY_SPAN_MAX, DET_KEY_SPAN_MAX)?
+    check_det_key_span(DET_KEY_SPAN_MAX, DET_KEY_SPAN_MAX, DET_KEY_SPAN_MAX * 2u64)?
+    let span_koff_over: bool = try {
+        check_det_key_span(DET_KEY_SPAN_MAX + 1u64, 0u64, DET_KEY_SPAN_MAX + 1u64)?
+        false
+    } catch {
+        Error { at, fault: .InputTooLarge { size, max } } => at == 0u64 && size == DET_KEY_SPAN_MAX + 1u64 && max == DET_KEY_SPAN_MAX,
+        Error { .. } => false,
+    }
+    assert span_koff_over
+    let span_klen_over: bool = try {
+        check_det_key_span(10u64, DET_KEY_SPAN_MAX + 1u64, DET_KEY_SPAN_MAX + 11u64)?
+        false
+    } catch {
+        Error { at, fault: .InputTooLarge { size, max } } => at == 0u64 && size == DET_KEY_SPAN_MAX + 11u64 && max == DET_KEY_SPAN_MAX,
+        Error { .. } => false,
+    }
+    assert span_klen_over
+
+    let empty_entries: Vec<MapEntry> = Vec.new<MapEntry>()
+    let empty_map: Value = .Map { entries: empty_entries }
+    let empty_out: Vec<u8> = encode_deterministic(empty_map)?
+    let empty_expect: Vec<u8> = hex_bytes("a0")
+    assert std.bytes.eq(empty_out.view_of(), empty_expect.view_of())
+
+    let one_entries: Vec<MapEntry> = Vec.new<MapEntry>()
+    one_entries.push(MapEntry { key: .Unsigned { v: 2u64 }, value: .Text { v: "a" } })
+    let one_map: Value = .Map { entries: one_entries }
+    let one_out: Vec<u8> = encode_deterministic(one_map)?
+    let one_expect: Vec<u8> = hex_bytes("a1026161")
+    assert std.bytes.eq(one_out.view_of(), one_expect.view_of())
+
+    let nested_inner: Vec<MapEntry> = Vec.new<MapEntry>()
+    nested_inner.push(MapEntry { key: .Unsigned { v: 2u64 }, value: .Unsigned { v: 0u64 } })
+    nested_inner.push(MapEntry { key: .Unsigned { v: 1u64 }, value: .Unsigned { v: 0u64 } })
+    let nested_entries: Vec<MapEntry> = Vec.new<MapEntry>()
+    nested_entries.push(MapEntry { key: .Map { entries: nested_inner }, value: .Unsigned { v: 3u64 } })
+    let nested_map: Value = .Map { entries: nested_entries }
+    let nested_out: Vec<u8> = encode_deterministic(nested_map)?
+    let nested_expect: Vec<u8> = hex_bytes("a1a20100020003")
+    assert std.bytes.eq(nested_out.view_of(), nested_expect.view_of())
+
+    let simple_key_entries: Vec<MapEntry> = Vec.new<MapEntry>()
+    simple_key_entries.push(MapEntry { key: .Simple { v: 24u8 }, value: .Unsigned { v: 0u64 } })
+    let simple_key_map: Value = .Map { entries: simple_key_entries }
+    let simple_key_err: bool = try {
+        let _ = encode_deterministic(simple_key_map)?
+        false
+    } catch {
+        Error { fault: .InvalidSimpleValue { value }, .. } => value == 24u8,
+        Error { .. } => false,
+    }
+    assert simple_key_err
+
+    let simple_val_entries: Vec<MapEntry> = Vec.new<MapEntry>()
+    simple_val_entries.push(MapEntry { key: .Unsigned { v: 0u64 }, value: .Simple { v: 24u8 } })
+    let simple_val_map: Value = .Map { entries: simple_val_entries }
+    let simple_val_err: bool = try {
+        let _ = encode_deterministic(simple_val_map)?
+        false
+    } catch {
+        Error { fault: .InvalidSimpleValue { value }, .. } => value == 24u8,
+        Error { .. } => false,
+    }
+    assert simple_val_err
+
+    let dup_nested_inner: Vec<MapEntry> = Vec.new<MapEntry>()
+    dup_nested_inner.push(MapEntry { key: .Unsigned { v: 1u64 }, value: .Unsigned { v: 0u64 } })
+    dup_nested_inner.push(MapEntry { key: .Unsigned { v: 1u64 }, value: .Unsigned { v: 2u64 } })
+    let dup_nested_entries: Vec<MapEntry> = Vec.new<MapEntry>()
+    dup_nested_entries.push(MapEntry { key: .Map { entries: dup_nested_inner }, value: .Unsigned { v: 3u64 } })
+    let dup_nested_map: Value = .Map { entries: dup_nested_entries }
+    let dup_nested_err: bool = try {
+        let _ = encode_deterministic(dup_nested_map)?
+        false
+    } catch {
+        Error { fault: .DuplicateMapKey, .. } => true,
+        Error { .. } => false,
+    }
+    assert dup_nested_err
+
+    let two_entries: Vec<MapEntry> = Vec.new<MapEntry>()
+    two_entries.push(MapEntry { key: .Unsigned { v: 2u64 }, value: .Unsigned { v: 0u64 } })
+    two_entries.push(MapEntry { key: .Unsigned { v: 1u64 }, value: .Unsigned { v: 0u64 } })
+    let two_map: Value = .Map { entries: two_entries }
+    let two_out: Vec<u8> = encode_deterministic(two_map)?
+    let two_expect: Vec<u8> = hex_bytes("a201000200")
+    assert std.bytes.eq(two_out.view_of(), two_expect.view_of())
+
+    let dup_two_entries: Vec<MapEntry> = Vec.new<MapEntry>()
+    dup_two_entries.push(MapEntry { key: .Unsigned { v: 1u64 }, value: .Unsigned { v: 0u64 } })
+    dup_two_entries.push(MapEntry { key: .Unsigned { v: 1u64 }, value: .Unsigned { v: 2u64 } })
+    let dup_two_map: Value = .Map { entries: dup_two_entries }
+    let dup_two_err: bool = try {
+        let _ = encode_deterministic(dup_two_map)?
+        false
+    } catch {
+        Error { fault: .DuplicateMapKey, .. } => true,
+        Error { .. } => false,
+    }
+    assert dup_two_err
+}

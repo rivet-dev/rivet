@@ -1,0 +1,110 @@
+/// Consolidated test assertions for `pkg/verify` verdicts and reachability trackers.
+///
+/// Every assertion delegates failure reporting to `std.test.fail_msg` and records a passing
+/// check on `std.test.Asserts` when satisfied.
+namespace verify
+
+/// Renders a single-line summary of `proof` for assertion failure messages, appending separate
+/// `trial_seed` / `campaign_seed` metadata and a quoted `replay token:` line when `proof` carries
+/// a valid, non-empty-suite `Witness.Tape`.
+priv fn format_proof_failure<A>(proof: Proof<A>) -> str {
+    match proof {
+        Proof.Proved { stats } => match stats {
+            ProofStats.Graph { states, edges, depth, .. } => "proved (${states} states, ${edges} edges, depth ${depth})",
+            ProofStats.Linear { calls, configs, keys } => "proved (${calls} calls, ${configs} configs, ${keys} keys)",
+        },
+        Proof.Bounded { states, edges, depth, reason } => "bounded at ${states} states, ${edges} edges, depth ${depth} (${stop_name(reason)})",
+        Proof.Sampled { accepted, rejected, masked } => "sampled (${accepted} accepted, ${rejected} rejected, ${masked} masked)",
+        Proof.Unknown { reason, detail } => "unknown (${unknown_reason_name(reason)}): ${detail}",
+        Proof.Violated { id, detail, witness, .. } => {
+            let out: str = "violated ${id.text()}: ${detail}"
+            if witness is Witness.Tape { witness: tw } {
+                match tw.origin {
+                    WitnessOrigin.Trial { trial_seed, campaign_seed, token, .. } => {
+                        out.push(" (trial_seed ${trial_seed}, campaign_seed ${campaign_seed})")
+                        if token is .Some(tok) {
+                            if replay_token_line("  ", tok) is .Some(rline) {
+                                out.push("\n${rline}")
+                            }
+                        }
+                    },
+                    WitnessOrigin.CampaignEnd { seed, attempted } => {
+                        out.push(" (campaign_seed ${seed}, ${attempted} attempted)")
+                    },
+                }
+            }
+            out
+        },
+    }
+}
+
+/// Returns `.None` when `proof` is `Proof.Proved` or `Proof.Sampled`, or the formatted failure
+/// message passed to `std.test.fail_msg` by `Proof.assert_ok`.
+priv fn proof_ok_error<A>(proof: Proof<A>) -> Option<str> {
+    match proof {
+        Proof.Proved { .. } | Proof.Sampled { .. } => .None,
+        _ => .Some("expected proved or sampled, got ${format_proof_failure(proof)}"),
+    }
+}
+
+/// Asserts that `proof` is `Proof.Proved` or `Proof.Sampled` (rejecting `Violated`, `Unknown`,
+/// and `Bounded`).
+pub fn Proof.assert_ok<A>(proof: Proof<A>) needs { std.test.Asserts } {
+    match proof_ok_error(proof) {
+        .None => assert true,
+        .Some(msg) => std.test.fail_msg(msg),
+    }
+}
+
+/// Asserts that `proof` is an exhaustive `Proof.Proved` verdict.
+pub fn Proof.assert_proved<A>(proof: Proof<A>) needs { std.test.Asserts } {
+    if proof is Proof.Proved { .. } {
+        assert true
+    } else {
+        std.test.fail_msg("expected proved, got ${format_proof_failure(proof)}")
+    }
+}
+
+/// Asserts that `proof` is `Proof.Violated` (for negative-control checks).
+pub fn Proof.assert_violated<A>(proof: Proof<A>) needs { std.test.Asserts } {
+    if proof is Proof.Violated { .. } {
+        assert true
+    } else {
+        std.test.fail_msg("expected violated, got ${format_proof_failure(proof)}")
+    }
+}
+
+/// Asserts that a mutation-gate verdict caught the mutant as `BreakVerdict.Caught`.
+pub fn BreakVerdict.assert_caught(v: BreakVerdict) needs { std.test.Asserts } {
+    if v is BreakVerdict.Caught { .. } {
+        assert true
+    } else {
+        std.test.fail_msg(v.render())
+    }
+}
+
+/// Asserts that `all_break(checks)` succeeded: at least one mutant was checked and every single
+/// one was `BreakVerdict.Caught`.
+pub fn assert_all_break(checks: Vec<BreakVerdict>) needs { std.test.Asserts } {
+    match all_break(checks) {
+        .Ok(_) => assert true,
+        .Err(why) => std.test.fail_msg(why),
+    }
+}
+
+/// Fails the calling test when any reachability contract on `rt` failed (including vacuous 0-hit
+/// `always`, never-true `sometimes`, never-reached `reachable`, or any hit `unreachable`).
+pub fn ReachTracker.assert_all(rt: ReachTracker) needs { std.test.Asserts } {
+    let fails: Vec<ReachFailure> = rt.check_all()
+    if fails.len() == 0u64 {
+        assert true
+        return
+    }
+    let msg: str = ""
+    for i: u64 in 0u64..fails.len() {
+        if i > 0u64 { msg.push("; ") }
+        let label: str = reach_failure_kind(fails[i]).text()
+        msg.push("[${label}] ${fails[i].detail()}")
+    }
+    std.test.fail_msg(msg)
+}

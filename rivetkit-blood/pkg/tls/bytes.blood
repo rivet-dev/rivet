@@ -1,0 +1,66 @@
+/// EARLY PRE-ALPHA and UNAUDITED. Do not use in production.
+/// APIs will change.
+///
+/// Byte order and slice-to-array helpers shared across the package.
+namespace tls
+
+@inline
+priv fn be16(d: [u8], at: u64) -> u16 requires at + 2 <= d.len {
+    std.bytes.load_u16_be(d, at)
+}
+
+@inline
+priv fn be24(d: [u8], at: u64) -> u32 requires at + 3 <= d.len {
+    std.bytes.load_u24_be(d, at)
+}
+
+@inline
+priv fn be32(d: [u8], at: u64) -> u32 requires at + 4 <= d.len {
+    std.bytes.load_u32_be(d, at)
+}
+
+@inline
+priv fn be64(d: [u8], at: u64) -> u64 requires at + 8 <= d.len {
+    std.bytes.load_u64_be(d, at)
+}
+
+/// Variable-width big-endian unsigned integer (`0..=8` bytes) starting at `at`.
+priv fn be_uint(d: [u8], at: u64, n: u64) -> u64 requires n <= 8 && at + n <= d.len {
+    let v: u64 = 0
+    for i in 0..n { v = (v << 8) | d[at + i].to_u64() }
+    v
+}
+
+@inline
+priv fn put_be16(mut dst: [u8], at: u64, v: u16) requires at + 2 <= dst.len {
+    std.bytes.store_u16_be_slice(mut dst, at, v)
+}
+
+@inline
+priv fn push_be16(mut out: std.bytes.Bytes, v: u16) { out.push_u16_be(v) }
+
+@inline
+priv fn push_be24(mut out: std.bytes.Bytes, v: u32) requires v < 0x1000000 { out.push_u24_be(v) }
+
+/// The bytes of `s` that `src` holds; a range past the end of `src` traps `bounds_check`.
+priv fn span_bytes(src: [u8], s: std.bytes.Span) -> [u8] {
+    src[s.off.to_u64()..s.off.to_u64() + s.len.to_u64()]
+}
+
+pub fn array32(src: [u8]) -> [u8; 32] requires src.len == 32 {
+    let out: [u8; 32] = [0; 32]
+    for i: u64 in 0..32 { out[i] = src[i] }
+    out
+}
+
+priv fn array48(src: [u8]) -> [u8; 48] requires src.len == 48 {
+    let out: [u8; 48] = [0; 48]
+    for i: u64 in 0..48 { out[i] = src[i] }
+    out
+}
+
+/// Copies `src` into `dst` in place without a by-value array return temporary, for callers holding
+/// secret key bytes that are wiped via `zeroize_bytes` / `volatile_zero`.
+priv fn copy_array_exact(mut dst: [u8], src: [u8]) requires dst.len == src.len {
+    let _ = std.slice.copy_bytes(mut dst, src)
+}

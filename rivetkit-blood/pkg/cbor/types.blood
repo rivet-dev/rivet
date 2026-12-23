@@ -1,0 +1,312 @@
+/// Shared RFC 8949 CBOR types, semantic tag constants, decode limits, errors, and pull events.
+namespace cbor;
+
+/// Default maximum input byte length accepted by decoders (16 MiB).
+pub const DEFAULT_MAX_BYTES: u64 = 16_777_216;
+/// Default maximum container/tag nesting depth (arrays, maps, tags, indefinite strings).
+pub const DEFAULT_MAX_DEPTH: u64 = 64;
+/// Default maximum total CBOR data items decoded or skipped in one pass.
+pub const DEFAULT_MAX_ITEMS: u64 = 1_048_576;
+/// Default maximum byte length of a single byte or text string (including assembled indefinite strings).
+pub const DEFAULT_MAX_STRING_BYTES: u64 = 16_777_216;
+
+// RFC 8949 Section 3.4 standard semantic tag numbers.
+/// Tag 0: standard date/time string (RFC 3339 text string).
+pub const TAG_DATE_TIME_STR: u64 = 0;
+/// Tag 1: epoch-based date/time (integer or floating-point seconds since 1970-01-01T00:00Z).
+pub const TAG_EPOCH_TIME: u64 = 1;
+/// Tag 2: unsigned bignum (byte string in network byte order).
+pub const TAG_UNSIGNED_BIGNUM: u64 = 2;
+/// Tag 3: negative bignum (byte string `n` representing `-1 - n`).
+pub const TAG_NEGATIVE_BIGNUM: u64 = 3;
+/// Tag 4: decimal fraction `[exponent, mantissa]`.
+pub const TAG_DECIMAL_FRACTION: u64 = 4;
+/// Tag 5: bigfloat `[exponent, mantissa]` (base 2).
+pub const TAG_BIGFLOAT: u64 = 5;
+/// Tag 21: expected later encoding as base64url (no padding).
+pub const TAG_EXPECTED_BASE64URL: u64 = 21;
+/// Tag 22: expected later encoding as base64.
+pub const TAG_EXPECTED_BASE64: u64 = 22;
+/// Tag 23: expected later encoding as base16 (hex).
+pub const TAG_EXPECTED_BASE16: u64 = 23;
+/// Tag 24: encoded CBOR data item embedded inside a byte string.
+pub const TAG_ENCODED_CBOR: u64 = 24;
+/// Tag 32: URI (RFC 3986 text string).
+pub const TAG_URI: u64 = 32;
+/// Tag 33: base64url-encoded text string.
+pub const TAG_BASE64URL: u64 = 33;
+/// Tag 34: base64-encoded text string.
+pub const TAG_BASE64: u64 = 34;
+/// Tag 36: MIME message (RFC 2045 text string).
+pub const TAG_MIME: u64 = 36;
+/// Tag 55799 (`0xd9 0xd9 0xf7`): self-described CBOR magic header.
+pub const TAG_SELF_DESCRIBED: u64 = 55_799;
+
+// Internal wire-format constants.
+priv const MAJOR_UNSIGNED: u8 = 0;
+priv const MAJOR_NEGATIVE: u8 = 1;
+priv const MAJOR_BYTES: u8 = 2;
+priv const MAJOR_TEXT: u8 = 3;
+priv const MAJOR_ARRAY: u8 = 4;
+priv const MAJOR_MAP: u8 = 5;
+priv const MAJOR_TAG: u8 = 6;
+priv const MAJOR_SIMPLE: u8 = 7;
+
+priv const AI_UINT8: u8 = 24;
+priv const AI_UINT16: u8 = 25;
+priv const AI_UINT32: u8 = 26;
+priv const AI_UINT64: u8 = 27;
+priv const AI_INDEF: u8 = 31;
+
+priv const SIMPLE_FALSE: u8 = 20;
+priv const SIMPLE_TRUE: u8 = 21;
+priv const SIMPLE_NULL: u8 = 22;
+priv const SIMPLE_UNDEFINED: u8 = 23;
+priv const BYTE_BREAK: u8 = 0xff;
+
+/// The 8 CBOR major types encoded in the high 3 bits of an initial byte.
+@derive(Copy, Eq, Show)
+pub enum Major {
+    Unsigned
+    Negative
+    Bytes
+    Text
+    Array
+    Map
+    Tag
+    SimpleOrFloat
+}
+
+/// Converts a 3-bit major code `0..=7` to [[Major]].
+@inline(always)
+pub fn Major.from_code(code: u8) -> Option<Major> {
+    match code {
+        0 => .Some(.Unsigned),
+        1 => .Some(.Negative),
+        2 => .Some(.Bytes),
+        3 => .Some(.Text),
+        4 => .Some(.Array),
+        5 => .Some(.Map),
+        6 => .Some(.Tag),
+        7 => .Some(.SimpleOrFloat),
+        _ => .None,
+    }
+}
+
+/// Returns the 3-bit wire code `0..=7` for `m`.
+@inline(always)
+pub fn Major.code(m: Major) -> u8 {
+    match m {
+        .Unsigned => 0,
+        .Negative => 1,
+        .Bytes => 2,
+        .Text => 3,
+        .Array => 4,
+        .Map => 5,
+        .Tag => 6,
+        .SimpleOrFloat => 7,
+    }
+}
+
+/// Logical CBOR item kind surfaced by decoders, `Doc`, and `Value`.
+@derive(Copy, Eq, Show)
+pub enum Kind {
+    Unsigned
+    Negative
+    Bytes
+    Text
+    Array
+    Map
+    Tag
+    Bool
+    Null
+    Undefined
+    Simple
+    Float16
+    Float32
+    Float64
+    Break
+}
+
+/// Width of an IEEE 754 floating-point value on the wire.
+@derive(Copy, Eq, Show)
+pub enum FloatWidth {
+    F16
+    F32
+    F64
+}
+
+/// Bounded decoding and validation policy shared by [[Decoder]], [[Doc]], [[StreamDecoder]],
+/// [[validate]], and [[decode_with]].
+@derive(Copy, Eq, Show)
+pub struct Options {
+    /// Largest accepted input slice (or total unread buffer in `StreamDecoder.try_push`).
+    pub max_bytes: u64 = 16_777_216
+    /// Maximum nesting depth of arrays, maps, tags, and indefinite-length strings.
+    pub max_depth: u64 = 64
+    /// Maximum total CBOR data items decoded or skipped.
+    pub max_items: u64 = 1_048_576
+    /// Maximum byte length of a single byte or text string (including assembled indefinite strings).
+    pub max_string_bytes: u64 = 16_777_216
+    /// Whether indefinite-length byte strings, text strings, arrays, and maps are accepted.
+    pub allow_indefinite: bool = true
+    /// When true, enforce RFC 8949 Section 4.2.1 preferred minimal encodings for integers,
+    /// lengths, tags, floats, and canonical NaN (`0xf9 0x7e 0x00`).
+    pub require_canonical: bool = false
+    /// When true, require map keys in strictly ascending RFC 8949 Section 4.2.1 bytewise
+    /// lexicographic order of their encoded CBOR bytes (implies no byte-identical duplicates;
+    /// combine with `require_canonical` + `!allow_indefinite` or `reject_duplicate_keys` to
+    /// also reject semantically equal keys encoded differently).
+    pub require_sorted_keys: bool = false
+    /// When true, reject duplicate keys inside any map.
+    pub reject_duplicate_keys: bool = false
+    /// When true, permit trailing bytes after the root item (RFC 8742 CBOR sequences).
+    pub allow_trailing: bool = false
+}
+
+/// Standard RFC 8949 limits: 16 MiB input/strings, depth 64, 1,048,576 items, indefinite allowed.
+@inline(always)
+pub fn Options.standard() -> Options { Options {} }
+
+/// Strict RFC 8949 Section 4.2 Core Deterministic Encoding policy: definite-length only,
+/// shortest integer/length/tag/float forms, canonical NaN, and strictly sorted unique map keys.
+@inline(always)
+pub fn Options.deterministic() -> Options {
+    Options {
+        allow_indefinite: false,
+        require_canonical: true,
+        require_sorted_keys: true,
+        reject_duplicate_keys: true,
+    }
+}
+
+/// Standard limits permitting trailing bytes for RFC 8742 CBOR sequences.
+@inline(always)
+pub fn Options.sequence() -> Options {
+    Options { allow_trailing: true }
+}
+
+/// Closed failure kind for CBOR decoding, validation, streaming, and deterministic encoding.
+@derive(Copy, Eq, Show)
+pub enum Fault {
+    UnexpectedEof
+    ReservedAdditionalInfo { ai: u8 }
+    InvalidIndefinite { major: u8 }
+    UnexpectedBreak
+    InvalidSimpleValue { value: u8 }
+    InvalidChunk { expected_major: u8, got_major: u8 }
+    OddMapLength
+    InvalidUtf8
+    TrailingBytes
+    NonCanonicalInteger
+    NonCanonicalFloat
+    IndefiniteNotAllowed
+    UnsortedMapKeys
+    DuplicateMapKey
+    InputTooLarge { size: u64, max: u64 }
+    DepthLimit { max: u64 }
+    ItemLimit { max: u64 }
+    StringTooLarge { size: u64, max: u64 }
+    BufferTooLarge { size: u64, max: u64 }
+    UnexpectedType { expected: Kind, got: Kind }
+    IntegerOverflow
+    WrongState
+}
+
+/// A CBOR error paired with the absolute byte offset `at` where the fault occurred.
+@derive(Copy, Eq, Show)
+pub struct Error {
+    pub at: u64
+    pub fault: Fault
+}
+
+/// One pull event emitted by [[Decoder.next]] or [[StreamDecoder.next]].
+///
+/// For `Bytes` and `Text`, `start` and `len` index the slice passed to [[Decoder.next]]
+/// (or [[StreamDecoder.buffer]] until the next `push`). Text payloads are already validated
+/// as RFC 3629 UTF-8 before the event is returned.
+@derive(Copy, Eq, Show)
+pub enum Event {
+    Unsigned { value: u64 }
+    /// Negative integer `-1 - value` (full RFC 8949 range `-2^64 ..= -1`).
+    Negative { value: u64 }
+    Bytes { start: u64, len: u64 }
+    BytesIndef
+    Text { start: u64, len: u64 }
+    TextIndef
+    /// Array header: `.Some(n)` for definite length, `.None` for indefinite length.
+    Array { len: Option<u64> }
+    /// Map header: `.Some(n)` for definite pair count, `.None` for indefinite length.
+    Map { len: Option<u64> }
+    Tag { tag: u64 }
+    Bool { value: bool }
+    Null
+    Undefined
+    Simple { value: u8 }
+    Float16 { bits: u16 }
+    Float32 { value: f32 }
+    Float64 { value: f64 }
+    Break
+}
+
+/// One step from [[StreamDecoder.next]].
+@derive(Copy, Eq, Show)
+pub enum Step {
+    Event { event: Event }
+    NeedMore
+    Eof
+}
+
+/// Returns the logical [[Kind]] of an [[Event]].
+@inline(always)
+pub fn Event.kind(e: Event) -> Kind {
+    match e {
+        .Unsigned { .. } => .Unsigned,
+        .Negative { .. } => .Negative,
+        .Bytes { .. } | .BytesIndef => .Bytes,
+        .Text { .. } | .TextIndef => .Text,
+        .Array { .. } => .Array,
+        .Map { .. } => .Map,
+        .Tag { .. } => .Tag,
+        .Bool { .. } => .Bool,
+        .Null => .Null,
+        .Undefined => .Undefined,
+        .Simple { .. } => .Simple,
+        .Float16 { .. } => .Float16,
+        .Float32 { .. } => .Float32,
+        .Float64 { .. } => .Float64,
+        .Break => .Break,
+    }
+}
+
+// Cold error constructors keep hot decoder paths free of error-struct construction code.
+@cold priv fn err_eof(at: u64) -> Error { Error { at, fault: .UnexpectedEof } }
+@cold priv fn err_reserved_ai(at: u64, ai: u8) -> Error { Error { at, fault: .ReservedAdditionalInfo { ai } } }
+@cold priv fn err_invalid_indef(at: u64, major: u8) -> Error { Error { at, fault: .InvalidIndefinite { major } } }
+@cold priv fn err_unexpected_break(at: u64) -> Error { Error { at, fault: .UnexpectedBreak } }
+@cold priv fn err_invalid_simple(at: u64, value: u8) -> Error { Error { at, fault: .InvalidSimpleValue { value } } }
+@cold priv fn err_invalid_chunk(at: u64, expected_major: u8, got_major: u8) -> Error {
+    Error { at, fault: .InvalidChunk { expected_major, got_major } }
+}
+@cold priv fn err_odd_map(at: u64) -> Error { Error { at, fault: .OddMapLength } }
+@cold priv fn err_invalid_utf8(at: u64) -> Error { Error { at, fault: .InvalidUtf8 } }
+@cold priv fn err_trailing(at: u64) -> Error { Error { at, fault: .TrailingBytes } }
+@cold priv fn err_non_canonical_int(at: u64) -> Error { Error { at, fault: .NonCanonicalInteger } }
+@cold priv fn err_non_canonical_float(at: u64) -> Error { Error { at, fault: .NonCanonicalFloat } }
+@cold priv fn err_indef_not_allowed(at: u64) -> Error { Error { at, fault: .IndefiniteNotAllowed } }
+@cold priv fn err_unsorted_keys(at: u64) -> Error { Error { at, fault: .UnsortedMapKeys } }
+@cold priv fn err_duplicate_key(at: u64) -> Error { Error { at, fault: .DuplicateMapKey } }
+@cold priv fn err_input_too_large(size: u64, max: u64) -> Error { Error { at: 0, fault: .InputTooLarge { size, max } } }
+@cold priv fn err_depth_limit(at: u64, max: u64) -> Error { Error { at, fault: .DepthLimit { max } } }
+@cold priv fn err_item_limit(at: u64, max: u64) -> Error { Error { at, fault: .ItemLimit { max } } }
+@cold priv fn err_string_too_large(at: u64, size: u64, max: u64) -> Error {
+    Error { at, fault: .StringTooLarge { size, max } }
+}
+@cold priv fn err_buffer_too_large(at: u64, size: u64, max: u64) -> Error {
+    Error { at, fault: .BufferTooLarge { size, max } }
+}
+@cold priv fn err_unexpected_type(at: u64, expected: Kind, got: Kind) -> Error {
+    Error { at, fault: .UnexpectedType { expected, got } }
+}
+@cold priv fn err_int_overflow(at: u64) -> Error { Error { at, fault: .IntegerOverflow } }
+@cold priv fn err_wrong_state(at: u64) -> Error { Error { at, fault: .WrongState } }

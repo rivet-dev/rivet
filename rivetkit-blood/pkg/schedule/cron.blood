@@ -1,0 +1,671 @@
+/// Pure-Blood, zero-allocation 5-field POSIX cron schedules (`min hour dom month dow`) plus
+/// standard `@`-presets (`@yearly`, `@annually`, `@monthly`, `@weekly`, `@daily`, `@midnight`,
+/// `@hourly`).
+///
+/// `CronSchedule` packs all five field bitmasks and the day-matching rule into a 24-byte `Copy`
+/// struct, with no heap allocation and no capabilities (`caps: []`). All parsing, matching, and
+/// next-occurrence queries run in O(1) bounded work with `@budget(max_heap_allocs: 0)` (only
+/// `CronSchedule.upcoming` and `std.Show` allocate their return/output buffers; `next_after_with_offset`
+/// allocates zero bytes of its own beyond whatever the caller's `offset_at_utc` closure does).
+///
+/// ## Semantics
+/// - Fields are separated by ASCII whitespace: `minute hour day-of-month month day-of-week`.
+/// - Supports `*`, lists (`,`), closed ranges (`a-b`, with `a <= b`), and steps (`/n`, `n >= 1`,
+///   including `start/n` which expands to `start-max/n`). Steps larger than the field span (such as
+///   `*/32` on day-of-month) select only the starting value without overflowing.
+/// - Month names `JAN`–`DEC` (`1`–`12`) and weekday names `SUN`–`SAT` (`0`–`6`) are matched
+///   ASCII case-insensitively. Both `0` and `7` denote Sunday (so `5-7` is Fri–Sun).
+/// - Vixie `crontab(5)` day semantics (matching Vixie cron / cronie `entry.c`): a day-of-month or
+///   day-of-week field sets its star flag (`DOM_STAR` / `DOW_STAR`) whenever its first character
+///   is `*` (for example `*`, `*/2`, or `*/32,1-7`). When neither field starts with `*`, a date
+///   matches if either matches (OR); otherwise both masks must match (AND).
+/// - Calendar combinations that can never exist (such as `0 0 30 2 *`, `0 0 30 2 */2`, or
+///   `0 0 31 4 *`) are rejected at parse time with `CronErrorKind.ImpossibleDate`. Combinations
+///   that still match via the weekday OR branch (such as `0 0 30 2 1`) or leap years (`0 0 29 2 *`,
+///   `0 0 29 2 */7`) are accepted.
+/// - Matching operates at minute resolution (ignoring sub-minute seconds and nanoseconds).
+/// - `next_after_utc`, `next_after_at_offset`, and `upcoming` evaluate against a **fixed** UTC
+///   offset (seconds east of UTC, via `std.time.at_offset`). They are **not** DST-aware and never
+///   observe time-zone transitions, gaps, or folds; each returns `Option.None` cleanly if the
+///   result falls outside `i64` nanoseconds (`1677`–`2262`) or if `offset_secs` shifts the civil
+///   date outside `std.time`'s `i32`-year range.
+/// - `next_after_with_offset` is a pure zone-aware helper that queries a caller-supplied
+///   `offset_at_utc` callback (seconds east of UTC, clamped to `[-18h, +18h]`) with explicit
+///   `GapPolicy` and `FoldPolicy`. `pkg/schedule` remains capability-free (`caps: []`) with no
+///   embedded IANA tzdb; callers may supply a transition table or wrap `std.sys.Clock.zone_offset`.
+namespace schedule
+
+/// Maximum byte length accepted by `CronSchedule.parse`.
+pub const MAX_CRON_LEN: u64 = 1024
+
+priv const NS_PER_SEC: i64 = 1_000_000_000
+priv const SECS_PER_MIN: i64 = 60
+priv const SECS_PER_HOUR: i64 = 3_600
+priv const SECS_PER_DAY: i64 = 86_400
+priv const NS_PER_DAY: i64 = 86_400_000_000_000
+
+// Bitmasks use natural values directly (minutes 0..=59, hours 0..=23, days 1..=31, months 1..=12,
+// weekdays 0..=6 with 0 = Sunday).
+priv const ALL_MINUTES: u64 = 0x0fff_ffff_ffff_ffff
+priv const ALL_HOURS: u32 = 0x00ff_ffff
+priv const ALL_DAYS: u32 = 0xffff_fffe
+priv const ALL_MONTHS: u16 = 0x1ffe
+priv const ALL_WEEKDAYS: u8 = 0x7f
+
+// The proleptic Gregorian calendar repeats identically every 400 years (146,097 days, divisible by
+// 7). Searching 401 consecutive calendar years inclusive of `start_year` covers a full cycle so
+// even Feb 29 paired with a single weekday crossing a non-leap century (for example `0 0 29 2 */7`
+// from 2088 to 2128, a 40-year gap) never falsely returns `Option.None` before `i64` overflow.
+priv const MAX_SEARCH_YEARS: u16 = 401
+
+// `next_after_with_offset` clamps caller-supplied UTC offsets to `[-18h, +18h]`.
+priv const MAX_ZONE_OFFSET_SECS: i64 = 64_800
+// Whole-second UTC bounds whose `* NS_PER_SEC` product stays inside signed `i64`.
+priv const MIN_UTC_SEC: i64 = -9_223_372_036
+priv const MAX_UTC_SEC: i64 = 9_223_372_036
+// Iteration cap for `next_after_with_offset` so pathological non-monotonic callbacks terminate.
+priv const MAX_ZONE_ITERS: u32 = 8_192
+// Probe strides (seconds) spanning 1 minute up to the maximum 36-hour offset swing (`2 * 18h`).
+priv const PROBE_DELTAS: [i64; 6] = [60, 1_800, 3_600, 14_400, 43_200, 129_600]
+
+// Exact Granlund-Montgomery reciprocals matching std.time (ceil(2^93/10^9), /86400 on shifted >> 7).
+priv const M_DIV_1E9: u64 = 0x8970_5f41_36b4_a598u64
+priv const M_DIV_86400_SH7: u64 = 1_628_906_116u64
+// Cumulative days before month 1..=12 in a non-leap year.
+priv const MONTH_OFFSET: [u16; 12] = [0, 31, 59, 90, 120, 151, 181, 212, 243, 273, 304, 334]
+priv const SHIFT_DAYS_OFF: i64 = 106_753i64
+priv const SHIFT_SECS_OFF: i64 = 9_223_459_200i64
+
+/// Which slot of a 5-field cron expression a `CronError` refers to.
+@derive(std.Eq, std.Show, Copy)
+pub enum CronField {
+    /// Whole expression (empty, too long, wrong field count, or `@preset`).
+    Expression,
+    /// Minute field (`0..=59`).
+    Minute,
+    /// Hour field (`0..=23`).
+    Hour,
+    /// Day-of-month field (`1..=31`).
+    DayOfMonth,
+    /// Month field (`1..=12`, or `JAN`–`DEC`).
+    Month,
+    /// Day-of-week field (`0..=7`, where `0` and `7` are Sunday, or `SUN`–`SAT`).
+    DayOfWeek,
+}
+
+/// Category of a `CronError` returned by `CronSchedule.parse`.
+@derive(std.Eq, std.Show, Copy)
+pub enum CronErrorKind {
+    /// Input was empty or contained only ASCII whitespace.
+    Empty,
+    /// Input exceeded `MAX_CRON_LEN` bytes.
+    TooLong,
+    /// Expression did not contain five whitespace-separated fields (or a `@preset` had extras).
+    WrongFieldCount,
+    /// `@`-prefixed preset was not one of the seven supported presets.
+    UnknownPreset,
+    /// A comma-separated list item was empty (for example `1,,2` or `,1`).
+    EmptyItem,
+    /// Unexpected character, duplicate `-`/`/`, empty range bound, or unknown name.
+    InvalidSyntax,
+    /// A numeric value fell outside the field's legal bounds.
+    OutOfRange,
+    /// A range had `start > end` (for example `10-5` or `7-2`).
+    ReversedRange,
+    /// A `/step` suffix was `0`, missing, non-numeric, or overflowed `u64`.
+    InvalidStep,
+    /// No calendar date can ever satisfy the parsed month and day-of-month masks.
+    ImpossibleDate,
+}
+
+/// Typed parse or validation failure returned by `CronSchedule.parse`.
+@derive(std.Eq, std.Show, Copy)
+pub struct CronError {
+    /// Failure category.
+    pub kind: CronErrorKind,
+    /// Field in which the failure occurred.
+    pub field: CronField = CronField.Expression,
+    /// Zero-based byte offset in the input string where the failure was detected.
+    pub at: u64 = 0,
+}
+
+/// Policy for resolving a scheduled local wall-clock minute that does not exist because a forward
+/// UTC-offset transition (such as a DST spring-forward) jumped over it.
+@derive(std.Eq, std.Show, Copy)
+pub enum GapPolicy {
+    /// Skip the nonexistent occurrence and continue searching for the next matching wall time.
+    Skip,
+    /// Fire at the forward transition instant (the earliest whole-second UTC instant strictly
+    /// after `after_ns` where the post-gap offset takes effect).
+    ShiftForward,
+}
+
+/// Policy for resolving a scheduled local wall-clock minute that occurs more than once because a
+/// backward UTC-offset transition (such as a DST fall-back) repeated it.
+@derive(std.Eq, std.Show, Copy)
+pub enum FoldPolicy {
+    /// Fire only on the earliest UTC instant mapping to that local wall-clock minute (pre-fold).
+    First,
+    /// Fire only on the latest UTC instant mapping to that local wall-clock minute (post-fold).
+    Second,
+    /// Fire on every distinct UTC instant mapping to that local wall-clock minute, in UTC order.
+    Both,
+}
+
+/// How the day-of-month and day-of-week masks combine (Vixie `crontab(5)` `DOM_STAR`/`DOW_STAR`).
+@derive(std.Eq, std.Hash, Copy)
+priv enum DayMatch {
+    /// At least one of day-of-month or day-of-week started with `*`; both masks must match (AND).
+    All,
+    /// Neither day-of-month nor day-of-week started with `*`; either mask satisfies the day (OR).
+    Either,
+}
+
+@derive(Copy)
+priv struct FieldSpec {
+    priv field: CronField,
+    priv min_val: u64,
+    priv max_val: u64,
+    priv star_max: u64,
+    priv all_mask: u64,
+}
+
+@derive(Copy)
+priv struct ParsedField {
+    priv mask: u64,
+    priv starts_with_star: bool,
+}
+
+/// Compact 24-byte bitmask representation of a validated 5-field POSIX cron expression.
+///
+/// Construct via `CronSchedule.parse`. `CronSchedule` is `Copy`, `Eq`, `Hash`, `Show`,
+/// `Portable`, and `Shareable`. `std.Show` renders the canonical 5-field expression that
+/// round-trips back to an equal `CronSchedule`.
+@derive(std.Eq, std.Hash, Copy)
+pub struct CronSchedule {
+    priv minutes: u64,
+    priv hours: u32,
+    priv days: u32,
+    priv months: u16,
+    priv weekdays: u8,
+    priv day_match: DayMatch,
+}
+
+impl std.Show for CronSchedule {
+    fn show(x: Self, mut out: str) {
+        cron_show(x, mut out)
+    }
+}
+
+/// Parses a 5-field POSIX cron expression (`min hour dom month dow`) or `@`-preset (`@yearly`,
+/// `@annually`, `@monthly`, `@weekly`, `@daily`, `@midnight`, `@hourly`).
+///
+/// Rejects empty inputs, inputs longer than `MAX_CRON_LEN`, wrong field counts, unknown presets,
+/// step `0`, out-of-range values, reversed ranges, trailing tokens, and impossible calendar dates
+/// (such as `0 0 30 2 *` or `0 0 31 4 *`).
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+pub fn CronSchedule.parse(expr: str) -> CronSchedule fails { CronError } {
+    let b: [u8] = expr
+    let n: u64 = b.len
+    if n > MAX_CRON_LEN {
+        fail CronError { kind: CronErrorKind.TooLong, field: CronField.Expression, at: MAX_CRON_LEN }
+    }
+    let starts: [u64; 5] = [0; 5]
+    let ends: [u64; 5] = [0; 5]
+    let count: u64 = 0
+    let pos: u64 = 0
+    while pos < n {
+        while pos < n && is_ws(b[pos]) {
+            pos = pos + 1
+        }
+        if pos >= n {
+            break
+        }
+        let tok_start: u64 = pos
+        while pos < n && !is_ws(b[pos]) {
+            pos = pos + 1
+        }
+        if count >= 5 {
+            fail CronError {
+                kind: CronErrorKind.WrongFieldCount,
+                field: CronField.Expression,
+                at: tok_start,
+            }
+        }
+        starts[count] = tok_start
+        ends[count] = pos
+        count = count + 1
+    }
+    if count == 0 {
+        fail CronError { kind: CronErrorKind.Empty, field: CronField.Expression, at: 0 }
+    }
+    if b[starts[0]] == '@' {
+        if count != 1 {
+            fail CronError {
+                kind: CronErrorKind.WrongFieldCount,
+                field: CronField.Expression,
+                at: starts[1],
+            }
+        }
+        return parse_preset(b, starts[0], ends[0])?
+    }
+    if count != 5 {
+        fail CronError { kind: CronErrorKind.WrongFieldCount, field: CronField.Expression, at: n }
+    }
+    let min_f: ParsedField = parse_field(b, starts[0], ends[0], CronField.Minute)?
+    let hour_f: ParsedField = parse_field(b, starts[1], ends[1], CronField.Hour)?
+    let dom_f: ParsedField = parse_field(b, starts[2], ends[2], CronField.DayOfMonth)?
+    let month_f: ParsedField = parse_field(b, starts[3], ends[3], CronField.Month)?
+    let dow_f: ParsedField = parse_field(b, starts[4], ends[4], CronField.DayOfWeek)?
+
+    let days: u32 = dom_f.mask.to_u32()
+    let months: u16 = month_f.mask.to_u16()
+    let day_match: DayMatch = if !dom_f.starts_with_star && !dow_f.starts_with_star {
+        DayMatch.Either
+    } else {
+        DayMatch.All
+    }
+    if !has_reachable_day(months, days, day_match) {
+        fail CronError {
+            kind: CronErrorKind.ImpossibleDate,
+            field: CronField.DayOfMonth,
+            at: starts[2],
+        }
+    }
+    CronSchedule {
+        minutes: min_f.mask,
+        hours: hour_f.mask.to_u32(),
+        days,
+        months,
+        weekdays: dow_f.mask.to_u8(),
+        day_match,
+    }
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn cron_weekday(w: std.time.Weekday) -> u32 {
+    match w {
+        std.time.Weekday.Sun => 0,
+        std.time.Weekday.Mon => 1,
+        std.time.Weekday.Tue => 2,
+        std.time.Weekday.Wed => 3,
+        std.time.Weekday.Thu => 4,
+        std.time.Weekday.Fri => 5,
+        std.time.Weekday.Sat => 6,
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn split_ns_secs(ns: i64) -> (i64, u32) {
+    let neg: bool = ns < 0i64
+    let u: u64 = if neg { ns.to_u64() ^ 0xffff_ffff_ffff_ffffu64 } else { ns.to_u64() }
+    let q: u64 = u.mul_hi(M_DIV_1E9) >> 29u64
+    let r: u64 = u - q * 1_000_000_000u64
+    if neg { (-1i64 - q.to_i64(), (999_999_999u64 - r).to_u32()) } else { (q.to_i64(), r.to_u32()) }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn is_small_offset(offset_secs: i64) -> bool {
+    (offset_secs.to_u64() + 86_400u64) <= 172_800u64
+}
+
+/// Splits `epoch_ns + offset_secs` (for `|offset_secs| <= 86_400`) into
+/// `(shifted_day, hour, minute, exact_minute)` where `shifted_day = local_days + 106_753`.
+@inline(always)
+@overflow(wrap)
+priv fn split_local_fast(epoch_ns: i64, offset_secs: i64) -> (u64, u32, u32, bool) {
+    let (total_secs, nano): (i64, u32) = split_ns_secs(epoch_ns)
+    let shifted: u64 = (total_secs + offset_secs + SHIFT_SECS_OFF).to_u64()
+    let d: u64 = ((shifted >> 7u64) * M_DIV_86400_SH7) >> 40u64
+    let secs: u32 = (shifted - d * 86_400u64).to_u32()
+    let hour: u32 = (secs * 37_283u32) >> 27u32
+    let rem: u32 = secs - hour * 3_600u32
+    let min: u32 = (rem * 2_185u32) >> 17u32
+    (d, hour, min, nano == 0u32 && rem == min * 60u32)
+}
+
+@cold
+priv fn civil_at_offset_wide(epoch_ns: i64, offset_secs: i64) -> Option<std.time.DateTime> {
+    let rem_ns: i64 = std.i64.rem_floor(epoch_ns, NS_PER_DAY)
+    let base_days: i64 = std.i64.div_floor(epoch_ns, NS_PER_DAY)
+    let base_secs: i64 = rem_ns / NS_PER_SEC
+    let off_days: i64 = std.i64.div_floor(offset_secs, SECS_PER_DAY)
+    let off_rem: i64 = std.i64.rem_floor(offset_secs, SECS_PER_DAY)
+    let carry: i64 = if base_secs + off_rem >= SECS_PER_DAY { 1 } else { 0 }
+    let local_days: i64 = base_days + off_days + carry
+    if local_days < std.time.CIVIL_MIN_DAY || local_days > std.time.CIVIL_MAX_DAY {
+        return Option.None
+    }
+    Option.Some(std.time.at_offset(std.time.Timestamp { ns: epoch_ns }, offset_secs))
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn matches_local_parts(s: CronSchedule, d: u64, hour: u32, min: u32) -> bool {
+    if ((s.minutes >> min.to_u64()) & 1u64) == 0u64 { return false }
+    if ((s.hours >> hour) & 1u32) == 0u32 { return false }
+    let dow: u32 = ((d + 1u64) % 7u64).to_u32()
+    if s.months == ALL_MONTHS && (s.days == ALL_DAYS || (s.day_match is DayMatch.Either && s.weekdays == ALL_WEEKDAYS)) {
+        return (s.day_match is DayMatch.Either) || ((s.weekdays.to_u32() >> dow) & 1u32) != 0u32
+    }
+    let dt: std.time.Date = std.time.civil_from_days(d.to_i64() - SHIFT_DAYS_OFF)
+    if ((s.months >> dt.month.to_u16()) & 1u16) == 0u16 { return false }
+    let dom_hit: bool = ((s.days >> dt.day.to_u32()) & 1u32) != 0u32
+    let dow_hit: bool = ((s.weekdays.to_u32() >> dow) & 1u32) != 0u32
+    if s.day_match is DayMatch.All { dom_hit && dow_hit } else { dom_hit || dow_hit }
+}
+
+/// Returns whether the civil date-time `dt` matches `s` at minute resolution (ignoring seconds
+/// and sub-second nanoseconds).
+@budget(max_heap_allocs: 0)
+pub fn CronSchedule.matches(s: CronSchedule, dt: std.time.DateTime) -> bool {
+    if ((s.minutes >> dt.time.minute.to_u64()) & 1) == 0 { return false }
+    if ((s.hours >> dt.time.hour.to_u32()) & 1) == 0 { return false }
+    if ((s.months >> dt.date.month.to_u16()) & 1) == 0 { return false }
+    let dom_hit: bool = ((s.days >> dt.date.day.to_u32()) & 1) != 0
+    if s.day_match is DayMatch.All {
+        dom_hit && (s.weekdays == ALL_WEEKDAYS || ((s.weekdays.to_u32() >> cron_weekday(std.time.weekday(dt.date))) & 1) != 0)
+    } else {
+        dom_hit || s.weekdays == ALL_WEEKDAYS || ((s.weekdays.to_u32() >> cron_weekday(std.time.weekday(dt.date))) & 1) != 0
+    }
+}
+
+/// Returns whether `epoch_ns` (UTC nanoseconds since 1970-01-01T00:00:00Z) matches `s` when viewed
+/// at fixed UTC offset `offset_secs` (seconds east of UTC; pass `0` for UTC), at minute
+/// resolution. Returns `false` if `offset_secs` shifts the civil date outside `std.time`'s
+/// `i32`-year range.
+@inline
+@budget(max_heap_allocs: 0)
+pub fn CronSchedule.matches_at_offset(s: CronSchedule, epoch_ns: i64, offset_secs: i64) -> bool {
+    if is_small_offset(offset_secs) {
+        let (d, hour, min, _): (u64, u32, u32, bool) = split_local_fast(epoch_ns, offset_secs)
+        return matches_local_parts(s, d, hour, min)
+    }
+    match civil_at_offset_wide(epoch_ns, offset_secs) {
+        Option.Some(dt) => s.matches(dt),
+        Option.None => false,
+    }
+}
+
+/// Returns the earliest UTC epoch-nanosecond firing time strictly after `epoch_ns` (at UTC offset
+/// `0`, with `second == 0, nano == 0`), or `Option.None` if it exceeds `std.i64.MAX`.
+@inline
+@budget(max_heap_allocs: 0)
+pub fn CronSchedule.next_after_utc(s: CronSchedule, epoch_ns: i64) -> Option<i64> {
+    next_after_fast(s, epoch_ns, 0i64)
+}
+
+/// Returns the earliest UTC epoch-nanosecond firing time strictly after `epoch_ns` when evaluated
+/// on a wall clock at a **fixed** UTC offset `offset_secs` (seconds east of UTC, matching
+/// `std.time.at_offset`).
+///
+/// This helper is strictly fixed-offset and is **not** DST-aware: it never observes time-zone
+/// transitions, spring-forward gaps, or fall-back folds. Use `CronSchedule.next_after_with_offset`
+/// when evaluating against a time zone whose UTC offset varies over time.
+///
+/// The returned instant always lands on an exact local minute boundary (`second == 0, nano == 0`).
+/// Returns `Option.None` if the next matching instant overflows `i64` nanoseconds or if
+/// `offset_secs` shifts the civil date outside `std.time`'s `i32`-year range.
+@budget(max_heap_allocs: 0)
+pub fn CronSchedule.next_after_at_offset(
+    s: CronSchedule,
+    epoch_ns: i64,
+    offset_secs: i64,
+) -> Option<i64> {
+    if is_small_offset(offset_secs) {
+        return next_after_fast(s, epoch_ns, offset_secs)
+    }
+    next_after_wide(s, epoch_ns, offset_secs)
+}
+
+/// Returns the earliest UTC epoch-nanosecond firing time strictly after `after_ns` evaluated
+/// against a time-varying UTC offset callback `offset_at_utc` (returning seconds east of UTC for a
+/// given UTC epoch-nanosecond timestamp, clamped to `[-18h, +18h]`).
+///
+/// Unlike `next_after_at_offset`, this helper is zone/DST-aware: it resolves spring-forward gaps
+/// using `gap` (`GapPolicy.Skip` or `GapPolicy.ShiftForward`) and fall-back folds using `fold`
+/// (`FoldPolicy.First`, `FoldPolicy.Second`, or `FoldPolicy.Both`), and supports fractional
+/// offsets (such as `+05:30`, `+05:45`, or 30-minute DST transitions) as well as large swings up
+/// to `[-18h, +18h]`.
+///
+/// `pkg/schedule` has `caps: []` and embeds no IANA time-zone database; callers pass a pure offset
+/// lookup or adapt `std.sys.Clock.zone_offset` (for example handling `IoError` at the call site).
+/// Probes are strictly bounded and returned instants are always strictly greater than `after_ns`,
+/// returning `Option.None` if no matching whole-second instant fits in signed `i64` nanoseconds or
+/// if a pathological offset callback exhausts the iteration bound (`8_192`).
+@inline
+pub fn CronSchedule.next_after_with_offset(
+    s: CronSchedule,
+    after_ns: i64,
+    offset_at_utc: i64 -> i32,
+    gap: GapPolicy,
+    fold: FoldPolicy,
+) -> Option<i64> {
+    let st: ZoneSearch = zone_search_new(after_ns)
+    if st.phase is ZonePhase.Done {
+        return Option.None
+    }
+    let step: ZoneStep = ZoneStep.Probe { ns: after_ns }
+    loop {
+        match step {
+            ZoneStep.Probe { ns } => {
+                let off: i64 = clamp_zone_offset(offset_at_utc(ns))
+                step = zone_search_step(s, mut st, gap, fold, off)
+            },
+            ZoneStep.Done { result } => break result,
+        }
+    }
+}
+
+@cold
+priv fn upcoming_wide(s: CronSchedule, after_ns: i64, offset_secs: i64, count: u64, init_cap: u64) -> Vec<i64> {
+    let out: Vec<i64> = std.Vec.with_capacity<i64>(init_cap)
+    let cursor: i64 = after_ns
+    for _i: u64 in 0..count {
+        match next_after_wide(s, cursor, offset_secs) {
+            Option.Some(ts) => { out.push(ts); cursor = ts },
+            Option.None => break,
+        }
+    }
+    out
+}
+
+/// Returns up to `count` strictly increasing UTC epoch-nanosecond firing times strictly after
+/// `after_ns`, evaluated at a **fixed** UTC offset `offset_secs` (seconds east of UTC).
+///
+/// This helper is strictly fixed-offset and is **not** DST-aware; for a time-varying zone offset
+/// (including DST gaps and folds), call `CronSchedule.next_after_with_offset` repeatedly. Stops
+/// early if `next_after_at_offset` returns `Option.None`.
+@overflow(wrap)
+pub fn CronSchedule.upcoming(
+    s: CronSchedule,
+    after_ns: i64,
+    offset_secs: i64,
+    count: u64,
+) -> Vec<i64> {
+    let init_cap: u64 = if count < 64u64 { count } else { 64u64 }
+    if count == 0u64 { return std.Vec.with_capacity<i64>(0) }
+    if !is_small_offset(offset_secs) { return upcoming_wide(s, after_ns, offset_secs, count, init_cap) }
+    let out: Vec<i64> = std.Vec.with_capacity<i64>(init_cap)
+    let (first_min, first_hour, first_month): (u8, u8, u8) = (next_bit(s.minutes, 0), next_bit(s.hours.to_u64(), 0), next_bit(s.months.to_u64(), 1))
+    if first_min == 64u8 || first_hour == 64u8 || first_month == 64u8 { return out }
+    let (d0, h0, m0, _): (u64, u32, u32, bool) = split_local_fast(after_ns, offset_secs)
+    let (carry0, h, min): (u64, u8, u8) = advance_hm(s, h0, m0, first_hour, first_min)
+    let d: u64 = d0 + carry0
+    let day_free: bool = s.months == ALL_MONTHS && (s.days == ALL_DAYS || (s.day_match is DayMatch.Either && s.weekdays == ALL_WEEKDAYS))
+    if day_free {
+        let check_dow: bool = s.day_match is DayMatch.All && s.weekdays != ALL_WEEKDAYS
+        for _i: u64 in 0..count {
+            if check_dow {
+                let delta: u8 = dow_delta(s.weekdays, ((d + 1u64) % 7u64).to_u32())
+                if delta == 64u8 { break }
+                if delta != 0u8 { d = d + delta.to_u64(); h = first_hour; min = first_min }
+            }
+            match fast_day_hm_to_ns(d.to_i64() - SHIFT_DAYS_OFF, h, min, offset_secs) {
+                Option.Some(ts) => out.push(ts),
+                Option.None => break,
+            }
+            let (c, nh, nm): (u64, u8, u8) = advance_hm(s, h.to_u32(), min.to_u32(), first_hour, first_min)
+            d = d + c; h = nh; min = nm
+        }
+        return out
+    }
+    let local_days: i64 = d.to_i64() - SHIFT_DAYS_OFF
+    if local_days > SHIFT_DAYS_OFF { return out }
+    let dt: std.time.Date = std.time.civil_from_days(local_days)
+    let y: i32 = dt.year; let mo: u8 = dt.month; let day: u8 = dt.day
+    let yd0: i64 = local_days - (day.to_i64() - 1i64) - month_start_day(0i64, mo, is_leap_u8(y))
+    let (ok0, fy0, fm0, fd0, fyd0, vmask): (bool, i32, u8, u8, i64, u32) = next_matching_day_fast(s, y, mo, day, yd0, first_month)
+    if !ok0 { return out }
+    if fy0 != y || fm0 != mo || fd0 != day { h = first_hour; min = first_min }
+    y = fy0; mo = fm0; day = fd0; yd0 = fyd0
+    let md0: i64 = month_start_day(yd0, mo, is_leap_u8(y))
+    for _i: u64 in 0..count {
+        match fast_day_hm_to_ns(md0 + (day - 1u8).to_i64(), h, min, offset_secs) {
+            Option.Some(ts) => out.push(ts),
+            Option.None => break,
+        }
+        let (c, nh, nm): (u64, u8, u8) = advance_hm(s, h.to_u32(), min.to_u32(), first_hour, first_min)
+        if c == 0u64 {
+            h = nh; min = nm
+            continue
+        }
+        let nd: u8 = next_bit(vmask.to_u64(), day + 1u8)
+        if nd != 64u8 {
+            day = nd; h = first_hour; min = first_min
+            continue
+        }
+        let (ok, fy, fm, fd, nyd0, nvm): (bool, i32, u8, u8, i64, u32) = if mo == 12u8 {
+            if y == std.i32.MAX { break }
+            next_matching_day_fast(s, y + 1i32, first_month, 1u8, yd0 + 365i64 + is_leap_u8(y).to_i64(), first_month)
+        } else {
+            next_matching_day_fast(s, y, mo + 1u8, 1u8, yd0, first_month)
+        }
+        if !ok { break }
+        y = fy; mo = fm; day = fd; yd0 = nyd0; vmask = nvm; h = first_hour; min = first_min
+        md0 = month_start_day(yd0, mo, is_leap_u8(y))
+    }
+    out
+}
+
+@inline(always)
+priv fn push_small_u64(mut out: str, v: u64) {
+    if v < 10u64 {
+        out.push_byte(48u8 + v.to_u8())
+    } else {
+        let t: u64 = v / 10u64
+        out.push_byte((48u8 + t.to_u8()) & 127u8)
+        out.push_byte((48u8 + (v - t * 10u64).to_u8()) & 127u8)
+    }
+}
+
+@inline
+@overflow(wrap)
+priv fn push_mask_field(
+    mask: u64,
+    full_mask: u64,
+    min_val: u64,
+    max_val: u64,
+    allow_star: bool,
+    mut out: str,
+) {
+    if allow_star && mask == full_mask {
+        out.push_byte('*')
+        return
+    }
+    let first_run: bool = true
+    let v: u64 = min_val
+    while v <= max_val {
+        let rs: u8 = next_bit(mask, v.to_u8())
+        if rs == 64u8 { break }
+        let run_start: u64 = rs.to_u64()
+        let shifted: u64 = mask >> run_start
+        let run_len: u64 = (shifted ^ 0xffff_ffff_ffff_ffffu64).trailing_zeros()
+        let run_end: u64 = run_start + run_len - 1u64
+        if run_end > max_val { run_end = max_val }
+        if !first_run { out.push_byte(',') }
+        first_run = false
+        push_small_u64(mut out, run_start)
+        if run_end > run_start {
+            out.push_byte('-')
+            push_small_u64(mut out, run_end)
+        }
+        v = run_end + 1u64
+    }
+}
+
+@inline
+priv fn uniform_step(mask: u64, min_val: u64, max_val: u64) -> u64 {
+    if ((mask >> min_val) & 1) == 0 {
+        return 0
+    }
+    let second: u8 = next_bit(mask, (min_val + 1).to_u8())
+    if second == 64 {
+        return max_val - min_val + 1
+    }
+    let step: u64 = second.to_u64() - min_val
+    let built: u64 = loop (v: u64 = min_val, acc: u64 = 0) {
+        let next_acc: u64 = acc | (1u64 << v)
+        if max_val - v < step {
+            break next_acc
+        }
+        continue(v + step, next_acc)
+    }
+    if built == mask { step } else { 0 }
+}
+
+priv fn push_star_prefixed_field(mask: u64, min_val: u64, max_val: u64, step: u64, mut out: str) {
+    out.push("*/")
+    if step != 0 {
+        out.push_u64(step)
+        return
+    }
+    // Emit `*/span` for `min_val` so the rendered field begins with `*` (preserving `DayMatch.All`
+    // under Vixie `DOM_STAR`/`DOW_STAR`), followed by the remaining bits as canonical ranges.
+    out.push_u64(max_val - min_val + 1)
+    let rest: u64 = mask & ~(1u64 << min_val)
+    if rest != 0 {
+        out.push_byte(',')
+        push_mask_field(rest, 0, min_val, max_val, false, mut out)
+    }
+}
+
+priv fn cron_show(s: CronSchedule, mut out: str) {
+    let dom_mask: u64 = s.days.to_u64()
+    let dom_full: u64 = ALL_DAYS.to_u64()
+    let dow_mask: u64 = s.weekdays.to_u64()
+    let dow_full: u64 = ALL_WEEKDAYS.to_u64()
+    let allow_day_star: bool = s.day_match is DayMatch.All
+    let need_day_star: bool = allow_day_star && dom_mask != dom_full && dow_mask != dow_full
+    let dom_step: u64 = if need_day_star { uniform_step(dom_mask, 1, 31) } else { 0 }
+    let dow_step: u64 = if need_day_star && dom_step == 0 {
+        uniform_step(dow_mask, 0, 6)
+    } else {
+        0
+    }
+    let dom_has_min: bool = ((dom_mask >> 1) & 1) != 0
+    let star_dom: bool = need_day_star && (dom_step != 0 || (dow_step == 0 && dom_has_min))
+    let star_dow: bool = need_day_star && !star_dom
+
+    push_mask_field(s.minutes, ALL_MINUTES, 0, 59, true, mut out)
+    out.push_byte(' ')
+    push_mask_field(s.hours.to_u64(), ALL_HOURS.to_u64(), 0, 23, true, mut out)
+    out.push_byte(' ')
+    if star_dom {
+        push_star_prefixed_field(dom_mask, 1, 31, dom_step, mut out)
+    } else {
+        push_mask_field(dom_mask, dom_full, 1, 31, allow_day_star, mut out)
+    }
+    out.push_byte(' ')
+    push_mask_field(s.months.to_u64(), ALL_MONTHS.to_u64(), 1, 12, true, mut out)
+    out.push_byte(' ')
+    if star_dow {
+        push_star_prefixed_field(dow_mask, 0, 6, dow_step, mut out)
+    } else {
+        push_mask_field(dow_mask, dow_full, 0, 6, allow_day_star, mut out)
+    }
+}

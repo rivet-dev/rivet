@@ -1,0 +1,455 @@
+/// EARLY PRE-ALPHA and UNAUDITED. Do not use in production.
+/// APIs will change.
+///
+/// Strict server identity loading and validation. Network configuration is data only: no file,
+/// socket, clock or randomness is read here; callers supply PEM bytes.
+namespace tls
+
+priv fn cfg_bad_pem() -> ServerConfigError { ServerConfigError.BadPem }
+
+priv fn cfg_contains(hay: [u8], needle: [u8]) -> bool {
+    if needle.len == 0 || hay.len < needle.len { return false }
+    for i in 0..hay.len - needle.len + 1 {
+        if hay[i..i + needle.len].eq(needle) { return true }
+    }
+    false
+}
+
+priv fn cfg_blank(pem: [u8], line: PemLine) -> bool {
+    for i in line.from..line.to { if pem[i] != 0x20 && pem[i] != 0x09 { return false } }
+    true
+}
+
+/// Give the decoded allocation to the caller on success, wipe any partial output on failure.
+priv fn cfg_decode(text: std.bytes.Bytes) -> Vec<u8> fails { ServerConfigError } {
+    let der = std.buf.new<u8>()
+    try {
+        let _ = std.enc.base64_decode(text.view_of(), std.enc.Base64.Standard, mut der)?
+    } catch {
+        std.Malformed { .. } => {
+            let tmp: Vec<u8> = Vec { items: der }
+            std.crypto.Wipe.wipe_in_place(mut tmp)
+            fail cfg_bad_pem()
+        }
+    }
+    Vec { items: der }
+}
+
+priv fn cfg_depth(count: u64) fails { ServerConfigError } {
+    if count > X509_MAX_DEPTH.to_u64() {
+        fail ServerConfigError.BadChain { fault: CertError.ChainTooDeep, depth: X509_MAX_DEPTH }
+    }
+}
+
+/// Every nonblank line outside a block belongs to its boundary; unlike trust-store loading, an
+/// unknown label or broken certificate is never skipped.
+pub fn cfg_chain_pem(pem: [u8]) -> Vec<Vec<u8>> fails { ServerConfigError } {
+    let chain: Vec<Vec<u8>> = []
+    let text = std.bytes.Bytes.new()
+    defer text.zeroize()
+    let at: u64 = 0
+    while at < pem.len {
+        let line: PemLine = pem_line(pem, at)
+        at = line.next
+        if cfg_blank(pem, line) { continue }
+        let .Some(label) = pem_label(pem, line, PEM_BEGIN) else { fail cfg_bad_pem() }
+        if !std.bytes.eq(pem[label.from..label.to], PEM_CERTIFICATE) { fail cfg_bad_pem() }
+        cfg_depth(chain.len() + 1)?
+        text.clear()
+        at = try { pem_block(pem, at, label, true, mut text)? } catch { _ => fail cfg_bad_pem() }
+        if text.is_empty() { fail cfg_bad_pem() }
+        chain.push(cfg_decode(text)?)
+    }
+    if chain.len() == 0 { fail ServerConfigError.EmptyChain }
+    chain
+}
+
+@derive(Copy)
+priv enum CfgKeyFormat { Pkcs8, Sec1, Pkcs1 }
+
+/// Validate all boundaries before decoding anything. Reserve once: a growing buffer could
+/// leave an unwiped copy of an earlier prefix in a released allocation.
+priv fn cfg_key_pem(pem: [u8]) -> (Vec<u8>, CfgKeyFormat) fails { ServerConfigError } {
+    let kind: Option<CfgKeyFormat> = .None
+    let text = std.bytes.Bytes.with_capacity(pem.len)
+    defer text.zeroize()
+    let at: u64 = 0
+    while at < pem.len {
+        let line = pem_line(pem, at)
+        at = line.next
+        if cfg_blank(pem, line) { continue }
+        if kind is .Some(_) { fail cfg_bad_pem() }
+        let .Some(label) = pem_label(pem, line, PEM_BEGIN) else { fail cfg_bad_pem() }
+        let name = pem[label.from..label.to]
+        kind = if name.eq("PRIVATE KEY") {
+            .Some(.Pkcs8)
+        } else if name.eq("EC PRIVATE KEY") {
+            .Some(.Sec1)
+        } else if name.eq("RSA PRIVATE KEY") {
+            .Some(.Pkcs1)
+        } else if name.eq("ENCRYPTED PRIVATE KEY") {
+            fail ServerConfigError.EncryptedKey
+        } else {
+            fail cfg_bad_pem()
+        }
+        at = try { pem_block(pem, at, label, true, mut text)? } catch { _ => fail cfg_bad_pem() }
+    }
+    let .Some(format) = kind else { fail cfg_bad_pem() }
+    if text.is_empty() { fail cfg_bad_pem() }
+    if !(format is .Pkcs8) && (cfg_contains(text.view_of(), "Proc-Type:") || cfg_contains(text.view_of(), "DEK-Info:")) {
+        fail ServerConfigError.EncryptedKey
+    }
+    (cfg_decode(text)?, format)
+}
+
+/// Walks a DER TLV recursively (bounded by `DER_MAX_DEPTH` via `DerReader.enter`) so nested
+/// attribute values cannot smuggle malformed lengths, tags or truncated children past `next`.
+priv fn cfg_check_der(r: DerReader, der: [u8], item: DerItem) fails { BadDer } {
+    if (item.tag & 0x20) != 0 {
+        let inner: DerReader = r.enter(item)?
+        while !inner.done() {
+            let child: DerItem = inner.next(der)?
+            cfg_check_der(inner, der, child)?
+        }
+    }
+}
+
+/// Validates RFC 5958 §2 `[0] IMPLICIT Attributes` (`SET OF Attribute`): each entry must be
+/// `SEQUENCE { attrType OBJECT IDENTIFIER, attrValues SET OF AttributeValue }` with no trailing
+/// bytes and every attribute value checked via `cfg_check_der` (bounded by `DER_MAX_DEPTH`).
+priv fn cfg_pkcs8_attrs(r: DerReader, der: [u8], item: DerItem) fails { BadDer } {
+    let attrs: DerReader = r.enter(item)?
+    while !attrs.done() {
+        let attr: DerItem = attrs.expect(der, DER_SEQUENCE)?
+        let fields: DerReader = attrs.enter(attr)?
+        let _oid: std.bytes.Span = der_oid(der, fields.expect(der, DER_OID)?)?
+        let values: DerItem = fields.expect(der, DER_SET)?
+        cfg_check_der(fields, der, values)?
+        fields.finish()?
+    }
+}
+
+/// Parses an RFC 8017 §A.1.1 RSAPublicKey carried inside a PKCS#8 v2 `[1] publicKey` BIT STRING.
+priv fn cfg_pkcs8_rsa_pub(r: DerReader, der: [u8], body: std.bytes.Span) -> PublicKey fails { BadDer } {
+    let outer: DerReader = r.over(body)?
+    let seq: DerItem = outer.expect(der, DER_SEQUENCE)?
+    outer.finish()?
+    let fields: DerReader = outer.enter(seq)?
+    let n: std.bytes.Span = der_uint(der, fields.expect(der, DER_INTEGER)?)?
+    let e: std.bytes.Span = der_uint(der, fields.expect(der, DER_INTEGER)?)?
+    fields.finish()?
+    PublicKey.Rsa { n, e, form: RsaForm.Rsae }
+}
+
+@derive(Copy)
+priv struct CfgPkcs8 {
+    kind: ServerKeyKind
+    private: std.bytes.Span
+    public: Option<PublicKey>
+}
+
+/// Parses the RFC 5958 §2 OneAsymmetricKey envelope (v1 or v2) into validated spans.
+priv fn cfg_pkcs8_parse(der: [u8]) -> CfgPkcs8 fails { ServerConfigError } {
+    try {
+        let top: DerReader = DerReader.new(der)
+        let seq: DerItem = top.expect(der, DER_SEQUENCE)?
+        let fields: DerReader = top.enter(seq)?
+        let version: DerItem = fields.expect(der, DER_INTEGER)?
+        if version.body.len != 1 { fail cfg_bad_pem() }
+        let ver: u8 = der[version.body.off.to_u64()]
+        if ver != 0 && ver != 1 { fail cfg_bad_pem() }
+        let alg_item: DerItem = fields.expect(der, DER_SEQUENCE)?
+        let alg: DerReader = fields.enter(alg_item)?
+        let oid: DerItem = alg.expect(der, DER_OID)?
+        let algorithm: [u8] = span_bytes(der, der_oid(der, oid)?)
+        let kind: ServerKeyKind = if algorithm.eq([0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01]) {
+            let curve_item: DerItem = alg.expect(der, DER_OID)?
+            let curve_oid: [u8] = span_bytes(der, der_oid(der, curve_item)?)
+            if curve_oid.eq([0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07]) {
+                ServerKeyKind.P256
+            } else if curve_oid.eq([0x2b, 0x81, 0x04, 0x00, 0x22]) {
+                ServerKeyKind.P384
+            } else {
+                fail ServerConfigError.UnsupportedKey
+            }
+        } else if algorithm.eq([0x2b, 0x65, 0x70]) {
+            ServerKeyKind.Ed25519
+        } else if algorithm.eq([0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x01]) {
+            if !alg.done() {
+                let params: DerItem = alg.next(der)?
+                if params.tag != DER_NULL || params.body.len != 0 { fail cfg_bad_pem() }
+            }
+            ServerKeyKind.Rsa
+        } else {
+            fail ServerConfigError.UnsupportedKey
+        }
+        alg.finish()?
+        let private: DerItem = fields.expect(der, DER_OCTET_STRING)?
+        let has_attrs: bool = false
+        let has_pub: bool = false
+        let pub_span: std.bytes.Span = std.bytes.Span { off: 0, len: 0 }
+        while !fields.done() {
+            let optional: DerItem = fields.next(der)?
+            if optional.tag == der_context(0, true) {
+                if has_attrs || has_pub { fail cfg_bad_pem() }
+                has_attrs = true
+                cfg_pkcs8_attrs(fields, der, optional)?
+            } else if optional.tag == der_context(1, false) {
+                if ver != 1 || has_pub { fail cfg_bad_pem() }
+                has_pub = true
+                let bits: DerBits = der_bits(der, optional)?
+                if bits.unused != 0 || bits.bytes.len == 0 { fail cfg_bad_pem() }
+                pub_span = bits.bytes
+            } else {
+                fail cfg_bad_pem()
+            }
+        }
+        fields.finish()?
+        top.finish()?
+        let key_body: std.bytes.Span = if kind is ServerKeyKind.Ed25519 {
+            let inner_reader: DerReader = fields.over(private.body)?
+            let inner: DerItem = inner_reader.expect(der, DER_OCTET_STRING)?
+            if inner.body.len != 32 { fail cfg_bad_pem() }
+            inner_reader.finish()?
+            inner.body
+        } else {
+            private.body
+        }
+        let public: Option<PublicKey> = if has_pub {
+            let parsed_pub: PublicKey = match kind {
+                ServerKeyKind.Ed25519 => PublicKey.Ed25519 { key: pub_span }
+                ServerKeyKind.P256 => PublicKey.P256 { point: pub_span }
+                ServerKeyKind.P384 => PublicKey.P384 { point: pub_span }
+                ServerKeyKind.Rsa => cfg_pkcs8_rsa_pub(fields, der, pub_span)?
+            }
+            Option.Some(parsed_pub)
+        } else {
+            Option.None
+        }
+        CfgPkcs8 { kind, private: key_body, public }
+    } catch {
+        BadDer { .. } => fail cfg_bad_pem()
+        err => fail err
+    }
+}
+
+/// RFC 5958 OneAsymmetricKey (v1 or v2) holding id-Ed25519, id-ecPublicKey/P-256/P-384 or an
+/// rsaEncryption PKCS#1 private key. Other algorithms fail; when v2 carries `[1] publicKey`,
+/// it must match the private key.
+priv fn cfg_pkcs8(der: [u8]) -> ServerKey fails { ServerConfigError } {
+    let parsed: CfgPkcs8 = cfg_pkcs8_parse(der)?
+    let key: ServerKey = match parsed.kind {
+        ServerKeyKind.Ed25519 => {
+            let scalar_bytes: [u8] = span_bytes(der, parsed.private)
+            if scalar_bytes.len != 32 { fail cfg_bad_pem() }
+            let scalar: [u8; 32] = [0; 32]
+            copy_array_exact(mut scalar, scalar_bytes)
+            defer std.mem.volatile_zero(mut scalar)
+            ServerKey.ed25519(scalar)
+        }
+        ServerKeyKind.Rsa => cfg_rsa_private(span_bytes(der, parsed.private))?
+        ServerKeyKind.P256 => cfg_sec1_params(span_bytes(der, parsed.private), false, Option.Some(Curve.P256))?
+        ServerKeyKind.P384 => cfg_sec1_params(span_bytes(der, parsed.private), false, Option.Some(Curve.P384))?
+    }
+    let matched: bool = match parsed.public {
+        .Some(public) => key.matches(public, der)
+        .None => true
+    }
+    if !matched {
+        key.wipe()
+        fail ServerConfigError.KeyMismatch
+    }
+    key
+}
+
+/// RFC 8017 §A.1.2 RSAPrivateKey (PKCS#1), unencrypted two-prime form.
+priv fn cfg_rsa_private(der: [u8]) -> ServerKey fails { ServerConfigError } {
+    try {
+        let top: DerReader = DerReader.new(der)
+        let seq: DerItem = top.expect(der, DER_SEQUENCE)?
+        top.finish()?
+        let fields: DerReader = top.enter(seq)?
+        let version: DerItem = fields.expect(der, DER_INTEGER)?
+        if version.body.len != 1 || der[version.body.off.to_u64()] != 0 { fail cfg_bad_pem() }
+        let n: std.bytes.Span = der_uint(der, fields.expect(der, DER_INTEGER)?)?
+        let e: std.bytes.Span = der_uint(der, fields.expect(der, DER_INTEGER)?)?
+        let d: std.bytes.Span = der_uint(der, fields.expect(der, DER_INTEGER)?)?
+        let p: std.bytes.Span = der_uint(der, fields.expect(der, DER_INTEGER)?)?
+        let q: std.bytes.Span = der_uint(der, fields.expect(der, DER_INTEGER)?)?
+        let dP: std.bytes.Span = der_uint(der, fields.expect(der, DER_INTEGER)?)?
+        let dQ: std.bytes.Span = der_uint(der, fields.expect(der, DER_INTEGER)?)?
+        let qInv: std.bytes.Span = der_uint(der, fields.expect(der, DER_INTEGER)?)?
+        fields.finish()?
+        ServerKey.rsa(
+            span_bytes(der, n), span_bytes(der, e), span_bytes(der, d), span_bytes(der, p),
+            span_bytes(der, q), span_bytes(der, dP), span_bytes(der, dQ), span_bytes(der, qInv),
+        )?
+    } catch {
+        BadDer { .. } => fail cfg_bad_pem()
+        err => fail err
+    }
+}
+
+/// Validates RFC 5915's shape for P-256 or P-384; the curve comes from [0] parameters in
+/// SEC1 or from the PKCS#8 AlgorithmIdentifier.
+priv fn cfg_sec1_params(der: [u8], require_parameters: bool, expected: Option<Curve>) -> ServerKey fails { ServerConfigError } {
+    try {
+        let top: DerReader = DerReader.new(der)
+        let seq: DerItem = top.expect(der, DER_SEQUENCE)?
+        let fields: DerReader = top.enter(seq)?
+        let version: DerItem = fields.expect(der, DER_INTEGER)?
+        if version.body.len != 1 || der[version.body.off.to_u64()] != 1 { fail cfg_bad_pem() }
+        let private: DerItem = fields.expect(der, DER_OCTET_STRING)?
+        let parameters: bool = false
+        let published: bool = false
+        let params_curve: Option<Curve> = Option.None
+        let pub_span: std.bytes.Span = std.bytes.Span { off: 0, len: 0 }
+        while !fields.done() {
+            let optional: DerItem = fields.next(der)?
+            if optional.tag == der_context(0, true) {
+                if parameters || published { fail cfg_bad_pem() }
+                parameters = true
+                let nested: DerReader = fields.enter(optional)?
+                let oid: DerItem = nested.expect(der, DER_OID)?
+                let oid_bytes: [u8] = span_bytes(der, der_oid(der, oid)?)
+                if oid_bytes.eq([0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07]) {
+                    params_curve = Option.Some(Curve.P256)
+                } else if oid_bytes.eq([0x2b, 0x81, 0x04, 0x00, 0x22]) {
+                    params_curve = Option.Some(Curve.P384)
+                } else {
+                    fail ServerConfigError.UnsupportedKey
+                }
+                nested.finish()?
+            } else if optional.tag == der_context(1, true) {
+                if published { fail cfg_bad_pem() }
+                published = true
+                let nested: DerReader = fields.enter(optional)?
+                let bits: DerBits = der_bits(der, nested.expect(der, DER_BIT_STRING)?)?
+                if bits.unused != 0 { fail cfg_bad_pem() }
+                nested.finish()?
+                pub_span = bits.bytes
+            } else {
+                fail cfg_bad_pem()
+            }
+        }
+        if require_parameters && !parameters { fail cfg_bad_pem() }
+        top.finish()?
+        let curve: Curve = match params_curve {
+            .Some(c) => {
+                if expected is .Some(e) && e != c { fail ServerConfigError.UnsupportedKey }
+                c
+            }
+            .None => match expected {
+                .Some(c) => c
+                .None => fail cfg_bad_pem()
+            }
+        }
+        let private_bytes: [u8] = span_bytes(der, private.body)
+        match curve {
+            Curve.P256 => {
+                if private_bytes.len != 32 { fail cfg_bad_pem() }
+                let scalar: [u8; 32] = [0; 32]
+                copy_array_exact(mut scalar, private_bytes)
+                defer std.mem.volatile_zero(mut scalar)
+                if !p256_scalar_valid(scalar) { fail ServerConfigError.UnsupportedKey }
+                if published {
+                    let public: [u8; 65] = [0; 65]
+                    p256_public_into(scalar, mut public)
+                    let same: bool = std.crypto.ct_eq(public, span_bytes(der, pub_span))
+                    zeroize_bytes(mut public)
+                    if !same { fail ServerConfigError.KeyMismatch }
+                }
+                ServerKey.p256(scalar)?
+            }
+            Curve.P384 => {
+                if private_bytes.len != 48 { fail cfg_bad_pem() }
+                let scalar: [u8; 48] = [0; 48]
+                copy_array_exact(mut scalar, private_bytes)
+                defer std.mem.volatile_zero(mut scalar)
+                if !p384_scalar_valid(scalar) { fail ServerConfigError.UnsupportedKey }
+                if published {
+                    let public: [u8; 97] = [0; 97]
+                    p384_public_into(scalar, mut public)
+                    let same: bool = std.crypto.ct_eq(public, span_bytes(der, pub_span))
+                    zeroize_bytes(mut public)
+                    if !same { fail ServerConfigError.KeyMismatch }
+                }
+                ServerKey.p384(scalar)?
+            }
+        }
+    } catch {
+        BadDer { .. } => fail cfg_bad_pem()
+        err => fail err
+    }
+}
+
+pub fn ServerKey.from_pem(pem: [u8]) -> ServerKey fails { ServerConfigError } {
+    let parsed = cfg_key_pem(pem)?
+    defer std.crypto.Wipe.wipe_in_place(mut parsed.0)
+    match parsed.1 {
+        CfgKeyFormat.Sec1 => cfg_sec1_params(parsed.0.view_of(), true, Option.None)?
+        CfgKeyFormat.Pkcs8 => cfg_pkcs8(parsed.0.view_of())?
+        CfgKeyFormat.Pkcs1 => cfg_rsa_private(parsed.0.view_of())?
+    }
+}
+
+priv fn cfg_cert(der: [u8], depth: u8) -> Cert fails { ServerConfigError } {
+    try { Cert.parse(der)? } catch {
+        CertRejected { fault, .. } => fail ServerConfigError.BadChain { fault, depth }
+    }
+}
+
+/// Validate a leaf-first flight and keep the public key for the identity check. Static server
+/// configuration has no clock or trust store. A peer still checks time, trust and names.
+priv fn cfg_chain_key(chain: Vec<Vec<u8>>) -> PublicKey fails { ServerConfigError } {
+    if chain.len() == 0 { fail ServerConfigError.EmptyChain }
+    cfg_depth(chain.len())?
+    let total: u64 = 8 // handshake header, empty certificate_request_context and list header
+    for cert in chain {
+        if cert.len() == 0 { fail ServerConfigError.EmptyChain }
+        if cert.len() > HANDSHAKE_MAX_LEN { fail ServerConfigError.ChainTooLarge }
+        total += 5 + cert.len()
+        if total > HANDSHAKE_MAX_LEN { fail ServerConfigError.ChainTooLarge }
+    }
+
+    let child = cfg_cert(chain[0].view_of(), 0)?
+    if x509_leaf_policy(child) is .Some(fault) { fail ServerConfigError.BadChain { fault, depth: 0 } }
+    let key = child.key
+    let counted: u8 = 0
+    for i in 1..chain.len() {
+        let src = chain[i - 1].view_of()
+        let der = chain[i].view_of()
+        let issuer = cfg_cert(der, i.to_u8())?
+        let depth = (i - 1).to_u8()
+        if !span_bytes(src, child.issuer).eq(span_bytes(der, issuer.subject)) {
+            fail ServerConfigError.BadChain { fault: CertError.UnknownIssuer, depth }
+        }
+        if x509_issuer_policy(issuer, counted) is .Some(fault) {
+            fail ServerConfigError.BadChain { fault, depth: i.to_u8() }
+        }
+        try {
+            verify_signature(child.sig_alg, issuer.key, der, span_bytes(src, child.tbs), span_bytes(src, child.signature))?
+        } catch {
+            BadSignature { .. } => fail ServerConfigError.BadChain { fault: CertError.BadSignature, depth }
+        }
+        if !x509_self_issued(issuer, der) { counted += 1 }
+        child = issuer
+    }
+    key
+}
+
+/// Checks a leaf-first chain's grammar, links and encoded flight size.
+pub fn cfg_validate_chain(chain: Vec<Vec<u8>>) fails { ServerConfigError } {
+    let _ = cfg_chain_key(chain)?
+}
+
+pub fn ServerIdentity.from_pem(chain_pem: [u8], key_pem: [u8], move names: Vec<str>) -> ServerIdentity fails { ServerConfigError } {
+    let chain: Vec<Vec<u8>> = cfg_chain_pem(chain_pem)?
+    let public = cfg_chain_key(chain)?
+    let key = ServerKey.from_pem(key_pem)?
+    if !key.matches(public, chain[0].view_of()) {
+        key.wipe()
+        fail ServerConfigError.KeyMismatch
+    }
+    ServerIdentity { chain, key, names }
+}

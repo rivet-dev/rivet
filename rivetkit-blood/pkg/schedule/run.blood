@@ -1,0 +1,271 @@
+/// Effectful `std.sys.Clock` retry and repeat runners over `Schedule` and `Driver`
+/// (Decision #162 PR 2), including the unified [[retry_with]] runner with per-error retry
+/// eligibility and delay hints, and [[retry_with_budget]] with shared [[RetryBudget]] gating.
+///
+/// Callbacks return `std.Result<T, E>` (rather than forwarded `fails E`, which Blood closures
+/// cannot catch yet). Each public runner is `@inline` with a single call site per closure inside
+/// its loop so callers can capture ambient services and mutate outer locals without heap
+/// allocation, while keeping `pkg/schedule` capability-free (`caps: []`).
+///
+/// Every runner anchors its `Driver` at entry via `Schedule.start_at` and draws deterministic
+/// SplitMix64 entropy from `seed` (matching `dry_run`), skips calling `std.sys.Clock.sleep` when
+/// `delay_ns == 0`, and borrows `sched` read-only so callers can reuse a `Schedule` without
+/// cloning.
+namespace schedule
+
+/// Sleeps for `delay_ns` via `std.sys.Clock`, skipping zero delays and splitting delays above
+/// `std.i64.MAX` into chunks of at most `std.i64.MAX` nanoseconds because `std.time.nanos`
+/// saturates at `std.i64.MAX`.
+priv fn sleep_delay(delay_ns: u64) needs { std.sys.Clock } {
+    if delay_ns == 0u64 {
+        return
+    }
+    let max_chunk: u64 = std.i64.MAX.to_u64()
+    loop (rem: u64 = delay_ns) {
+        if rem == 0 {
+            break
+        }
+        let chunk: u64 = std.num.min<u64>(rem, max_chunk)
+        std.sys.Clock.sleep(std.time.nanos(chunk))
+        continue(rem - chunk)
+    }
+}
+
+/// Advances `d` once using the current `std.sys.Clock` reading and next SplitMix64 word from
+/// `rng`, sleeps via [[sleep_delay]] when `delay_ns > 0`, and reports whether to continue.
+priv fn step_and_sleep(
+    mut d: Driver,
+    mut rng: std.rand.Rng,
+    delay_hint_ns: Option<u64>,
+) -> bool needs { std.sys.Clock } {
+    let now_ns: u64 = std.sys.Clock.now()
+    let word: u64 = rng.next()
+    match d.step(now_ns, word, delay_hint_ns) {
+        Step.Continue { delay_ns, .. } => {
+            sleep_delay(delay_ns)
+            true
+        },
+        Step.Done => false,
+    }
+}
+
+/// Unified retry runner: drives `op(attempt)` from `attempt = 0` over `sched` with per-error
+/// retry eligibility and delay hints.
+///
+/// On `Result.Ok` the value returns immediately. On `Result.Err(error)`:
+/// 1. returns `Result.Err` immediately without stepping or sleeping when `!should_retry(error)`;
+/// 2. extracts `hint_ns(error)` and steps/sleeps via [[step_and_sleep]], returning `Result.Err`
+///    immediately when `sched` yields `Step.Done`.
+///
+/// Existing [[retry]], [[retry_if]], and [[retry_with_hint]] keep their own loops because Blood's
+/// `block_expand` rejects forwarding a closure formal to another callback parameter; all five
+/// share [[step_and_sleep]].
+@inline
+pub fn retry_with<T, E>(
+    sched: Schedule,
+    seed: u64,
+    op: u64 -> Result<T, E>,
+    should_retry: E -> bool,
+    hint_ns: E -> Option<u64>,
+) -> Result<T, E> needs { std.sys.Clock } {
+    let d: Driver = Schedule.start_at(sched, std.sys.Clock.now())
+    let rng: std.rand.Rng = std.rand.seeded(seed)
+    loop (attempt: u64 = 0) {
+        let outcome: Result<T, E> = op(attempt)
+        match outcome {
+            .Ok(value) => break Result<T, E>.Ok { value },
+            .Err(error) => {
+                if !should_retry(error) {
+                    break Result<T, E>.Err { error }
+                }
+                let hint: Option<u64> = hint_ns(error)
+                if !step_and_sleep(mut d, mut rng, hint) {
+                    break Result<T, E>.Err { error }
+                }
+                continue(std.u64.saturating_add(attempt, 1))
+            },
+        }
+    }
+}
+
+/// Like [[retry_with]], but gates each retry on a borrowed shared [[RetryBudget]] and charges
+/// `cost(error)` tokens before sleeping.
+///
+/// `budget` is borrowed directly (zero refcount overhead and no `Option` wrapping); callers
+/// needing escaping ownership wrap it in `std.sync.Shared.new(budget)`.
+///
+/// On `Result.Ok` the value returns immediately and `budget` is replenished once via
+/// [[RetryBudget.record_success]] (including on attempt `0`, so healthy calls refill a borrowable
+/// bucket). On `Result.Err(error)`:
+/// 1. returns `Result.Err` immediately without spending or sleeping when `!should_retry(error)`;
+/// 2. computes `hint_ns(error)` and advances `d.step(std.sys.Clock.now(), rng.next(), hint)`;
+/// 3. returns `Result.Err` immediately when `sched` yields `Step.Done` without spending budget
+///    or calling `cost(error)`;
+/// 4. on `Step.Continue`, spends `cost(error)` via [[RetryBudget.try_spend]] and returns
+///    `Result.Err` immediately without sleeping when the budget cannot cover it;
+/// 5. otherwise sleeps via [[sleep_delay]] and continues with `attempt + 1`.
+@inline
+pub fn retry_with_budget<T, E>(
+    sched: Schedule,
+    seed: u64,
+    budget: RetryBudget,
+    op: u64 -> Result<T, E>,
+    should_retry: E -> bool,
+    hint_ns: E -> Option<u64>,
+    cost: E -> u64,
+) -> Result<T, E> needs { std.sys.Clock } {
+    let d: Driver = Schedule.start_at(sched, std.sys.Clock.now())
+    let rng: std.rand.Rng = std.rand.seeded(seed)
+    loop (attempt: u64 = 0) {
+        let outcome: Result<T, E> = op(attempt)
+        match outcome {
+            .Ok(value) => {
+                let _ = budget.record_success()
+                break Result<T, E>.Ok { value }
+            },
+            .Err(error) => {
+                if !should_retry(error) {
+                    break Result<T, E>.Err { error }
+                }
+                let hint: Option<u64> = hint_ns(error)
+                let now_ns: u64 = std.sys.Clock.now()
+                let word: u64 = rng.next()
+                match d.step(now_ns, word, hint) {
+                    Step.Done => {
+                        break Result<T, E>.Err { error }
+                    },
+                    Step.Continue { delay_ns, .. } => {
+                        if !budget.try_spend(cost(error)) {
+                            break Result<T, E>.Err { error }
+                        }
+                        sleep_delay(delay_ns)
+                    },
+                }
+                continue(std.u64.saturating_add(attempt, 1))
+            },
+        }
+    }
+}
+
+/// Runs `op(attempt)` starting at `attempt = 0` and retries while `op` returns `Result.Err` and
+/// `sched` yields `Step.Continue`. Returns the first `Result.Ok` immediately without sleeping, or
+/// the final `Result.Err` once `sched` yields `Step.Done`.
+@inline
+pub fn retry<T, E>(
+    sched: Schedule,
+    seed: u64,
+    op: u64 -> Result<T, E>,
+) -> Result<T, E> needs { std.sys.Clock } {
+    let d: Driver = Schedule.start_at(sched, std.sys.Clock.now())
+    let rng: std.rand.Rng = std.rand.seeded(seed)
+    loop (attempt: u64 = 0) {
+        let outcome: Result<T, E> = op(attempt)
+        match outcome {
+            .Ok(value) => break Result<T, E>.Ok { value },
+            .Err(error) => {
+                if !step_and_sleep(mut d, mut rng, Option.None) {
+                    break Result<T, E>.Err { error }
+                }
+                continue(std.u64.saturating_add(attempt, 1))
+            },
+        }
+    }
+}
+
+/// Like `retry`, but inspects each error by view with `should_retry` before stepping `sched` and
+/// returns `Result.Err` immediately without sleeping when `should_retry` returns `false`.
+@inline
+pub fn retry_if<T, E>(
+    sched: Schedule,
+    seed: u64,
+    op: u64 -> Result<T, E>,
+    should_retry: E -> bool,
+) -> Result<T, E> needs { std.sys.Clock } {
+    let d: Driver = Schedule.start_at(sched, std.sys.Clock.now())
+    let rng: std.rand.Rng = std.rand.seeded(seed)
+    loop (attempt: u64 = 0) {
+        let outcome: Result<T, E> = op(attempt)
+        match outcome {
+            .Ok(value) => break Result<T, E>.Ok { value },
+            .Err(error) => {
+                if !should_retry(error) {
+                    break Result<T, E>.Err { error }
+                }
+                if !step_and_sleep(mut d, mut rng, Option.None) {
+                    break Result<T, E>.Err { error }
+                }
+                continue(std.u64.saturating_add(attempt, 1))
+            },
+        }
+    }
+}
+
+/// Like `retry`, but extracts an optional per-error nanosecond delay hint (such as HTTP
+/// `Retry-After`) and forwards it as `Driver.step`'s `delay_hint_ns` (`max(computed, hint)`
+/// outside `jittered`/`intersect`/`union`, clamped and checked by any enclosing `capped` or
+/// `max_elapsed`).
+@inline
+pub fn retry_with_hint<T, E>(
+    sched: Schedule,
+    seed: u64,
+    op: u64 -> Result<T, E>,
+    hint_ns: E -> Option<u64>,
+) -> Result<T, E> needs { std.sys.Clock } {
+    let d: Driver = Schedule.start_at(sched, std.sys.Clock.now())
+    let rng: std.rand.Rng = std.rand.seeded(seed)
+    loop (attempt: u64 = 0) {
+        let outcome: Result<T, E> = op(attempt)
+        match outcome {
+            .Ok(value) => break Result<T, E>.Ok { value },
+            .Err(error) => {
+                let hint: Option<u64> = hint_ns(error)
+                if !step_and_sleep(mut d, mut rng, hint) {
+                    break Result<T, E>.Err { error }
+                }
+                continue(std.u64.saturating_add(attempt, 1))
+            },
+        }
+    }
+}
+
+/// Runs `op(attempt)` at least once (starting at `attempt = 0`), sleeping between runs while
+/// `sched` yields `Step.Continue`, and returns the final value once `sched` yields `Step.Done`.
+@inline
+pub fn repeat<T>(
+    sched: Schedule,
+    seed: u64,
+    op: u64 -> T,
+) -> T needs { std.sys.Clock } {
+    let d: Driver = Schedule.start_at(sched, std.sys.Clock.now())
+    let rng: std.rand.Rng = std.rand.seeded(seed)
+    loop (attempt: u64 = 0) {
+        let value: T = op(attempt)
+        if !step_and_sleep(mut d, mut rng, Option.None) {
+            break value
+        }
+        continue(std.u64.saturating_add(attempt, 1))
+    }
+}
+
+/// Like `repeat`, but inspects each output by view with `keep_going` before stepping `sched` and
+/// returns that value immediately without sleeping when `keep_going` returns `false`.
+@inline
+pub fn repeat_while<T>(
+    sched: Schedule,
+    seed: u64,
+    op: u64 -> T,
+    keep_going: T -> bool,
+) -> T needs { std.sys.Clock } {
+    let d: Driver = Schedule.start_at(sched, std.sys.Clock.now())
+    let rng: std.rand.Rng = std.rand.seeded(seed)
+    loop (attempt: u64 = 0) {
+        let value: T = op(attempt)
+        if !keep_going(value) {
+            break value
+        }
+        if !step_and_sleep(mut d, mut rng, Option.None) {
+            break value
+        }
+        continue(std.u64.saturating_add(attempt, 1))
+    }
+}

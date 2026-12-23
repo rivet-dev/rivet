@@ -1,0 +1,535 @@
+/// Pure data-only schedule AST, constructors, and combinators.
+///
+/// `Schedule` holds a flat post-order array of up to `MAX_NODES` nodes and up to `MAX_SLOTS`
+/// stateful slot indices with zero heap allocation and no stored callables, so it is structurally
+/// `Clone`, `Portable`, `Shareable`, and `Discard`. It intentionally omits `Copy` because its
+/// inline storage exceeds 64 bytes; combinators and `Schedule.start` borrow their inputs by default
+/// so a single base schedule can be reused without explicit clones.
+namespace schedule
+
+/// Maximum number of AST nodes stored inline inside one `Schedule`.
+pub const MAX_NODES: u64 = 32
+/// Maximum number of stateful execution slots referenced by one `Schedule`.
+pub const MAX_SLOTS: u64 = 32
+
+priv const NO_SLOT: u8 = 255
+
+/// Randomization strategy applied by `Schedule.jittered`.
+@derive(std.Eq, std.Ord, std.Hash, std.Show, Copy)
+pub enum Jitter {
+    /// Uniformly draws in `[0, delay]`.
+    Full,
+    /// Uniformly draws in `[delay / 2, delay]`.
+    Equal,
+    /// AWS decorrelated jitter: `min(cap, rand(delay, max(delay, prev * 3)))`.
+    Decorrelated,
+    /// Uniformly draws in `[delay * min_bps / 10_000, delay * max_bps / 10_000]`
+    /// (`0 <= min_bps <= max_bps <= MAX_JITTER_BPS`).
+    Range { min_bps: u16, max_bps: u16 },
+}
+
+/// Outcome of advancing a `Driver` by one step.
+@derive(std.Eq, std.Show, Copy)
+pub enum Step {
+    /// Wait `delay_ns` nanoseconds (until `next_at_ns`); `step` is the 0-based continuation index.
+    Continue { delay_ns: u64, next_at_ns: u64, step: u64 },
+    /// The schedule is exhausted for the current epoch.
+    Done,
+}
+
+/// Category of an `Error`.
+@derive(std.Eq, std.Show, Copy)
+pub enum ErrorKind {
+    /// Composing the schedule would exceed `MAX_NODES` or `MAX_SLOTS`.
+    TooLarge,
+    /// A constructor or combinator parameter was out of range (for example `factor_den == 0` or
+    /// an invalid `Jitter.Range`).
+    InvalidParam,
+}
+
+/// Validation or capacity failure returned while constructing or composing a `Schedule`.
+@derive(std.Eq, std.Show, Copy)
+pub struct Error {
+    pub kind: ErrorKind,
+    pub nodes: u16 = 0,
+    pub slots: u16 = 0,
+}
+
+@derive(std.Eq, Copy)
+priv enum Node {
+    Never,
+    Forever,
+    Recurs { limit: u64 },
+    Spaced { delay_ns: u64 },
+    Fixed { interval_ns: u64, slot: u8 },
+    Windowed { interval_ns: u64 },
+    Linear { base_ns: u64 },
+    Exponential { base_ns: u64 },
+    ExponentialRatio { base_ns: u64, num: u64, den: u64, slot: u8 },
+    Fibonacci { one_ns: u64 },
+    Capped { child: u8, max_ns: u64 },
+    MinDelay { child: u8, min_ns: u64 },
+    MaxElapsed { child: u8, limit_ns: u64 },
+    Jittered { child: u8, kind: Jitter, slot: u8 },
+    ResetAfter { child: u8, idle_ns: u64, slot: u8 },
+    Intersect { left: u8, right: u8 },
+    Union { left: u8, right: u8, slot: u8 },
+    AndThen { first: u8, second: u8, slot: u8 },
+}
+
+/// Immutable, pure-data retry/repeat schedule. Call `s.start()` or `Driver.new(move s)` to run it.
+pub struct Schedule {
+    priv nodes: [Node; 32],
+    priv len: u8,
+    priv slots: u8,
+    priv has_jitter: bool,
+}
+
+impl std.Eq for Schedule {
+    @budget(max_heap_allocs: 0)
+    fn eq(a: Self, b: Self) -> bool {
+        sched_eq(a, b)
+    }
+}
+
+impl std.Show for Schedule {
+    fn show(x: Self, mut s: str) {
+        sched_show(x, mut s)
+    }
+}
+
+@inline(always)
+priv fn clamp_u16(x: u64) -> u16 {
+    if x > std.u16.MAX.to_u64() { std.u16.MAX } else { x.to_u16() }
+}
+
+@cold
+priv fn sched_too_large(nodes: u64, slots: u64) -> Error {
+    Error {
+        kind: ErrorKind.TooLarge,
+        nodes: clamp_u16(nodes),
+        slots: clamp_u16(slots),
+    }
+}
+
+@cold
+priv fn sched_invalid_param() -> Error {
+    Error { kind: ErrorKind.InvalidParam }
+}
+
+@inline(always)
+priv fn sched_dup(s: Schedule) -> Schedule {
+    Schedule {
+        nodes: s.nodes,
+        len: s.len,
+        slots: s.slots,
+        has_jitter: s.has_jitter,
+    }
+}
+
+@inline(always)
+priv fn sched_leaf(node: Node, slot_count: u8) -> Schedule {
+    let nodes: [Node; 32] = [Node.Never; 32]
+    nodes[0] = node
+    Schedule { nodes, len: 1, slots: slot_count, has_jitter: false }
+}
+
+@inline(always)
+priv fn sched_unary(
+    s: Schedule,
+    extra_slots: u64,
+    adds_jitter: bool,
+    node: Node,
+) -> Schedule fails { Error } {
+    let cur_len: u64 = s.len.to_u64()
+    let cur_slots: u64 = s.slots.to_u64()
+    let total_nodes: u64 = cur_len + 1
+    let total_slots: u64 = cur_slots + extra_slots
+    if total_nodes > MAX_NODES || total_slots > MAX_SLOTS {
+        fail sched_too_large(total_nodes, total_slots)
+    }
+    let nodes: [Node; 32] = s.nodes
+    nodes[cur_len] = node
+    Schedule {
+        nodes,
+        len: total_nodes.to_u8(),
+        slots: total_slots.to_u8(),
+        has_jitter: s.has_jitter || adds_jitter,
+    }
+}
+
+@inline(always)
+priv fn shift_slot(slot: u8, delta: u8) -> u8 {
+    if slot == NO_SLOT { NO_SLOT } else { slot + delta }
+}
+
+@inline
+priv fn shift_node(node: Node, ns: u8, ss: u8) -> Node {
+    match node {
+        Node.Never => Node.Never,
+        Node.Forever => Node.Forever,
+        Node.Recurs { limit } => Node.Recurs { limit },
+        Node.Spaced { delay_ns } => Node.Spaced { delay_ns },
+        Node.Fixed { interval_ns, slot } => Node.Fixed { interval_ns, slot: slot + ss },
+        Node.Windowed { interval_ns } => Node.Windowed { interval_ns },
+        Node.Linear { base_ns } => Node.Linear { base_ns },
+        Node.Exponential { base_ns } => Node.Exponential { base_ns },
+        Node.ExponentialRatio { base_ns, num, den, slot } => {
+            Node.ExponentialRatio { base_ns, num, den, slot: slot + ss }
+        },
+        Node.Fibonacci { one_ns } => Node.Fibonacci { one_ns },
+        Node.Capped { child, max_ns } => Node.Capped { child: child + ns, max_ns },
+        Node.MinDelay { child, min_ns } => Node.MinDelay { child: child + ns, min_ns },
+        Node.MaxElapsed { child, limit_ns } => Node.MaxElapsed { child: child + ns, limit_ns },
+        Node.Jittered { child, kind, slot } => {
+            Node.Jittered { child: child + ns, kind, slot: shift_slot(slot, ss) }
+        },
+        Node.ResetAfter { child, idle_ns, slot } => {
+            Node.ResetAfter { child: child + ns, idle_ns, slot: slot + ss }
+        },
+        Node.Intersect { left, right } => Node.Intersect { left: left + ns, right: right + ns },
+        Node.Union { left, right, slot } => {
+            Node.Union { left: left + ns, right: right + ns, slot: slot + ss }
+        },
+        Node.AndThen { first, second, slot } => {
+            Node.AndThen { first: first + ns, second: second + ns, slot: slot + ss }
+        },
+    }
+}
+
+@inline
+priv fn sched_binary(
+    a: Schedule,
+    b: Schedule,
+    extra_slots: u64,
+    kind_tag: u8,
+) -> Schedule fails { Error } {
+    let a_len: u64 = a.len.to_u64()
+    let b_len: u64 = b.len.to_u64()
+    let a_slots: u64 = a.slots.to_u64()
+    let b_slots: u64 = b.slots.to_u64()
+    let total_nodes: u64 = a_len + b_len + 1
+    let total_slots: u64 = a_slots + b_slots + extra_slots
+    if total_nodes > MAX_NODES || total_slots > MAX_SLOTS {
+        fail sched_too_large(total_nodes, total_slots)
+    }
+    let nodes: [Node; 32] = a.nodes
+    let node_shift: u8 = a.len
+    let slot_shift: u8 = a.slots
+    for i in 0..b_len {
+        nodes[a_len + i] = shift_node(b.nodes[i], node_shift, slot_shift)
+    }
+    let left_root: u8 = (a_len - 1).to_u8()
+    let right_root: u8 = (a_len + b_len - 1).to_u8()
+    let parent_slot: u8 = (a_slots + b_slots).to_u8()
+    let parent: Node = if kind_tag == 0 {
+        Node.Intersect { left: left_root, right: right_root }
+    } else if kind_tag == 1 {
+        Node.Union { left: left_root, right: right_root, slot: parent_slot }
+    } else {
+        Node.AndThen { first: left_root, second: right_root, slot: parent_slot }
+    }
+    nodes[a_len + b_len] = parent
+    Schedule {
+        nodes,
+        len: total_nodes.to_u8(),
+        slots: total_slots.to_u8(),
+        has_jitter: a.has_jitter || b.has_jitter,
+    }
+}
+
+priv fn sched_eq(a: Schedule, b: Schedule) -> bool {
+    if a.len != b.len || a.slots != b.slots || a.has_jitter != b.has_jitter {
+        return false
+    }
+    let n: u64 = a.len.to_u64()
+    for i in 0..n {
+        if !std.Eq.eq(a.nodes[i], b.nodes[i]) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn sched_show_node(s: Schedule, idx: u64, mut out: str) {
+    let node: Node = s.nodes[idx]
+    match node {
+        Node.Never => out.push("never()"),
+        Node.Forever => out.push("forever()"),
+        Node.Recurs { limit } => {
+            out.push("recurs(")
+            out.push_u64(limit)
+            out.push(")")
+        },
+        Node.Spaced { delay_ns } => {
+            out.push("spaced(")
+            out.push_u64(delay_ns)
+            out.push(")")
+        },
+        Node.Fixed { interval_ns, .. } => {
+            out.push("fixed(")
+            out.push_u64(interval_ns)
+            out.push(")")
+        },
+        Node.Windowed { interval_ns } => {
+            out.push("windowed(")
+            out.push_u64(interval_ns)
+            out.push(")")
+        },
+        Node.Linear { base_ns } => {
+            out.push("linear(")
+            out.push_u64(base_ns)
+            out.push(")")
+        },
+        Node.Exponential { base_ns } => {
+            out.push("exponential(")
+            out.push_u64(base_ns)
+            out.push(")")
+        },
+        Node.ExponentialRatio { base_ns, num, den, .. } => {
+            out.push("exponential_ratio(")
+            out.push_u64(base_ns)
+            out.push(", ")
+            out.push_u64(num)
+            out.push(", ")
+            out.push_u64(den)
+            out.push(")")
+        },
+        Node.Fibonacci { one_ns } => {
+            out.push("fibonacci(")
+            out.push_u64(one_ns)
+            out.push(")")
+        },
+        Node.Capped { child, max_ns } => {
+            sched_show_node(s, child.to_u64(), mut out)
+            out.push(".capped(")
+            out.push_u64(max_ns)
+            out.push(")")
+        },
+        Node.MinDelay { child, min_ns } => {
+            sched_show_node(s, child.to_u64(), mut out)
+            out.push(".min_delay(")
+            out.push_u64(min_ns)
+            out.push(")")
+        },
+        Node.MaxElapsed { child, limit_ns } => {
+            sched_show_node(s, child.to_u64(), mut out)
+            out.push(".max_elapsed(")
+            out.push_u64(limit_ns)
+            out.push(")")
+        },
+        Node.Jittered { child, kind, .. } => {
+            sched_show_node(s, child.to_u64(), mut out)
+            out.push(".jittered(")
+            std.Show.show(kind, mut out)
+            out.push(")")
+        },
+        Node.ResetAfter { child, idle_ns, .. } => {
+            sched_show_node(s, child.to_u64(), mut out)
+            out.push(".reset_after(")
+            out.push_u64(idle_ns)
+            out.push(")")
+        },
+        Node.Intersect { left, right } => {
+            out.push("intersect(")
+            sched_show_node(s, left.to_u64(), mut out)
+            out.push(", ")
+            sched_show_node(s, right.to_u64(), mut out)
+            out.push(")")
+        },
+        Node.Union { left, right, .. } => {
+            out.push("union(")
+            sched_show_node(s, left.to_u64(), mut out)
+            out.push(", ")
+            sched_show_node(s, right.to_u64(), mut out)
+            out.push(")")
+        },
+        Node.AndThen { first, second, .. } => {
+            out.push("and_then(")
+            sched_show_node(s, first.to_u64(), mut out)
+            out.push(", ")
+            sched_show_node(s, second.to_u64(), mut out)
+            out.push(")")
+        },
+    }
+}
+
+priv fn sched_show(s: Schedule, mut out: str) {
+    if s.len == 0 {
+        out.push("never()")
+    } else {
+        sched_show_node(s, (s.len - 1).to_u64(), mut out)
+    }
+}
+
+/// Immediately yields `Step.Done` (0 retries).
+@inline
+@budget(max_heap_allocs: 0)
+pub fn never() -> Schedule { sched_leaf(Node.Never, 0) }
+
+/// Continues once with `0` delay, then yields `Step.Done` (1 retry).
+@inline
+@budget(max_heap_allocs: 0)
+pub fn once() -> Schedule { recurs(1) }
+
+/// Always continues with `0` delay.
+@inline
+@budget(max_heap_allocs: 0)
+pub fn forever() -> Schedule { sched_leaf(Node.Forever, 0) }
+
+/// Continues with `0` delay while `step < n`, then yields `Step.Done`.
+@inline
+@budget(max_heap_allocs: 0)
+pub fn recurs(n: u64) -> Schedule {
+    if n == 0 { never() } else { sched_leaf(Node.Recurs { limit: n }, 0) }
+}
+
+/// Always continues with a fixed `delay_ns` sleep after each step.
+@inline
+@budget(max_heap_allocs: 0)
+pub fn spaced(delay_ns: u64) -> Schedule { sched_leaf(Node.Spaced { delay_ns }, 0) }
+
+/// Phase-locked periodic schedule anchored to the driver's origin. Skips missed ticks in O(1)
+/// and emits `0` once on overrun (no catch-up burst). `interval_ns == 0` yields `forever()`.
+@inline
+@budget(max_heap_allocs: 0)
+pub fn fixed(interval_ns: u64) -> Schedule {
+    if interval_ns == 0 { forever() } else { sched_leaf(Node.Fixed { interval_ns, slot: 0 }, 1) }
+}
+
+/// Sleeps until the next `interval_ns` window boundary after the driver's origin (`1..=interval_ns`).
+/// `interval_ns == 0` yields `forever()`.
+@inline
+@budget(max_heap_allocs: 0)
+pub fn windowed(interval_ns: u64) -> Schedule {
+    if interval_ns == 0 { forever() } else { sched_leaf(Node.Windowed { interval_ns }, 0) }
+}
+
+/// Linear backoff: `base_ns * (step + 1)`, saturating at `std.u64.MAX`.
+@inline
+@budget(max_heap_allocs: 0)
+pub fn linear(base_ns: u64) -> Schedule { sched_leaf(Node.Linear { base_ns }, 0) }
+
+/// Exponential backoff with factor 2: `base_ns * 2^step`, saturating at `std.u64.MAX`.
+@inline
+@budget(max_heap_allocs: 0)
+pub fn exponential(base_ns: u64) -> Schedule { sched_leaf(Node.Exponential { base_ns }, 0) }
+
+/// Rational exponential backoff: starts at `base_ns` and scales by `factor_num / factor_den` each
+/// step using wide integer arithmetic, saturating at `std.u64.MAX`. Fails `InvalidParam` if
+/// `factor_den == 0`.
+@budget(max_heap_allocs: 0)
+pub fn exponential_ratio(base_ns: u64, factor_num: u64, factor_den: u64) -> Schedule fails { Error } {
+    if factor_den == 0 {
+        fail sched_invalid_param()
+    }
+    if factor_den == 1 && factor_num == 2 {
+        return exponential(base_ns)
+    }
+    sched_leaf(Node.ExponentialRatio { base_ns, num: factor_num, den: factor_den, slot: 0 }, 1)
+}
+
+/// Fibonacci backoff: `one_ns * F(step + 1)` (`1, 1, 2, 3, 5, ...`), saturating at `std.u64.MAX`.
+@budget(max_heap_allocs: 0)
+pub fn fibonacci(one_ns: u64) -> Schedule { sched_leaf(Node.Fibonacci { one_ns }, 0) }
+
+/// Applies `kind` jitter to `s`. Fails `InvalidParam` when `Jitter.Range` has
+/// `min_bps > max_bps` or `max_bps > MAX_JITTER_BPS`.
+@inline
+@budget(max_heap_allocs: 0)
+pub fn Schedule.jittered(s: Schedule, kind: Jitter) -> Schedule fails { Error } {
+    let is_decorr: bool = match kind {
+        Jitter.Decorrelated => true,
+        Jitter.Full => false,
+        Jitter.Equal => false,
+        Jitter.Range { min_bps, max_bps } => {
+            if min_bps > max_bps || max_bps > MAX_JITTER_BPS {
+                fail sched_invalid_param()
+            }
+            false
+        },
+    }
+    let extra: u64 = if is_decorr { 1 } else { 0 }
+    let slot: u8 = if is_decorr { s.slots } else { NO_SLOT }
+    sched_unary(s, extra, true, Node.Jittered { child: s.len - 1, kind, slot })?
+}
+
+/// Clamps delays emitted by `s` (and any `delay_hint_ns` applied inside it) to at most `max_ns`.
+@inline
+@budget(max_heap_allocs: 0)
+pub fn Schedule.capped(s: Schedule, max_ns: u64) -> Schedule fails { Error } {
+    sched_unary(s, 0, false, Node.Capped { child: s.len - 1, max_ns })?
+}
+
+/// Raises delays emitted by `s` to at least `min_ns`.
+@inline
+@budget(max_heap_allocs: 0)
+pub fn Schedule.min_delay(s: Schedule, min_ns: u64) -> Schedule fails { Error } {
+    sched_unary(s, 0, false, Node.MinDelay { child: s.len - 1, min_ns })?
+}
+
+/// Stops with `Step.Done` whenever waiting the emitted delay would push elapsed time past
+/// `limit_ns` (proactive: never shortens a delay to squeeze under the limit).
+@inline
+@budget(max_heap_allocs: 0)
+pub fn Schedule.max_elapsed(s: Schedule, limit_ns: u64) -> Schedule fails { Error } {
+    sched_unary(s, 0, false, Node.MaxElapsed { child: s.len - 1, limit_ns })?
+}
+
+/// Resets `s` (and all stateful descendants inside it) when `now_ns - last_step_ns >= idle_ns`.
+@inline
+@budget(max_heap_allocs: 0)
+pub fn Schedule.reset_after(s: Schedule, idle_ns: u64) -> Schedule fails { Error } {
+    sched_unary(s, 2, false, Node.ResetAfter { child: s.len - 1, idle_ns, slot: s.slots })?
+}
+
+/// Runs `a` and `b` together: waits the longer delay and stops when either stops.
+@inline
+@budget(max_heap_allocs: 0)
+pub fn Schedule.intersect(a: Schedule, b: Schedule) -> Schedule fails { Error } {
+    sched_binary(a, b, 0, 0)?
+}
+
+/// Runs `a` and `b` together: waits the shorter delay and stops only when both stop.
+@inline
+@budget(max_heap_allocs: 0)
+pub fn Schedule.union(a: Schedule, b: Schedule) -> Schedule fails { Error } {
+    sched_binary(a, b, 1, 1)?
+}
+
+/// Runs `a` until it returns `Step.Done`, then anchors `b` at that handoff timestamp and step 0.
+@inline
+@budget(max_heap_allocs: 0)
+pub fn Schedule.and_then(a: Schedule, b: Schedule) -> Schedule fails { Error } {
+    sched_binary(a, b, 1, 2)?
+}
+
+/// Limits `s` to at most `n` continuations (`s.intersect(recurs(n))`).
+@inline
+@budget(max_heap_allocs: 0)
+pub fn Schedule.with_recurs(s: Schedule, n: u64) -> Schedule fails { Error } {
+    let cur_len: u64 = s.len.to_u64()
+    let total_nodes: u64 = cur_len + 2
+    if total_nodes > MAX_NODES {
+        fail sched_too_large(total_nodes, s.slots.to_u64())
+    }
+    let nodes: [Node; 32] = s.nodes
+    nodes[cur_len] = if n == 0 { Node.Never } else { Node.Recurs { limit: n } }
+    nodes[cur_len + 1] = Node.Intersect { left: (cur_len - 1).to_u8(), right: cur_len.to_u8() }
+    Schedule { nodes, len: total_nodes.to_u8(), slots: s.slots, has_jitter: s.has_jitter }
+}
+
+/// Number of AST nodes in `s` (`1..=MAX_NODES`).
+@inline
+@budget(max_heap_allocs: 0)
+pub fn Schedule.node_count(s: Schedule) -> u64 { s.len.to_u64() }
+
+/// Number of stateful execution slots required by `s` (`0..=MAX_SLOTS`).
+@inline
+@budget(max_heap_allocs: 0)
+pub fn Schedule.slot_count(s: Schedule) -> u64 { s.slots.to_u64() }
+
+/// Whether `s` contains at least one `Jittered` node.
+@inline
+@budget(max_heap_allocs: 0)
+pub fn Schedule.uses_jitter(s: Schedule) -> bool { s.has_jitter }

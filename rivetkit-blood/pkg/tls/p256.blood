@@ -1,0 +1,860 @@
+/// EARLY PRE-ALPHA and UNAUDITED. Do not use in production.
+/// APIs will change.
+///
+/// Dedicated constant-time 4-limb (radix-2^64) Montgomery arithmetic and scalar multiplication
+/// for NIST P-256 (secp256r1, FIPS 186-4 §D.1.2.3).
+///
+/// Field elements live in Montgomery form `a * R mod p` with `R = 2^256`, stored little-endian in
+/// `[u64; 4]`. Because `p = 2^256 - 2^224 + 2^192 + 2^96 - 1` has `p[0] = -1`, `p[1] = 2^32 - 1`,
+/// `p[2] = 0`, and `-p^-1 mod 2^64 = 1`, each reduction step collapses to shift-adds and one
+/// multiplication by `p[3]`. Multiplication uses two-pass schoolbook rows (lows then highs) with
+/// separated 4-step Montgomery reduction so the product stays in registers without `setb` breaks.
+///
+/// Point arithmetic uses Jacobian coordinates `(X : Y : Z)` representing affine `(X/Z^2, Y/Z^3)`
+/// for `a = -3` (point at infinity `(0 : 1 : 0)`), giving `3M + 5S` doubling (`dbl-2001-b`),
+/// `7M + 4S` mixed addition (`madd-2007-bl`), and `11M + 5S` general addition (`add-2007-bl`).
+///
+/// Fixed-base multiplication `k * G` uses a 4-comb interleaved 4-bit table (4 combs * 15 nonzero
+/// affine points = 60 points, 3,840 bytes) derived at compile time from `EC_P256`: 15 doublings
+/// and 64 mixed additions with constant-time full-row scans. Variable-base multiplication `k * Q`
+/// uses a constant-time 5-bit signed Booth recoding over 16 batch-inverted affine multiples
+/// `1Q..16Q` (255 doublings, 51 mixed additions).
+///
+/// Public-input ECDSA verification (`ec_p256_verify`) is variable-time: it runs Shamir's trick
+/// with 6-bit wNAF on `G` (`P256_GEN_ODD`, 16 precomputed odd affine points, 1,024 bytes) and
+/// 5-bit wNAF on `Q` (8 odd points), and checks `X == r * Z^2 (mod p)` (plus `r + n` when `< p`)
+/// without a final field inversion. Do not call it with secret scalars or secret points.
+///
+/// Named secret scalars, point accumulators, tables, and caller-owned scratch are wiped in place
+/// before return via opaque stores (best-effort source-level erasure; compiler-generated
+/// registers and anonymous spill slots may remain).
+namespace tls
+
+priv const P256_P0: u64 = EC_P256.p.m[0]
+priv const P256_P1: u64 = EC_P256.p.m[1]
+priv const P256_P2: u64 = EC_P256.p.m[2]
+priv const P256_P3: u64 = EC_P256.p.m[3]
+priv const P256_ONE: [u64; 4] = [EC_P256.p.one[0], EC_P256.p.one[1], EC_P256.p.one[2], EC_P256.p.one[3]]
+priv const P256_GX: [u64; 4] = [EC_P256.gx[0], EC_P256.gx[1], EC_P256.gx[2], EC_P256.gx[3]]
+priv const P256_GY: [u64; 4] = [EC_P256.gy[0], EC_P256.gy[1], EC_P256.gy[2], EC_P256.gy[3]]
+
+priv const P256_N0: u64 = EC_P256.n.m[0]
+priv const P256_N1: u64 = EC_P256.n.m[1]
+priv const P256_N2: u64 = EC_P256.n.m[2]
+priv const P256_N3: u64 = EC_P256.n.m[3]
+priv const P256_N_INV0: u64 = EC_P256.n.n0
+priv const P256_N_RR: [u64; 4] = [EC_P256.n.rr[0], EC_P256.n.rr[1], EC_P256.n.rr[2], EC_P256.n.rr[3]]
+priv const P256_N_ONE: [u64; 4] = [EC_P256.n.one[0], EC_P256.n.one[1], EC_P256.n.one[2], EC_P256.n.one[3]]
+
+/// 4-bit sliding-window chain for the low 128 bits of `P-256 n - 2` (27 multiplies after the
+/// top 128 bits `0xffffffff00000000ffffffffffffffff`, 0 trailing squarings).
+priv const P256_N_INV_SQ: [u8; 27] = [4, 2, 5, 6, 4, 4, 5, 5, 5, 7, 2, 6, 2, 8, 3, 5, 4, 5, 5, 3, 8, 4, 5, 5, 6, 4, 6]
+priv const P256_N_INV_IX: [u8; 27] = [5, 1, 3, 6, 7, 2, 5, 6, 3, 5, 1, 7, 0, 4, 3, 3, 3, 3, 2, 1, 5, 7, 1, 1, 4, 2, 7]
+
+/// Jacobian P-256 point `(X : Y : Z)` with Montgomery-encoded coordinates (`x = X/Z^2, y = Y/Z^3`).
+/// Infinity is represented with `Z = 0` (`p256_pt_inf()` uses `(0 : 1 : 0)`). Kept non-`Copy` (96 B)
+/// so secret accumulators are overwritten in place via out-parameters.
+priv struct P256Pt { priv x: [u64; 4], priv y: [u64; 4], priv z: [u64; 4] }
+
+/// Affine P-256 point `(x, y)` with Montgomery-encoded coordinates (`Z = 1`).
+@derive(Copy)
+priv struct P256Aff { priv x: [u64; 4], priv y: [u64; 4] }
+
+/// Reusable caller-owned scratch for P-256 Jacobian point arithmetic (non-`Copy` so secret
+/// callers overwrite the same slots across every step and wipe once on exit; `wide` is kept
+/// for internal `p256_tests.blood` hooks).
+priv struct P256Scratch {
+    priv wide: [u64; 5], priv a: [u64; 4], priv b: [u64; 4], priv c: [u64; 4], priv d: [u64; 4], priv e: [u64; 4],
+    priv f: [u64; 4], priv g: [u64; 4], priv h: [u64; 4], priv u: [u64; 4], priv v: [u64; 4],
+}
+
+priv fn p256_pt_inf() -> P256Pt { P256Pt { x: [0; 4], y: P256_ONE, z: [0; 4] } }
+
+priv fn p256_aff_zero() -> P256Aff { P256Aff { x: [0; 4], y: [0; 4] } }
+
+priv fn p256_scratch_new() -> P256Scratch {
+    P256Scratch {
+        wide: [0; 5], a: [0; 4], b: [0; 4], c: [0; 4], d: [0; 4], e: [0; 4],
+        f: [0; 4], g: [0; 4], h: [0; 4], u: [0; 4], v: [0; 4],
+    }
+}
+
+priv fn p256_wipe_scratch(mut sc: P256Scratch) {
+    std.mem.volatile_zero_slice(mut sc.wide)
+    p256_wipe4(mut sc.a); p256_wipe4(mut sc.b); p256_wipe4(mut sc.c); p256_wipe4(mut sc.d); p256_wipe4(mut sc.e)
+    p256_wipe4(mut sc.f); p256_wipe4(mut sc.g); p256_wipe4(mut sc.h); p256_wipe4(mut sc.u); p256_wipe4(mut sc.v)
+}
+
+priv const P256_GEN_COMB: [[P256Aff; 15]; 4] = p256_build_gen_comb()
+priv const P256_GEN_ODD: [P256Aff; 16] = p256_build_gen_odd()
+
+@inline
+priv fn p256_wipe4(mut a: [u64; 4]) { std.mem.volatile_zero_slice(mut a) }
+
+priv fn p256_wipe_pt(mut p: P256Pt) { p256_wipe4(mut p.x); p256_wipe4(mut p.y); p256_wipe4(mut p.z) }
+
+priv fn p256_wipe_aff(mut p: P256Aff) { p256_wipe4(mut p.x); p256_wipe4(mut p.y) }
+
+@inline(always)
+priv fn p256_fe_is_zero(a: [u64; 4]) -> u64 { std.crypto.ct_is_zero_u64(a[0] | a[1] | a[2] | a[3]) }
+
+@inline(always)
+priv fn p256_select4(bit: u64, a: [u64; 4], b: [u64; 4]) -> [u64; 4] {
+    let m: u64 = std.crypto.ct_mask_u64(bit)
+    [
+        std.crypto.ct_pick_u64(m, a[0], b[0]), std.crypto.ct_pick_u64(m, a[1], b[1]),
+        std.crypto.ct_pick_u64(m, a[2], b[2]), std.crypto.ct_pick_u64(m, a[3], b[3]),
+    ]
+}
+
+@inline(always)
+priv fn p256_pick_pt(m: u64, a: P256Pt, b: P256Pt, mut out: P256Pt) {
+    out.x[0] = std.crypto.ct_pick_u64(m, a.x[0], b.x[0]); out.x[1] = std.crypto.ct_pick_u64(m, a.x[1], b.x[1])
+    out.x[2] = std.crypto.ct_pick_u64(m, a.x[2], b.x[2]); out.x[3] = std.crypto.ct_pick_u64(m, a.x[3], b.x[3])
+    out.y[0] = std.crypto.ct_pick_u64(m, a.y[0], b.y[0]); out.y[1] = std.crypto.ct_pick_u64(m, a.y[1], b.y[1])
+    out.y[2] = std.crypto.ct_pick_u64(m, a.y[2], b.y[2]); out.y[3] = std.crypto.ct_pick_u64(m, a.y[3], b.y[3])
+    out.z[0] = std.crypto.ct_pick_u64(m, a.z[0], b.z[0]); out.z[1] = std.crypto.ct_pick_u64(m, a.z[1], b.z[1])
+    out.z[2] = std.crypto.ct_pick_u64(m, a.z[2], b.z[2]); out.z[3] = std.crypto.ct_pick_u64(m, a.z[3], b.z[3])
+}
+
+@inline(always)
+priv fn p256_select_pt_into(bit: u64, a: P256Pt, b: P256Pt, mut out: P256Pt) {
+    p256_pick_pt(std.crypto.ct_mask_u64(bit), a, b, mut out)
+}
+
+@inline(always)
+priv fn p256_sub_cond(t0: u64, t1: u64, t2: u64, t3: u64, carry: u64, m0: u64, m1: u64, m2: u64, m3: u64) -> [u64; 4] {
+    let (d0, b) = mont_sbb2(t0, m0, 0u64)
+    let (d1, b) = mont_sbb2(t1, m1, b)
+    let (d2, b) = mont_sbb2(t2, m2, b)
+    let (d3, b) = mont_sbb2(t3, m3, b)
+    p256_select4(carry | (b ^ 1u64), [d0, d1, d2, d3], [t0, t1, t2, t3])
+}
+
+@inline(always)
+priv fn p256_fe_add(a: [u64; 4], b: [u64; 4]) -> [u64; 4] {
+    let (s0, c) = mont_adc2(a[0], b[0], 0u64)
+    let (s1, c) = mont_adc2(a[1], b[1], c)
+    let (s2, c) = mont_adc2(a[2], b[2], c)
+    let (s3, c) = mont_adc2(a[3], b[3], c)
+    p256_sub_cond(s0, s1, s2, s3, c, P256_P0, P256_P1, P256_P2, P256_P3)
+}
+
+@inline(always)
+priv fn p256_fe_sub(a: [u64; 4], b: [u64; 4]) -> [u64; 4] {
+    let (d0, bw) = mont_sbb2(a[0], b[0], 0u64)
+    let (d1, bw) = mont_sbb2(a[1], b[1], bw)
+    let (d2, bw) = mont_sbb2(a[2], b[2], bw)
+    let (d3, bw) = mont_sbb2(a[3], b[3], bw)
+    let (s0, c) = mont_adc2(d0, P256_P0, 0u64)
+    let (s1, c) = mont_adc2(d1, P256_P1, c)
+    let (s2, c) = mont_adc2(d2, P256_P2, c)
+    let (s3, _) = mont_adc2(d3, P256_P3, c)
+    p256_select4(bw, [s0, s1, s2, s3], [d0, d1, d2, d3])
+}
+
+@inline(always)
+priv fn p256_fe_neg(a: [u64; 4]) -> [u64; 4] { p256_fe_sub([0; 4], a) }
+
+@inline(always)
+priv fn p256_fe_dbl(a: [u64; 4]) -> [u64; 4] { p256_fe_add(a, a) }
+
+@inline(always)
+priv fn p256_fe_triple(a: [u64; 4]) -> [u64; 4] { p256_fe_add(p256_fe_add(a, a), a) }
+
+@inline(always) @overflow(wrap)
+priv fn p256_mul_row(s0: u64, s1: u64, s2: u64, s3: u64, ai: u64, b0: u64, b1: u64, b2: u64, b3: u64) -> (u64, u64, u64, u64, u64) {
+    let p0 = ai.mul_wide(b0); let p1 = ai.mul_wide(b1); let p2 = ai.mul_wide(b2); let p3 = ai.mul_wide(b3)
+    let (r0, c) = mont_adc2(s0, p0.lo, 0u64); let (r1, c) = mont_adc2(s1, p1.lo, c)
+    let (r2, c) = mont_adc2(s2, p2.lo, c); let (r3, c) = mont_adc2(s3, p3.lo, c)
+    let r4 = p3.hi + c
+    let (r1, c) = mont_adc2(r1, p0.hi, 0u64); let (r2, c) = mont_adc2(r2, p1.hi, c)
+    let (r3, c) = mont_adc2(r3, p2.hi, c)
+    (r0, r1, r2, r3, r4 + c)
+}
+
+/// Single P-256 Montgomery reduction step `(s + s0 * p) / 2^64` for a 4-limb word `s` (`< 2^256`).
+@inline(always)
+@overflow(wrap)
+priv fn p256_red1(s0: u64, s1: u64, s2: u64, s3: u64) -> [u64; 4] {
+    let p3 = P256_P3.mul_wide(s0)
+    let (v1, c) = mont_adc2(s1, s0 << 32, 0u64)
+    let (v2, c) = mont_adc2(s2, s0 >> 32, c)
+    let (v3, c) = mont_adc2(s3, p3.lo, c)
+    [v1, v2, v3, p3.hi + c]
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn p256_red4_add(l0: u64, l1: u64, l2: u64, l3: u64, l4: u64, l5: u64, l6: u64, l7: u64) -> [u64; 4] {
+    let u = p256_red1(l0, l1, l2, l3)
+    u = p256_red1(u[0], u[1], u[2], u[3])
+    u = p256_red1(u[0], u[1], u[2], u[3])
+    u = p256_red1(u[0], u[1], u[2], u[3])
+    let (s0, c) = mont_adc2(l4, u[0], 0u64)
+    let (s1, c) = mont_adc2(l5, u[1], c)
+    let (s2, c) = mont_adc2(l6, u[2], c)
+    let (s3, c) = mont_adc2(l7, u[3], c)
+    p256_sub_cond(s0, s1, s2, s3, c, P256_P0, P256_P1, P256_P2, P256_P3)
+}
+
+/// Constant-time P-256 Montgomery product `a * b / 2^256 mod p`. At least one operand `< p`.
+@inline(always)
+@overflow(wrap)
+priv fn p256_fe_mul(a: [u64; 4], b: [u64; 4]) -> [u64; 4] {
+    let b0 = b[0]; let b1 = b[1]; let b2 = b[2]; let b3 = b[3]
+    let (l0, t1, t2, t3, t4) = p256_mul_row(0, 0, 0, 0, a[0], b0, b1, b2, b3)
+    let (l1, t2, t3, t4, t5) = p256_mul_row(t1, t2, t3, t4, a[1], b0, b1, b2, b3)
+    let (l2, t3, t4, t5, t6) = p256_mul_row(t2, t3, t4, t5, a[2], b0, b1, b2, b3)
+    let (l3, l4, l5, l6, l7) = p256_mul_row(t3, t4, t5, t6, a[3], b0, b1, b2, b3)
+    p256_red4_add(l0, l1, l2, l3, l4, l5, l6, l7)
+}
+
+
+/// Constant-time exit from P-256 Montgomery form: `a / 2^256 mod p` (4 multiplies).
+@inline(always)
+priv fn p256_fe_mul_one(a: [u64; 4]) -> [u64; 4] {
+    let u = p256_red1(a[0], a[1], a[2], a[3])
+    u = p256_red1(u[0], u[1], u[2], u[3])
+    u = p256_red1(u[0], u[1], u[2], u[3])
+    u = p256_red1(u[0], u[1], u[2], u[3])
+    p256_sub_cond(u[0], u[1], u[2], u[3], 0u64, P256_P0, P256_P1, P256_P2, P256_P3)
+}
+
+/// 512-bit unsigned square `a^2` (6 cross products doubled + 4 diagonal squares = 10 `mul_wide`s).
+@inline(always)
+@overflow(wrap)
+priv fn p256_sqr4(a: [u64; 4]) -> (u64, u64, u64, u64, u64, u64, u64, u64) {
+    let a0 = a[0]; let a1 = a[1]; let a2 = a[2]; let a3 = a[3]
+    let p01 = a0.mul_wide(a1); let p02 = a0.mul_wide(a2); let p03 = a0.mul_wide(a3)
+    let p12 = a1.mul_wide(a2); let p13 = a1.mul_wide(a3); let p23 = a2.mul_wide(a3)
+    let (c2, k) = mont_adc2(p02.lo, p01.hi, 0u64)
+    let (c3, k) = mont_adc2(p03.lo, p02.hi, k)
+    let (c4, k) = mont_adc2(p13.lo, p03.hi, k)
+    let (c5, k) = mont_adc2(p23.lo, p13.hi, k)
+    let c6: u64 = p23.hi + k
+    let (c3, k) = mont_adc2(c3, p12.lo, 0u64)
+    let (c4, k) = mont_adc2(c4, p12.hi, k)
+    let (c5, k) = mont_adc2(c5, 0u64, k)
+    let c6: u64 = c6 + k
+    let t7: u64 = c6 >> 63
+    let t6: u64 = (c6 << 1) | (c5 >> 63); let t5: u64 = (c5 << 1) | (c4 >> 63)
+    let t4: u64 = (c4 << 1) | (c3 >> 63); let t3: u64 = (c3 << 1) | (c2 >> 63)
+    let t2: u64 = (c2 << 1) | (p01.lo >> 63); let t1: u64 = p01.lo << 1
+    let d0 = a0.mul_wide(a0); let d1 = a1.mul_wide(a1); let d2 = a2.mul_wide(a2); let d3 = a3.mul_wide(a3)
+    let (l1, c) = mont_adc2(t1, d0.hi, 0u64)
+    let (l2, c) = mont_adc2(t2, d1.lo, c)
+    let (l3, c) = mont_adc2(t3, d1.hi, c)
+    let (l4, c) = mont_adc2(t4, d2.lo, c)
+    let (l5, c) = mont_adc2(t5, d2.hi, c)
+    let (l6, c) = mont_adc2(t6, d3.lo, c)
+    (d0.lo, l1, l2, l3, l4, l5, l6, t7 + d3.hi + c)
+}
+
+/// Dedicated constant-time P-256 Montgomery squaring `a^2 / 2^256 mod p` (14 `mul_wide`s).
+@inline(always)
+priv fn p256_fe_sq(a: [u64; 4]) -> [u64; 4] {
+    let (l0, l1, l2, l3, l4, l5, l6, l7) = p256_sqr4(a)
+    p256_red4_add(l0, l1, l2, l3, l4, l5, l6, l7)
+}
+
+priv fn p256_fe_sqn_into(mut out: [u64; 4], n: u64) {
+    let r = out; let rem = n
+    while rem >= 2u64 { r = p256_fe_sq(p256_fe_sq(r)); rem -= 2u64 }
+    if rem != 0u64 { r = p256_fe_sq(r) }
+    out = r; p256_wipe4(mut r)
+}
+
+/// `1 / x mod p` in Montgomery form via a fixed addition chain for `p - 2` (255 sq, 12 mul).
+priv fn p256_fe_inv_into(x: [u64; 4], mut out: [u64; 4]) {
+    let sq = p256_fe_sq(x); let f2 = p256_fe_mul(sq, x)
+    sq = p256_fe_sq(f2); let f3 = p256_fe_mul(sq, x)
+    sq = f3; p256_fe_sqn_into(mut sq, 3); let f6 = p256_fe_mul(sq, f3)
+    sq = f6; p256_fe_sqn_into(mut sq, 6); let f12 = p256_fe_mul(sq, f6)
+    sq = f12; p256_fe_sqn_into(mut sq, 3); let f15 = p256_fe_mul(sq, f3)
+    sq = f15; p256_fe_sqn_into(mut sq, 15); let f30 = p256_fe_mul(sq, f15)
+    sq = f30; p256_fe_sqn_into(mut sq, 2); let f32 = p256_fe_mul(sq, f2)
+    sq = f32; p256_fe_sqn_into(mut sq, 32); let t = p256_fe_mul(sq, x)
+    sq = t; p256_fe_sqn_into(mut sq, 128); t = p256_fe_mul(sq, f32)
+    sq = t; p256_fe_sqn_into(mut sq, 32); t = p256_fe_mul(sq, f32)
+    sq = t; p256_fe_sqn_into(mut sq, 30); t = p256_fe_mul(sq, f30)
+    sq = t; p256_fe_sqn_into(mut sq, 2); out = p256_fe_mul(sq, x)
+    p256_wipe4(mut sq); p256_wipe4(mut f2); p256_wipe4(mut f3); p256_wipe4(mut f6)
+    p256_wipe4(mut f12); p256_wipe4(mut f15); p256_wipe4(mut f30); p256_wipe4(mut f32); p256_wipe4(mut t)
+}
+
+/// Public-input wrapper; secret callers use `p256_fe_inv_into` and wipe their output slot.
+priv fn p256_fe_inv(x: [u64; 4]) -> [u64; 4] { let out: [u64; 4] = [0; 4]; p256_fe_inv_into(x, mut out); out }
+
+/// Jacobian doubling `2 * p` for `a = -3` (`dbl-2001-b`: 3M + 5S) using caller-owned scratch.
+/// Maps `(0 : 1 : 0)` to `(0 : -8 : 0)`.
+priv fn p256_pt_dbl_scratch(p: P256Pt, mut out: P256Pt, mut sc: P256Scratch) {
+    sc.a = p256_fe_sq(p.z); sc.b = p256_fe_sq(p.y); sc.c = p256_fe_mul(p.x, sc.b)
+    sc.d = p256_fe_triple(p256_fe_mul(p256_fe_sub(p.x, sc.a), p256_fe_add(p.x, sc.a)))
+    sc.e = p256_fe_dbl(p256_fe_dbl(sc.c))
+    sc.f = p256_fe_sub(p256_fe_sq(sc.d), p256_fe_dbl(sc.e))
+    sc.g = p256_fe_sub(p256_fe_sub(p256_fe_sq(p256_fe_add(p.y, p.z)), sc.b), sc.a)
+    sc.h = p256_fe_sq(sc.b)
+    sc.u = p256_fe_sub(p256_fe_mul(sc.d, p256_fe_sub(sc.e, sc.f)), p256_fe_dbl(p256_fe_dbl(p256_fe_dbl(sc.h))))
+    out.x = sc.f; out.y = sc.u; out.z = sc.g
+}
+
+/// Public-input wrapper around `p256_pt_dbl_scratch` (does not wipe its local scratch).
+priv fn p256_pt_dbl(p: P256Pt, mut out: P256Pt) { let sc = p256_scratch_new(); p256_pt_dbl_scratch(p, mut out, mut sc) }
+
+/// Constant-time mixed Jacobian + affine addition (`madd-2007-bl`: 7M + 4S) for `q != O`,
+/// using caller-owned scratch. Handles `p == O` and `p == -q` branchlessly; callers ensure `p != q`.
+/// On return, `sc.d` retains `H = q.x * p.z^2 - p.x` (so `out.z = 2 * sc.d * p.z` when `p != O, -q`).
+priv fn p256_pt_madd_neq(p: P256Pt, q: P256Aff, mut out: P256Pt, mut sc: P256Scratch) {
+    sc.a = p256_fe_sq(p.z); sc.b = p256_fe_mul(q.x, sc.a)
+    sc.c = p256_fe_mul(q.y, p256_fe_mul(p.z, sc.a))
+    sc.d = p256_fe_sub(sc.b, p.x); sc.e = p256_fe_sq(sc.d); sc.f = p256_fe_dbl(p256_fe_dbl(sc.e))
+    sc.g = p256_fe_mul(sc.d, sc.f); sc.h = p256_fe_dbl(p256_fe_sub(sc.c, p.y))
+    sc.u = p256_fe_mul(p.x, sc.f)
+    sc.b = p256_fe_sub(p256_fe_sub(p256_fe_sq(sc.h), sc.g), p256_fe_dbl(sc.u))
+    sc.c = p256_fe_sub(p256_fe_mul(sc.h, p256_fe_sub(sc.u, sc.b)), p256_fe_dbl(p256_fe_mul(p.y, sc.g)))
+    sc.v = p256_fe_sub(p256_fe_sub(p256_fe_sq(p256_fe_add(p.z, sc.d)), sc.a), sc.e)
+    let p_inf = p256_fe_is_zero(p.z)
+    let h_z = p256_fe_is_zero(sc.d) & (p_inf ^ 1u64)
+    out.x = p256_select4(p_inf, q.x, p256_select4(h_z, [0; 4], sc.b))
+    out.y = p256_select4(p_inf, q.y, p256_select4(h_z, P256_ONE, sc.c))
+    out.z = p256_select4(p_inf, P256_ONE, p256_select4(h_z, [0; 4], sc.v))
+}
+
+/// Variable-time mixed addition `p + q` (`q != O`) for public inputs only.
+priv fn p256_pt_madd_vt(p: P256Pt, q: P256Aff, mut out: P256Pt) {
+    if (p.z[0] | p.z[1] | p.z[2] | p.z[3]) == 0u64 {
+        out.x = q.x; out.y = q.y; out.z = P256_ONE; return
+    }
+    let z1z1 = p256_fe_sq(p.z)
+    let h = p256_fe_sub(p256_fe_mul(q.x, z1z1), p.x)
+    let r = p256_fe_dbl(p256_fe_sub(p256_fe_mul(q.y, p256_fe_mul(p.z, z1z1)), p.y))
+    if (h[0] | h[1] | h[2] | h[3]) == 0u64 {
+        if (r[0] | r[1] | r[2] | r[3]) == 0u64 { p256_pt_dbl(p, mut out) }
+        else { out.x = [0; 4]; out.y = P256_ONE; out.z = [0; 4] }
+        return
+    }
+    let hh = p256_fe_sq(h)
+    let i4 = p256_fe_dbl(p256_fe_dbl(hh))
+    let j = p256_fe_mul(h, i4)
+    let v = p256_fe_mul(p.x, i4)
+    let x3 = p256_fe_sub(p256_fe_sub(p256_fe_sq(r), j), p256_fe_dbl(v))
+    out.x = x3
+    out.y = p256_fe_sub(p256_fe_mul(r, p256_fe_sub(v, x3)), p256_fe_dbl(p256_fe_mul(p.y, j)))
+    out.z = p256_fe_sub(p256_fe_sub(p256_fe_sq(p256_fe_add(p.z, h)), z1z1), hh)
+}
+
+/// Variable-time Jacobian addition `p + q` for public inputs with precomputed `qz2 = q.z^2`, `qz3 = q.z^3`.
+priv fn p256_pt_add_z23_vt(p: P256Pt, q: P256Pt, qz2: [u64; 4], qz3: [u64; 4], mut out: P256Pt) {
+    if (p.z[0] | p.z[1] | p.z[2] | p.z[3]) == 0u64 { out.x = q.x; out.y = q.y; out.z = q.z; return }
+    if (q.z[0] | q.z[1] | q.z[2] | q.z[3]) == 0u64 { out.x = p.x; out.y = p.y; out.z = p.z; return }
+    let z1z1 = p256_fe_sq(p.z)
+    let u1 = p256_fe_mul(p.x, qz2); let u2 = p256_fe_mul(q.x, z1z1)
+    let s1 = p256_fe_mul(p.y, qz3); let s2 = p256_fe_mul(q.y, p256_fe_mul(p.z, z1z1))
+    let h = p256_fe_sub(u2, u1)
+    let r = p256_fe_dbl(p256_fe_sub(s2, s1))
+    if (h[0] | h[1] | h[2] | h[3]) == 0u64 {
+        if (r[0] | r[1] | r[2] | r[3]) == 0u64 { p256_pt_dbl(p, mut out) }
+        else { out.x = [0; 4]; out.y = P256_ONE; out.z = [0; 4] }
+        return
+    }
+    let i4 = p256_fe_sq(p256_fe_dbl(h)); let j = p256_fe_mul(h, i4); let v = p256_fe_mul(u1, i4)
+    let x3 = p256_fe_sub(p256_fe_sub(p256_fe_sq(r), j), p256_fe_dbl(v))
+    out.x = x3
+    out.y = p256_fe_sub(p256_fe_mul(r, p256_fe_sub(v, x3)), p256_fe_dbl(p256_fe_mul(s1, j)))
+    out.z = p256_fe_mul(p256_fe_sub(p256_fe_sub(p256_fe_sq(p256_fe_add(p.z, q.z)), z1z1), qz2), h)
+}
+
+/// Variable-time Jacobian addition `p + q` for public inputs only.
+@inline
+priv fn p256_pt_add_vt(p: P256Pt, q: P256Pt, mut out: P256Pt) {
+    let z2 = p256_fe_sq(q.z)
+    p256_pt_add_z23_vt(p, q, z2, p256_fe_mul(q.z, z2), mut out)
+}
+
+@inline(always)
+priv fn p256_pt_copy_into(src: P256Pt, mut dst: P256Pt) { dst.x = src.x; dst.y = src.y; dst.z = src.z }
+
+/// Builds the 4-comb * 15 nonzero affine point table for `G` at compile time via batch inversion.
+priv fn p256_build_gen_comb() -> [[P256Aff; 15]; 4] {
+    let cur = P256Pt { x: P256_GX, y: P256_GY, z: P256_ONE }
+    let tmp = p256_pt_inf()
+    let pows: [[u64; 4]; 48] = [[0; 4]; 48]
+    for i: u64 in 0..16 {
+        pows[i * 3] = cur.x; pows[i * 3 + 1] = cur.y; pows[i * 3 + 2] = cur.z
+        if i < 15 {
+            for _: u64 in 0..8 { p256_pt_dbl(cur, mut tmp); p256_pt_dbl(tmp, mut cur) }
+        }
+    }
+    let px: [[u64; 4]; 60] = [[0; 4]; 60]
+    let py: [[u64; 4]; 60] = [[0; 4]; 60]
+    let pz: [[u64; 4]; 60] = [P256_ONE; 60]
+    for c: u64 in 0..4 {
+        let b0 = P256Pt { x: pows[c * 3], y: pows[c * 3 + 1], z: pows[c * 3 + 2] }
+        let b1 = P256Pt { x: pows[(4 + c) * 3], y: pows[(4 + c) * 3 + 1], z: pows[(4 + c) * 3 + 2] }
+        let b2 = P256Pt { x: pows[(8 + c) * 3], y: pows[(8 + c) * 3 + 1], z: pows[(8 + c) * 3 + 2] }
+        let b3 = P256Pt { x: pows[(12 + c) * 3], y: pows[(12 + c) * 3 + 1], z: pows[(12 + c) * 3 + 2] }
+        for d: u64 in 1..16 {
+            let acc = p256_pt_inf()
+            if (d & 1) != 0 { p256_pt_add_vt(acc, b0, mut tmp); p256_pt_copy_into(tmp, mut acc) }
+            if (d & 2) != 0 { p256_pt_add_vt(acc, b1, mut tmp); p256_pt_copy_into(tmp, mut acc) }
+            if (d & 4) != 0 { p256_pt_add_vt(acc, b2, mut tmp); p256_pt_copy_into(tmp, mut acc) }
+            if (d & 8) != 0 { p256_pt_add_vt(acc, b3, mut tmp); p256_pt_copy_into(tmp, mut acc) }
+            let idx: u64 = c * 15 + (d - 1)
+            px[idx] = acc.x; py[idx] = acc.y; pz[idx] = acc.z
+        }
+    }
+    let pref: [[u64; 4]; 60] = [P256_ONE; 60]
+    let prod: [u64; 4] = P256_ONE
+    for i: u64 in 0..60 { pref[i] = prod; prod = p256_fe_mul(prod, pz[i]) }
+    let inv = p256_fe_inv(prod)
+    let out: [[P256Aff; 15]; 4] = [[p256_aff_zero(); 15]; 4]
+    for rev: u64 in 0..60 {
+        let i: u64 = 59 - rev
+        let zi = p256_fe_mul(inv, pref[i])
+        inv = p256_fe_mul(inv, pz[i])
+        let zi2 = p256_fe_sq(zi)
+        out[i / 15][i % 15] = P256Aff { x: p256_fe_mul(px[i], zi2), y: p256_fe_mul(py[i], p256_fe_mul(zi2, zi)) }
+    }
+    out
+}
+
+/// Builds odd affine multiples `1G, 3G, ..., 31G` at compile time for 6-bit wNAF verification.
+priv fn p256_build_gen_odd() -> [P256Aff; 16] {
+    let g = P256Pt { x: P256_GX, y: P256_GY, z: P256_ONE }
+    let g2 = p256_pt_inf()
+    p256_pt_dbl(g, mut g2)
+    let px: [[u64; 4]; 16] = [[0; 4]; 16]
+    let py: [[u64; 4]; 16] = [[0; 4]; 16]
+    let pz: [[u64; 4]; 16] = [P256_ONE; 16]
+    let cur = P256Pt { x: P256_GX, y: P256_GY, z: P256_ONE }
+    let tmp = p256_pt_inf()
+    for i: u64 in 0..16 {
+        px[i] = cur.x; py[i] = cur.y; pz[i] = cur.z
+        if i < 15 { p256_pt_add_vt(cur, g2, mut tmp); p256_pt_copy_into(tmp, mut cur) }
+    }
+    let pref: [[u64; 4]; 16] = [P256_ONE; 16]
+    let prod: [u64; 4] = P256_ONE
+    for i: u64 in 1..16 { pref[i] = prod; prod = p256_fe_mul(prod, pz[i]) }
+    let inv = p256_fe_inv(prod)
+    let out: [P256Aff; 16] = [p256_aff_zero(); 16]
+    out[0] = P256Aff { x: P256_GX, y: P256_GY }
+    for rev: u64 in 0..15 {
+        let i: u64 = 15 - rev
+        let zi = p256_fe_mul(inv, pref[i])
+        inv = p256_fe_mul(inv, pz[i])
+        let zi2 = p256_fe_sq(zi)
+        out[i] = P256Aff { x: p256_fe_mul(px[i], zi2), y: p256_fe_mul(py[i], p256_fe_mul(zi2, zi)) }
+    }
+    out
+}
+
+/// Constant-time scan writing `row[digit - 1]` into `out` for `1 <= digit <= row.len`, or zeros for `0`.
+@inline(always)
+priv fn p256_select_aff_into(row: [P256Aff], digit: u64, mut out: P256Aff) {
+    let target = digit.black_box()
+    let x0: u64 = 0; let x1: u64 = 0; let x2: u64 = 0; let x3: u64 = 0
+    let y0: u64 = 0; let y1: u64 = 0; let y2: u64 = 0; let y3: u64 = 0
+    for i in 0..row.len {
+        let m: u64 = std.crypto.ct_mask_u64(std.crypto.ct_is_zero_u64(target ^ (i + 1)))
+        let e: P256Aff = row[i]
+        x0 = x0 | (e.x[0] & m); x1 = x1 | (e.x[1] & m); x2 = x2 | (e.x[2] & m); x3 = x3 | (e.x[3] & m)
+        y0 = y0 | (e.y[0] & m); y1 = y1 | (e.y[1] & m); y2 = y2 | (e.y[2] & m); y3 = y3 | (e.y[3] & m)
+    }
+    out.x = [x0, x1, x2, x3]; out.y = [y0, y1, y2, y3]
+}
+
+priv fn p256_store_affine(acc: P256Pt, mut at: EcAffine) {
+    let zinv: [u64; 4] = [0; 4]
+    p256_fe_inv_into(acc.z, mut zinv)
+    let z2 = p256_fe_sq(zinv)
+    let z3 = p256_fe_mul(z2, zinv)
+    let pxm = p256_fe_mul(acc.x, z2)
+    let pym = p256_fe_mul(acc.y, z3)
+    let px = p256_fe_mul_one(pxm)
+    let py = p256_fe_mul_one(pym)
+    at.x = [px[0], px[1], px[2], px[3], 0, 0]
+    at.y = [py[0], py[1], py[2], py[3], 0, 0]
+    p256_wipe4(mut zinv); p256_wipe4(mut z2); p256_wipe4(mut z3)
+    p256_wipe4(mut pxm); p256_wipe4(mut pym); p256_wipe4(mut px); p256_wipe4(mut py)
+}
+
+/// Constant-time fixed-base scalar multiplication `d * G` on P-256 into `at`, for `1 <= d < n`.
+priv fn ec_p256_mul_gen(d: [u8; 32], mut at: EcAffine) {
+    let k6: [u64; 6] = [0; 6]
+    ec_int_load32(d, mut k6)
+    ec_scalar_accepted(ec_scalar_in_range(EC_P256.n, k6) == 1)
+    let k0 = k6[0]; let k1 = k6[1]; let k2 = k6[2]; let k3 = k6[3]
+    ec_wipe_int(mut k6)
+    let sc = p256_scratch_new()
+    let acc = p256_pt_inf()
+    let tmp = p256_pt_inf()
+    let next = p256_pt_inf()
+    let q = p256_aff_zero()
+    for step: u64 in 0..16 {
+        if step > 0 { p256_pt_dbl_scratch(acc, mut tmp, mut sc); p256_pt_copy_into(tmp, mut acc) }
+        let j: u64 = 15 - step
+        for c: u64 in 0..4 {
+            let s: u64 = c * 16 + j
+            let digit: u64 = ((k0 >> s) & 1) | (((k1 >> s) & 1) << 1) | (((k2 >> s) & 1) << 2) | (((k3 >> s) & 1) << 3)
+            p256_select_aff_into(P256_GEN_COMB[c], digit, mut q)
+            p256_pt_madd_neq(acc, q, mut tmp, mut sc)
+            p256_select_pt_into(std.crypto.ct_is_zero_u64(digit) ^ 1u64, tmp, acc, mut next)
+            p256_pt_copy_into(next, mut acc)
+        }
+    }
+    p256_store_affine(acc, mut at)
+    k0 = 0u64.black_box(); k1 = 0u64.black_box(); k2 = 0u64.black_box(); k3 = 0u64.black_box()
+    let _k: u64 = (k0 | k1 | k2 | k3).black_box()
+    p256_wipe_aff(mut q)
+    p256_wipe_pt(mut tmp); p256_wipe_pt(mut next); p256_wipe_pt(mut acc)
+    p256_wipe_scratch(mut sc)
+}
+
+/// Constant-time 5-bit signed Booth recoding: `w in 0..64` -> `(digit in 0..=16, sign in {0, 1})`.
+@inline(always)
+priv fn p256_booth5(w: u64) -> (u64, u64) {
+    let sign: u64 = (w >> 5) & 1u64
+    let sm: u64 = std.crypto.ct_mask_u64(sign)
+    let d: u64 = std.crypto.ct_pick_u64(sm, 63u64.wrapping_sub(w), w)
+    ((d + 1u64) >> 1, sign)
+}
+
+/// Constant-time 5-bit signed Booth variable-base scalar multiplication `d * p` on P-256 into `at`,
+/// for `1 <= d < n` and nonzero public curve point `p` (homogeneous projective `(X : Y : Z)`).
+/// Because `n mod 32 = 17`, `n + d_0` is never divisible by 32 for `d_0 in [-16, -1]`, and `1 <= d < n`,
+/// so `acc == ±q` cannot occur at any step when `digit != 0`.
+priv fn ec_p256_mul(d: [u8; 32], p: EcPoint, mut at: EcAffine) {
+    let k6: [u64; 6] = [0; 6]
+    ec_int_load32(d, mut k6)
+    ec_scalar_accepted(ec_scalar_in_range(EC_P256.n, k6) == 1)
+    let px_in: [u64; 4] = [p.x[0], p.x[1], p.x[2], p.x[3]]
+    let py_in: [u64; 4] = [p.y[0], p.y[1], p.y[2], p.y[3]]
+    let pz_in: [u64; 4] = [p.z[0], p.z[1], p.z[2], p.z[3]]
+    let base: P256Aff = if p256_fe_eq4(pz_in, P256_ONE) { P256Aff { x: px_in, y: py_in } }
+        else { let zi: [u64; 4] = [0; 4]; p256_fe_inv_into(pz_in, mut zi); let ax = p256_fe_mul(px_in, zi); let ay = p256_fe_mul(py_in, zi); p256_wipe4(mut zi); P256Aff { x: ax, y: ay } }
+    let tab: [P256Aff; 16] = [p256_aff_zero(); 16]
+    let fac: [[u64; 4]; 14] = [[0; 4]; 14]
+    let sc = p256_scratch_new()
+    tab[0] = base
+    let cur = P256Pt { x: base.x, y: base.y, z: P256_ONE }
+    let tmp = p256_pt_inf()
+    p256_pt_dbl_scratch(cur, mut tmp, mut sc)
+    tab[1] = P256Aff { x: tmp.x, y: tmp.y }
+    p256_pt_copy_into(tmp, mut cur)
+    // Prime-order P-256 guarantees `cur = i * base` (`2..=15`) is never `O` or `±base`, so
+    // `tmp.z = 2 * sc.d * cur.z`; invert only `z_15` and walk `inv` backward via `fac`.
+    for i: u64 in 2..16 {
+        p256_pt_madd_neq(cur, base, mut tmp, mut sc)
+        fac[i - 2] = p256_fe_dbl(sc.d)
+        tab[i] = P256Aff { x: tmp.x, y: tmp.y }
+        p256_pt_copy_into(tmp, mut cur)
+    }
+    let inv: [u64; 4] = [0; 4]; p256_fe_inv_into(cur.z, mut inv)
+    for rev: u64 in 0..15 {
+        let i: u64 = 15 - rev
+        let zi2 = p256_fe_sq(inv)
+        tab[i].x = p256_fe_mul(tab[i].x, zi2)
+        tab[i].y = p256_fe_mul(tab[i].y, p256_fe_mul(zi2, inv))
+        if i >= 2 { inv = p256_fe_mul(inv, fac[i - 2]) }
+    }
+    let acc = p256_pt_inf()
+    let sum = p256_pt_inf()
+    let q = p256_aff_zero()
+    for step: u64 in 0..52 {
+        let s: u64 = 51 - step
+        let w: u64 = if s == 0 { (k6[0] << 1) & 0x3fu64 } else {
+            let bp = 5 * s - 1; let wi = bp >> 6; let bo = bp & 63
+            ((k6[wi] >> bo) | if bo > 58 && wi < 3 { k6[wi + 1] << (64 - bo) } else { 0u64 }) & 0x3fu64
+        }
+        let (digit, sign) = p256_booth5(w)
+        p256_select_aff_into(tab, digit, mut q)
+        q.y = p256_select4(sign, p256_fe_neg(q.y), q.y)
+        let nz: u64 = std.crypto.ct_is_zero_u64(digit) ^ 1u64
+        if step == 0 {
+            acc.x = p256_select4(nz, q.x, acc.x)
+            acc.y = p256_select4(nz, q.y, acc.y)
+            acc.z = p256_select4(nz, P256_ONE, acc.z)
+        } else {
+            p256_pt_dbl_scratch(acc, mut tmp, mut sc); p256_pt_dbl_scratch(tmp, mut acc, mut sc)
+            p256_pt_dbl_scratch(acc, mut tmp, mut sc); p256_pt_dbl_scratch(tmp, mut acc, mut sc)
+            p256_pt_dbl_scratch(acc, mut tmp, mut sc)
+            p256_pt_madd_neq(tmp, q, mut sum, mut sc)
+            p256_select_pt_into(nz, sum, tmp, mut acc)
+        }
+    }
+    p256_store_affine(acc, mut at)
+    ec_wipe_int(mut k6)
+    p256_wipe4(mut inv); p256_wipe_aff(mut base); p256_wipe_aff(mut q)
+    for i: u64 in 0..14 { p256_wipe4(mut fac[i]) }
+    for i: u64 in 0..16 { p256_wipe_aff(mut tab[i]) }
+    p256_wipe_pt(mut cur); p256_wipe_pt(mut tmp); p256_wipe_pt(mut sum); p256_wipe_pt(mut acc)
+    p256_wipe_scratch(mut sc)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn p256_n_red1(s0: u64, s1: u64, s2: u64, s3: u64) -> [u64; 4] {
+    let q: u64 = s0 * P256_N_INV0
+    let (_, r1, r2, r3, r4) = p256_mul_row(s0, s1, s2, s3, q, P256_N0, P256_N1, P256_N2, P256_N3)
+    [r1, r2, r3, r4]
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn p256_n_red4_add(l0: u64, l1: u64, l2: u64, l3: u64, l4: u64, l5: u64, l6: u64, l7: u64) -> [u64; 4] {
+    let u = p256_n_red1(l0, l1, l2, l3)
+    u = p256_n_red1(u[0], u[1], u[2], u[3])
+    u = p256_n_red1(u[0], u[1], u[2], u[3])
+    u = p256_n_red1(u[0], u[1], u[2], u[3])
+    let (s0, c) = mont_adc2(l4, u[0], 0u64)
+    let (s1, c) = mont_adc2(l5, u[1], c)
+    let (s2, c) = mont_adc2(l6, u[2], c)
+    let (s3, c) = mont_adc2(l7, u[3], c)
+    p256_sub_cond(s0, s1, s2, s3, c, P256_N0, P256_N1, P256_N2, P256_N3)
+}
+
+/// Constant-time 4-limb Montgomery product `a * b / 2^256 mod n`. At least one operand `< n`.
+priv fn p256_n_mul(a: [u64; 4], b: [u64; 4]) -> [u64; 4] {
+    let b0 = b[0]; let b1 = b[1]; let b2 = b[2]; let b3 = b[3]
+    let (l0, t1, t2, t3, t4) = p256_mul_row(0, 0, 0, 0, a[0], b0, b1, b2, b3)
+    let (l1, t2, t3, t4, t5) = p256_mul_row(t1, t2, t3, t4, a[1], b0, b1, b2, b3)
+    let (l2, t3, t4, t5, t6) = p256_mul_row(t2, t3, t4, t5, a[2], b0, b1, b2, b3)
+    let (l3, l4, l5, l6, l7) = p256_mul_row(t3, t4, t5, t6, a[3], b0, b1, b2, b3)
+    p256_n_red4_add(l0, l1, l2, l3, l4, l5, l6, l7)
+}
+
+/// Constant-time 4-limb Montgomery squaring `a^2 / 2^256 mod n`.
+@inline(always)
+priv fn p256_n_sq(a: [u64; 4]) -> [u64; 4] {
+    let (l0, l1, l2, l3, l4, l5, l6, l7) = p256_sqr4(a)
+    p256_n_red4_add(l0, l1, l2, l3, l4, l5, l6, l7)
+}
+
+priv fn p256_n_sqn_into(mut out: [u64; 4], n: u64) {
+    let r = out; let rem = n
+    while rem >= 2u64 { r = p256_n_sq(p256_n_sq(r)); rem -= 2u64 }
+    if rem != 0u64 { r = p256_n_sq(r) }
+    out = r; p256_wipe4(mut r)
+}
+
+@inline(always)
+priv fn p256_n_add(a: [u64; 4], b: [u64; 4]) -> [u64; 4] {
+    let (s0, c) = mont_adc2(a[0], b[0], 0u64)
+    let (s1, c) = mont_adc2(a[1], b[1], c)
+    let (s2, c) = mont_adc2(a[2], b[2], c)
+    let (s3, c) = mont_adc2(a[3], b[3], c)
+    p256_sub_cond(s0, s1, s2, s3, c, P256_N0, P256_N1, P256_N2, P256_N3)
+}
+
+/// Computes `s = k^-1 * (e + r * d) mod n` for ECDSA P-256 signing, wiping secret temporaries.
+priv fn p256_scalar_sign(e6: [u64; 6], r6: [u64; 6], d: [u8; 32], k: [u8; 32], mut s_out: [u64; 6]) {
+    let dn6: [u64; 6] = [0; 6]
+    let kn6: [u64; 6] = [0; 6]
+    ec_int_load32(d, mut dn6)
+    ec_int_load32(k, mut kn6)
+    // Keep numerator ordinary: `rm = r*R`, `rd = Mont(rm, d) = r*d`, `sum = e + r*d < n`, and
+    // `kinv = k^-1*R`, so `Mont(kinv, sum) = k^-1*(e + r*d) mod n` directly (no e/d/s conversions).
+    let rm = p256_n_mul([r6[0], r6[1], r6[2], r6[3]], P256_N_RR)
+    let rd = p256_n_mul(rm, [dn6[0], dn6[1], dn6[2], dn6[3]])
+    let sum = p256_n_add([e6[0], e6[1], e6[2], e6[3]], rd)
+    let km = p256_n_mul([kn6[0], kn6[1], kn6[2], kn6[3]], P256_N_RR)
+    let kinv: [u64; 4] = [0; 4]
+    p256_n_inv(km, mut kinv)
+    let s = p256_n_mul(kinv, sum)
+    s_out = [s[0], s[1], s[2], s[3], 0, 0]
+    ec_wipe_int(mut dn6); ec_wipe_int(mut kn6)
+    p256_wipe4(mut rm); p256_wipe4(mut rd); p256_wipe4(mut km)
+    p256_wipe4(mut sum); p256_wipe4(mut kinv); p256_wipe4(mut s)
+}
+
+/// Constant-time modular inverse `a^(n - 2) mod n` in Montgomery form via fixed addition chain
+/// (253 squarings, 39 multiplies; indices depend only on the public curve order `n`).
+priv fn p256_n_inv(a: [u64; 4], mut out: [u64; 4]) {
+    let odd: [[u64; 4]; 8] = [[0; 4]; 8]
+    let a2 = p256_n_sq(a)
+    odd[0] = a
+    for i: u64 in 1..8 { odd[i] = p256_n_mul(odd[i - 1], a2) }
+    let sq = odd[7]; p256_n_sqn_into(mut sq, 4); let f8 = p256_n_mul(sq, odd[7])
+    sq = f8; p256_n_sqn_into(mut sq, 8); let f16 = p256_n_mul(sq, f8)
+    sq = f16; p256_n_sqn_into(mut sq, 16); let f32 = p256_n_mul(sq, f16)
+    sq = f32; p256_n_sqn_into(mut sq, 64); let t = p256_n_mul(sq, f32)
+    sq = t; p256_n_sqn_into(mut sq, 32); t = p256_n_mul(sq, f32)
+    for i: u64 in 0..27 {
+        sq = t; p256_n_sqn_into(mut sq, P256_N_INV_SQ[i].to_u64())
+        t = p256_n_mul(sq, odd[P256_N_INV_IX[i].to_u64()])
+    }
+    out = t
+    p256_wipe4(mut sq); p256_wipe4(mut a2); p256_wipe4(mut f8)
+    p256_wipe4(mut f16); p256_wipe4(mut f32); p256_wipe4(mut t)
+    for i: u64 in 0..8 { p256_wipe4(mut odd[i]) }
+}
+
+@inline(always)
+priv fn p256_fe_eq4(a: [u64; 4], b: [u64; 4]) -> bool {
+    ((a[0] ^ b[0]) | (a[1] ^ b[1]) | (a[2] ^ b[2]) | (a[3] ^ b[3])) == 0u64
+}
+
+/// Variable-time width-`w` NAF (`w in {5, 6}`) of a 256-bit public scalar. Returns length `<= 257`.
+priv fn p256_wnaf(k_in: [u64; 4], w: u64, mut out: [i8; 257]) -> u64 {
+    let k0 = k_in[0]; let k1 = k_in[1]; let k2 = k_in[2]; let k3 = k_in[3]; let k4: u64 = 0
+    let mask: u64 = (1u64 << w) - 1u64
+    let half: u64 = 1u64 << (w - 1)
+    let modu: u64 = 1u64 << w
+    let i: u64 = 0
+    while (k0 | k1 | k2 | k3 | k4) != 0u64 {
+        if (k0 & 1u64) != 0u64 {
+            let d: u64 = k0 & mask
+            if d >= half {
+                let add: u64 = modu - d
+                let (n0, c) = mont_adc2(k0, add, 0u64)
+                let (n1, c) = mont_adc2(k1, 0u64, c)
+                let (n2, c) = mont_adc2(k2, 0u64, c)
+                let (n3, c) = mont_adc2(k3, 0u64, c)
+                k0 = n0; k1 = n1; k2 = n2; k3 = n3; k4 = k4.wrapping_add(c)
+                out[i] = (0i64 - add.to_i64()).to_i8()
+            } else {
+                k0 = k0.wrapping_sub(d)
+                out[i] = d.to_i8()
+            }
+        } else {
+            out[i] = 0i8
+        }
+        k0 = (k0 >> 1) | (k1 << 63); k1 = (k1 >> 1) | (k2 << 63)
+        k2 = (k2 >> 1) | (k3 << 63); k3 = (k3 >> 1) | (k4 << 63); k4 = k4 >> 1
+        i += 1
+    }
+    i
+}
+
+/// Variable-time binary extended GCD returning `s^-1 * 2^256 mod n` for public `1 <= s < n`.
+/// Do not call with secret scalars (used only by [[ec_p256_verify]]).
+@overflow(wrap)
+priv fn p256_n_inv_vt(s: [u64; 4]) -> [u64; 4] {
+    let u0 = s[0]; let u1 = s[1]; let u2 = s[2]; let u3 = s[3]
+    let ge_n: bool = if u3 != P256_N3 { u3 > P256_N3 } else if u2 != P256_N2 { u2 > P256_N2 } else if u1 != P256_N1 { u1 > P256_N1 } else { u0 >= P256_N0 }
+    if (u0 | u1 | u2 | u3) == 0u64 || ge_n { return [0u64; 4] }
+    let v0 = P256_N0; let v1 = P256_N1; let v2 = P256_N2; let v3 = P256_N3
+    let x0 = P256_N_ONE[0]; let x1 = P256_N_ONE[1]; let x2 = P256_N_ONE[2]; let x3 = P256_N_ONE[3]
+    let y0: u64 = 0u64; let y1: u64 = 0u64; let y2: u64 = 0u64; let y3: u64 = 0u64
+    while ((u0 ^ 1u64) | u1 | u2 | u3) != 0u64 && ((v0 ^ 1u64) | v1 | v2 | v3) != 0u64 {
+        while (u0 & 1u64) == 0u64 {
+            u0 = (u0 >> 1) | (u1 << 63); u1 = (u1 >> 1) | (u2 << 63); u2 = (u2 >> 1) | (u3 << 63); u3 = u3 >> 1
+            let xc: u64 = if (x0 & 1u64) != 0u64 {
+                let (a0, c) = mont_adc2(x0, P256_N0, 0u64)
+                let (a1, c) = mont_adc2(x1, P256_N1, c)
+                let (a2, c) = mont_adc2(x2, P256_N2, c)
+                let (a3, c) = mont_adc2(x3, P256_N3, c)
+                x0 = a0; x1 = a1; x2 = a2; x3 = a3; c
+            } else { 0u64 }
+            x0 = (x0 >> 1) | (x1 << 63); x1 = (x1 >> 1) | (x2 << 63); x2 = (x2 >> 1) | (x3 << 63); x3 = (x3 >> 1) | (xc << 63)
+        }
+        while (v0 & 1u64) == 0u64 {
+            v0 = (v0 >> 1) | (v1 << 63); v1 = (v1 >> 1) | (v2 << 63); v2 = (v2 >> 1) | (v3 << 63); v3 = v3 >> 1
+            let yc: u64 = if (y0 & 1u64) != 0u64 {
+                let (a0, c) = mont_adc2(y0, P256_N0, 0u64)
+                let (a1, c) = mont_adc2(y1, P256_N1, c)
+                let (a2, c) = mont_adc2(y2, P256_N2, c)
+                let (a3, c) = mont_adc2(y3, P256_N3, c)
+                y0 = a0; y1 = a1; y2 = a2; y3 = a3; c
+            } else { 0u64 }
+            y0 = (y0 >> 1) | (y1 << 63); y1 = (y1 >> 1) | (y2 << 63); y2 = (y2 >> 1) | (y3 << 63); y3 = (y3 >> 1) | (yc << 63)
+        }
+        let ge: bool = if u3 != v3 { u3 > v3 } else if u2 != v2 { u2 > v2 } else if u1 != v1 { u1 > v1 } else { u0 >= v0 }
+        if ge {
+            let (d0, b) = mont_sbb2(u0, v0, 0u64); let (d1, b) = mont_sbb2(u1, v1, b)
+            let (d2, b) = mont_sbb2(u2, v2, b); let (d3, _) = mont_sbb2(u3, v3, b)
+            u0 = d0; u1 = d1; u2 = d2; u3 = d3
+            let (r0, bw) = mont_sbb2(x0, y0, 0u64); let (r1, bw) = mont_sbb2(x1, y1, bw)
+            let (r2, bw) = mont_sbb2(x2, y2, bw); let (r3, bw) = mont_sbb2(x3, y3, bw)
+            if bw != 0u64 {
+                let (r0, c) = mont_adc2(r0, P256_N0, 0u64); let (r1, c) = mont_adc2(r1, P256_N1, c)
+                let (r2, c) = mont_adc2(r2, P256_N2, c); let (r3, _) = mont_adc2(r3, P256_N3, c)
+                x0 = r0; x1 = r1; x2 = r2; x3 = r3
+            } else {
+                x0 = r0; x1 = r1; x2 = r2; x3 = r3
+            }
+        } else {
+            let (d0, b) = mont_sbb2(v0, u0, 0u64); let (d1, b) = mont_sbb2(v1, u1, b)
+            let (d2, b) = mont_sbb2(v2, u2, b); let (d3, _) = mont_sbb2(v3, u3, b)
+            v0 = d0; v1 = d1; v2 = d2; v3 = d3
+            let (r0, bw) = mont_sbb2(y0, x0, 0u64); let (r1, bw) = mont_sbb2(y1, x1, bw)
+            let (r2, bw) = mont_sbb2(y2, x2, bw); let (r3, bw) = mont_sbb2(y3, x3, bw)
+            if bw != 0u64 {
+                let (r0, c) = mont_adc2(r0, P256_N0, 0u64); let (r1, c) = mont_adc2(r1, P256_N1, c)
+                let (r2, c) = mont_adc2(r2, P256_N2, c); let (r3, _) = mont_adc2(r3, P256_N3, c)
+                y0 = r0; y1 = r1; y2 = r2; y3 = r3
+            } else {
+                y0 = r0; y1 = r1; y2 = r2; y3 = r3
+            }
+        }
+    }
+    if ((u0 ^ 1u64) | u1 | u2 | u3) == 0u64 { [x0, x1, x2, x3] } else { [y0, y1, y2, y3] }
+}
+
+/// Variable-time ECDSA P-256 verification on validated public inputs: `e6 < n`, `1 <= r6, s6 < n`,
+/// and `q` a nonzero on-curve point in Montgomery form with `q.z == P256_ONE`.
+/// Uses Shamir's trick with 6-bit wNAF on `G` and 5-bit wNAF on `Q`, checking
+/// `X == r * Z^2 (mod p)` (plus `r + n` when `< p`) projectively without a final field inversion.
+priv fn ec_p256_verify(e6: [u64; 6], r6: [u64; 6], s6: [u64; 6], q: EcPoint) -> bool {
+    let e: [u64; 4] = [e6[0], e6[1], e6[2], e6[3]]
+    let r: [u64; 4] = [r6[0], r6[1], r6[2], r6[3]]
+    let w: [u64; 4] = p256_n_inv_vt([s6[0], s6[1], s6[2], s6[3]])
+    let u1 = p256_n_mul(e, w)
+    let u2 = p256_n_mul(r, w)
+
+    let naf1: [i8; 257] = [0i8; 257]
+    let naf2: [i8; 257] = [0i8; 257]
+    let n1 = p256_wnaf(u1, 6, mut naf1)
+    let n2 = p256_wnaf(u2, 5, mut naf2)
+    let top: u64 = if n1 > n2 { n1 } else { n2 }
+    if top == 0u64 { return false }
+
+    let qx: [[u64; 4]; 8] = [[0; 4]; 8]
+    let qy: [[u64; 4]; 8] = [[0; 4]; 8]
+    let qz: [[u64; 4]; 8] = [P256_ONE; 8]
+    let qz2: [[u64; 4]; 8] = [P256_ONE; 8]
+    let qz3: [[u64; 4]; 8] = [P256_ONE; 8]
+    let q1 = P256Pt { x: [q.x[0], q.x[1], q.x[2], q.x[3]], y: [q.y[0], q.y[1], q.y[2], q.y[3]], z: P256_ONE }
+    let q2 = p256_pt_inf(); let tmp = p256_pt_inf()
+    p256_pt_dbl(q1, mut q2)
+    let q2z2 = p256_fe_sq(q2.z); let q2z3 = p256_fe_mul(q2.z, q2z2)
+    for i: u64 in 0..8 {
+        qx[i] = q1.x; qy[i] = q1.y; qz[i] = q1.z
+        if i > 0 { let z2 = p256_fe_sq(q1.z); qz2[i] = z2; qz3[i] = p256_fe_mul(q1.z, z2) }
+        if i < 7 { p256_pt_add_z23_vt(q1, q2, q2z2, q2z3, mut tmp); p256_pt_copy_into(tmp, mut q1) }
+    }
+
+    let acc = p256_pt_inf()
+    let pt = p256_pt_inf()
+    for step: u64 in 0..top {
+        let i: u64 = top - 1 - step
+        if step > 0 { p256_pt_dbl(acc, mut tmp); p256_pt_copy_into(tmp, mut acc) }
+        let d1: i64 = naf1[i].to_i64()
+        if d1 != 0 {
+            let g = P256_GEN_ODD[(if d1 > 0 { d1 } else { 0i64 - d1 }).to_u64() >> 1]
+            let ga = if d1 > 0 { g } else { P256Aff { x: g.x, y: p256_fe_neg(g.y) } }
+            p256_pt_madd_vt(acc, ga, mut tmp); p256_pt_copy_into(tmp, mut acc)
+        }
+        let d2: i64 = naf2[i].to_i64()
+        if d2 != 0 {
+            let idx: u64 = (if d2 > 0 { d2 } else { 0i64 - d2 }).to_u64() >> 1
+            pt.x = qx[idx]; pt.y = if d2 > 0 { qy[idx] } else { p256_fe_neg(qy[idx]) }; pt.z = qz[idx]
+            p256_pt_add_z23_vt(acc, pt, qz2[idx], qz3[idx], mut tmp); p256_pt_copy_into(tmp, mut acc)
+        }
+    }
+    if (acc.z[0] | acc.z[1] | acc.z[2] | acc.z[3]) == 0u64 { return false }
+
+    // Compare `X / Z^2 == r (mod p)` via `X_raw == r * Z_raw^2 (mod p)`: `zz = Z_raw^2 * R`.
+    let zz = p256_fe_sq(acc.z)
+    let x_raw = p256_fe_mul_one(acc.x)
+    if p256_fe_eq4(x_raw, p256_fe_mul(r, zz)) { return true }
+    let (a0, c) = mont_adc2(r[0], P256_N0, 0u64); let (a1, c) = mont_adc2(r[1], P256_N1, c)
+    let (a2, c) = mont_adc2(r[2], P256_N2, c); let (a3, c) = mont_adc2(r[3], P256_N3, c)
+    if c == 0u64 {
+        let (_, b) = mont_sbb2(a0, P256_P0, 0u64); let (_, b) = mont_sbb2(a1, P256_P1, b)
+        let (_, b) = mont_sbb2(a2, P256_P2, b); let (_, b) = mont_sbb2(a3, P256_P3, b)
+        if b == 1u64 { return p256_fe_eq4(x_raw, p256_fe_mul([a0, a1, a2, a3], zz)) }
+    }
+    false
+}

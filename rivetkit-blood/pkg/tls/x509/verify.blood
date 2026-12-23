@@ -1,0 +1,772 @@
+/// EARLY PRE-ALPHA and UNAUDITED. Do not use in production.
+/// APIs will change.
+///
+/// X.509 signature algorithms, public keys and path validation (RFC 5280 §6) in the webpki
+/// profile: a bounded search from a leaf through its issuers to a trust anchor. Tests: x509_tests.blood.
+namespace tls
+
+/// A signature AlgorithmIdentifier (§4.1.1.2) as read: where the whole of it sits, since a
+/// certificate's two copies must be the same bytes, and the algorithm when it is one this
+/// package verifies.
+@derive(Copy)
+priv struct X509SigAlg { priv whole: std.bytes.Span, priv alg: Option<SigAlg> }
+
+/// Takes one signature AlgorithmIdentifier. Its parameters decide with its OID whether it is a
+/// `SigAlg`: NULL or absent for RSASSA-PKCS1-v1_5 (RFC 4055 §5), absent for ECDSA (RFC 5758
+/// §3.2) and Ed25519 (RFC 8410 §3), and for RSASSA-PSS what `x509_read_pss` takes.
+priv fn x509_read_sig_alg(mut r: DerReader, der: [u8]) -> X509SigAlg fails { BadDer } {
+    let item: DerItem = r.expect(der, DER_SEQUENCE)?
+    let fields: DerReader = r.enter(item)?
+    let oid: Option<X509Oid> = x509_oid(span_bytes(der, der_oid(der, fields.expect(der, DER_OID)?)?))
+    let params: Option<DerItem> = x509_read_params(mut fields, der)?
+    let alg: Option<SigAlg> = match oid {
+        .Some(X509Oid.Pkcs1 { hash }) => {
+            if x509_null_or_absent(params) { Option.Some { value: SigAlg.RsaPkcs1 { hash } } } else { Option.None }
+        }
+        .Some(X509Oid.Ecdsa { hash }) => {
+            if params is .None { Option.Some { value: SigAlg.Ecdsa { hash } } } else { Option.None }
+        }
+        .Some(X509Oid.Ed25519) => {
+            if params is .None { Option.Some(SigAlg.Ed25519) } else { Option.None }
+        }
+        .Some(X509Oid.Pkcs1Sha1) => {
+            if x509_null_or_absent(params) { Option.Some(SigAlg.RsaPkcs1Sha1) } else { Option.None }
+        }
+        .Some(X509Oid.EcdsaSha1) => {
+            if params is .None { Option.Some(SigAlg.EcdsaSha1) } else { Option.None }
+        }
+        .Some(X509Oid.RsaPss) => x509_read_pss(fields, der, params)?
+        _ => Option.None
+    }
+    X509SigAlg { whole: item.whole, alg }
+}
+
+/// The parameters of an AlgorithmIdentifier: the one value that may follow its OID, and
+/// nothing after it.
+priv fn x509_read_params(mut r: DerReader, der: [u8]) -> Option<DerItem> fails { BadDer } {
+    if r.done() { return .None }
+    let item: DerItem = r.next(der)?
+    r.finish()?
+    .Some(item)
+}
+
+/// Whether parameters are NULL or left out, which a reader takes alike where RFC 4055 says so.
+priv fn x509_null_or_absent(params: Option<DerItem>) -> bool {
+    match params {
+        .Some(value) => value.tag == DER_NULL && value.body.len == 0
+        .None => true
+    }
+}
+
+/// RSASSA-PSS-params (RFC 4055 §3.1) as the one `SigAlg` each hash has: that hash for the
+/// digest and for MGF1, a salt of its length and trailer field 1. A field left out is its
+/// default, SHA-1 or a 20-byte salt, so parameters that leave one of the first three out are
+/// no `SigAlg`, and nor are parameters left out whole.
+priv fn x509_read_pss(r: DerReader, der: [u8], params: Option<DerItem>) -> Option<SigAlg> fails { BadDer } {
+    let seq: DerItem = match params {
+        .Some(value) => value
+        .None => return .None
+    }
+    if seq.tag != DER_SEQUENCE { fail BadDer { at: seq.whole.off.to_u64() } }
+    let fields: DerReader = r.enter(seq)?
+    let digest: Option<HashAlg> = .None
+    if x509_next_is(fields, der, X509_PSS_HASH) {
+        let wrap: DerItem = fields.next(der)?
+        let inner: DerReader = fields.enter(wrap)?
+        digest = x509_read_hash(mut inner, der)?
+        inner.finish()?
+    }
+    let mask: Option<HashAlg> = .None
+    if x509_next_is(fields, der, X509_PSS_MGF) {
+        let wrap: DerItem = fields.next(der)?
+        let inner: DerReader = fields.enter(wrap)?
+        mask = x509_read_mgf1(mut inner, der)?
+        inner.finish()?
+    }
+    let salt: u64 = 20
+    if x509_next_is(fields, der, X509_PSS_SALT) {
+        let wrap: DerItem = fields.next(der)?
+        let inner: DerReader = fields.enter(wrap)?
+        salt = der_u64(der, inner.expect(der, DER_INTEGER)?)?
+        inner.finish()?
+    }
+    let trailer: u64 = 1
+    if x509_next_is(fields, der, X509_PSS_TRAILER) {
+        let wrap: DerItem = fields.next(der)?
+        let inner: DerReader = fields.enter(wrap)?
+        trailer = der_u64(der, inner.expect(der, DER_INTEGER)?)?
+        inner.finish()?
+        // DER leaves a default out (X.690 §11.5), and 1 is the only trailer field there is.
+        if trailer == 1 { fail BadDer { at: wrap.whole.off.to_u64() } }
+    }
+    fields.finish()?
+    if digest is .Some(hash) {
+        if mask is .Some(mgf) {
+            if hash == mgf && salt == hash.len() && trailer == 1 {
+                return .Some(SigAlg.RsaPss { hash })
+            }
+        }
+    }
+    .None
+}
+
+/// A HashAlgorithm (RFC 4055 §2.1) as one of the three SHA-2s, its parameters NULL or left out.
+priv fn x509_read_hash(mut r: DerReader, der: [u8]) -> Option<HashAlg> fails { BadDer } {
+    let item: DerItem = r.expect(der, DER_SEQUENCE)?
+    let fields: DerReader = r.enter(item)?
+    let oid: Option<X509Oid> = x509_oid(span_bytes(der, der_oid(der, fields.expect(der, DER_OID)?)?))
+    let params: Option<DerItem> = x509_read_params(mut fields, der)?
+    match oid {
+        .Some(X509Oid.Hash { hash }) => {
+            if x509_null_or_absent(params) { Option.Some(hash) } else { Option.None }
+        }
+        _ => Option.None
+    }
+}
+
+/// A MaskGenAlgorithm (RFC 4055 §2.2) as the hash MGF1 runs over; any other function is none.
+priv fn x509_read_mgf1(mut r: DerReader, der: [u8]) -> Option<HashAlg> fails { BadDer } {
+    let item: DerItem = r.expect(der, DER_SEQUENCE)?
+    let fields: DerReader = r.enter(item)?
+    let oid: Option<X509Oid> = x509_oid(span_bytes(der, der_oid(der, fields.expect(der, DER_OID)?)?))
+    if oid is .Some(X509Oid.Mgf1) {
+        let hash: Option<HashAlg> = x509_read_hash(mut fields, der)?
+        fields.finish()?
+        hash
+    } else {
+        let _params: Option<DerItem> = x509_read_params(mut fields, der)?
+        Option.None
+    }
+}
+/// The key of the SubjectPublicKeyInfo `spki` (§4.1.2.7), or `None` when it is not a
+/// `PublicKey`: an algorithm or curve with no variant, parameters its algorithm does not take
+/// (NULL for rsaEncryption, RFC 3279 §2.3.1; absent or RSASSA-PSS-params for id-RSASSA-PSS,
+/// RFC 4055 §3.1; a named curve for id-ecPublicKey, RFC 5480 §2.1.1; none for id-Ed25519,
+/// RFC 8410 §3), a BIT STRING with unused bits, or a key its arithmetic refuses.
+priv fn x509_read_key(r: DerReader, der: [u8], spki: DerItem, role: X509Role) -> Option<PublicKey> fails { BadDer } {
+    let fields: DerReader = r.enter(spki)?
+    let alg_item: DerItem = fields.expect(der, DER_SEQUENCE)?
+    let bits: DerBits = der_bits(der, fields.expect(der, DER_BIT_STRING)?)?
+    fields.finish()?
+    let alg: DerReader = fields.enter(alg_item)?
+    let oid: Option<X509Oid> = x509_oid(span_bytes(der, der_oid(der, alg.expect(der, DER_OID)?)?))
+    let params: Option<DerItem> = x509_read_params(mut alg, der)?
+    if bits.unused != 0 { return .None }
+    match oid {
+        .Some(X509Oid.RsaEncryption) => {
+            if params is Option.Some && x509_null_or_absent(params) {
+                x509_read_rsa_key(fields, der, bits.bytes, RsaForm.Rsae, role)?
+            } else {
+                Option.None
+            }
+        }
+        .Some(X509Oid.RsaPss) => {
+            match params {
+                .None => x509_read_rsa_key(fields, der, bits.bytes, RsaForm.Pss, role)?
+                .Some(_) => {
+                    match x509_read_pss(fields, der, params)? {
+                        .Some(SigAlg.RsaPss { hash }) => x509_read_rsa_key(fields, der, bits.bytes, RsaForm.PssFixed { hash }, role)?
+                        _ => Option.None
+                    }
+                }
+            }
+        }
+        .Some(X509Oid.EcPublicKey) => x509_read_ec_key(der, params, bits.bytes)?
+        .Some(X509Oid.Ed25519) => {
+            if params is .None && bits.bytes.len == 32 {
+                Option.Some { value: PublicKey.Ed25519 { key: bits.bytes } }
+            } else {
+                Option.None
+            }
+        }
+        _ => Option.None
+    }
+}
+
+/// RSAPublicKey ::= SEQUENCE { modulus INTEGER, publicExponent INTEGER } (RFC 8017 §A.1.1), the
+/// DER a key's BIT STRING holds, as the key when `rsa_key_ok` (for `Peer`) or
+/// `rsa_anchor_key_ok` (for `Anchor`) takes it.
+priv fn x509_read_rsa_key(r: DerReader, der: [u8], bytes: std.bytes.Span, form: RsaForm, role: X509Role) -> Option<PublicKey> fails { BadDer } {
+    let outer: DerReader = r.over(bytes)?
+    let seq: DerItem = outer.expect(der, DER_SEQUENCE)?
+    outer.finish()?
+    let fields: DerReader = outer.enter(seq)?
+    let n: std.bytes.Span = der_uint(der, fields.expect(der, DER_INTEGER)?)?
+    let e: std.bytes.Span = der_uint(der, fields.expect(der, DER_INTEGER)?)?
+    fields.finish()?
+    let ok: bool = rsa_cert_key_ok(span_bytes(der, n), span_bytes(der, e), role is X509Role.Anchor)
+    if ok {
+        Option.Some { value: PublicKey.Rsa { n, e, form } }
+    } else {
+        Option.None
+    }
+}
+
+/// An id-ecPublicKey key: `point` on the curve its parameters name, when that is one of the
+/// two this package has and the point is on it. Explicit curve parameters are no named curve.
+priv fn x509_read_ec_key(der: [u8], params: Option<DerItem>, point: std.bytes.Span) -> Option<PublicKey> fails { BadDer } {
+    let named: DerItem = match params {
+        .Some(value) => value
+        .None => return .None
+    }
+    if named.tag != DER_OID { return .None }
+    match x509_oid(span_bytes(der, der_oid(der, named)?)) {
+        .Some(X509Oid.NamedCurve { curve }) => {
+            if !ec_point_valid(curve, span_bytes(der, point)) { return .None }
+            match curve {
+                Curve.P256 => Option.Some { value: PublicKey.P256 { point } }
+                Curve.P384 => Option.Some { value: PublicKey.P384 { point } }
+            }
+        }
+        _ => Option.None
+    }
+}
+priv fn x509_span_in_bounds(s: std.bytes.Span, len: u64) -> bool {
+    let off: u64 = s.off.to_u64()
+    let sl: u64 = s.len.to_u64()
+    off <= len && sl <= len - off
+}
+
+priv fn x509_key_in_bounds(key: PublicKey, len: u64) -> bool {
+    match key {
+        PublicKey.Rsa { n, e, .. } => x509_span_in_bounds(n, len) && x509_span_in_bounds(e, len)
+        PublicKey.P256 { point } => x509_span_in_bounds(point, len)
+        PublicKey.P384 { point } => x509_span_in_bounds(point, len)
+        PublicKey.Ed25519 { key: raw } => x509_span_in_bounds(raw, len)
+    }
+}
+
+/// Verifies `sig` over `msg` under `key`, whose ranges are ranges of `key_src`: hashes `msg`
+/// with the algorithm's digest and calls `rsa_pkcs1_verify`, `rsa_pss_verify`, `ecdsa_verify`
+/// or `std.crypto.ed25519_verify`. A key of the wrong kind for `alg` fails like a wrong
+/// signature: an RSA key under ECDSA, a P-256 key under RSASSA-PSS, and an `RsaForm.Pss` key
+/// under anything but `SigAlg.RsaPss` (RFC 4055 §1.2). Certificates and CertificateVerify both
+/// come through here.
+pub fn verify_signature(alg: SigAlg, key: PublicKey, key_src: [u8], msg: [u8], sig: [u8]) fails { BadSignature } {
+    if !x509_key_in_bounds(key, key_src.len) { fail BadSignature {} }
+    let digest_ready: bool = false
+    let digest_buf: [u8; 64] = [0; 64]
+    defer zeroize_bytes(mut digest_buf)
+    x509_verify_sig_min(alg, key, key_src, RSA_MIN_E, msg, sig, mut digest_ready, mut digest_buf)?
+}
+
+/// Computes `hash(msg)` once into `buf[0..hash.len()]` (<= 64 B) when `ready` is false; callers must keep `(hash, msg)` fixed while `ready` is true.
+@inline
+priv fn x509_fill_digest(hash: HashAlg, msg: [u8], mut ready: bool, mut buf: [u8; 64]) {
+    if !ready { hash_into(hash, msg, mut buf[0..hash.len()]); ready = true }
+}
+
+priv fn x509_verify_sig_min(
+    alg: SigAlg, key: PublicKey, key_src: [u8], min_rsa_e: u64, msg: [u8], sig: [u8],
+    mut digest_ready: bool, mut digest_buf: [u8; 64],
+) fails { BadSignature } {
+    if !x509_fits(alg, key) { fail BadSignature {} }
+    match alg {
+        SigAlg.RsaPkcs1 { hash } => {
+            x509_fill_digest(hash, msg, mut digest_ready, mut digest_buf)
+            let digest: [u8] = digest_buf[0..hash.len()]
+            if key is PublicKey.Rsa { n, e, form: RsaForm.Rsae } {
+                rsa_pkcs1_verify_min(span_bytes(key_src, n), span_bytes(key_src, e), min_rsa_e, hash, digest, sig)?
+            } else {
+                fail BadSignature {}
+            }
+        }
+        SigAlg.RsaPss { hash } => {
+            x509_fill_digest(hash, msg, mut digest_ready, mut digest_buf)
+            let digest: [u8] = digest_buf[0..hash.len()]
+            if key is PublicKey.Rsa { n, e, .. } {
+                rsa_pss_verify_min(span_bytes(key_src, n), span_bytes(key_src, e), min_rsa_e, hash, digest, sig)?
+            } else {
+                fail BadSignature {}
+            }
+        }
+        SigAlg.Ecdsa { hash } => {
+            x509_fill_digest(hash, msg, mut digest_ready, mut digest_buf)
+            let digest: [u8] = digest_buf[0..hash.len()]
+            match key {
+                PublicKey.P256 { point } => ecdsa_verify(Curve.P256, span_bytes(key_src, point), digest, sig)?
+                PublicKey.P384 { point } => ecdsa_verify(Curve.P384, span_bytes(key_src, point), digest, sig)?
+                PublicKey.Rsa { .. } => fail BadSignature {}
+                PublicKey.Ed25519 { .. } => fail BadSignature {}
+            }
+        }
+        // SHA-1 verifies nowhere: `x509_fits` refused it above, and this arm is what a match
+        // on the type needs to say (RFC 5280 §6.1 takes an anchor's own signature unverified).
+        SigAlg.RsaPkcs1Sha1 => fail BadSignature {}
+        SigAlg.EcdsaSha1 => fail BadSignature {}
+        // Ed25519 signs the message itself, not a digest of it (RFC 8032 §5.1.6).
+        SigAlg.Ed25519 => {
+            if key is PublicKey.Ed25519 { key: raw } {
+                x509_ed25519(span_bytes(key_src, raw), msg, sig)?
+            } else {
+                fail BadSignature {}
+            }
+        }
+    }
+}
+
+/// Whether a key of this kind signs under `alg`: an `rsaEncryption` key under either RSA
+/// padding and an `id-RSASSA-PSS` key under PSS alone (RFC 4055 §1.2), either curve under ECDSA
+/// with any digest, an Ed25519 key under Ed25519. A SHA-1 signature fits no key, so a path never
+/// checks one: the only SHA-1 `SigAlg` is a trust anchor's own.
+priv fn x509_fits(alg: SigAlg, key: PublicKey) -> bool {
+    match alg {
+        SigAlg.RsaPkcs1 { .. } => key is PublicKey.Rsa { form: RsaForm.Rsae, .. }
+        SigAlg.RsaPss { hash } => {
+            match key {
+                PublicKey.Rsa { form: RsaForm.Rsae, .. } => true
+                PublicKey.Rsa { form: RsaForm.Pss, .. } => true
+                PublicKey.Rsa { form: RsaForm.PssFixed { hash: bound }, .. } => bound == hash
+                _ => false
+            }
+        }
+        SigAlg.Ecdsa { .. } => (key is PublicKey.P256) || (key is PublicKey.P384)
+        SigAlg.Ed25519 => key is PublicKey.Ed25519
+        SigAlg.RsaPkcs1Sha1 => false
+        SigAlg.EcdsaSha1 => false
+    }
+}
+
+/// Ed25519 (RFC 8032 §5.1.7) through `std.crypto`, which holds the key and the signature to
+/// their canonical encodings with zero heap allocation.
+priv fn x509_ed25519(key: [u8], msg: [u8], sig: [u8]) fails { BadSignature } {
+    if key.len != 32 || sig.len != 64 { fail BadSignature {} }
+    if !(std.crypto.ed25519_verify_bytes(array32(key), msg, sig) is std.crypto.SignatureCheck.Valid) { fail BadSignature {} }
+}
+
+/// A server path that verified: its leaf, parsed, and how many certificates the path holds
+/// below its anchor.
+@derive(Copy)
+pub struct Verified { pub leaf: Cert, pub chain_len: u8 }
+
+/// At most this many certificates sit between a leaf and its anchor, the leaf included.
+priv const X509_MAX_DEPTH: u8 = 8
+/// At most this many name-against-subtree comparisons (CVE-2023-0464, CVE-2024-0567).
+priv const X509_NAME_BUDGET: u64 = 1024
+/// At most this many signature checks in one search.
+priv const X509_SIGNATURE_BUDGET: u64 = 32
+
+/// Validates a server's certificate path (RFC 5280 §6.1) for `name` at `now` against `roots`.
+/// `certs` are ranges of `src`, each one certificate, the leaf first as Certificate sent them
+/// (RFC 8446 §4.4.2); the rest are candidates in any order, and extras are ignored. Every
+/// certificate the server sent is read by `Cert.parse`, so a SHA-1 signature there is refused
+/// (`UnsupportedSignature`) wherever it sits; an anchor was read by `Cert.parse_anchor`, and an
+/// anchor's own signature, SHA-1 or not, is never verified (§6.1).
+///
+/// The leaf is checked first, each failure at depth 0: `Cert.parse`; `CaAsLeaf` when it says
+/// cA; `NameConstraints` when it carries nameConstraints, which §4.2.1.10 confines to CA
+/// certificates; `KeyUsage` when keyUsage is present with keyCertSign, which needs cA
+/// (§4.2.1.3), or without digitalSignature; `ExtendedKeyUsage` when
+/// extKeyUsage lacks serverAuth, names anyExtendedKeyUsage, or is marked critical;
+/// `NotYetValid` or `Expired` against `now`, both
+/// ends of the validity inclusive (§4.1.2.5); `NameMismatch` unless a subjectAltName entry
+/// covers `name`
+/// (`dns_name_matches` for a `Dns` name against dNSName entries, an exact 4- or 16-byte
+/// iPAddress for an IP).
+///
+/// Then a path is searched depth first, an issuer being a candidate or an anchor whose subject
+/// equals the certificate's issuer byte for byte and whose key verifies its signature
+/// (`verify_signature`). Anchors are tried before candidates, candidates in the order sent; a
+/// certificate already on the path is never added again (so a loop ends), a candidate that
+/// breaks a rule is backed out of and the next tried, and the first path that reaches an anchor
+/// wins. An intermediate at depth d >= 1 must parse, be within its validity, say cA (`NotCa`,
+/// also when it has no basicConstraints), carry keyCertSign when keyUsage is present
+/// (`KeyUsage`), name serverAuth when extKeyUsage is present (`ExtendedKeyUsage`), and have a
+/// pathLenConstraint, when it has one, of at least the number of intermediates below it that are
+/// not self-issued (`PathLenExceeded`, §6.1.4(l)): a self-issued certificate, whose subject is
+/// its issuer byte for byte, is a CA renewing its own key and takes no place. A path holds at most
+/// `X509_MAX_DEPTH` certificates below its anchor: a candidate that would be one more is
+/// `ChainTooDeep`, at the depth it would have taken. On a trust anchor, `notAfter` (`Expired`),
+/// an explicit `extKeyUsage` lacking both `serverAuth` and `anyExtendedKeyUsage`
+/// (`ExtendedKeyUsage`), `pathLenConstraint` (`PathLenExceeded`, §6.1.2(k)), and
+/// `nameConstraints` are enforced, and so are `cA` (`NotCa`) and keyCertSign when keyUsage is
+/// present (`KeyUsage`) unless the anchor is the top of the path byte for byte, a pinned
+/// certificate that vouches only for itself; its signature and `notBefore` remain unchecked
+/// (RFC 5280 §6.1).
+///
+/// Every nameConstraints on the path, the anchor's included, binds every certificate below it
+/// (§4.2.1.10): each entry of its subjectAltName, and its subject, when that is not empty, as
+/// a directoryName. A self-issued intermediate is not bound (§6.1.3(b), (c)); the leaf always is. A name must fall in no excluded subtree of its form, and in a permitted one
+/// when the constraint permits any of its form; a form the constraint does not name is free.
+/// What falling in a subtree means, by form:
+///   dNSName: the subtree's labels end the name's, with zero or more labels added on the left,
+///   ASCII case aside. A subtree that begins with `.` needs at least one label added, as Go and
+///   OpenSSL read it, and an empty subtree holds every name. Under a constraint that names
+///   dNSName, a name that is no DNS name (an empty label, a byte that is not printable ASCII)
+///   is refused, and an excluded subtree `x.example.test` refuses the wildcard name `*.example.test` as well,
+///   which would answer for it, as Chromium reads it.
+///   iPAddress: the subtree is an address and a mask, 8 or 32 bytes in all, and holds an address
+///   of its own family that equals it under the mask. IPv4 and IPv6 are one form, so a
+///   constraint that permits one family only leaves every address of the other outside. An
+///   excluded IPv4 subtree also refuses an IPv4-mapped IPv6 address (`::ffff:0:0/96`, RFC 4291
+///   §2.5.5.2) whose embedded IPv4 address falls inside it.
+///   directoryName: the subtree's RDNs are the name's first RDNs (RFC 5280 §7.1): ATV `SET`s
+///   are compared unordered, and ASCII `UTF8String`/`PrintableString`/`IA5String` values are
+///   lowercased with leading/trailing whitespace trimmed and internal whitespace collapsed to one
+///   space, and a value of spaces only becomes one space. Non-ASCII values, values holding an
+///   ASCII control byte other than whitespace, and other string tags fail closed (matched under
+///   `excludedSubtrees`, exact DER under `permittedSubtrees`).
+///   Every other form (rfc822Name, uniformResourceIdentifier and the rest) is never compared: a
+///   certificate carrying a name of a form the constraint names, permitted or excluded, is
+///   refused.
+/// `NameConstraints` on a violation, at the depth of the certificate whose name it is. One
+/// comparison is one name against one subtree of its form: a name is compared with every
+/// excluded subtree, then with the permitted ones in the order written up to the first that
+/// holds it. More than `X509_NAME_BUDGET` comparisons in one call is `ConstraintBudget`, at
+/// the depth of the certificate being compared.
+///
+/// A certificate the OS distrusts (`TrustStore.insert_denied_der`, from `RootSource.Der.denied`) is
+/// refused wherever it would sit, matched on its exact DER bytes: as the leaf, before anything
+/// else is judged (`UnknownIssuer` at depth 0); as an intermediate or an anchor, which is
+/// backed out of like any other that breaks a rule (`UnknownIssuer` at the depth it would take),
+/// so a path through a certificate the OS has not distrusted can still verify.
+///
+/// When no path verifies, the failure is that of the deepest certificate reached, at its
+/// depth: `BadSignature` when an issuer with the right name did not verify it
+/// (`UnsupportedSignature` when that issuer's key is of no kind the certificate's algorithm
+/// signs with), `UnknownIssuer` when nothing off the path has that name, otherwise the rule the
+/// last candidate tried there broke. More than `X509_SIGNATURE_BUDGET` signature checks in one
+/// call is `SignatureBudget`, at the depth being searched.
+pub fn verify_server_chain(roots: TrustStore, src: [u8], certs: Vec<std.bytes.Span>, name: ServerName, now: std.time.Timestamp) -> Verified fails { CertRejected } {
+    if certs.is_empty() { fail CertRejected { fault: CertError.BadEncoding, depth: 0 } }
+    if certs[0].off.to_u64() + certs[0].len.to_u64() > src.len {
+        fail CertRejected { fault: CertError.BadEncoding, depth: 0 }
+    }
+    let when: i64 = x509_seconds(now)
+    let leaf_der: [u8] = span_bytes(src, certs[0])
+    if roots.is_denied(leaf_der) { fail CertRejected { fault: CertError.UnknownIssuer, depth: 0 } }
+    let leaf: Cert = Cert.parse(leaf_der)?
+    if x509_leaf_fault(leaf, when) is .Some(fault) { fail CertRejected { fault, depth: 0 } }
+    let covered: bool = try { x509_covers(leaf, leaf_der, name)? } catch { BadDer { .. } => fail CertRejected { fault: CertError.BadEncoding, depth: 0 } }
+    if !covered { fail CertRejected { fault: CertError.NameMismatch, depth: 0 } }
+    let sent: Vec<X509Sent> = Vec.with_capacity<X509Sent>(certs.len() - 1)
+    for i in 1..certs.len() { sent.push(x509_sent(src, certs[i])) }
+    let path: Vec<X509Link> = [X509Link { at: certs[0], cert: leaf }]
+    let search: X509Search = X509Search { signatures: 0, comparisons: 0, reach: 0, worst: CertRejected { fault: CertError.UnknownIssuer, depth: 0 } }
+    if !x509_climb(roots, src, sent, when, mut path, mut search)? { fail search.worst }
+    Verified { leaf, chain_len: path.len().to_u8() }
+}
+
+/// A certificate on the path being built: where it sits in the bytes the server sent, and what
+/// it parsed to. Its ranges are ranges of its own bytes.
+@derive(Copy)
+priv struct X509Link { priv at: std.bytes.Span, priv cert: Cert }
+
+/// A certificate the server sent after its leaf, read once before the search.
+@derive(Copy)
+priv enum X509Sent {
+    /// One that can be an issuer.
+    Usable { link: X509Link }
+    /// Well formed, and refused by `Cert.parse` with `fault`: it has a name and can issue nothing.
+    Refused { at: std.bytes.Span, subject: std.bytes.Span, fault: CertError }
+    /// Not a certificate: it has no name, so it is an extra like any other.
+    Unreadable
+}
+
+/// What one `verify_server_chain` has spent, and the failure it reports if no path verifies.
+@derive(Copy)
+priv struct X509Search {
+    priv signatures: u64
+    priv comparisons: u64
+    /// How many certificates above the leaf the search stood when it met `worst`. It starts
+    /// as the failure of a search that finds nothing.
+    priv reach: u8
+    priv worst: CertRejected
+}
+
+/// `now` in whole Unix seconds, rounded down: a validity is told in seconds (§4.1.2.5).
+priv fn x509_seconds(now: std.time.Timestamp) -> i64 {
+    let whole: i64 = now.ns / 1000000000
+    if now.ns % 1000000000 < 0 { whole - 1 } else { whole }
+}
+
+/// Why `cert` is not valid at `when`, both ends of its validity inclusive.
+priv fn x509_out_of_date(cert: Cert, when: i64) -> Option<CertError> {
+    if when < cert.not_before {
+        Option.Some(CertError.NotYetValid)
+    } else if when > cert.not_after {
+        Option.Some(CertError.Expired)
+    } else {
+        Option.None
+    }
+}
+
+/// The first rule a leaf breaks, its names aside, in the order `verify_server_chain` lists them.
+priv fn x509_leaf_fault(leaf: Cert, when: i64) -> Option<CertError> {
+    if x509_leaf_policy(leaf) is .Some(fault) { return .Some(fault) }
+    x509_out_of_date(leaf, when)
+}
+
+/// Usage policy shared with static server configuration, which has no validation clock.
+priv fn x509_leaf_policy(leaf: Cert) -> Option<CertError> {
+    if leaf.ca { return .Some(CertError.CaAsLeaf) }
+    // §4.2.1.10 confines nameConstraints to CA certificates.
+    if leaf.name_constraints is Option.Some { return .Some(CertError.NameConstraints) }
+    if leaf.key_usage is .Some(usage) {
+        // §4.2.1.3: keyCertSign may be asserted only beside cA, which a leaf does not say.
+        if usage.key_cert_sign || !usage.digital_signature { return .Some(.KeyUsage) }
+    }
+    if leaf.eku is .Some(eku) {
+        if !eku.server_auth || eku.any_eku || leaf.eku_critical { return .Some(CertError.ExtendedKeyUsage) }
+    }
+    .None
+}
+
+/// How many intermediates on `path` below the issuer being checked are not self-issued: what an
+/// issuer's or trust anchor's `pathLenConstraint` bounds (RFC 5280 §6.1.2(k), §6.1.4(l)).
+priv fn x509_counted_intermediates(src: [u8], path: Vec<X509Link>) -> u8 {
+    let counted: u8 = 0
+    for i in 1..path.len() {
+        if !x509_self_issued(path[i].cert, span_bytes(src, path[i].at)) { counted = counted + 1 }
+    }
+    counted
+}
+
+/// Whether a trust anchor is explicitly expired at `when`, carries an `extKeyUsage` that names
+/// neither `serverAuth` nor `anyExtendedKeyUsage`, or carries a `pathLenConstraint` smaller than
+/// `counted` non-self-issued intermediates below it (RFC 5280 §6.1.2(k), §6.2). Unless
+/// `pinned`, the anchor issues the certificate above it, so it must also say cA (`NotCa`) and,
+/// when keyUsage is present, carry keyCertSign (`KeyUsage`): a trusted leaf vouches only for
+/// itself. Absent EKU and `notBefore` remain optional on trust anchors (RFC 5280 §6.1).
+priv fn x509_anchor_fault(cert: Cert, counted: u8, when: i64, pinned: bool) -> Option<CertError> {
+    if when > cert.not_after { return .Some(CertError.Expired) }
+    if !pinned {
+        if !cert.ca { return .Some(CertError.NotCa) }
+        if cert.key_usage is .Some(usage) {
+            if !usage.key_cert_sign { return .Some(CertError.KeyUsage) }
+        }
+    }
+    if cert.eku is .Some(eku) {
+        if !eku.server_auth && !eku.any_eku { return .Some(CertError.ExtendedKeyUsage) }
+    }
+    if cert.path_len is .Some(len) {
+        if len < counted { return .Some(CertError.PathLenExceeded) }
+    }
+    .None
+}
+
+/// The first rule `cert` breaks as an issuer, in the order `verify_server_chain` lists them.
+/// `counted` is how many intermediates below it are not self-issued: what its pathLenConstraint
+/// bounds (§6.1.4(l)).
+priv fn x509_issuer_fault(cert: Cert, counted: u8, when: i64) -> Option<CertError> {
+    if x509_out_of_date(cert, when) is .Some(fault) { return .Some(fault) }
+    x509_issuer_policy(cert, counted)
+}
+
+priv fn x509_issuer_policy(cert: Cert, counted: u8) -> Option<CertError> {
+    if !cert.ca { return .Some(CertError.NotCa) }
+    if cert.key_usage is .Some(usage) {
+        if !usage.key_cert_sign { return .Some(CertError.KeyUsage) }
+    }
+    if cert.eku is .Some(eku) {
+        if !eku.server_auth { return .Some(CertError.ExtendedKeyUsage) }
+    }
+    if cert.path_len is .Some(len) {
+        if len < counted { return .Some(CertError.PathLenExceeded) }
+    }
+    .None
+}
+
+/// Whether a subjectAltName entry of `cert`, whose bytes are `der`, covers `name`. A certificate
+/// with no subjectAltName covers nothing: its common name is never read. Propagates `BadDer` if
+/// the SAN span fails to decode rather than masking corruption as a name mismatch.
+priv fn x509_covers(cert: Cert, der: [u8], name: ServerName) -> bool fails { BadDer } {
+    match cert.san { .Some(value) => x509_san_covers(der, value, name)?, .None => false }
+}
+
+priv fn x509_san_covers(der: [u8], san: std.bytes.Span, name: ServerName) -> bool fails { BadDer } {
+    let top: DerReader = DerReader.new(der)
+    let entries: DerReader = top.over(san)?
+    while !entries.done() {
+        let entry: DerItem = entries.next(der)?
+        let body: [u8] = span_bytes(der, entry.body)
+        let covers: bool = match name {
+            ServerName.Dns { name: host } => entry.tag == X509_NAME_DNS && dns_name_matches(body, host)
+            ServerName.Ip4 { addr } => entry.tag == X509_NAME_IP && body.len == 4 && be32(body, 0) == addr
+            ServerName.Ip6 { hi, lo } => entry.tag == X509_NAME_IP && body.len == 16 && be64(body, 0) == hi && be64(body, 8) == lo
+        }
+        if covers { return true }
+    }
+    false
+}
+
+/// Best-effort TLV walk to extract `TBSCertificate.subject` from a certificate that failed strict
+/// `x509_read`, so a malformed intermediate whose `subject` matches the issuer wanted on the path
+/// reports `CertError.BadEncoding` at its depth rather than being masked as `UnknownIssuer`.
+priv fn x509_peek_subject(der: [u8]) -> Option<std.bytes.Span> {
+    if der.len > 0xffffffff { return .None }
+    try {
+        let top: DerReader = DerReader.new(der)
+        let whole: DerItem = top.expect(der, DER_SEQUENCE)?
+        let outer: DerReader = top.enter(whole)?
+        let tbs_item: DerItem = outer.expect(der, DER_SEQUENCE)?
+        let tbs: DerReader = outer.enter(tbs_item)?
+        if x509_next_is(tbs, der, X509_VERSION) {
+            let _v: DerItem = tbs.next(der)?
+        }
+        let _serial: DerItem = tbs.expect(der, DER_INTEGER)?
+        let _sig: DerItem = tbs.expect(der, DER_SEQUENCE)?
+        let _issuer: DerItem = tbs.expect(der, DER_SEQUENCE)?
+        let _validity: DerItem = tbs.expect(der, DER_SEQUENCE)?
+        let subject: DerItem = tbs.expect(der, DER_SEQUENCE)?
+        Option.Some(subject.whole)
+    } catch { BadDer { .. } => Option.None }
+}
+
+/// Reads one certificate the server sent after its leaf.
+priv fn x509_sent(src: [u8], at: std.bytes.Span) -> X509Sent {
+    if at.off.to_u64() + at.len.to_u64() > src.len { return X509Sent.Unreadable }
+    let der: [u8] = span_bytes(src, at)
+    try {
+        match x509_read(der, X509Role.Peer)? {
+            X509Read.Usable { cert } => X509Sent.Usable { link: X509Link { at, cert } }
+            X509Read.Refused { subject, fault } => X509Sent.Refused { at, subject, fault }
+        }
+    } catch {
+        BadDer { .. } => match x509_peek_subject(der) {
+            .Some(subject) => X509Sent.Refused { at, subject, fault: CertError.BadEncoding }
+            .None => X509Sent.Unreadable
+        }
+    }
+}
+
+/// Records a failure met `reach` certificates above the leaf, to be reported at `depth`, unless
+/// the search has been deeper: of two failures at one reach the later stands.
+priv fn x509_note(mut search: X509Search, reach: u8, fault: CertError, depth: u8) {
+    if reach >= search.reach {
+        search.reach = reach
+        search.worst = CertRejected { fault, depth }
+    }
+}
+
+/// Looks for an issuer of the top of `path` and, through it, for an anchor: true when the path
+/// reached one, and then `path` is that path. Otherwise `path` is as it was and `search` holds
+/// why. The order tried and what is noted are `verify_server_chain`'s.
+priv fn x509_climb(roots: TrustStore, src: [u8], sent: Vec<X509Sent>, when: i64, mut path: Vec<X509Link>, mut search: X509Search) -> bool fails { CertRejected } {
+    let depth: u8 = (path.len() - 1).to_u8()
+    let top: X509Link = path[path.len() - 1]
+    let wanted: [u8] = span_bytes(span_bytes(src, top.at), top.cert.issuer)
+    let named: bool = false
+    let counted_for_anchor: u8 = x509_counted_intermediates(src, path)
+    let top_der: [u8] = span_bytes(src, top.at)
+    let tbs_ready: bool = false
+    let tbs_buf: [u8; 64] = [0; 64]
+    for anchor in roots.anchors {
+        let der: [u8] = anchor.der.view_of()
+        // An anchor that is the top of the path byte for byte is a pinned certificate and issues nothing.
+        let pinned: bool = depth == 0 && std.bytes.eq(top_der, der)
+        if !pinned && !std.bytes.eq(span_bytes(der, anchor.cert.subject), wanted) { continue }
+        named = true
+        if roots.is_denied(der) {
+            x509_note(mut search, depth + 1, CertError.UnknownIssuer, depth + 1)
+            continue
+        }
+        if x509_anchor_fault(anchor.cert, counted_for_anchor, when, pinned) is .Some(fault) {
+            x509_note(mut search, depth + 1, fault, depth + 1)
+            continue
+        }
+        if !pinned && !x509_signed_min(top, src, anchor.cert.key, der, RSA_ANCHOR_MIN_E, depth, mut tbs_ready, mut tbs_buf, mut search)? { continue }
+        let broken: Option<u8> = x509_constrained(anchor.cert, der, src, path, mut search)?
+        if broken is .Some(below) {
+            x509_note(mut search, depth + 1, CertError.NameConstraints, below)
+        } else {
+            return true
+        }
+    }
+    let has_unreadable: bool = false
+    for i in 0..sent.len() {
+        match sent[i] {
+            X509Sent.Usable { link } => {
+                let der: [u8] = span_bytes(src, link.at)
+                if std.bytes.eq(span_bytes(der, link.cert.subject), wanted) && !x509_on_path(src, path, der) {
+                    named = true
+                    if x509_try(roots, src, sent, when, link, mut tbs_ready, mut tbs_buf, mut path, mut search)? { return true }
+                }
+            }
+            X509Sent.Refused { at, subject, fault } => {
+                let der: [u8] = span_bytes(src, at)
+                if std.bytes.eq(span_bytes(der, subject), wanted) && !x509_on_path(src, path, der) {
+                    named = true
+                    x509_note(mut search, depth + 1, fault, depth + 1)
+                }
+            }
+            X509Sent.Unreadable => has_unreadable = true
+        }
+    }
+    if !named {
+        if has_unreadable {
+            x509_note(mut search, depth + 1, CertError.BadEncoding, depth + 1)
+        } else {
+            x509_note(mut search, depth, CertError.UnknownIssuer, depth)
+        }
+    }
+    false
+}
+
+/// Tries `issuer`, a candidate with the name wanted, one place above the top of `path`: it must
+/// fit in the path, keep an issuer's rules, verify the top's signature, and allow every name
+/// below it. Then the search goes on from it, and it is taken off again if that finds nothing.
+priv fn x509_try(roots: TrustStore, src: [u8], sent: Vec<X509Sent>, when: i64, issuer: X509Link, mut tbs_ready: bool, mut tbs_buf: [u8; 64], mut path: Vec<X509Link>, mut search: X509Search) -> bool fails { CertRejected } {
+    let depth: u8 = path.len().to_u8()
+    if path.len() >= X509_MAX_DEPTH.to_u64() {
+        x509_note(mut search, depth, CertError.ChainTooDeep, depth)
+        return false
+    }
+    let der: [u8] = span_bytes(src, issuer.at)
+    if roots.is_denied(der) {
+        x509_note(mut search, depth, CertError.UnknownIssuer, depth)
+        return false
+    }
+    let counted: u8 = x509_counted_intermediates(src, path)
+    if x509_issuer_fault(issuer.cert, counted, when) is .Some(fault) {
+        x509_note(mut search, depth, fault, depth)
+        return false
+    }
+    if !x509_signed(path[path.len() - 1], src, issuer.cert.key, der, depth - 1, mut tbs_ready, mut tbs_buf, mut search)? { return false }
+    let broken: Option<u8> = x509_constrained(issuer.cert, der, src, path, mut search)?
+    if broken is .Some(below) {
+        x509_note(mut search, depth, CertError.NameConstraints, below)
+        return false
+    }
+    path.push(issuer)
+    if x509_climb(roots, src, sent, when, mut path, mut search)? { return true }
+    path.truncate(path.len() - 1)
+    false
+}
+
+/// Whether `cert`, whose bytes are `der`, is self-issued: its subject and its issuer are the
+/// same name (§6.1), compared byte for byte as every name on a path is.
+priv fn x509_self_issued(cert: Cert, der: [u8]) -> bool {
+    std.bytes.eq(span_bytes(der, cert.subject), span_bytes(der, cert.issuer))
+}
+
+/// Whether the certificate `der` is on `path` already: the same bytes.
+priv fn x509_on_path(src: [u8], path: Vec<X509Link>, der: [u8]) -> bool {
+    for i in 0..path.len() {
+        if std.bytes.eq(span_bytes(src, path[i].at), der) { return true }
+    }
+    false
+}
+
+/// Whether `key`, whose ranges are ranges of `key_src`, signed the certificate `link`, which
+/// sits `depth` above the leaf. A key of no kind its algorithm signs with is told without a
+/// check; any other costs one of the signature budget. A failure is noted.
+priv fn x509_signed(link: X509Link, src: [u8], key: PublicKey, key_src: [u8], depth: u8, mut tbs_ready: bool, mut tbs_buf: [u8; 64], mut search: X509Search) -> bool fails { CertRejected } {
+    x509_signed_min(link, src, key, key_src, RSA_MIN_E, depth, mut tbs_ready, mut tbs_buf, mut search)?
+}
+
+priv fn x509_signed_min(link: X509Link, src: [u8], key: PublicKey, key_src: [u8], min_rsa_e: u64, depth: u8, mut tbs_ready: bool, mut tbs_buf: [u8; 64], mut search: X509Search) -> bool fails { CertRejected } {
+    if !x509_fits(link.cert.sig_alg, key) {
+        x509_note(mut search, depth, CertError.UnsupportedSignature, depth)
+        return false
+    }
+    if search.signatures == X509_SIGNATURE_BUDGET { fail CertRejected { fault: CertError.SignatureBudget, depth } }
+    search.signatures = search.signatures + 1
+    let der: [u8] = span_bytes(src, link.at)
+    let signed: bool = try {
+        x509_verify_sig_min(link.cert.sig_alg, key, key_src, min_rsa_e, span_bytes(der, link.cert.tbs), span_bytes(der, link.cert.signature), mut tbs_ready, mut tbs_buf)?
+        true
+    } catch { BadSignature { .. } => false }
+    if !signed { x509_note(mut search, depth, CertError.BadSignature, depth) }
+    signed
+}

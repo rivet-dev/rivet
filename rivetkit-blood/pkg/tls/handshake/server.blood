@@ -1,0 +1,559 @@
+/// EARLY PRE-ALPHA and UNAUDITED. Do not use in production.
+/// APIs will change.
+///
+/// The TLS 1.3 server state machine (RFC 8446 §A.2), sans-I/O and deterministic. A listener owns
+/// the signing key; each handshake borrows it and derives all ephemeral values from its seed.
+namespace tls
+
+priv fn srv_identity_name(name: str) -> bool {
+    if name.len == 0 || name.len > 253 || name.byte(name.len - 1) == '.' { return false }
+    let base: str = if name.starts_with("*.") { name[2..name.len] } else { name }
+    if name.starts_with("*.") && !base.contains(".") { return false }
+    try {
+        ServerName.parse(base)? is ServerName.Dns
+    } catch {
+        BadServerName { .. } => false
+    }
+}
+
+priv fn srv_validate_config(cfg: ServerConfig) fails { ServerConfigError } {
+    let identities: [ServerIdentity] = cfg.identities.view_linear()
+    if identities.len == 0 { fail ServerConfigError.EmptyChain }
+    for i in 0..identities.len {
+        let key = cfg_chain_key(identities[i].chain)?
+        if !identities[i].key.matches(key, identities[i].chain[0].view_of()) { fail ServerConfigError.KeyMismatch }
+        for name in identities[i].names {
+            if !srv_identity_name(name) { fail ServerConfigError.BadName }
+        }
+    }
+    if cfg.fallback is .Some(index) && index >= identities.len { fail ServerConfigError.BadFallback }
+    for proto in cfg.alpn {
+        if proto.len == 0 || proto.len > 255 { fail ServerConfigError.BadName }
+    }
+}
+
+priv fn srv_wipe_config(move cfg: ServerConfig) {
+    cfg.wipe()
+}
+
+priv fn srv_release_config(move cfg: std.sync.Shared<SharedServerConfig>) {
+    std.sync.Shared.release_with<SharedServerConfig>(move cfg, |move inner: SharedServerConfig| {
+        srv_wipe_shared_config(move inner)
+    })
+}
+
+/// Validates every identity, fallback and ALPN name before any handshake can encode them.
+pub fn TlsServer.from_config(move cfg: ServerConfig) -> TlsServer fails { ServerConfigError } {
+    try { srv_validate_config(cfg)? } catch {
+        err => {
+            srv_wipe_config(move cfg)
+            fail err
+        }
+    }
+    let shared: SharedServerConfig = srv_share_config(move cfg)
+    TlsServer { cfg: std.sync.Shared.new<SharedServerConfig>(move shared) }
+}
+
+priv fn srv_handshake(move cfg: std.sync.Shared<SharedServerConfig>, seed: [u8; 32]) -> ServerHandshake {
+    ServerHandshake { state: ServerHandshakeState.WaitClientHello { hello: ServerHello { cfg, seed, inbox: std.bytes.Bytes.new(), retry: Option.None, early_data: false, early_left: 0, idle: 0 } } }
+}
+
+/// Starts waiting for ClientHello. The caller supplies 32 fresh cryptographic random bytes.
+pub fn TlsServer.handshake(s: TlsServer, seed: [u8; 32]) -> ServerHandshake {
+    srv_handshake(std.sync.Shared.share<SharedServerConfig>(s.cfg), seed)
+}
+
+/// Releases a listener handle and wipes its long-term private keys once the last handle drops.
+pub fn TlsServer.close(move s: TlsServer) {
+    let TlsServer { cfg } = s
+    srv_release_config(move cfg)
+}
+
+@inline
+priv fn srv_end_hello(move h: ServerHello) {
+    zeroize_bytes(mut h.seed)
+    zeroize_buffer(mut h.inbox)
+    let ServerHello { cfg, .. } = h
+    srv_release_config(move cfg)
+}
+
+priv fn srv_wipe_flight(mut f: ServerFlight) {
+    f.transcript.zeroize()
+    f.read.retire()
+    zeroize_bytes(mut f.client_hs_secret)
+    zeroize_bytes(mut f.read_secret)
+    zeroize_bytes(mut f.write_secret)
+    zeroize_buffer(mut f.inbox)
+}
+
+priv fn srv_disarm_flight(move f: ServerFlight) {
+    let ServerFlight { transcript, read, .. } = f
+    tls.internal.disarm_sha2(move transcript)
+    tls.internal.disarm_half_conn(move read)
+}
+
+/// Ends an incomplete server handshake and reports what it awaited for Error.Truncated.
+/// Every state is wiped in this call's own slot before its linear guards are disarmed: the
+/// ClientHello wait's seed and inbox, and the Finished wait's secrets, read record key, transcript
+/// and inbox. End a server handshake that will not finish with this call; the in-place wipes it
+/// uses are private to the package (see `Secret32.wipe`).
+pub fn ServerHandshake.abort(move hs: ServerHandshake) -> Phase {
+    srv_abort(move hs)
+}
+
+/// Wipes the active state's inline secrets in this frame before moving/disarming it. A free
+/// function, like the client's `hs_abort`: it opens the linear state for `ServerHandshake.abort`.
+@inline
+priv fn srv_abort(move hs: ServerHandshake) -> Phase {
+    let ServerHandshake { state } = hs
+    match state {
+        ServerHandshakeState.WaitClientHello { hello } => {
+            zeroize_bytes(mut hello.seed)
+            zeroize_buffer(mut hello.inbox)
+            srv_end_hello(move hello)
+            Phase.ClientHello
+        }
+        ServerHandshakeState.WaitClientFinished { flight } => {
+            srv_wipe_flight(mut flight)
+            srv_disarm_flight(move flight)
+            Phase.Finished
+        }
+    }
+}
+
+/// A ServerHello.random is fresh seed output but must not accidentally carry a downgrade sentinel:
+/// this client, like other TLS 1.3 clients, would reject it (RFC 8446 §4.1.3).
+priv fn srv_random(seed: [u8; 32]) -> [u8; 32] {
+    loop (i: u64 = 0) {
+        let label: str = if i == 0 { "server random" } else { "server random $i" }
+        let random: [u8; 32] = seed_bytes(seed, label)
+        if !hs_downgraded(random, 0) && !hs_is_random(random, 0, HS_RETRY_RANDOM) { break random }
+        continue(i + 1)
+    }
+}
+
+/// Exact wire length of `EncryptedExtensions` (RFC 8446 §4.3.1): 1 type + 3 body length + 2
+/// extensions length, plus 4 for an echoed empty `server_name`, plus `7 + len` for ALPN
+/// (2 type + 2 extension_data length + 2 protocol_name_list length + 1 protocol length + `len`).
+priv fn srv_ee_len(sni_matched: bool, alpn: Option<str>) -> u64 {
+    let sni: u64 = if sni_matched { 4 } else { 0 }
+    let proto: u64 = match alpn { .Some(a) => 7 + a.len, .None => 0 }
+    6 + sni + proto
+}
+
+/// Exact upper-bound byte reservation for the server's protected handshake flight
+/// (`EncryptedExtensions` + `Certificate` + `CertificateVerify` + `Finished`) so `protected` does
+/// not reallocate and drop an unwiped copy of its plaintext bytes before `protected.zeroize()`.
+priv fn srv_protected_cap(sni_matched: bool, alpn: Option<str>, scheme: SigScheme, hash_len: u64, cert_count: u64, cert_bytes: u64) -> u64 {
+    let sig_cap: u64 = match scheme {
+        .RsaPssRsaeSha256 | .RsaPssRsaeSha384 | .RsaPssRsaeSha512 | .RsaPssPssSha256 | .RsaPssPssSha384 | .RsaPssPssSha512 => 520
+        .EcdsaP384Sha384 => 112
+        .EcdsaP256Sha256 => 80
+        .Ed25519 => 72
+    }
+    srv_ee_len(sni_matched, alpn) + 8 + cert_count * 5 + cert_bytes + sig_cap + 4 + hash_len
+}
+
+/// Builds and sends ServerHello..Finished, then returns the split-key state that awaits the
+/// client's Finished. All traffic secrets are derived over exactly the transcript RFC 8446 §7.1
+/// specifies; application secrets are fixed before the client's Finished joins the transcript.
+priv fn srv_start_flight(hello: ServerHello, client_msg: [u8], move ch: ServerClientHello, mut tx: std.bytes.Bytes) -> ServerFlight fails { RuleBroken } {
+    let suite = ch.suite
+    let group = ch.group
+    let offered = ch.share ?? fail RuleBroken { rule: .BadKeyShare }
+    let share = client_msg[offered.at..offered.end]
+    let private: [u8; 32] = [0; 32]
+    hs_private_into(hello.seed, group, .Server, mut private)
+    let public_buf: [u8; 65] = [0; 65]
+    let public_len: u64 = hs_share_into(private, group, mut public_buf)
+    let shared = Secret32.from_array([0u8; 32])
+    try {
+        hs_shared_into(mut private, group, share, mut shared)?
+    } catch {
+        err => {
+            shared.wipe()
+            fail err
+        }
+    }
+    let tx_mark: u64 = tx.len()
+    let session_len: u64 = hs_left(ch.session_id)
+    tx.reserve(RECORD_HEADER_LEN + 96 + session_len + group.share_len())
+    tx.push_byte(RecordKind.Handshake.code())
+    push_be16(mut tx, HS_LEGACY_VERSION)
+    let sh_body: u64 = hs_open_len(mut tx, 2)
+    srv_push_server_hello(ch, client_msg[ch.session_id.at..ch.session_id.end], srv_random(hello.seed), public_buf[0..public_len], mut tx)
+    if tx.len() - sh_body > RECORD_MAX_PLAIN {
+        tx.truncate(tx_mark)
+        shared.wipe()
+        fail RuleBroken { rule: Rule.InternalError }
+    }
+    hs_close_len(mut tx, sh_body, 2)
+    let transcript = Sha2.new(suite.hash())
+    if hello.retry is .Some(retry) { transcript.update(retry.prefix.view_of()) }
+    transcript.update(client_msg)
+    transcript.update(tx.view_of()[sh_body..tx.len()])
+    let schedule = KeySchedule.early(suite.hash())
+    hs_enter_handshake(mut schedule, mut shared)
+    shared.wipe()
+
+    let client_hs_secret: [u8; 48] = [0; 48]
+    let server_hs_secret: [u8; 48] = [0; 48]
+    hs_traffic(schedule, transcript, .Handshake, mut client_hs_secret, mut server_hs_secret)
+    let read = HalfConn.from_secret(suite, client_hs_secret[0..suite.hash().len()])
+    let write_hs = HalfConn.from_secret(suite, server_hs_secret[0..suite.hash().len()])
+    let ch_id: u64 = ch.identity
+    let ch_scheme: SigScheme = ch.scheme
+    let protected = std.bytes.Bytes.new()
+    std.sync.Shared.with<SharedServerConfig, ()>(hello.cfg, |cfg: SharedServerConfig| -> () {
+        let cert_bytes: u64 = 0
+        for cert in cfg.identities[ch_id].chain { cert_bytes += cert.len() }
+        protected.reserve(srv_protected_cap(ch.sni_matched, ch.alpn, ch_scheme, suite.hash().len(), cfg.identities[ch_id].chain.len(), cert_bytes))
+        srv_push_encrypted_extensions(ch.sni_matched, ch.alpn, mut protected)
+        srv_push_certificate(cfg, ch_id, mut protected)
+    })
+    transcript.update(protected.view_of())
+    let mark: u64 = protected.len()
+    let signed_buf: [u8; 162] = [0; 162]
+    defer zeroize_bytes(mut signed_buf)
+    let dlen: u64 = transcript.alg().len()
+    let digest: [u8; 64] = [0; 64]
+    defer zeroize_bytes(mut digest)
+    transcript.finish_into(mut digest[0..dlen])
+    let slen: u64 = certificate_verify_input_into(VerifySide.Server, digest[0..dlen], mut signed_buf)
+    let sign_seed: [u8; 32] = hello.seed
+    let sign_ok: bool = std.sync.Shared.with<SharedServerConfig, bool>(hello.cfg, |cfg: SharedServerConfig| -> bool {
+        try {
+            srv_push_certificate_verify_signed(cfg, ch_id, ch_scheme, signed_buf[0..slen], sign_seed, mut protected)?
+            true
+        } catch {
+            BadSignature { .. } => false
+        }
+    })
+    zeroize_bytes(mut sign_seed)
+    if !sign_ok {
+        tx.truncate(tx_mark)
+        protected.zeroize()
+        zeroize_bytes(mut client_hs_secret)
+        zeroize_bytes(mut server_hs_secret)
+        transcript.zeroize()
+        tls.internal.disarm_sha2(move transcript)
+        read.retire()
+        tls.internal.disarm_half_conn(move read)
+        write_hs.retire()
+        tls.internal.disarm_half_conn(move write_hs)
+        hs_wipe_schedule(mut schedule)
+        hs_disarm_schedule(move schedule)
+        fail RuleBroken { rule: Rule.InternalError }
+    }
+    transcript.update(protected.view_of()[mark..protected.len()])
+    let finished: [u8; 52] = [0; 52]
+    let len = hs_finished(transcript, server_hs_secret, mut finished)
+    protected.push_bytes(finished[0..len])
+    transcript.update(finished[0..len])
+    zeroize_bytes(mut finished)
+    zeroize_bytes(mut server_hs_secret)
+    let ccs_len: u64 = if hello.retry is .None && session_len > 0 { RECORD_HEADER_LEN + 1 } else { 0 }
+    if protected.len() > 0 {
+        let recs: u64 = 1 + (protected.len() - 1) / RECORD_MAX_PLAIN
+        tx.reserve(ccs_len + protected.len() + recs * RECORD_OVERHEAD)
+    }
+    if ccs_len > 0 { push_dummy_ccs(mut tx) }
+    srv_seal_flight(mut write_hs, protected.view_of(), mut tx)
+    protected.zeroize()
+    write_hs.retire()
+    tls.internal.disarm_half_conn(move write_hs)
+
+    schedule.enter_master()
+    let read_secret: [u8; 48] = [0; 48]
+    let write_secret: [u8; 48] = [0; 48]
+    hs_traffic(schedule, transcript, .Application, mut read_secret, mut write_secret)
+    hs_wipe_schedule(mut schedule)
+    hs_disarm_schedule(move schedule)
+    let flight = ServerFlight {
+        suite, group, transcript, read, client_hs_secret, read_secret, write_secret,
+        inbox: std.bytes.Bytes.new(), idle: 0, alpn: ch.alpn, early_data: ch.early_data, early_left: if ch.early_data { RECORD_MAX_PLAIN } else { 0 },
+    }
+    zeroize_bytes(mut read_secret)
+    zeroize_bytes(mut write_secret)
+    zeroize_bytes(mut client_hs_secret)
+    flight
+}
+
+/// Seals a protected flight without ever exceeding TLSPlaintext's 2^14-byte record limit.
+priv fn srv_seal_flight(mut write: HalfConn, content: [u8], mut tx: std.bytes.Bytes) {
+    loop (off: u64 = 0) {
+        if off >= content.len { break () }
+        let n: u64 = if content.len - off > RECORD_MAX_PLAIN { RECORD_MAX_PLAIN } else { content.len - off }
+        write.seal(RecordKind.Handshake, content[off..off + n], mut tx)
+        continue(off + n)
+    }
+}
+
+priv enum SrvHelloTook {
+    Partial
+    More { len: u64 }
+    Keyed { len: u64, flight: ServerFlight }
+    Stop { error: Error }
+}
+
+/// Builds the RFC 8446 §4.4.1 `message_hash || HelloRetryRequest` synthetic transcript prefix
+/// directly in an exact-sized `Vec<u8>` so a padded CH1 is neither copied nor kept alive via spare capacity.
+priv fn srv_retry_prefix(hash: HashAlg, first: [u8], retry: [u8]) -> Vec<u8> {
+    let n: u64 = hash.len()
+    let digest: [u8; 64] = [0; 64]
+    defer zeroize_bytes(mut digest)
+    hash_into(hash, first, mut digest[0..n])
+    let out = std.bytes.Bytes.with_capacity(4 + n + retry.len)
+    hs_push_retry_frame(digest[0..n], retry, mut out)
+    out.into_vec()
+}
+
+/// Consumes at most the front record while ClientHello is awaited.
+priv fn srv_hello_record(mut hello: ServerHello, rx: [u8], mut tx: std.bytes.Bytes) -> SrvHelloTook {
+    try {
+        match record_frame(rx)? {
+            Frame.Partial => SrvHelloTook.Partial
+            Frame.Whole { kind, len } => {
+                let total: u64 = RECORD_HEADER_LEN + len
+                match kind {
+                    RecordKind.Alert => {
+                        if hello.inbox.len() != 0 { fail RuleBroken { rule: Rule.UnexpectedMessage } }
+                        let code: u8 = hs_alert_code(rx[RECORD_HEADER_LEN..total])?
+                        SrvHelloTook.Stop { error: Error.Alert { code, at: Phase.ClientHello } }
+                    }
+                    RecordKind.Handshake => {
+                        let rec_body: [u8] = rx[RECORD_HEADER_LEN..total]
+                        let direct: bool = hello.inbox.len() == 0
+                        let src: [u8] = if direct { rec_body } else { hello.inbox.push_bytes(rec_body); hello.inbox.view_of() }
+                        if src[0] != HS_CLIENT_HELLO { fail RuleBroken { rule: Rule.UnexpectedMessage } }
+                        match handshake_ready(src)? {
+                            .None => {
+                                if direct { hello.inbox.push_bytes(rec_body) }
+                                SrvHelloTook.More { len: total }
+                            }
+                            .Some(message_len) => {
+                                if message_len != src.len { fail RuleBroken { rule: Rule.UnexpectedMessage } }
+                                let ch_res: Result<ServerClientHello, RuleBroken> = std.sync.Shared.with<SharedServerConfig, Result<ServerClientHello, RuleBroken>>(hello.cfg, |cfg: SharedServerConfig| -> Result<ServerClientHello, RuleBroken> {
+                                    try { Result<ServerClientHello, RuleBroken>.Ok { value: srv_read_client_hello(cfg, src, hello.retry)? } } catch { err => Result<ServerClientHello, RuleBroken>.Err { error: err } }
+                                })
+                                let ch: ServerClientHello = match ch_res {
+                                    .Ok(value) => value
+                                    .Err(error) => fail error
+                                }
+                                if ch.share is .None {
+                                    let session_len: u64 = hs_left(ch.session_id)
+                                    let tx_mark: u64 = tx.len()
+                                    tx.reserve(RECORD_HEADER_LEN + 64 + session_len)
+                                    tx.push_byte(RecordKind.Handshake.code())
+                                    push_be16(mut tx, HS_LEGACY_VERSION)
+                                    let hrr_body: u64 = hs_open_len(mut tx, 2)
+                                    srv_push_retry(ch, src[ch.session_id.at..ch.session_id.end], mut tx)
+                                    let hrr_end: u64 = tx.len()
+                                    if hrr_end - hrr_body > RECORD_MAX_PLAIN {
+                                        tx.truncate(tx_mark)
+                                        fail RuleBroken { rule: Rule.InternalError }
+                                    }
+                                    hs_close_len(mut tx, hrr_body, 2)
+                                    let prefix: Vec<u8> = srv_retry_prefix(ch.suite.hash(), src, tx.view_of()[hrr_body..hrr_end])
+                                    if !direct { hello.inbox = std.bytes.Bytes.new() }
+                                    if session_len > 0 { push_dummy_ccs(mut tx) }
+                                    hello.early_data = ch.early_data
+                                    hello.early_left = if ch.early_data { RECORD_MAX_PLAIN } else { 0 }
+                                    hello.retry = .Some(ServerRetry {
+                                        suite: ch.suite, group: ch.group, prefix,
+                                        fingerprint: ch.fingerprint, psk_fingerprint: ch.psk_fingerprint,
+                                    })
+                                    SrvHelloTook.More { len: total }
+                                } else {
+                                    let flight = srv_start_flight(hello, src, move ch, mut tx)?
+                                    zeroize_bytes(mut hello.seed)
+                                    SrvHelloTook.Keyed { len: total, flight }
+                                }
+                            }
+                        }
+                    }
+                    RecordKind.ChangeCipherSpec => {
+                        if !(hello.retry is Option.Some) { fail RuleBroken { rule: Rule.UnexpectedMessage } }
+                        hs_drop_ccs(rx[RECORD_HEADER_LEN..total], hello.inbox.len(), mut hello.idle)?
+                        SrvHelloTook.More { len: total }
+                    }
+                    RecordKind.ApplicationData => {
+                        if hello.retry is Option.Some && hello.early_data && hello.inbox.len() == 0 && total >= RECORD_OVERHEAD && total - RECORD_OVERHEAD <= hello.early_left {
+                            hello.early_left -= total - RECORD_OVERHEAD
+                            hs_idle(mut hello.idle)?
+                            SrvHelloTook.More { len: total }
+                        } else {
+                            fail RuleBroken { rule: Rule.UnexpectedMessage }
+                        }
+                    }
+                }
+            }
+        }
+    } catch {
+        RuleBroken { rule } => SrvHelloTook.Stop { error: Error.Protocol { rule, at: Phase.ClientHello } }
+    }
+}
+
+priv fn srv_await_hello(move hello: ServerHello, mut rx: std.bytes.Bytes, mut tx: std.bytes.Bytes) -> ServerProgress fails { Error } {
+    // Advance a local cursor and compact `rx` at most once on exit instead of shifting per record.
+    let at: u64 = 0u64
+    defer { if at > 0u64 { rx.consume(at) } }
+    loop (h: ServerHello = hello) {
+        match srv_hello_record(mut h, rx.view_of()[at..rx.len()], mut tx) {
+            SrvHelloTook.Partial => break ServerProgress.NeedMore { hs: ServerHandshake { state: ServerHandshakeState.WaitClientHello { hello: h } } }
+            SrvHelloTook.More { len } => {
+                at += len
+                continue(h)
+            }
+            SrvHelloTook.Keyed { len, flight } => {
+                // Flush before passing `rx` directly to `srv_await_finished`.
+                rx.consume(at + len)
+                at = 0u64
+                srv_end_hello(move h)
+                break srv_await_finished(move flight, mut rx, mut tx)?
+            }
+            SrvHelloTook.Stop { error } => {
+                hs_answer_plain(error, mut tx)
+                zeroize_bytes(mut h.seed)
+                srv_end_hello(move h)
+                fail error
+            }
+        }
+    }
+}
+
+priv enum SrvFlightTook {
+    Partial
+    More { len: u64 }
+    Verified { len: u64 }
+    Stop { error: Error }
+}
+
+priv fn srv_open_flight_record(mut flight: ServerFlight, rx: [u8]) -> SrvFlightTook fails { RuleBroken } {
+    let mark: u64 = flight.inbox.len()
+    match flight.read.open(rx, mut flight.inbox)? {
+        RecordKind.Handshake => {
+            let msg = flight.inbox.view_of()
+            if hs_finished_size(msg, flight.suite.hash())? is .None {
+                return SrvFlightTook.More { len: rx.len }
+            }
+            hs_check_finished(flight.transcript, flight.client_hs_secret, msg)?
+            SrvFlightTook.Verified { len: rx.len }
+        }
+        RecordKind.Alert => {
+            if mark != 0 { fail RuleBroken { rule: Rule.UnexpectedMessage } }
+            let code: u8 = hs_alert_code(flight.inbox.view_of()[mark..flight.inbox.len()])?
+            SrvFlightTook.Stop { error: Error.Alert { code, at: Phase.Finished } }
+        }
+        RecordKind.ApplicationData => fail RuleBroken { rule: Rule.UnexpectedMessage }
+        RecordKind.ChangeCipherSpec => fail RuleBroken { rule: Rule.BadRecord }
+    }
+}
+
+priv fn srv_flight_app_record(mut flight: ServerFlight, rx: [u8], len: u64) -> SrvFlightTook fails { RuleBroken } {
+    let total: u64 = RECORD_HEADER_LEN + len
+    if !(flight.early_data && flight.inbox.len() == 0 && flight.read.seq() == 0) {
+        return srv_open_flight_record(mut flight, rx)?
+    }
+    let opened: Result<SrvFlightTook, RuleBroken> = try {
+        Result.Ok(srv_open_flight_record(mut flight, rx)?)
+    } catch {
+        err => Result.Err(err)
+    }
+    match opened {
+        .Ok(outcome) => outcome
+        .Err(err) => {
+            if err.rule != Rule.BadRecordMac { fail err }
+            if total < RECORD_OVERHEAD || total - RECORD_OVERHEAD > flight.early_left {
+                fail RuleBroken { rule: Rule.UnexpectedMessage }
+            }
+            flight.early_left -= total - RECORD_OVERHEAD
+            hs_idle(mut flight.idle)?
+            SrvFlightTook.More { len: total }
+        }
+    }
+}
+
+priv fn srv_flight_record(mut flight: ServerFlight, rx: [u8]) -> SrvFlightTook {
+    try {
+        match record_frame(rx)? {
+            Frame.Partial => SrvFlightTook.Partial
+            Frame.Whole { kind, len } => {
+                let total: u64 = RECORD_HEADER_LEN + len
+                if kind is RecordKind.ChangeCipherSpec {
+                    hs_drop_ccs(rx[RECORD_HEADER_LEN..total], flight.inbox.len(), mut flight.idle)?
+                    SrvFlightTook.More { len: total }
+                } else {
+                    srv_flight_app_record(mut flight, rx[0..total], len)?
+                }
+            }
+        }
+    } catch {
+        RuleBroken { rule } => SrvFlightTook.Stop { error: Error.Protocol { rule, at: Phase.Finished } }
+    }
+}
+
+/// Converts the split state to a normal session only after client Finished has authenticated.
+/// Wipes the borrowed flight in its caller's slot via `srv_wipe_flight` (including its
+/// transcript state) and leaves disarming the guards to the caller.
+priv fn srv_establish(mut flight: ServerFlight) -> ServerProgress {
+    let n = flight.suite.hash().len()
+    let read = HalfConn.from_secret(flight.suite, flight.read_secret[0..n])
+    let write = HalfConn.from_secret(flight.suite, flight.write_secret[0..n])
+    let state: TrafficState = TrafficState {
+        suite: flight.suite, role: ConnectionRole.Server, read, write,
+        read_secret: flight.read_secret, write_secret: flight.write_secret,
+        inbox: std.bytes.Bytes.new(), peer_closed: false, idle: 0,
+    }
+    let peer = ServerPeer { suite: flight.suite, group: flight.group, alpn: std.mem.replace<Option<str>>(mut flight.alpn, Option.None) }
+    srv_wipe_flight(mut flight)
+    ServerProgress.Established { session: hs_established(move state), peer }
+}
+
+priv fn srv_await_finished(move flight: ServerFlight, mut rx: std.bytes.Bytes, mut tx: std.bytes.Bytes) -> ServerProgress fails { Error } {
+    let at: u64 = 0u64
+    defer { if at > 0u64 { rx.consume(at) } }
+    loop (f: ServerFlight = flight) {
+        match srv_flight_record(mut f, rx.view_of()[at..rx.len()]) {
+            SrvFlightTook.Partial => break ServerProgress.NeedMore { hs: ServerHandshake { state: ServerHandshakeState.WaitClientFinished { flight: f } } }
+            SrvFlightTook.More { len } => {
+                at += len
+                continue(f)
+            }
+            SrvFlightTook.Verified { len } => {
+                at += len
+                let out = srv_establish(mut f)
+                srv_disarm_flight(move f)
+                break out
+            }
+            SrvFlightTook.Stop { error } => {
+                if error.alert() is Option.Some(alert) {
+                    // No record is sealed under the application write key while awaiting Finished (seq starts at 0).
+                    let write = HalfConn.from_secret(f.suite, f.write_secret[0..f.suite.hash().len()])
+                    hs_seal_alert(mut write, HS_ALERT_FATAL, alert, mut tx)
+                    write.retire()
+                    tls.internal.disarm_half_conn(move write)
+                }
+                srv_wipe_flight(mut f)
+                srv_disarm_flight(move f)
+                fail error
+            }
+        }
+    }
+}
+
+/// Advances a server as far as the bytes in rx permit. A failed step consumes the handshake and
+/// appends its alert, plaintext before ServerHello and under the application write key afterwards.
+pub fn ServerHandshake.step(move hs: ServerHandshake, mut rx: std.bytes.Bytes, mut tx: std.bytes.Bytes) -> ServerProgress fails { Error } {
+    srv_step(move hs, mut rx, mut tx)?
+}
+
+/// Runs the wait the state is in. A free function, like the client's `hs_step`: it opens the
+/// linear state for `ServerHandshake.step`.
+priv fn srv_step(move hs: ServerHandshake, mut rx: std.bytes.Bytes, mut tx: std.bytes.Bytes) -> ServerProgress fails { Error } {
+    let ServerHandshake { state } = hs
+    match state {
+        ServerHandshakeState.WaitClientHello { hello } => srv_await_hello(move hello, mut rx, mut tx)?
+        ServerHandshakeState.WaitClientFinished { flight } => srv_await_finished(move flight, mut rx, mut tx)?
+    }
+}

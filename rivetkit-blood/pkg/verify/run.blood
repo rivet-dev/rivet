@@ -1,0 +1,413 @@
+namespace verify
+
+/// The runner: one trial walks a tape of actions against a model and the thing under test, and a
+/// sweep walks fresh trials, stopping at the first bug or harvesting every distinct one. A suite
+/// hands the runner one `Judge`: its data and a walk of one tape, concrete end to end, that runs
+/// one trial and reports how it ended. The runner keeps everything else: the step audit, the failure shapes, the
+/// trial loop, the shrink, and the count of known bugs the trials met masked.
+/// How far a sweep goes: stop at the first bug, or run every trial and harvest every distinct
+/// bug, each shrunk under its own id.
+@derive(Copy)
+pub enum SweepMode {
+    FirstFailure,
+    HarvestAll,
+}
+
+/// What a sweep found: the trials it ran, the known bugs they met masked, one report per distinct
+/// bug in the order the trials met them, and the other bugs the shrinks met that no trial
+/// reported.
+pub struct Harvest {
+    pub trials: u64,
+    /// Total masked steps across accepted trials (saturating at `std.u64.MAX`).
+    pub masked: u64,
+    pub reports: Vec<FailureReport>,
+    pub secondary: Vec<FailureId>,
+    priv internal_error: Option<str> = .None,
+}
+
+/// Internal runner error recorded if a judge failed to return its tape via `Trial.put_tape`
+/// during either a trial or a shrink replay (preserving any verified failing reports recorded up
+/// to the abort), or `.None` when every trial and shrink replay returned its tape cleanly.
+pub fn Harvest.internal_error(h: Harvest) -> Option<str> {
+    // Public getter borrows `h`; caller receives an owned copy when present.
+    h.internal_error.clone()
+}
+
+/// Whether `id` is one of `ids`. Internal to the runner.
+priv fn has_id(ids: Vec<FailureId>, id: FailureId) -> bool {
+    for i: u64 in 0..ids.len() {
+        if ids[i] == id { return true }
+    }
+    false
+}
+
+/// Moves every id from `src` not already present in `dst` into `dst`, preserving order.
+priv fn push_unique_ids(mut dst: Vec<FailureId>, move src: Vec<FailureId>) {
+    let s: Vec<FailureId> = src
+    s.reverse()
+    while s.len() > 0 {
+        let id: FailureId = try { s.pop()? } catch { std.NotFound {} => break }
+        if !has_id(dst, id) { dst.push(id) }
+    }
+}
+
+/// Resolves the suite name for a free campaign/sweep/simulate call: prefers non-empty
+/// `options_name`, then non-empty `name`, then `fallback`.
+priv fn resolve_campaign_suite(name: str, options_name: str, fallback: str) -> str {
+    if options_name.len() > 0u64 {
+        options_name.clone()
+    } else {
+        resolve_trial_suite(name, fallback)
+    }
+}
+
+priv fn sweep_in<J: Judge>(suite: str, options: CampaignOptions, mode: SweepMode, judge: J) -> Harvest {
+    let reports: Vec<FailureReport> = []
+    let ids: Vec<FailureId> = []
+    let met: Vec<FailureId> = []
+    let masked: u64 = 0u64
+    let accepted: u64 = 0u64
+    let internal_error: Option<str> = Option.None
+    loop (k: u64 = 0u64) {
+        if k >= options.trials { break () }
+        if mode is SweepMode.FirstFailure && reports.len() > 0u64 { break () }
+        let trial_seed: u64 = options.seed.wrapping_add(k)
+        let tr: Trial = trial_fresh(trial_seed, options.max_steps)
+        let chk: Check = Judge.run(judge, mut tr)
+        match trial_finish(mut tr, suite, chk) {
+            TrialOutcome.TapeError => {
+                internal_error = Option.Some(TAPE_MISSING_DETAIL.clone())
+                break ()
+            },
+            TrialOutcome.Rejected { .. } => (),
+            TrialOutcome.Passed { masked: m, .. } => {
+                accepted = accepted + 1u64
+                masked = masked.saturating_add(m)
+            },
+            TrialOutcome.Failed { tape, hit, frames, masked: m, protocol } => {
+                let rejected_before: u64 = k - accepted
+                accepted = accepted + 1u64
+                masked = masked.saturating_add(m)
+                if !has_id(ids, hit.id) {
+                    let t_mut: std.Tape = tape
+                    let draws: Vec<u64> = std.mem.replace<Vec<u64>>(mut t_mut.draws, [])
+                    let draws_before: u64 = draws.len()
+                    let res: ShrinkOut = shrink_inner<J>(judge, hit.id, options.max_steps, options.shrink_replays, move draws)
+                    let found: Shrunk = res.shrunk
+                    push_unique_ids(mut met, found.secondary)
+                    let report_steps: u64 = if res.has_hit { res.steps } else { step_count_of(frames, hit.at) }
+                    let report_detail: str = if res.has_hit { res.detail } else { hit.detail }
+                    let token: Option<str> = replay_token_opt(suite, trial_seed, found.draws)
+                    let draws_after: u64 = found.draws.len()
+                    let witness: TapeWitness = make_tape_witness(
+                        WitnessOrigin.Trial {
+                            attempt: k,
+                            trial_seed,
+                            campaign_seed: options.seed,
+                            rejected_before,
+                            draws: found.draws,
+                            token,
+                            steps: Option.Some(report_steps),
+                        },
+                        ShrinkReport { draws_before, draws_after, replays: found.replays, stopped: found.stopped },
+                        masked,
+                        Option.None,
+                        protocol,
+                    )
+                    // Both dedup table `ids` and `FailureReport` own a copy of `hit.id`.
+                    ids.push(hit.id.clone())
+                    reports.push(FailureReport { id: hit.id, detail: report_detail, witness })
+                    if res.tape_error {
+                        internal_error = Option.Some(TAPE_MISSING_DETAIL.clone())
+                        break ()
+                    }
+                }
+            },
+        }
+        continue(k + 1u64)
+    }
+    let secondary: Vec<FailureId> = []
+    met.reverse()
+    while met.len() > 0u64 {
+        let m: FailureId = try { met.pop()? } catch { std.NotFound {} => break }
+        if !has_id(ids, m) { secondary.push(m) }
+    }
+    Harvest { trials: accepted, masked, reports, secondary, internal_error }
+}
+
+priv fn campaign_in<J: Judge>(suite: str, options: CampaignOptions, judge: J) -> Proof<StepFrame> {
+    let h: Harvest = sweep_in<J>(suite, options, SweepMode.FirstFailure, judge)
+    if h.internal_error is .Some(detail) {
+        return Proof.Unknown { reason: UnknownReason.Internal, detail }
+    }
+    if h.reports.len() == 0u64 {
+        if options.trials == 0u64 {
+            Proof.Unknown { reason: UnknownReason.NoTrials, detail: "${suite}: 0 trials configured, so nothing was sampled" }
+        } else if h.trials == 0u64 {
+            Proof.Unknown { reason: UnknownReason.AllRejected, detail: "${suite}: all ${options.trials} trials were rejected (0 accepted), so nothing was sampled" }
+        } else {
+            let rejected: u64 = options.trials.saturating_sub(h.trials)
+            Proof.Sampled { accepted: h.trials, rejected, masked: h.masked }
+        }
+    } else {
+        // A sweep that filed a failure must never report clean: a lost report can only be Unknown.
+        let r: FailureReport = try { h.reports.swap_remove(0)? } catch {
+            std.NotFound {} => return Proof.Unknown { reason: UnknownReason.Internal, detail: "${suite}: a sweep filed a failure report but lost it before reporting, so nothing is proved" },
+        }
+        Proof.Violated { id: r.id, detail: r.detail, witness: Witness.Tape { witness: r.witness }, secondary: h.secondary }
+    }
+}
+
+/// Fresh trials from `options.seed`, each failing trial whose bug is new shrunk under its own id and
+/// reported. `FirstFailure` stops at the first report; `HarvestAll` runs every trial, so one
+/// sweep over several planted bugs reports each of them. A non-empty `options.name` overrides
+/// `name`; if both are empty, the suite defaults to `"sweep"`.
+pub fn sweep<J: Judge>(name: str, options: CampaignOptions, mode: SweepMode, judge: J) -> Harvest {
+    let suite: str = resolve_campaign_suite(name, options.name, "sweep")
+    sweep_in<J>(suite, options, mode, judge)
+}
+
+/// A sweep that stops at its first bug: every trial passed, which is `Sampled` evidence and never
+/// a proof, or that bug `Violated` with its shrunk tape as the witness and the other bugs its
+/// shrink met. A non-empty `options.name` overrides `name`; if both are empty, the suite
+/// defaults to `"campaign"`.
+pub fn campaign<J: Judge>(name: str, options: CampaignOptions, judge: J) -> Proof<StepFrame> {
+    let suite: str = resolve_campaign_suite(name, options.name, "campaign")
+    campaign_in<J>(suite, options, judge)
+}
+
+priv fn try_campaign_spec<M: Model<S, A> + Named<A>, S: std.Clone, A: std.Clone>(
+    move m: M,
+    options: CampaignOptions,
+) -> Proof<StepFrame> {
+    let suite: str = resolve_trial_suite(options.name, "campaign")
+    let judge: ModelJudge<M, S, A> = model_judge_of<M, S, A>(suite, move m)
+    campaign_in<ModelJudge<M, S, A>>(suite, options, judge)
+}
+
+priv fn sweep_spec<M: Model<S, A> + Named<A>, S: std.Clone, A: std.Clone>(
+    move m: M,
+    options: CampaignOptions,
+    mode: SweepMode,
+) -> Harvest {
+    let suite: str = resolve_trial_suite(options.name, "sweep")
+    let judge: ModelJudge<M, S, A> = model_judge_of<M, S, A>(suite, move m)
+    sweep_in<ModelJudge<M, S, A>>(suite, options, mode, judge)
+}
+
+/// Runs a randomized tape-backed campaign over the exact spec `s`, returning the pure `Proof`.
+pub fn Spec.try_campaign<M: Model<S, A> + Named<A>, S: std.Clone, A: std.Clone>(
+    move s: Spec<M, S, A, Exact<M, S>>,
+    options: CampaignOptions,
+) -> Proof<StepFrame> {
+    try_campaign_spec<M, S, A>(move s.model, options)
+}
+
+/// Fail-by-default shell over `Spec.try_campaign`, calling `Proof.assert_ok` on the result
+/// (rejecting `Violated`, `Unknown`, and `Bounded`).
+pub fn Spec.campaign<M: Model<S, A> + Named<A>, S: std.Clone, A: std.Clone>(
+    move s: Spec<M, S, A, Exact<M, S>>,
+    options: CampaignOptions,
+) needs { std.test.Asserts } {
+    try_campaign_spec<M, S, A>(move s.model, options).assert_ok()
+}
+
+/// Runs one randomized walk over the exact spec `s` drawing choices from `std.Gen`, failing
+/// via `std.test.Asserts` if the model has no initial states, breaks an invariant, refuses an
+/// offered action, or (when `options.deadlock` is true) reaches a step with no legal actions
+/// before `planned` steps finish; a `0`-step walk checks only the initial state and its invariant.
+/// A tape already marked rejected returns without drawing or failing; strict-replay drift or
+/// reaching a tape draw ceiling marks the tape rejected instead of passing or failing.
+pub fn Spec.walk<M: Model<S, A> + Named<A>, S: std.Clone, A: std.Clone>(
+    s: Spec<M, S, A, Exact<M, S>>,
+    options: WalkOptions,
+) needs { std.Gen, std.test.Asserts } {
+    match walk_spec_result<M, S, A>(s.model, options) {
+        WalkResult.Pass => assert true,
+        WalkResult.Reject => (),
+        WalkResult.Fail { tag, detail } => std.test.fail_tagged(tag, detail),
+    }
+}
+
+/// Runs a randomized tape-backed sweep over the exact spec `s`, harvesting failures per `mode`.
+pub fn Spec.sweep<M: Model<S, A> + Named<A>, S: std.Clone, A: std.Clone>(
+    move s: Spec<M, S, A, Exact<M, S>>,
+    options: CampaignOptions,
+    mode: SweepMode,
+) -> Harvest {
+    sweep_spec<M, S, A>(move s.model, options, mode)
+}
+
+/// Outcome of one `Judge.run` or closure-based `simulate` trial.
+pub enum Check {
+    Pass,
+    Fail { op: str, kind: FailureKind, detail: str },
+    Reject,
+}
+
+/// Failing trial verdict naming the failing operation, typed failure kind, and detail.
+pub fn Check.fail(op: str, move kind: FailureKind, detail: str) -> Check {
+    // Public API borrows strings; returned `Check.Fail` owns them.
+    Check.Fail { op: op.clone(), kind, detail: detail.clone() }
+}
+
+/// Resolves one trial's `(Check, ReachTracker)` into its failing `(FailureId, detail)`, if any.
+priv fn resolve_check_hit(suite: str, move chk: Check, rt: ReachTracker) -> Option<(FailureId, str)> {
+    match chk {
+        Check.Fail { op, kind, detail } => .Some((FailureId.in_suite(suite, op, move kind), detail)),
+        Check.Pass => match rt.immediate_failure() {
+            .Some(rf) => {
+                let id: FailureId = reach_failure_id(suite, rf)
+                Option.Some { value: (id, rf.detail()) }
+            },
+            .None => Option.None,
+        },
+        Check.Reject => Option.None,
+    }
+}
+
+/// Runs a closure-based simulation campaign with an explicit `mut ReachTracker`:
+/// - Each trial runs with a fresh `std.Tape` (seeded deterministically from `options.seed + k`) and a
+///   fresh per-trial `ReachTracker`.
+/// - Any `Check.Fail` or immediate reachability breach (`always` false, `always_or_unreachable`
+///   false, `unreachable` hit) stops the campaign and ShortLex-shrinks the failing `std.Tape` into
+///   a minimal `bt1_` token (verified under `StrictReplay`).
+/// - Non-rejected passing trials merge their reachability hits and watermarks into `reach`.
+/// - After all trials finish, `reach.check_all()` enforces campaign-end contracts (`always`
+///   evaluated at least once, `sometimes` true at least once, `reachable` hit at least once).
+/// - A non-empty `options.name` overrides `name`; if both are empty, the suite defaults to `"campaign"`.
+pub fn simulate_with(
+    name: str,
+    options: CampaignOptions,
+    mut reach: ReachTracker,
+    body: |mut std.Tape, mut ReachTracker| -> Check from {},
+) -> Proof<StepFrame> {
+    let suite: str = resolve_campaign_suite(name, options.name, "campaign")
+    if options.trials == 0u64 {
+        return Proof.Unknown { reason: UnknownReason.NoTrials, detail: "${suite}: 0 trials configured, so nothing was sampled" }
+    }
+    let ran: u64 = 0u64
+    let rejected: u64 = 0u64
+    for k: u64 in 0..options.trials {
+        let trial_seed: u64 = options.seed.wrapping_add(k)
+        let t: std.Tape = std.tape.fresh(trial_seed)
+        let trial_rt: ReachTracker = ReachTracker.new()
+        let chk: Check = body(mut t, mut trial_rt)
+        if t.rejected || chk is Check.Reject {
+            rejected = rejected + 1u64
+            continue
+        }
+        ran = ran + 1u64
+        if resolve_check_hit(suite, chk, trial_rt) is .Some((hit_id, hit_detail)) {
+            reach.merge(trial_rt)
+            let raw_draws: Vec<u64> = tape_used_draws(t)
+            let draws_before: u64 = raw_draws.len()
+            let res: ShrinkOut = shrink_tape_fn(suite, hit_id, options.shrink_replays, raw_draws, body)
+            let shrunk = res.shrunk
+            let final_detail: str = if res.has_hit { res.detail } else { hit_detail }
+            let token: Option<str> = replay_token_opt(suite, trial_seed, shrunk.draws)
+            let draws_after: u64 = shrunk.draws.len()
+            let witness: TapeWitness = make_tape_witness(
+                WitnessOrigin.Trial {
+                    attempt: k,
+                    trial_seed,
+                    campaign_seed: options.seed,
+                    rejected_before: rejected,
+                    draws: shrunk.draws,
+                    token,
+                    steps: Option.None,
+                },
+                ShrinkReport { draws_before, draws_after, replays: shrunk.replays, stopped: shrunk.stopped },
+                0u64,
+                Option.None,
+                TapeProtocol.Simulate,
+            )
+            return Proof.Violated {
+                id: hit_id,
+                detail: final_detail,
+                witness: Witness.Tape { witness },
+                secondary: shrunk.secondary,
+            }
+        }
+        reach.merge(trial_rt)
+    }
+    let reach_fails: Vec<ReachFailure> = reach.check_all()
+    if reach_fails.len() > 0 {
+        let id: FailureId = reach_failure_id(suite, reach_fails[0])
+        let secondary: Vec<FailureId> = []
+        for i: u64 in 1..reach_fails.len() {
+            let sid: FailureId = reach_failure_id(suite, reach_fails[i])
+            if sid != id && !has_id(secondary, sid) { secondary.push(sid) }
+        }
+        // Report configured attempted trials (`options.trials`) so re-running `simulate` with the
+        // reported seed and trial count reproduces the same accepted sequence and failure.
+        let detail: str = "${suite}: ${reach_fails[0].detail()} (seed=${options.seed}, ${options.trials} trials)"
+        let witness: TapeWitness = make_tape_witness(
+            WitnessOrigin.CampaignEnd {
+                seed: options.seed,
+                attempted: options.trials,
+            },
+            ShrinkReport { draws_before: 0u64, draws_after: 0u64, replays: 0u64, stopped: false },
+            0u64,
+            Option.None,
+            TapeProtocol.Simulate,
+        )
+        Proof.Violated {
+            id,
+            detail,
+            witness: Witness.Tape { witness },
+            secondary,
+        }
+    } else if ran == 0u64 {
+        Proof.Unknown { reason: UnknownReason.AllRejected, detail: "${suite}: all ${options.trials} trials were rejected (0 accepted), so nothing was sampled" }
+    } else {
+        Proof.Sampled { accepted: ran, rejected, masked: 0u64 }
+    }
+}
+
+/// Ergonomic closure-based simulation campaign with automatic `ReachTracker` verification and
+/// ShortLex `std.Tape` witness shrinking to minimal `bt1_` tokens. A non-empty `options.name`
+/// overrides `name`; if both are empty, the suite defaults to `"campaign"`.
+pub fn simulate(
+    name: str,
+    options: CampaignOptions,
+    body: |mut std.Tape, mut ReachTracker| -> Check from {},
+) -> Proof<StepFrame> {
+    let reach: ReachTracker = ReachTracker.new()
+    simulate_with(name, options, mut reach, body)
+}
+
+/// Replays a `bt1_` token produced by `simulate` / `simulate_with` strictly (`StrictReplay`) on a
+/// fresh per-trial `ReachTracker`, returning `Err` on token or witness drift, or `Ok(Check)`
+/// resolved strictly from that replay (so prior failures already in `reach` cannot mask a passing
+/// replay). Accepted replays merge their observations into `reach`.
+pub fn replay_simulate(
+    token: str,
+    mut reach: ReachTracker,
+    body: |mut std.Tape, mut ReachTracker| -> Check from {},
+) -> Result<Check, str> {
+    if token.len == 0 {
+        return .Err("empty replay token: campaign-end reachability failures have no single-trial bt1_ witness; re-run simulate/simulate_with with the reported seed and trials")
+    }
+    let rp: std.tape.Replay = try { std.tape.decode_token(token)? } catch {
+        std.Malformed { at } => return .Err("malformed bt1 token at byte ${at}"),
+        std.Overflow { .. } => return .Err("overflow decoding bt1 token"),
+    }
+    let limit: u64 = rp.draws.len()
+    let t: std.Tape = strict_replay_bounded(rp.draws, limit)
+    let trial_rt: ReachTracker = ReachTracker.new()
+    let chk: Check = body(mut t, mut trial_rt)
+    if strict_replay_drift(t, limit) is .Some(why) {
+        return .Err(why)
+    }
+    if t.rejected || chk is Check.Reject { return .Ok(Check.Reject) }
+    let out: Check = match chk {
+        Check.Pass => match trial_rt.immediate_failure() {
+            .Some(rf) => Check.Fail { op: "reach", kind: reach_failure_kind(rf), detail: rf.detail() },
+            .None => Check.Pass,
+        },
+        _ => chk,
+    }
+    reach.merge(trial_rt)
+    Result.Ok(out)
+}

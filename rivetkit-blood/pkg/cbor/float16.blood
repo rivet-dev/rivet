@@ -1,0 +1,169 @@
+/// Exact IEEE 754 binary16 (half-precision) conversions and RFC 8949 preferred-float checks.
+/// Pure integer bit manipulation with zero heap allocation.
+namespace cbor;
+
+/// Canonical quiet NaN in IEEE 754 binary16 per RFC 8949 Section 4.2.1 (`0xf9 0x7e 0x00`).
+pub const CANONICAL_NAN_F16: u16 = 0x7e00u16;
+
+/// Converts an IEEE 754 binary16 bit pattern to `f64` losslessly (preserving sign of `-0.0`,
+/// subnormals, infinities, and NaN payloads).
+@inline
+@overflow(wrap)
+pub fn f16_to_f64(bits: u16) -> f64 {
+    let b: u64 = bits.to_u64()
+    let sign: u64 = (b & 0x8000u64) << 48u64
+    let exp: u64 = (b >> 10u64) & 0x1fu64
+    let frac: u64 = b & 0x03ffu64
+    if exp == 0u64 {
+        if frac == 0u64 {
+            return std.f64.from_bits(sign)
+        }
+        let lz: u64 = frac.leading_zeros()
+        let msb: u64 = 63u64 - lz
+        let f64_exp: u64 = 999u64 + msb
+        let f64_frac: u64 = (frac << (52u64 - msb)) & 0x000f_ffff_ffff_ffffu64
+        return std.f64.from_bits(sign | (f64_exp << 52u64) | f64_frac)
+    }
+    if exp == 31u64 {
+        if frac == 0u64 {
+            return std.f64.from_bits(sign | 0x7ff0_0000_0000_0000u64)
+        }
+        return std.f64.from_bits(sign | 0x7ff0_0000_0000_0000u64 | (frac << 42u64))
+    }
+    std.f64.from_bits(sign | ((exp + 1008u64) << 52u64) | (frac << 42u64))
+}
+
+/// Converts an IEEE 754 binary16 bit pattern to `f32` losslessly.
+@inline
+@overflow(wrap)
+pub fn f16_to_f32(bits: u16) -> f32 {
+    let b: u32 = bits.to_u32()
+    let sign: u32 = (b & 0x8000u32) << 16u32
+    let exp: u32 = (b >> 10u32) & 0x1fu32
+    let frac: u32 = b & 0x03ffu32
+    if exp == 0u32 {
+        if frac == 0u32 {
+            return std.f32.from_bits(sign)
+        }
+        let lz: u32 = frac.leading_zeros()
+        let msb: u32 = 31u32 - lz
+        let f32_exp: u32 = 103u32 + msb
+        let f32_frac: u32 = (frac << (23u32 - msb)) & 0x007f_ffffu32
+        return std.f32.from_bits(sign | (f32_exp << 23u32) | f32_frac)
+    }
+    if exp == 31u32 {
+        if frac == 0u32 {
+            return std.f32.from_bits(sign | 0x7f80_0000u32)
+        }
+        return std.f32.from_bits(sign | 0x7f80_0000u32 | (frac << 13u32))
+    }
+    std.f32.from_bits(sign | ((exp + 112u32) << 23u32) | (frac << 13u32))
+}
+
+/// Returns `.Some(bits)` if `v` can be encoded as an IEEE 754 binary16 without loss of value
+/// (preserving `-0.0` and infinities, and mapping any NaN to [[CANONICAL_NAN_F16]] `0x7e00`
+/// per RFC 8949 Section 4.2.1), or `.None` if `v` requires wider precision.
+@inline
+@overflow(wrap)
+pub fn f64_to_f16_exact(v: f64) -> Option<u16> {
+    let bits: u64 = v.to_bits()
+    let sign16: u16 = ((bits >> 48u64) & 0x8000u64).to_u16()
+    let exp: u64 = (bits >> 52u64) & 0x7ffu64
+    let frac: u64 = bits & 0x000f_ffff_ffff_ffffu64
+    if exp == 0x7ffu64 {
+        if frac == 0u64 {
+            return .Some(sign16 | 0x7c00u16)
+        }
+        return .Some(CANONICAL_NAN_F16)
+    }
+    if exp == 0u64 {
+        if frac == 0u64 {
+            return .Some(sign16)
+        }
+        return .None
+    }
+    if exp >= 1009u64 && exp <= 1038u64 {
+        if (frac & 0x03ff_ffff_ffffu64) != 0u64 {
+            return .None
+        }
+        let body: u16 = (((exp - 1008u64) << 10u64) | (frac >> 42u64)).to_u16()
+        return .Some(sign16 | body)
+    }
+    if exp >= 999u64 && exp <= 1008u64 {
+        let rshift: u64 = 42u64 + (1009u64 - exp)
+        let sig: u64 = 0x0010_0000_0000_0000u64 | frac
+        let low_mask: u64 = (1u64 << rshift) - 1u64
+        if (sig & low_mask) != 0u64 {
+            return .None
+        }
+        return .Some(sign16 | (sig >> rshift).to_u16())
+    }
+    .None
+}
+
+/// Returns `.Some(f)` if `v` is representable as `f32` with identical bit value on round-trip
+/// back to `f64` (returns `.None` for NaN, which prefers binary16 `0x7e00`).
+@inline
+pub fn f64_to_f32_exact(v: f64) -> Option<f32> {
+    if v.is_nan() {
+        return .None
+    }
+    let f: f32 = v.to_f32()
+    if f.to_f64().to_bits() == v.to_bits() {
+        .Some(f)
+    } else {
+        .None
+    }
+}
+
+/// Returns true iff `f` can be represented in IEEE 754 binary16 without loss of value (including
+/// any NaN, which canonically encodes as `0xf9 0x7e 0x00`).
+@inline
+@overflow(wrap)
+pub fn f32_fits_f16(f: f32) -> bool {
+    let bits: u32 = f.to_bits()
+    let exp: u32 = (bits >> 23u32) & 0xffu32
+    let frac: u32 = bits & 0x007f_ffffu32
+    if exp == 0xffu32 {
+        return true
+    }
+    if exp == 0u32 {
+        return frac == 0u32
+    }
+    if exp >= 113u32 && exp <= 142u32 {
+        return (frac & 0x1fffu32) == 0u32
+    }
+    if exp >= 103u32 && exp <= 112u32 {
+        let rshift: u32 = 13u32 + (113u32 - exp)
+        let sig: u32 = 0x0080_0000u32 | frac
+        let low_mask: u32 = (1u32 << rshift) - 1u32
+        return (sig & low_mask) == 0u32
+    }
+    false
+}
+
+/// Returns true iff a 16-bit CBOR float is canonical per RFC 8949 Section 4.2.1 (any non-NaN,
+/// or exactly `0x7e00` for NaN).
+@inline(always)
+priv fn f16_is_canonical(bits: u16) -> bool {
+    let is_nan: bool = (bits & 0x7fffu16) > 0x7c00u16
+    !is_nan || bits == CANONICAL_NAN_F16
+}
+
+/// Returns true iff a 32-bit CBOR float is canonical per RFC 8949 Section 4.2.1 (i.e. cannot
+/// be represented losslessly as binary16 and is not NaN).
+@inline(always)
+priv fn f32_is_canonical(f: f32) -> bool {
+    !f32_fits_f16(f)
+}
+
+/// Returns true iff a 64-bit CBOR float is canonical per RFC 8949 Section 4.2.1 (i.e. not NaN
+/// and cannot be represented losslessly as binary16 or binary32).
+@inline(always)
+priv fn f64_is_canonical(v: f64) -> bool {
+    if v.is_nan() {
+        return false
+    }
+    let f: f32 = v.to_f32()
+    f.to_f64().to_bits() != v.to_bits()
+}

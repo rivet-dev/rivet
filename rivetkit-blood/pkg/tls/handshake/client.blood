@@ -1,0 +1,783 @@
+/// EARLY PRE-ALPHA and UNAUDITED. Do not use in production.
+/// APIs will change.
+///
+/// The handshake state machine (RFC 8446 §4): 'step' moving an exchange forward, the record
+/// guards and alerts, and the session that seals and opens application data once it is established.
+/// Tests: handshake_tests.blood.
+namespace tls;
+
+/// Counts one more record that did nothing: after `HS_MAX_IDLE` of them in a row the next is
+/// `Rule.UnexpectedMessage`.
+priv fn hs_idle(mut idle: u8) fails { RuleBroken } {
+    if idle >= HS_MAX_IDLE { fail RuleBroken { rule: Rule.UnexpectedMessage } }
+    idle = idle + 1
+}
+
+/// Drops a server's change_cipher_spec (§5, §D.4), whose content must be the one byte
+/// `DUMMY_CCS` carries; its legacy_record_version is ignored, like every record's (§5.1). One
+/// that arrives while `buffered` bytes of a handshake message wait for the rest has come
+/// between the parts of that message, where no record may (§5.1).
+priv fn hs_drop_ccs(content: [u8], buffered: u64, mut idle: u8) fails { RuleBroken } {
+    if content.len != 1 || content[0] != DUMMY_CCS[RECORD_HEADER_LEN] { fail RuleBroken { rule: Rule.BadChangeCipherSpec } }
+    if buffered != 0 { fail RuleBroken { rule: Rule.UnexpectedMessage } }
+    hs_idle(mut idle)?
+}
+
+/// The description of an alert (§6), whose content is two bytes: its level, then this. The
+/// caller has already refused one that came between the parts of a handshake message (§5.1).
+priv fn hs_alert_code(content: [u8]) -> u8 fails { RuleBroken } {
+    if content.len != 2 { fail RuleBroken { rule: Rule.Decode } }
+    hs_alert_level(content[0])?
+    content[1]
+}
+
+/// An AlertLevel is warning (1) or fatal (2) (§6), and any other byte is `IllegalParameter`. §6
+/// lets a TLS 1.3 receiver ignore the level; refusing one that is neither is a hardening
+/// BoringSSL and rustls share, so a peer cannot pass off a garbled alert as either.
+priv fn hs_alert_level(level: u8) fails { RuleBroken } {
+    if level != HS_ALERT_WARNING && level != HS_ALERT_FATAL { fail RuleBroken { rule: Rule.IllegalParameter } }
+}
+
+/// Appends one protected alert record under `write` (§6).
+priv fn hs_seal_alert(mut write: HalfConn, level: u8, alert: Alert, mut tx: std.bytes.Bytes) {
+    let content: [u8; 2] = [level, alert.code()]
+    write.seal(RecordKind.Alert, content, mut tx)
+}
+
+/// Appends the fatal alert `error` is answered with, when it has one, as an unprotected record:
+/// what a client sends while it has no key.
+priv fn hs_answer_plain(error: Error, mut tx: std.bytes.Bytes) {
+    if error.alert() is Option.Some(alert) {
+        let content: [u8; 2] = [HS_ALERT_FATAL, alert.code()]
+        push_plain_record(RecordKind.Alert, HS_LEGACY_VERSION, content, mut tx)
+    }
+}
+
+/// Appends the fatal alert `error` is answered with, when it has one, as the next record under
+/// `write`.
+priv fn hs_answer_sealed(mut write: HalfConn, error: Error, mut tx: std.bytes.Bytes) {
+    if error.alert() is Option.Some(alert) { hs_seal_alert(mut write, HS_ALERT_FATAL, alert, mut tx) }
+}
+
+/// The client's answer to a server Finished that verified (§4.4.4), and the session it leads to:
+/// the key schedule enters the Master Secret and both application secrets are derived over
+/// ClientHello..server Finished, before the client's own flight joins the transcript. The
+/// borrowed flight is wiped in its caller's slot once the session holds its own keys; the caller
+/// disarms the guards.
+priv fn hs_establish(mut flight: Flight, move peer: PeerInfo, mut tx: std.bytes.Bytes) -> Progress {
+    let n = flight.suite.hash().len()
+    flight.schedule.enter_master()
+    let read_secret: [u8; 48] = [0; 48]
+    let write_secret: [u8; 48] = [0; 48]
+    hs_traffic(flight.schedule, flight.transcript, .Application, mut write_secret, mut read_secret)
+    if !flight.ccs_sent { push_dummy_ccs(mut tx) }
+    if flight.cert_request {
+        // RFC 8446 §4.4.2: empty context and empty certificate list.
+        let declined: [u8; 8] = [HS_CERTIFICATE, 0, 0, 4, 0, 0, 0, 0]
+        flight.write.seal(.Handshake, declined, mut tx)
+        flight.transcript.update(declined)
+    }
+    let msg: [u8; 52] = [0; 52]
+    let len = hs_finished(flight.transcript, flight.client_secret, mut msg)
+    flight.write.seal(.Handshake, msg[0..len], mut tx)
+    zeroize_bytes(mut msg)
+    let read = HalfConn.from_secret(flight.suite, read_secret[0..n])
+    let write = HalfConn.from_secret(flight.suite, write_secret[0..n])
+    let state = TrafficState {
+        suite: flight.suite, role: .Client, read, write, read_secret, write_secret,
+        inbox: std.bytes.Bytes.new(), peer_closed: false, idle: 0,
+    }
+    zeroize_bytes(mut read_secret)
+    zeroize_bytes(mut write_secret)
+    hs_wipe_flight(mut flight)
+    Progress.Established { session: hs_established(move state), peer }
+}
+
+/// Steps the protected part of the handshake as far as `rx` allows from `start`, consuming every
+/// processed record from `rx` once on exit.
+priv fn hs_await_flight(move flight: Flight, move wait: HsWait, mut rx: std.bytes.Bytes, start: u64, mut tx: std.bytes.Bytes) -> Progress fails { Error } {
+    let at: u64 = start
+    let end: u64 = rx.len()
+    defer { if at > 0u64 { rx.consume(at) } }
+    loop (fl: Flight = flight, w: HsWait = wait) {
+        match hs_flight_record(mut fl, mut w, rx.view_range(at, end)) {
+            HsFlightTook.Partial => break Progress.NeedMore { hs: TlsHandshake { state: hs_waiting(move fl, move w) } }
+            HsFlightTook.More { len } => {
+                at += len
+                continue(fl, w)
+            }
+            HsFlightTook.Verified { len, peer } => {
+                at += len
+                hs_end_wait(move w)
+                let out = hs_establish(mut fl, move peer, mut tx)
+                hs_disarm_flight(move fl)
+                break out
+            }
+            HsFlightTook.Stop { error } => {
+                if !fl.ccs_sent && error.alert() is Option.Some(_) {
+                    push_dummy_ccs(mut tx)
+                    fl.ccs_sent = true
+                }
+                hs_answer_sealed(mut fl.write, error, mut tx)
+                hs_wipe_flight(mut fl)
+                hs_disarm_flight(move fl)
+                hs_end_wait(move w)
+                fail error
+            }
+        }
+    }
+}
+
+/// Steps a handshake whose ClientHello is out as far as `rx` allows, consuming every processed
+/// record from `rx` once on exit.
+priv fn hs_await_hello(move sent: HelloSent, mut rx: std.bytes.Bytes, mut tx: std.bytes.Bytes) -> Progress fails { Error } {
+    let at: u64 = 0u64
+    let end: u64 = rx.len()
+    defer { if at > 0u64 { rx.consume(at) } }
+    loop (st: HelloSent = sent) {
+        match hs_hello_record(mut st, rx.view_range(at, end), mut tx) {
+            HsHelloTook.Partial => break Progress.NeedMore { hs: TlsHandshake { state: HandshakeState.WaitServerHello { sent: st } } }
+            HsHelloTook.More { len } => {
+                at += len
+                continue(st)
+            }
+            HsHelloTook.Keyed { len, keyed } => {
+                let next_at: u64 = at + len
+                // Hand the pending prefix to `hs_await_flight` so ServerHello..Finished
+                // consumes `rx` at most once.
+                at = 0u64
+                break hs_await_flight(hs_flight(move st, move keyed), HsWait.EncryptedExtensions, mut rx, next_at, mut tx)?
+            }
+            HsHelloTook.Stop { error } => {
+                hs_answer_plain(error, mut tx)
+                hs_wipe_sent(mut st)
+                fail error
+            }
+        }
+    }
+}
+
+/// Advances the handshake as far as `rx` allows. `rx` is the caller's receive buffer, to which
+/// it appends whatever the transport delivers: every whole record the handshake uses is
+/// consumed from its front (`rx.consume`), and a partial record stays for the next call.
+/// Everything the client must send is appended to `tx`, which the caller writes out after each
+/// call, whether it succeeded or not.
+///
+/// A step that fails has consumed the handshake. When the failure has an alert
+/// (`Error.alert`), that alert is the last record in `tx` (§6): two bytes, level 2 (fatal)
+/// and `Alert.code()`. A failure met while ServerHello is awaited goes out unprotected, as a
+/// record of version 0x0303; any later one goes out under the client handshake key, preceded by
+/// the dummy change_cipher_spec (§D.4) if it has not yet been sent. The peer's own alert is
+/// never answered.
+///
+/// `Start`: writes ClientHello with a share for `GROUPS[0]`, as one record of version 0x0301.
+///
+/// `WaitServerHello` (§4.1.3): a ServerHello whose random is the HelloRetryRequest value
+/// (§4.1.3) is one. Either way the whole message must parse before anything in it is judged,
+/// and then, in the order checked: a ServerHello's random does not end in `DOWNGRD` and 0x01 or
+/// 0x00, the mark of a server that was talked down to an older version (`IllegalParameter`,
+/// §4.1.3); supported_versions is present (`VersionDowngrade`: a hello without it is TLS 1.2 or
+/// older, whatever else it holds), two bytes long (`Decode`) and says 0x0304
+/// (`IllegalParameter`: any other is a version never offered, §4.2.1); legacy_version is 0x0303,
+/// legacy_session_id_echo is the id sent, the suite is one of `SUITES` and compression is 0
+/// (`IllegalParameter`); then its extensions in the order sent: `pre_shared_key` or
+/// `early_data` is `UnsupportedPsk`, any extension besides supported_versions, key_share and,
+/// in a HelloRetryRequest, cookie is `UnsupportedExtension`, and one of those three sent twice
+/// is `IllegalParameter` (§4.2).
+///   HelloRetryRequest (§4.1.4): a second one is `SecondHelloRetry`. Its key_share, when it
+///   has one, names `Group.Secp256r1`, the one group offered without a share, and it may carry
+///   a cookie; one with neither, or naming any other group, would change nothing in the
+///   ClientHello and is `IllegalParameter`, and so is a request whose cookie the second
+///   ClientHello has no room for, its extensions being counted in 16 bits. Nothing follows it
+///   in its record, because the server has nothing to say until it is answered
+///   (`UnexpectedMessage`). The transcript
+///   becomes message_hash || HelloRetryRequest (§4.4.1), and the client sends the dummy
+///   change_cipher_spec, then ClientHello again with a share for the group asked for (the same
+///   share when none was) and the cookie, as a record of version 0x0303.
+///   ServerHello: carries key_share (`MissingExtension`) for the group a share was sent for
+///   (`IllegalParameter`), after a retry repeats its suite (`IllegalParameter`), and must end
+///   its record (`KeyBoundary`). `x25519_shared` or `p256_shared` gives the secret
+///   (`BadKeyShare`), the key schedule enters the Handshake Secret, and both handshake traffic
+///   secrets and their keys are derived over ClientHello..ServerHello.
+///
+/// From here every record is protected. Before and after, a change_cipher_spec whose content is
+/// the one byte of `DUMMY_CCS` is dropped (§5), whatever its legacy_record_version (§5.1); any
+/// other is `BadChangeCipherSpec`, and one that comes between the parts of a handshake message
+/// is `UnexpectedMessage` (§5.1).
+///
+/// `WaitEncryptedExtensions` (§4.3.1): an extension answers one the ClientHello carried
+/// (§4.2), once (`IllegalParameter`). supported_groups is taken and ignored, being a list of
+/// groups (`Decode`), and so is server_name when a name was sent, its body being empty
+/// (`Decode`). application_layer_protocol_negotiation, when `cfg.alpn` is not empty, must name
+/// exactly one protocol, one that was offered (`IllegalParameter`). `early_data` is
+/// `UnsupportedPsk`; anything else, those three when they answer nothing included, is
+/// `UnsupportedExtension`.
+///
+/// `WaitCertificate`: one CertificateRequest may come first (§4.3.2). Its context is empty
+/// (`IllegalParameter`: only post-handshake authentication names one) and it carries
+/// signature_algorithms (`MissingExtension`); no extension type comes twice, one this client
+/// does not know included (`IllegalParameter`, §4.2); an extension this client knows from
+/// another message is `UnsupportedExtension`, and one it does not know is skipped. Certificate
+/// (§4.4.2) has an empty context (`IllegalParameter`), at least one entry (`Decode`), at most
+/// `HS_MAX_CERTS` entries (`ChainTooLarge`), and no entry carries an extension, none having been
+/// asked for (`UnsupportedExtension`, rejected immediately). `verify_server_chain` judges the
+/// path against `cfg.roots`,
+/// `cfg.server_name` and `now`: its refusal is `Error.Cert`.
+///
+/// `WaitCertificateVerify` (§4.4.3): the scheme is a `SigScheme` (`BadSignatureScheme` for any
+/// other code, PKCS#1 v1.5 included), one this client offered when `cfg.sig_schemes` is non-empty
+/// (`BadSignatureScheme`), that `takes` the leaf's key (`BadSignatureScheme`), and
+/// `verify_signature` over `certificate_verify_input` must pass (`BadCertificateVerify`).
+///
+/// `WaitFinished` (§4.4.4): verify_data must equal `finished_mac` of the server secret over
+/// ClientHello..CertificateVerify (`BadFinished`), and must end its record (`KeyBoundary`). The
+/// key schedule enters the Master Secret and the application secrets are derived over
+/// ClientHello..server Finished. The client then sends, in order: the dummy change_cipher_spec
+/// if it has not gone out; when a certificate was requested, a Certificate with the request's
+/// context and no entries (§4.4.2); its own Finished, over the transcript so far. Each of the
+/// two messages is one record under the client handshake key. The answer is `Established`,
+/// with both directions on their application keys.
+///
+/// In every state: a message other than the one waited for is `UnexpectedMessage`, judged from
+/// its first byte, before its length; a message that does not parse exactly is `Decode`; an
+/// alert record may not come between the parts of a handshake message (`UnexpectedMessage`,
+/// §5.1), must hold two bytes (`Decode`) and has level 1 or 2 (`IllegalParameter`), and any
+/// alert, `close_notify` included, ends the handshake with `Error.Alert` (CVE-2024-32650); an application_data record before the
+/// server's Finished is `UnexpectedMessage`; and more than `HS_MAX_IDLE` dropped records in a
+/// row is `UnexpectedMessage`.
+priv fn hs_step(move hs: TlsHandshake, mut rx: std.bytes.Bytes, mut tx: std.bytes.Bytes) -> Progress fails { Error } {
+    let TlsHandshake { state } = hs
+    match state {
+        HandshakeState.Start { plan } => hs_await_hello(hs_start(move plan, mut tx)?, mut rx, mut tx)?
+        HandshakeState.WaitServerHello { sent } => hs_await_hello(move sent, mut rx, mut tx)?
+        HandshakeState.WaitEncryptedExtensions { flight } => hs_await_flight(move flight, HsWait.EncryptedExtensions, mut rx, 0u64, mut tx)?
+        HandshakeState.WaitCertificate { flight } => hs_await_flight(move flight, HsWait.Certificate, mut rx, 0u64, mut tx)?
+        HandshakeState.WaitCertificateVerify { flight, leaf } => hs_await_flight(move flight, HsWait.CertificateVerify { leaf }, mut rx, 0u64, mut tx)?
+        HandshakeState.WaitFinished { flight, leaf } => hs_await_flight(move flight, HsWait.Finished { leaf }, mut rx, 0u64, mut tx)?
+    }
+}
+
+/// Takes the handshake even when it fails. After every call, also a failed one, send what's in `tx`:
+/// it can hold the client's last message or an alert.
+pub fn TlsHandshake.step(move hs: TlsHandshake, mut rx: std.bytes.Bytes, mut tx: std.bytes.Bytes) -> Progress fails { Error } {
+    hs_step(move hs, mut rx, mut tx)?
+}
+
+/// Ends a handshake that will not finish, and says what it was waiting for, which is the `at`
+/// of the `Error.Truncated` a caller raises when the transport ends first. Wipes the active
+/// state's inline secrets in this frame via `hs_wipe_*` before disarming. Callers outside the
+/// package reach it through `TlsHandshake.abort` (see `Secret32.wipe`).
+@inline
+priv fn hs_abort(move hs: TlsHandshake) -> Phase {
+    let TlsHandshake { state } = hs
+    match state {
+        HandshakeState.Start { plan } => {
+            hs_wipe_plan(mut plan)
+            Phase.ClientHello
+        }
+        HandshakeState.WaitServerHello { sent } => {
+            hs_wipe_sent(mut sent)
+            Phase.ServerHello
+        }
+        HandshakeState.WaitEncryptedExtensions { flight } => {
+            hs_wipe_flight(mut flight)
+            hs_disarm_flight(move flight)
+            Phase.EncryptedExtensions
+        }
+        HandshakeState.WaitCertificate { flight } => {
+            hs_wipe_flight(mut flight)
+            hs_disarm_flight(move flight)
+            Phase.Certificate
+        }
+        HandshakeState.WaitCertificateVerify { flight, leaf } => {
+            hs_wipe_flight(mut flight)
+            hs_disarm_flight(move flight)
+            hs_end_leaf(move leaf)
+            Phase.CertificateVerify
+        }
+        HandshakeState.WaitFinished { flight, leaf } => {
+            hs_wipe_flight(mut flight)
+            hs_disarm_flight(move flight)
+            hs_end_leaf(move leaf)
+            Phase.Finished
+        }
+    }
+}
+
+/// Ends a handshake that will not finish and returns the phase it awaited (the `at` of the
+/// `Error.Truncated` a caller raises). Its active state is wiped in the callee's incoming
+/// slot before the linear guards are disarmed: end a handshake that will not finish with this
+/// call rather than any in-place wipe, which the package keeps private (see `Secret32.wipe`).
+pub fn TlsHandshake.abort(move hs: TlsHandshake) -> Phase {
+    hs_abort(move hs)
+}
+
+/// The `hs_end_*` functions consume a state that is over. Each wipes its incoming `%arg_0`
+/// slot in place via `hs_wipe_*`/`hs_kill`, then disarms the linear guards; callers holding a
+/// borrowed secret should wipe in place via `mut` (`hs_wipe_*` / `hs_kill`) before moving
+/// (see `Secret32.wipe`). A leaf and a wait hold only what the server sent in the clear of its
+/// own flight.
+@inline
+priv fn hs_end_plan(move p: HelloPlan) {
+    hs_wipe_plan(mut p)
+}
+
+priv fn hs_disarm_flight(move f: Flight) {
+    let Flight { transcript, schedule, read, write, .. } = f
+    tls.internal.disarm_sha2(move transcript)
+    hs_disarm_schedule(move schedule)
+    tls.internal.disarm_half_conn(move read)
+    tls.internal.disarm_half_conn(move write)
+}
+
+priv fn hs_end_leaf(move l: Leaf) { () }
+priv fn hs_end_wait(move w: HsWait) { () }
+
+/// Consumes both directions' linear key guards after `hs_kill` has already wiped them.
+priv fn hs_disarm_traffic(move t: TrafficState) {
+    let TrafficState { read, write, .. } = t
+    tls.internal.disarm_half_conn(move read)
+    tls.internal.disarm_half_conn(move write)
+}
+
+/// Overwrites the seed every private key and random byte of a handshake comes from.
+priv fn hs_wipe_plan(mut p: HelloPlan) { zeroize_bytes(mut p.seed) }
+
+/// Overwrites what a ClientHello that is out holds of a secret: its plan's seed. The transcript
+/// and the inbox hold what went over the wire in the clear.
+priv fn hs_wipe_sent(mut s: HelloSent) { hs_wipe_plan(mut s.plan) }
+
+/// Overwrites everything secret a flight holds: the key schedule, the transcript hash state built
+/// over the handshake, both handshake traffic secrets, both directions' keys and IVs (`HalfConn.retire`),
+/// and the protected handshake content it decrypted.
+priv fn hs_wipe_flight(mut f: Flight) {
+    hs_wipe_schedule(mut f.schedule)
+    f.transcript.zeroize()
+    zeroize_bytes(mut f.client_secret)
+    zeroize_bytes(mut f.server_secret)
+    f.read.retire()
+    f.write.retire()
+    zeroize_buffer(mut f.inbox)
+}
+
+/// Ends both directions of a session that failed (§6.2). Each key and IV is overwritten and
+/// both traffic secrets are zeroed, so a session kept after its failure holds nothing that
+/// protects a record; and each sequence number is left at 2^64 - 1, where a direction has none
+/// to use (§5.3): `HalfConn.seal` traps and `HalfConn.open` refuses whatever arrives. Rotation
+/// at `KEY_UPDATE_AFTER` keeps a live key far from that number.
+priv fn hs_kill(mut t: TrafficState) {
+    t.read.retire()
+    t.write.retire()
+    zeroize_bytes(mut t.read_secret)
+    zeroize_bytes(mut t.write_secret)
+    zeroize_buffer(mut t.inbox)
+    t.key_update_tail = .None
+}
+
+/// Whether `hs_kill` ended this session.
+priv fn hs_dead(t: TrafficState) -> bool { t.write.seq() == std.u64.MAX }
+
+/// Installs the next traffic secret and the key and IV derived from it (§7.2).
+priv fn hs_ratchet(mut h: HalfConn, suite: CipherSuite, mut secret: [u8; 48]) {
+    let hash = suite.hash()
+    let n = hash.len()
+    let next: [u8; 48] = [0; 48]
+    next_traffic_secret(hash, secret[0..n], mut next)
+    zeroize_bytes(mut secret)
+    let _ = std.slice.copy_bytes(mut secret, next[0..n])
+    zeroize_bytes(mut next)
+    h.rekey(suite, secret[0..n])
+}
+
+/// RFC 8446 §4.6.3: only an initiating update can ask the peer to reciprocate.
+@derive(Copy, Eq, Show)
+pub enum UpdateRequest { NotRequested, Requested }
+
+/// Records `tx`'s length and trailing 16-byte public AEAD tag for the `KeyUpdate(update_not_requested)` just appended.
+priv fn hs_record_key_update_tail(mut t: TrafficState, tx: std.bytes.Bytes) {
+    let n: u64 = tx.len()
+    if n < 16u64 {
+        t.key_update_tail = .None
+        return
+    }
+    let tag: [u8; 16] = [0; 16]
+    let start: u64 = n - 16u64
+    for i in 0..16u64 { tag[i] = tx.byte(start + i) }
+    t.key_update_tail = .Some(KeyUpdateTail { len: n, tag })
+}
+
+/// Write the complete KeyUpdate under the OLD key, then ratchet (§7.2). The record stays in `tx`
+/// until the transport takes it, so an answer that asks for nothing notes its length and final tag
+/// with `hs_record_key_update_tail`: see `TrafficState.key_update_tail`. An update that asks
+/// (`.Requested`) is not noted, because the peer answers it: two sides that each cross an update
+/// request still each send a fresh KeyUpdate.
+priv fn hs_update_write(mut t: TrafficState, request: UpdateRequest, mut tx: std.bytes.Bytes) {
+    let code: u8 = match request { .NotRequested => 0, .Requested => 1 }
+    let msg: [u8; 5] = [HS_KEY_UPDATE, 0, 0, 1, code]
+    t.write.seal(RecordKind.Handshake, msg, mut tx)
+    if request is .NotRequested {
+        hs_record_key_update_tail(mut t, tx)
+    } else {
+        t.key_update_tail = .None
+    }
+    hs_ratchet(mut t.write, t.suite, mut t.write_secret)
+}
+
+/// Reconciles `t.key_update_tail` with the transport's current `tx`. Because every record this
+/// session appends after a `.NotRequested` answer clears the marker, a non-empty `tx` with
+/// `tx.len() <= saved.len` whose tail matches `saved.tag` still ends in that answer's
+/// untransmitted tag bytes, so partial prefix drains keep coalescing (bounding reply growth under
+/// slow-drain backpressure) while tightening the bound to `tx.len()`. The final 16 bytes of `tx`
+/// (or the remaining `tx.len()` suffix when fewer than 16 bytes remain) are compared against the
+/// saved 16-byte AEAD tag, so replacing `tx` with unrelated bytes of length `<= saved.len` clears
+/// it. An empty `tx` (fully drained) or grown `tx` (`tx.len() > saved.len`) clears it as well.
+priv fn hs_sync_key_update_tail(mut t: TrafficState, tx: std.bytes.Bytes) {
+    if t.key_update_tail is .Some(saved) {
+        let n: u64 = tx.len()
+        if n == 0u64 || n > saved.len {
+            t.key_update_tail = .None
+            return
+        }
+        let check: u64 = std.num.min<u64>(n, 16u64)
+        if !std.bytes.eq(tx.view_range(n - check, n), saved.tag[16u64 - check..16u64]) {
+            t.key_update_tail = .None
+        } else if n < saved.len {
+            t.key_update_tail = .Some(KeyUpdateTail { len: n, tag: saved.tag })
+        }
+    }
+}
+
+/// Explicit rotation for either role. This appends one record. A requested reciprocal update
+/// is asynchronous: `open` changes the read key only when the peer's update authenticates.
+pub fn Session.update_keys(mut s: Session, request: UpdateRequest, mut tx: std.bytes.Bytes) -> Result<(), Error> {
+    if hs_dead(s.state) { return .Err(Error.Protocol { rule: .SeqOverflow, at: .Connected }) }
+    hs_sync_key_update_tail(mut s.state, tx)
+    hs_update_write(mut s.state, request, mut tx)
+    .Ok(())
+}
+
+/// NewSessionTicket (§4.6.1). Parse but never cache it. The only recognized ticket extension
+/// is early_data, a uint32 here rather than the empty client/server indication (§4.2.10).
+priv fn hs_read_ticket(msg: [u8]) fails { RuleBroken } {
+    let r = hs_body(msg)
+    let _times = hs_take(mut r, 8)?
+    let _nonce = hs_vec(mut r, msg, 1)?
+    let ticket = hs_vec(mut r, msg, 2)?
+    if hs_left(ticket) == 0 { fail RuleBroken { rule: .Decode } }
+    let exts = hs_vec(mut r, msg, 2)?
+    hs_done(r)?
+    hs_check_ticket_extensions(msg, exts)?
+}
+
+/// Drains complete post-handshake messages already buffered in `t.inbox`, swapping `t.inbox` out
+/// so `hs_post_handshake_slice` borrows it without aliasing `mut t`. Wipes consumed bytes and
+/// zeroes the buffer on error or when completely drained.
+priv fn hs_post_handshake(mut t: TrafficState, mut tx: std.bytes.Bytes) fails { RuleBroken } {
+    let inbox = std.mem.replace<std.bytes.Bytes>(mut t.inbox, std.bytes.Bytes.new())
+    let end = inbox.len()
+    let at: u64 = try {
+        hs_post_handshake_slice(mut t, inbox.view_of(), mut tx)?
+    } catch { err => { inbox.zeroize(); t.inbox = move inbox; fail err } }
+    if at == end {
+        zeroize_buffer(mut inbox)
+    } else if at > 0 {
+        inbox.copy_within(0, at, end - at)
+        inbox.truncate_zeroize(end - at)
+    }
+    t.inbox = move inbox
+}
+
+/// Takes the record at the front of `rx` in an established session. Its content is opened into
+/// `plain`, where application data belongs, and anything else is taken back out and wiped.
+priv fn hs_session_record(mut t: TrafficState, rx: [u8], mut plain: std.bytes.Bytes, mut tx: std.bytes.Bytes) -> HsRead {
+    try {
+        match record_frame(rx)? {
+            Frame.Partial => HsRead.Took { len: 0, what: Opened.NeedMore }
+            Frame.Whole { kind, len } => {
+                let total: u64 = RECORD_HEADER_LEN + len
+                if kind is RecordKind.ChangeCipherSpec { fail RuleBroken { rule: Rule.BadChangeCipherSpec } }
+                let mark: u64 = plain.len()
+                let inner: RecordKind = t.read.open(rx[0..total], mut plain)?
+                match inner {
+                    RecordKind.ApplicationData => {
+                        // No other record may come between the parts of a handshake message (§5.1).
+                        if t.inbox.len() != 0 {
+                            plain.truncate_zeroize(mark)
+                            fail RuleBroken { rule: Rule.UnexpectedMessage }
+                        }
+                        if plain.len() == mark { hs_idle(mut t.idle)? } else { t.idle = 0 }
+                        HsRead.Took { len: total, what: Opened.Data }
+                    }
+                    RecordKind.Alert => {
+                        let n: u64 = plain.len() - mark
+                        let level: u8 = if n == 2 { plain.byte(mark) } else { 0 }
+                        let code: u8 = if n == 2 { plain.byte(mark + 1) } else { 0 }
+                        plain.truncate_zeroize(mark)
+                        if t.inbox.len() != 0 { fail RuleBroken { rule: Rule.UnexpectedMessage } }
+                        if n != 2 { fail RuleBroken { rule: Rule.Decode } }
+                        hs_alert_level(level)?
+                        if code == Alert.CloseNotify.code() {
+                            t.peer_closed = true
+                            HsRead.Took { len: total, what: Opened.PeerClosed }
+                        } else if code == ALERT_USER_CANCELED && level == HS_ALERT_WARNING {
+                            hs_idle(mut t.idle)?
+                            HsRead.Took { len: total, what: Opened.Handled }
+                        } else {
+                            HsRead.Stop { error: Error.Alert { code, at: Phase.Connected } }
+                        }
+                    }
+                    RecordKind.Handshake => {
+                        if t.inbox.len() == 0 {
+                            let end: u64 = plain.len()
+                            let consumed: u64 = try {
+                                hs_post_handshake_slice(mut t, plain.view_of()[mark..end], mut tx)?
+                            } catch { err => { plain.truncate_zeroize(mark); fail err } }
+                            if consumed < end - mark {
+                                t.inbox.push_bytes(plain.view_of()[mark + consumed..end])
+                            }
+                            plain.truncate_zeroize(mark)
+                        } else {
+                            t.inbox.push_bytes(plain.view_of()[mark..plain.len()])
+                            plain.truncate_zeroize(mark)
+                            hs_post_handshake(mut t, mut tx)?
+                        }
+                        HsRead.Took { len: total, what: Opened.Handled }
+                    }
+                    // `HalfConn.open` refuses this inner type itself.
+                    RecordKind.ChangeCipherSpec => fail RuleBroken { rule: Rule.BadRecord }
+                }
+            }
+        }
+    } catch {
+        RuleBroken { rule } => HsRead.Stop { error: Error.Protocol { rule, at: Phase.Connected } }
+    }
+}
+
+/// False after the first fatal error retired the traffic keys.
+pub fn Session.is_alive(s: Session) -> bool {
+    !hs_dead(s.state)
+}
+
+/// Ends a session the transport failed under, in place: for a peer that vanished mid-stream, so
+/// a stream cannot stay alive and writable behind a cut (`Truncated`). Both directions' keys,
+/// IVs and traffic secrets are overwritten and both sequence numbers are exhausted, so every
+/// later `seal` and `open` fails `SeqOverflow` and `close_notify` appends nothing (§6.2).
+/// Idempotent, and it keeps the linear guard, so `Session.abort` still ends the session.
+pub fn Session.mark_failed(mut s: Session) {
+    hs_kill(mut s.state)
+}
+
+priv fn hs_update_write_aes_hoisted(mut t: TrafficState, hoist: std.crypto.AesGcmHoisted, mut tx: std.bytes.Bytes) {
+    let msg: [u8; 5] = [HS_KEY_UPDATE, 0, 0, 1, 0]
+    half_seal_pair_aes(mut t.write, hoist, RecordKind.Handshake, msg, "", mut tx)
+    hs_record_key_update_tail(mut t, tx)
+    hs_ratchet(mut t.write, t.suite, mut t.write_secret)
+}
+
+@inline(always)
+priv fn hs_seal_pair_chunks(
+    head: [u8],
+    body: [u8],
+    seal_one: |[u8], [u8]| -> () from { seal_one },
+) {
+    let ho: u64 = 0
+    let bo: u64 = 0
+    while ho < head.len || bo < body.len {
+        let a: [u8] = if ho < head.len {
+            let take: u64 = std.num.min<u64>(RECORD_MAX_PLAIN, head.len - ho)
+            let s = head[ho..ho + take]; ho += take; s
+        } else {
+            let take: u64 = std.num.min<u64>(RECORD_MAX_PLAIN, body.len - bo)
+            let s = body[bo..bo + take]; bo += take; s
+        }
+        let b: [u8] = if a.len < RECORD_MAX_PLAIN && bo < body.len {
+            let take: u64 = std.num.min<u64>(body.len - bo, RECORD_MAX_PLAIN - a.len)
+            let s = body[bo..bo + take]; bo += take; s
+        } else { "" }
+        seal_one(a, b)
+    }
+}
+
+priv fn hs_seal_pair_aes_with(
+    mut t: TrafficState,
+    mut hoist: std.crypto.AesGcmHoisted,
+    powers: u64,
+    head: [u8],
+    body: [u8],
+    mut tx: std.bytes.Bytes,
+) requires powers == 1 || powers == 4 || powers == 8 {
+    half_prepare_aes(t.write, mut hoist, powers)
+    hs_seal_pair_chunks(head, body, |a: [u8], b: [u8]| {
+        if t.write.is_spent() {
+            hs_update_write_aes_hoisted(mut t, hoist, mut tx)
+            half_prepare_aes(t.write, mut hoist, powers)
+        }
+        half_seal_pair_aes(mut t.write, hoist, RecordKind.ApplicationData, a, b, mut tx)
+    })
+}
+
+priv fn hs_seal_pair_aes(mut t: TrafficState, head: [u8], body: [u8], mut tx: std.bytes.Bytes) {
+    let hoist = std.crypto.AesGcmHoisted.new()
+    let total: u64 = head.len + body.len
+    let powers: u64 = if total < 64 { 1 } else if total < 4096 { 4 } else { 8 }
+    hs_seal_pair_aes_with(mut t, mut hoist, powers, head, body, mut tx)
+    hoist.zeroize()
+}
+
+priv fn hs_seal_pair_direct(mut t: TrafficState, head: [u8], body: [u8], mut tx: std.bytes.Bytes) {
+    hs_seal_pair_chunks(head, body, |a: [u8], b: [u8]| {
+        if t.write.is_spent() { hs_update_write(mut t, .NotRequested, mut tx) }
+        half_seal_pair_direct(mut t.write, RecordKind.ApplicationData, a, b, mut tx)
+    })
+}
+
+/// Appends `plain` as application_data records (§5.1), a new record every `RECORD_MAX_PLAIN`
+/// bytes; an empty `plain` appends nothing. When the write key is spent (`HalfConn.is_spent`), a KeyUpdate with
+/// update_not_requested goes out first under the old key, and the write secret and key move on
+/// (§4.6.3, §7.2). Allocates nothing: `tx` must already have room, and the trap for a caller
+/// that forgets is `heap_budget_exceeded`. A failed session seals nothing and returns the same
+/// typed error as `open`: its keys no longer exist. Application data appended here clears the
+/// queued-KeyUpdate note: an answer behind it is no longer the tail a peer's next request would
+/// extend, so the next request queues a fresh answer instead of going unanswered.
+@budget(max_heap_allocs: 0)
+pub fn Session.seal(mut s: Session, plain: [u8], mut tx: std.bytes.Bytes) -> Result<(), Error>
+    requires tx.cap() - tx.len() >= sealed_len(plain.len) {
+    s.seal_pair(plain, "", mut tx)
+}
+
+/// Coalesces `head` and `body` across `RECORD_MAX_PLAIN` application_data records without
+/// allocating or copying plaintext into intermediate buffers, hoisting AES bit-plane and GHASH
+/// expansion once across all records of the call.
+@budget(max_heap_allocs: 0)
+pub fn Session.seal_pair(mut s: Session, head: [u8], body: [u8], mut tx: std.bytes.Bytes) -> Result<(), Error>
+    requires tx.cap() - tx.len() >= sealed_len(head.len + body.len) {
+    if hs_dead(s.state) { return Result.Err(Error.Protocol { rule: Rule.SeqOverflow, at: Phase.Connected }) }
+    if head.len + body.len == 0 { return Result.Ok(()) }
+    // ChaCha20-Poly1305 and hardware AES-GCM seal directly without hoisted software stack tables.
+    if half_uses_direct_seal(s.state.write) {
+        hs_seal_pair_direct(mut s.state, head, body, mut tx)
+    } else {
+        hs_seal_pair_aes(mut s.state, head, body, mut tx)
+    }
+    s.state.key_update_tail = .None
+    // A session that sends application data is not being held busy: the KeyUpdates a peer
+    // sends between its writes never add up to `HS_MAX_IDLE` (§4.6.3).
+    s.state.idle = 0
+    Result.Ok(())
+}
+
+/// Appends one legal empty application-data record, or the same dead-session error as `seal`.
+/// Like `seal`, the empty record behind a queued KeyUpdate ends its standing answer. Unlike
+/// `seal`, it does not start the idle count again: it carries no application data.
+pub fn Session.seal_empty(mut s: Session, mut tx: std.bytes.Bytes) -> Result<(), Error> {
+    if hs_dead(s.state) { return Result.Err(Error.Protocol { rule: Rule.SeqOverflow, at: Phase.Connected }) }
+    if s.state.write.is_spent() { hs_update_write(mut s.state, .NotRequested, mut tx) }
+    s.state.write.seal(RecordKind.ApplicationData, "", mut tx)
+    s.state.key_update_tail = .None
+    Result.Ok(())
+}
+
+/// Records read under one key before `open` asks the peer to rotate it (§5.5): 2^20 past
+/// `KEY_UPDATE_AFTER`, where a peer's own `seal` rotates, so a peer that keeps to that schedule
+/// is never asked, and still 7 * 2^20 short of `RECORD_READ_LIMIT`.
+priv const HS_READ_UPDATE_AFTER: u64 = KEY_UPDATE_AFTER + 1048576
+
+/// Takes at most one record from the front of `rx`, the caller's receive buffer, and says what
+/// it was. Application data is appended to `plain`; anything the client must send in answer is
+/// appended to `tx`, which the caller writes out after each call. A partial record is left in
+/// `rx` and the answer is `NeedMore`. Callers normally drain prefixes of `tx` between session
+/// calls: a partial prefix drain (`0 < tx.len() <= saved.len`) tightens the queued-KeyUpdate
+/// bound and keeps coalescing while the trailing 16-byte AEAD tag matches. Each call verifies that
+/// tag (or the remaining `tx.len()` suffix when fewer than 16 bytes remain), so a replaced `tx`
+/// buffer clears the marker, as do an empty `tx` (`tx.len() == 0`) and growth (`tx.len() >
+/// saved.len`), letting the next `update_requested` queue a fresh answer.
+///
+/// Post-handshake messages (§4.6) are reassembled across records, and no other record may come
+/// between the parts of one (`UnexpectedMessage`, §5.1). NewSessionTicket is dropped once it
+/// parses (`Decode`) with no extension type twice (`IllegalParameter`, §4.2): nothing is resumed. KeyUpdate (§4.6.3) must end its record
+/// (`KeyBoundary`) and carry 0 or 1 (`IllegalParameter`): the read secret and key move on, and
+/// for update_requested the client's own KeyUpdate with update_not_requested is appended to
+/// `tx` under the old write key before its write secret and key move on too, unless this session
+/// already has one queued there as the exact tail of `tx`: one answer covers every request that
+/// arrives before it reaches the transport (§4.6.3), which keeps a backpressured `tx` bounded.
+/// Any other message is `Renegotiation`, judged from its first byte.
+///
+/// An alert record holds two bytes (`Decode`) and its level is warning (1) or fatal (2)
+/// (`IllegalParameter`): `close_notify` answers `PeerClosed`, after which every call answers
+/// `PeerClosed` and reads nothing; `user_canceled` at warning level is `Handled`; any other,
+/// a fatal `user_canceled` included (§6.2), is `Error.Alert`. A change_cipher_spec is
+/// `BadChangeCipherSpec` (§5).
+/// A record that delivers no application data (every `Handled`, and a `Data` of no bytes) is
+/// idle: the record after `HS_MAX_IDLE` idle ones in a row, with no application data sealed by
+/// `seal` or `seal_pair` between them, is `UnexpectedMessage` unless it delivers some. When a
+/// non-closing record that does not itself rotate the read key brings it to
+/// `HS_READ_UPDATE_AFTER` (2^23 + 2^20, §5.5), `open` appends `KeyUpdate(update_requested)` to
+/// `tx` once per read key epoch; reaching `RECORD_READ_LIMIT` (2^24) fails `SeqOverflow`
+/// (`internal_error`) before decrypting another record.
+///
+/// Every failure is `at: Phase.Connected`, and when it has an alert that alert is the last
+/// record in `tx`: level 2 (fatal) and `Alert.code()`, as the next record under the write key.
+/// A session that failed is dead: `abort` it. Its keys and traffic secrets are overwritten and
+/// neither direction has a sequence number left (§5.3), so every later call fails
+/// `SeqOverflow`, reading and sending nothing. `mark_failed` ends a session the transport did the same
+/// way, for a peer that vanished without `close_notify`.
+pub fn Session.open(mut s: Session, mut rx: std.bytes.Bytes, mut plain: std.bytes.Bytes, mut tx: std.bytes.Bytes) -> Opened fails { Error } {
+    if hs_dead(s.state) { fail Error.Protocol { rule: Rule.SeqOverflow, at: Phase.Connected } }
+    // Partial prefix drains keep the queued answer's trailing tag bytes at the tail of `tx` (so
+    // slow backpressure still coalesces, §4.6.3); full drain, growth, or a replaced buffer whose
+    // tail does not match the saved tag clears it.
+    hs_sync_key_update_tail(mut s.state, tx)
+    if s.state.peer_closed { return Opened.PeerClosed }
+    match hs_session_record(mut s.state, rx.view_of(), mut plain, mut tx) {
+        HsRead.Took { len, what } => {
+            rx.consume(len)
+            // §5.5: ask the peer to rotate once per read key epoch once `HS_READ_UPDATE_AFTER`
+            // records have been read, so a `KeyUpdate` can arrive before `RECORD_READ_LIMIT`.
+            // Skip when the record itself was a `KeyUpdate` (which already reset `read` to seq 0)
+            // or `close_notify`.
+            if len > 0 && !s.state.read_key_update_requested && !s.state.peer_closed && s.state.read.seq() >= HS_READ_UPDATE_AFTER {
+                hs_update_write(mut s.state, .Requested, mut tx)
+                s.state.read_key_update_requested = true
+            }
+            what
+        }
+        HsRead.Stop { error } => {
+            hs_answer_sealed(mut s.state.write, error, mut tx)
+            hs_kill(mut s.state)
+            fail error
+        }
+    }
+}
+
+/// Ends the session cleanly: appends a `close_notify` alert (§6.1) to `tx`, one protected
+/// record holding level 1 (warning) and description 0, so the peer can tell an end from a cut.
+/// A session that failed appends nothing: its fatal alert was its last record. Runs `hs_kill`
+/// once on the incoming `s.state` slot and disarms both directions without wiping again;
+/// callers that already hold `mut s` should wipe in place via `close_notify_in_place(mut s, mut tx)`
+/// or `mark_failed(mut s)` before moving (see `Secret32.wipe`).
+pub fn Session.close_notify(move s: Session, mut tx: std.bytes.Bytes) {
+    s.close_notify_in_place(mut tx)
+    let Session { guard, state } = s
+    hs_close_guard(move guard)
+    hs_disarm_traffic(move state)
+}
+
+/// Appends a `close_notify` alert (§6.1) to `tx` when the session is still alive, then retires
+/// both directions' keys, IVs, traffic secrets and inbox in place without consuming `s`.
+/// Callers wrapping `Session` in an `owns_buf` struct should call this before `abort` so the
+/// real caller-frame slot is wiped even when `move` stages a copy (see `Secret32.wipe`).
+pub fn Session.close_notify_in_place(mut s: Session, mut tx: std.bytes.Bytes) {
+    if !hs_dead(s.state) { hs_seal_alert(mut s.state.write, HS_ALERT_WARNING, Alert.CloseNotify, mut tx) }
+    hs_kill(mut s.state)
+}
+
+/// Ends the session with nothing sent: for a transport that is already gone. Wipes both traffic
+/// secrets, both keys and IVs and the post-handshake inbox in the incoming `s.state` slot via
+/// `hs_kill` before disarming the linear guard and both directions; callers that already hold
+/// `mut s` should wipe in place via `mark_failed(mut s)` before moving (see `Secret32.wipe`).
+pub fn Session.abort(move s: Session) {
+    hs_kill(mut s.state)
+    let Session { guard, state } = s
+    hs_close_guard(move guard)
+    hs_disarm_traffic(move state)
+}

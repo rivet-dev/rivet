@@ -1,0 +1,8 @@
+/// `schedule`: pure-Blood, zero-allocation, composable retry and repeat schedules with an inline
+/// fixed-capacity AST, epoch-stamped state bound into `Driver`, saturating `u64` nanosecond math,
+/// deterministic jitter, and no capabilities or FFI.
+Package {
+    name: "schedule"
+    src: "."
+    caps: [.Clock]
+}

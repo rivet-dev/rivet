@@ -1,0 +1,320 @@
+/// EARLY PRE-ALPHA and UNAUDITED. Do not use in production.
+/// APIs will change.
+///
+/// Pure-Blood `http.Tls` provider (`http.tls.Live`) bridging `pkg/http`'s client TLS service seam
+/// onto `pkg/tls/io` and `pkg/tls`.
+///
+/// Each `provide { http.tls.Live }` scope gets an isolated issuer ID from
+/// `http.TlsIssuer.next()` and a generation-stamped slot table. Live `tls.io.Stream` handles are
+/// linear, so each open connection is stored in a typed, shared `std.hot` box referenced by slot
+/// index and generation; the slot-table mutex is only held for metadata lookup/allocation and
+/// never across socket or poll I/O.
+namespace http.tls;
+
+/// Default monotonic deadline (30 s) enforced across `http.tls.Live.connect` (handshake and final
+/// client `Finished` flush).
+priv const DEFAULT_HANDSHAKE_TIMEOUT_NS: u64 = 30_000_000_000u64;
+
+/// Maximum plaintext bytes sealed per `http.tls.Live.write_some` call (one TLS 1.3 record payload).
+priv const WRITE_CHUNK_MAX: u64 = 16_384u64;
+
+/// Bounded `std.sys.Poll.wait` slice (50 ms) for leased `read` and `write_some` waits so a
+/// concurrent `close` wakes and unwinds an otherwise stalled peer promptly on every platform.
+priv const CLOSE_POLL_SLICE_NS: u64 = 50_000_000u64;
+
+/// Lifecycle state of one slot in `NativeTlsState`, guarded by the slot-table mutex.
+///
+/// While a slot is `Leased`, a concurrent `close` transitions it to `Closing` without recycling
+/// the slot or touching its `std.hot` box. Once the active lease holder finishes restoring the box
+/// and releases the slot, it frees the slot (bumping `gen`) and retires/closes the box outside the
+/// mutex.
+@derive(Copy)
+priv enum SlotState {
+    Free,
+    Open,
+    Leased,
+    Closing,
+}
+
+/// One entry in `NativeTlsState`'s generation-stamped slot table.
+@derive(Copy)
+priv struct NativeSlot {
+    state: SlotState,
+    gen: u32,
+    box_raw: u64,
+}
+
+/// Package-private per-provider state backing `http.tls.Live`; callers outside `http.tls` cannot
+/// name, construct, inspect, or mutate slots directly.
+priv struct NativeTlsState {
+    priv cap: http.TlsMintCap,
+    priv slots: Vec<NativeSlot>,
+    priv free_list: Vec<u32>,
+}
+
+/// Owned per-connection state for an established TLS stream.
+priv struct NativeStream {
+    stream: tls.io.Stream,
+    plain: std.bytes.Bytes,
+    poll: std.sys.Poller,
+    events: Vec<std.sys.PollEvent>,
+}
+
+/// Lifecycle state stored behind a typed `std.hot` lease for one `http.tls.Live` slot.
+priv enum NativeConn {
+    Handshaking {
+        hs: tls.TlsHandshake,
+        wire: tls.io.Wire,
+        server_name: str,
+        poll: std.sys.Poller,
+        events: Vec<std.sys.PollEvent>,
+        deadline_ns: u64,
+    },
+    Flushing {
+        stream: tls.io.Stream,
+        alpn: http.TlsAlpn,
+        server_name: str,
+        poll: std.sys.Poller,
+        events: Vec<std.sys.PollEvent>,
+        deadline_ns: u64,
+    },
+    Open {
+        entry: NativeStream,
+        server_name: str,
+        alpn: http.TlsAlpn,
+    },
+    Failed {
+        fd: std.os.Fd,
+    },
+}
+
+priv const STREAM_KEY: std.hot.BoxKey<NativeConn> = std.hot.box_key<NativeConn>();
+
+@derive(Copy)
+priv enum SlotAcquire {
+    Acquired { box_raw: u64 },
+    Busy,
+    ForeignIssuer,
+    InvalidSlot,
+}
+
+@derive(Copy)
+priv enum SlotClose {
+    RetireNow { box_raw: u64 },
+    Deferred,
+    Ignored,
+}
+
+@derive(Copy)
+priv enum SlotAlloc {
+    Assigned { cap: http.TlsMintCap, slot: u32, gen: u32 },
+    Full,
+}
+
+priv enum HsStep {
+    Ok { progress: tls.Progress },
+    Err { err: tls.Error },
+}
+
+priv enum HsOutcome {
+    Established { alpn: http.TlsAlpn },
+    Pending,
+    Cancelled,
+    Failed { err: tls.Error, url: str },
+}
+
+@derive(Copy)
+priv enum DeadlineWait {
+    Ready,
+    TimedOut,
+    Cancelled,
+}
+
+@derive(Copy)
+priv enum SliceOutcome {
+    Ready,
+    Idle,
+    Closing,
+}
+
+@derive(Copy)
+priv enum LeasedWait {
+    Ready,
+    Closing,
+    TimedOut,
+    Cancelled,
+}
+
+priv enum WaitOutcome {
+    Ready,
+    TimedOut,
+    Cancelled,
+    Failed { error: tls.Error },
+}
+
+priv enum FlushWait {
+    Done,
+    TimedOut,
+    Cancelled,
+    Failed { error: tls.Error },
+}
+
+priv enum NativeIoErr {
+    Tls { error: tls.Error },
+    Cancelled,
+}
+
+/// Maps a negotiated ALPN protocol string (RFC 7301) onto `http.TlsAlpn`.
+priv fn map_alpn(proto: str) -> http.TlsAlpn {
+    if proto == "h2" {
+        http.TlsAlpn.H2
+    } else if proto == "http/1.1" {
+        http.TlsAlpn.Http11
+    } else {
+        http.TlsAlpn.None
+    }
+}
+
+priv fn map_opt_alpn(alpn: Option<str>) -> http.TlsAlpn {
+    match alpn {
+        .Some(value) => map_alpn(value),
+        .None => http.TlsAlpn.None,
+    }
+}
+
+priv fn map_cert_error(fault: tls.CertError) -> http.TlsErrorKind {
+    match fault {
+        tls.CertError.UnknownIssuer => http.TlsErrorKind.UnknownCa,
+        tls.CertError.NameMismatch | tls.CertError.NameConstraints => http.TlsErrorKind.HostnameMismatch,
+        tls.CertError.Expired | tls.CertError.NotYetValid => http.TlsErrorKind.Expired,
+        tls.CertError.BadEncoding
+            | tls.CertError.NotVersion3
+            | tls.CertError.UnsupportedKey
+            | tls.CertError.UnsupportedSignature
+            | tls.CertError.BadSignature
+            | tls.CertError.NotCa
+            | tls.CertError.CaAsLeaf
+            | tls.CertError.PathLenExceeded
+            | tls.CertError.ChainTooDeep
+            | tls.CertError.KeyUsage
+            | tls.CertError.ExtendedKeyUsage
+            | tls.CertError.UnknownCriticalExtension
+            | tls.CertError.ConstraintBudget
+            | tls.CertError.SignatureBudget => http.TlsErrorKind.BadCert,
+    }
+}
+
+priv fn map_alert_code(code: u8) -> http.TlsErrorKind {
+    match code {
+        0u8 => http.TlsErrorKind.Closed,
+        48u8 => http.TlsErrorKind.UnknownCa,
+        45u8 => http.TlsErrorKind.Expired,
+        42u8 | 43u8 | 44u8 | 46u8 | 116u8 => http.TlsErrorKind.BadCert,
+        112u8 => http.TlsErrorKind.HostnameMismatch,
+        40u8 | 70u8 | 71u8 | 120u8 => http.TlsErrorKind.Handshake,
+        _ => http.TlsErrorKind.Protocol,
+    }
+}
+
+priv fn map_rule(rule: tls.Rule) -> http.TlsErrorKind {
+    match rule {
+        tls.Rule.VersionDowngrade
+            | tls.Rule.NoApplicationProtocol
+            | tls.Rule.NoCommonSuite
+            | tls.Rule.NoCommonSignature
+            | tls.Rule.NoCommonGroup
+            | tls.Rule.UnrecognizedName
+            | tls.Rule.BadKeyShare
+            | tls.Rule.BadSignatureScheme
+            | tls.Rule.BadCertificateVerify
+            | tls.Rule.BadFinished
+            | tls.Rule.UnsupportedPsk
+            | tls.Rule.SecondHelloRetry => http.TlsErrorKind.Handshake,
+        tls.Rule.ChainTooLarge => http.TlsErrorKind.BadCert,
+        tls.Rule.BadRecord
+            | tls.Rule.RecordOverflow
+            | tls.Rule.BadRecordMac
+            | tls.Rule.SeqOverflow
+            | tls.Rule.UnexpectedMessage
+            | tls.Rule.KeyBoundary
+            | tls.Rule.Decode
+            | tls.Rule.IllegalParameter
+            | tls.Rule.UnsupportedExtension
+            | tls.Rule.MissingExtension
+            | tls.Rule.Renegotiation
+            | tls.Rule.BadChangeCipherSpec
+            | tls.Rule.InternalError => http.TlsErrorKind.Protocol,
+    }
+}
+
+priv fn map_io_kind(kind: std.sys.IoKind) -> http.TlsErrorKind {
+    match kind {
+        std.sys.IoKind.BrokenPipe | std.sys.IoKind.UnexpectedEof => http.TlsErrorKind.Closed,
+        std.sys.IoKind.Other { code } => {
+            if code == std.os.ECONNRESET || code == std.os.EPIPE {
+                http.TlsErrorKind.Closed
+            } else {
+                http.TlsErrorKind.Handshake
+            }
+        },
+        std.sys.IoKind.TimedOut
+            | std.sys.IoKind.NotFound
+            | std.sys.IoKind.Denied
+            | std.sys.IoKind.Exists
+            | std.sys.IoKind.NotDir
+            | std.sys.IoKind.IsDir
+            | std.sys.IoKind.Invalid
+            | std.sys.IoKind.NotEmpty
+            | std.sys.IoKind.WouldBlock => http.TlsErrorKind.Handshake,
+    }
+}
+
+/// Maps a `tls.Error` onto `http.ClientError.Request` carrying `http.RequestError.Tls`,
+/// following the `http.Tls` contract (`http.Method.Get` and `url` set to `server_name` on
+/// `connect` or `""` on `read` and `write_some`).
+priv fn map_tls_error(err: tls.Error, url: str) -> http.ClientError {
+    let kind: http.TlsErrorKind = match err {
+        tls.Error.Cert { fault, depth: _ } => map_cert_error(fault),
+        tls.Error.Alert { code, at: _ } => map_alert_code(code),
+        tls.Error.Protocol { rule, at: _ } => map_rule(rule),
+        tls.Error.Truncated { at: _ } => http.TlsErrorKind.Closed,
+        tls.Error.Io { fault } => map_io_kind(fault.kind),
+    }
+    let detail: str = ""
+    err.show(mut detail)
+    http.ClientError.Request {
+        method: http.Method.Get,
+        url: url.clone(),
+        kind: http.RequestError.Tls { kind, detail },
+    }
+}
+
+priv fn make_tls_error(url: str, kind: http.TlsErrorKind, move detail: str) -> http.ClientError {
+    http.ClientError.Request {
+        method: http.Method.Get,
+        url: url.clone(),
+        kind: http.RequestError.Tls { kind, detail },
+    }
+}
+
+priv fn make_cancelled_error(url: str) -> http.ClientError {
+    http.ClientError.Request {
+        method: http.Method.Get,
+        url: url.clone(),
+        kind: http.RequestError.Cancelled,
+    }
+}
+
+priv fn make_io_error(url: str, kind: http.TlsErrorKind, move prefix: str, fault: std.sys.IoError) -> http.ClientError {
+    fault.show(mut prefix)
+    make_tls_error(url, kind, move prefix)
+}
+
+@inline
+priv fn sat_add_u64(a: u64, b: u64) -> u64 {
+    std.u64.saturating_add(a, b)
+}
+
+priv fn zero_seed(mut b: [u8]) {
+    std.mem.volatile_zero(mut b)
+}

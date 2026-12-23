@@ -1,0 +1,285 @@
+/// html: an HTML document built in one doubling buffer, where text is escaped as it is written and
+/// only a `SafeHtml` can reach the document. Nothing here touches a socket, so a document is plain
+/// data a test compares byte for byte (`html_tests.blood`). `SafeHtml` is built only in this
+/// namespace, by `HtmlBuf.finish` or `SafeHtml.raw_trusted`, so a `str` a page holds cannot become
+/// markup by accident.
+namespace http
+
+/// Text that is safe to send as HTML, escaped once when it was built: the `priv` field has
+/// `HtmlBuf.finish` and `SafeHtml.raw_trusted` as its only builders.
+pub struct http.SafeHtml {
+    priv text: str
+}
+
+/// `v`'s text without copying: the caller keeps `v` alive while it reads.
+pub fn http.SafeHtml.as_str(v: http.SafeHtml) -> view str {
+    v.text
+}
+
+/// `v`'s text, moved out of `v`.
+pub fn http.SafeHtml.into_str(move v: http.SafeHtml) -> str {
+    let http.SafeHtml { text } = v
+    text
+}
+
+/// `s` taken as safe as it stands: the one escape hatch, for markup this program wrote itself.
+pub fn http.SafeHtml.raw_trusted(move s: str) -> http.SafeHtml {
+    http.SafeHtml { text: s }
+}
+
+/// The internal constructor, for text a builder here has already escaped.
+priv fn sealed_html(move text: str) -> http.SafeHtml {
+    http.SafeHtml { text }
+}
+
+/// A document written into one buffer that doubles as it fills, so an element appends bytes and
+/// allocates nothing of its own.
+pub struct http.HtmlBuf {
+    priv bytes: std.bytes.Bytes
+}
+
+/// An empty document, with no block until the first write.
+pub fn http.HtmlBuf.new() -> http.HtmlBuf {
+    http.HtmlBuf { bytes: std.bytes.Bytes.new() }
+}
+
+/// An empty document that starts with room for `cap` bytes.
+pub fn http.HtmlBuf.with_capacity(cap: u64) -> http.HtmlBuf {
+    http.HtmlBuf { bytes: std.bytes.Bytes.with_capacity(cap) }
+}
+
+/// Appends `s` as markup, unescaped: static tags and fragments, never a value a page holds.
+pub fn http.HtmlBuf.raw(mut b: http.HtmlBuf, s: str) {
+    b.bytes.push_str(s)
+}
+
+/// Appends `s` as text: `& < > " '` become `&amp; &lt; &gt; &quot; &#39;`, so a value cannot open a
+/// tag or leave an attribute. Every other byte, a whole UTF-8 scalar included, goes through.
+pub fn http.HtmlBuf.text(mut b: http.HtmlBuf, s: str) {
+    escaped_into(mut b.bytes, s)
+}
+
+/// Appends `<tag ...>` with `attrs` when `tag` is a safe element name, and writes nothing when it
+/// is not. `tag` is an ASCII letter followed by letters, digits or `-`, never `script` or `style`
+/// (case-insensitive): trusted inline markup goes through `SafeHtml.raw_trusted`. Each attribute is
+/// written as by `attr`, and a URL-bearing name (`href`, `src`, `action`, `formaction`, `poster`,
+/// `cite`, `data`) is checked by `attr_url`, so an `on*` name, `srcdoc`, `srcset`, `imagesrcset`,
+/// or a `javascript:` URL is skipped.
+pub fn http.HtmlBuf.open(mut b: http.HtmlBuf, tag: str, attrs: [(str, str)]) {
+    if !tag_allowed(tag) { return }
+    b.bytes.reserve(tag.len + 2)
+    b.bytes.push_byte('<')
+    b.bytes.push_str(tag)
+    attrs_into(mut b, attrs)
+    b.bytes.push_byte('>')
+}
+
+/// Appends `</tag>` when `tag` is a safe element name, and writes nothing when it is not.
+pub fn http.HtmlBuf.close(mut b: http.HtmlBuf, tag: str) {
+    if !tag_allowed(tag) { return }
+    b.bytes.reserve(tag.len + 3)
+    b.bytes.push_str("</")
+    b.bytes.push_str(tag)
+    b.bytes.push_byte('>')
+}
+
+/// Appends a void element `<tag ...>` such as `<input ...>`, `<br>`, or `<meta ...>`, with the
+/// same tag and attribute rules as `open`; writes nothing when `tag` is invalid.
+pub fn http.HtmlBuf.void_elem(mut b: http.HtmlBuf, tag: str, attrs: [(str, str)]) {
+    b.open(tag, attrs)
+}
+
+/// Appends `<tag ...>` with `attrs`, `text` escaped by `text`, and `</tag>` when `tag` is a safe
+/// element name, and writes nothing at all when it is not.
+pub fn http.HtmlBuf.elem(mut b: http.HtmlBuf, tag: str, attrs: [(str, str)], text: str) {
+    if !tag_allowed(tag) { return }
+    b.open(tag, attrs)
+    b.text(text)
+    b.close(tag)
+}
+
+/// Whether `tag` is a safe element name: an ASCII letter, then letters, digits or `-`, and never
+/// the raw-text elements `script` or `style`.
+priv fn tag_allowed(tag: str) -> bool {
+    if tag.len == 0 { return false }
+    let first: u8 = tag.byte(0)
+    if !((first >= 'a' && first <= 'z') || (first >= 'A' && first <= 'Z')) { return false }
+    for i in 1..tag.len {
+        let c: u8 = tag.byte(i)
+        if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-') { return false }
+    }
+    !std.bytes.eq_ignore_ascii_case(tag, 0, tag.len, "script") && !std.bytes.eq_ignore_ascii_case(tag, 0, tag.len, "style")
+}
+
+/// Whether `name` is a URL-bearing attribute, matched ASCII case-insensitively.
+priv fn url_attr(name: str) -> bool {
+    let n: u64 = name.len
+    if n == 3u64 {
+        std.bytes.eq_ignore_ascii_case(name, 0, n, "src")
+    } else if n == 4u64 {
+        std.bytes.eq_ignore_ascii_case(name, 0, n, "href")
+            || std.bytes.eq_ignore_ascii_case(name, 0, n, "cite")
+            || std.bytes.eq_ignore_ascii_case(name, 0, n, "data")
+    } else if n == 6u64 {
+        std.bytes.eq_ignore_ascii_case(name, 0, n, "action")
+            || std.bytes.eq_ignore_ascii_case(name, 0, n, "poster")
+    } else if n == 10u64 {
+        std.bytes.eq_ignore_ascii_case(name, 0, n, "formaction")
+    } else {
+        false
+    }
+}
+
+/// Appends each `(name, value)` pair: URL-bearing names go through `attr_url`, the rest through
+/// `attr`, so a refused name or script URL writes nothing.
+priv fn attrs_into(mut b: http.HtmlBuf, attrs: [(str, str)]) {
+    for i in 0..attrs.len {
+        let k: str = attrs[i].0
+        let v: str = attrs[i].1
+        if url_attr(k) && !safe_url(v) { continue }
+        let _ = attr_inner(mut b, k, v, true)
+    }
+}
+
+priv fn attr_inner(mut b: http.HtmlBuf, name: str, value: str, skip_url_check: bool) -> bool {
+    if name.len == 0 || event_attr(name) || srcdoc_attr(name) || srcset_attr(name) || (!skip_url_check && url_attr(name) && !safe_url(value)) { return false }
+    for i in 0..name.len { if !http.is_tchar(name.byte(i)) { return false } }
+    b.bytes.reserve(name.len + value.len + 4)
+    b.bytes.push_byte(32)
+    b.bytes.push_str(name)
+    b.bytes.push_str("=\"")
+    escaped_into(mut b.bytes, value)
+    b.bytes.push_byte(34)
+    true
+}
+
+/// Appends ` name="value"` with `value` escaped: the one way an attribute is written, and answers
+/// whether it wrote. A `name` that is not an HTTP token is refused, so a quote or a space in it can
+/// never close the tag and open an attribute of its own (`a" onclick="x`), and so are an `on*`
+/// handler, `srcdoc` (parsed as nested HTML), `srcset`, `imagesrcset` (comma-separated URL
+/// candidate lists), and URL-bearing names (`href`, `src`, `action`, `formaction`, `poster`,
+/// `cite`, `data`) whose `value` fails the `attr_url` scheme check, all matched ASCII
+/// case-insensitively.
+pub fn http.HtmlBuf.attr(mut b: http.HtmlBuf, name: str, value: str) -> bool {
+    attr_inner(mut b, name, value, false)
+}
+
+/// Appends ` name="value"` with `value` a URL: exactly `attr`, allowing only relative URLs
+/// (no `:` before `/`, `?`, or `#`) and `http:`, `https:`, or `mailto:` schemes.
+pub fn http.HtmlBuf.attr_url(mut b: http.HtmlBuf, name: str, value: str) -> bool {
+    if !safe_url(value) { return false }
+    attr_inner(mut b, name, value, true)
+}
+
+/// Whether `name` is an `on*` event handler attribute (`onclick`, `ONERROR`): inline JavaScript, never written.
+priv fn event_attr(name: str) -> bool {
+    name.len > 2 && std.text.ascii_lower(name.byte(0)) == 'o' && std.text.ascii_lower(name.byte(1)) == 'n'
+}
+
+/// Whether `name` is `srcdoc` (ASCII case-insensitive): its value is decoded and parsed as nested
+/// HTML, never treated as ordinary attribute text, so trusted markup goes through `SafeHtml.raw_trusted`.
+priv fn srcdoc_attr(name: str) -> bool {
+    std.bytes.eq_ignore_ascii_case(name, 0, name.len, "srcdoc")
+}
+
+/// Whether `name` is `srcset` or `imagesrcset` (ASCII case-insensitive): its value is a
+/// comma-separated list of image-candidate URLs rather than a single URL or plain text.
+priv fn srcset_attr(name: str) -> bool {
+    std.bytes.eq_ignore_ascii_case(name, 0, name.len, "srcset") || std.bytes.eq_ignore_ascii_case(name, 0, name.len, "imagesrcset")
+}
+
+priv const HTML_URL_SCHEMES: [str; 3] = ["http", "https", "mailto"]
+
+/// Compare the whole scheme before the first path, query or fragment delimiter.
+/// Skip leading C0 controls and spaces as a browser does, but never strip bytes
+/// inside a scheme: an embedded tab or newline must not turn it into a match.
+priv fn safe_url(s: str) -> bool {
+    let start: u64 = 0
+    while start < s.len() && s.byte(start) <= ' ' { start += 1 }
+    for i in start..s.len() {
+        let b = s.byte(i)
+        if b == '/' || b == '?' || b == '#' { return true }
+        if b == ':' {
+            for scheme in HTML_URL_SCHEMES {
+                if std.bytes.eq_ignore_ascii_case(s, start, i, scheme) { return true }
+            }
+            return false
+        }
+    }
+    true
+}
+
+/// Appends `h`'s text as it stands: a fragment nested in a page is copied, never escaped twice.
+pub fn http.HtmlBuf.safe(mut b: http.HtmlBuf, h: http.SafeHtml) {
+    b.bytes.push_str(h.text)
+}
+
+/// Appends `n` in decimal, straight into the buffer.
+pub fn http.HtmlBuf.u64(mut b: http.HtmlBuf, n: u64) {
+    b.bytes.push_u64(n)
+}
+
+/// Appends `n` in decimal with its sign, straight into the buffer.
+pub fn http.HtmlBuf.i64(mut b: http.HtmlBuf, n: i64) {
+    b.bytes.push_i64(n)
+}
+
+/// Ends the document: its bytes as one `SafeHtml`, in the one copy that outlives the buffer.
+pub fn http.HtmlBuf.finish(move b: http.HtmlBuf) -> http.SafeHtml {
+    let http.HtmlBuf { bytes } = b
+    sealed_html(bytes.into_str_lossy())
+}
+
+/// Appends `s` escaped to `out`: the one rule `HtmlBuf.text` and `HtmlBuf.attr` both write by.
+@overflow(wrap)
+priv fn escaped_into(mut out: std.bytes.Bytes, s: str) {
+    let sb: [u8] = s
+    let n: u64 = sb.len
+    if n == 0u64 { return }
+    out.reserve(n)
+    let lo16: simd<u8, 16> = std.simd.u8x16.from_array(HTML_STOP_LOW)
+    let hi16: simd<u8, 16> = std.simd.u8x16.from_array(HTML_STOP_HIGH)
+    let nib16: simd<u8, 16> = std.simd.u8x16.splat(15u8)
+    let at: u64 = 0u64
+    while at < n {
+        let i: u64 = at
+        if n - i >= 16u64 {
+            while n - i >= 16u64 {
+                let v: simd<u8, 16> = std.simd.u8x16.load(sb, i)
+                let m: u32 = ((std.simd.u8x16.swizzle(lo16, v & nib16) & std.simd.u8x16.swizzle(hi16, v >> std.simd.u8x16.splat(4u8))) != 0u8).bitmask() & 0xffffu32
+                if m != 0u32 { i += m.trailing_zeros().to_u64(); break }
+                i += 16u64
+            }
+            if n - i < 16u64 {
+                while i < n {
+                    let b: u8 = sb[i]
+                    if b == 38u8 || b == 60u8 || b == 62u8 || b == 34u8 || b == 39u8 { break }
+                    i += 1u64
+                }
+            }
+        } else {
+            while i < n {
+                let b: u8 = sb[i]
+                if b == 38u8 || b == 60u8 || b == 62u8 || b == 34u8 || b == 39u8 { break }
+                i += 1u64
+            }
+        }
+        if at < i { out.push_bytes(sb[at..i]) }
+        if i >= n { break }
+        let ent: [u8] = match sb[i] {
+            38u8 => b"&amp;",
+            60u8 => b"&lt;",
+            62u8 => b"&gt;",
+            34u8 => b"&quot;",
+            _ => b"&#39;",
+        }
+        out.push_bytes(ent)
+        at = i + 1u64
+    }
+}
+
+/// `status` answering with `body` as an HTML document (`text/html; charset=utf-8`).
+pub fn Response.html(status: u16, move body: SafeHtml) -> Response {
+    let http.SafeHtml { text } = body
+    Response { status, content_type: "text/html; charset=utf-8", headers: "", body: Body.Text(text) }
+}

@@ -1,0 +1,59 @@
+/// Internal runtime helpers called by `@derive(verify.Statechart)` expansions.
+///
+/// Not public API and carries no stability promise — callers should never write `verify.internal.*`
+/// by hand. Exists solely because generated code expands in the caller's package until Blood gains
+/// derive-only visibility.
+namespace verify.internal
+
+/// One declared node in the list emitted by `derive_statechart`.
+pub fn chart_node(id: str, label: str, mark: verify.ChartMark, targets: [str], via: Option<str>) -> verify.ChartNode {
+    let owned_targets: Vec<str> = std.Vec.with_capacity<str>(targets.len)
+    for i in 0..targets.len {
+        owned_targets.push(targets[i].clone())
+    }
+    // Public helper borrows string literals from generated `@derive(Statechart)` bodies.
+    verify.ChartNode {
+        id: id.clone(),
+        label: label.clone(),
+        mark,
+        targets: owned_targets,
+        via: match via { .Some(v) => v.clone(), .None => "" },
+    }
+}
+
+/// Helper invoked by `derive_statechart`'s `chart_detail` body for a nested `Statechart` field.
+pub fn chart_push_nested(mut out: str, prefix: str, child_id: str, child_detail: str) {
+    out.push(prefix)
+    out.push(child_id)
+    if child_detail != "" {
+        out.push("(")
+        out.push(child_detail)
+        out.push(")")
+    }
+}
+
+/// Builds a deterministic, reversible Mermaid-safe identifier from a flat struct's type name and
+/// field detail. ASCII alphanumerics stay literal; every other byte (including `_`, `=`, and `-`)
+/// is encoded as `_` followed by two lowercase hex digits so distinct details never collide.
+pub fn chart_struct_id(type_name: str, detail: str) -> str {
+    // Borrows `type_name` into owned return string when `detail` is empty.
+    if detail == "" { return type_name.clone() }
+    let out: str = std.text.with_capacity(type_name.len + 1u64 + detail.len)
+    out.push(type_name)
+    out.push("_")
+    let db: [u8] = detail
+    let n: u64 = db.len
+    let run_start: u64 = 0u64
+    for i in 0..n {
+        let c: u8 = db[i]
+        let ok: bool = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+        if !ok {
+            if i > run_start { out.push(detail[run_start..i]) }
+            out.push("_")
+            std.text.push_hex_u64(mut out, c.to_u64(), 2u64)
+            run_start = i + 1u64
+        }
+    }
+    if run_start < n { out.push(detail[run_start..n]) }
+    out
+}

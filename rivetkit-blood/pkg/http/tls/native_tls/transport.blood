@@ -1,0 +1,670 @@
+/// EARLY PRE-ALPHA and UNAUDITED. Do not use in production.
+/// APIs will change.
+///
+/// Bounded poll-readiness waits, TLS handshake stepping/flushing, and inner stream read/write
+/// loops for `native_tls.blood`.
+namespace http.tls;
+
+/// Waits for `want` readiness on `fd` in bounded slices until ready, scope-cancelled, or
+/// `deadline_ns`, retrying `EINTR`. Returns `DeadlineWait.Cancelled` or `DeadlineWait.TimedOut`
+/// without calling `Poll.modify_fd` or `Poll.wait` if the calling task scope is already cancelled
+/// or `deadline_ns` has already passed, and resamples `Clock.now` after `Poll.modify_fd` so
+/// `Poll.wait` gets only the remaining budget and is skipped if the scope was cancelled or
+/// `deadline_ns` elapsed during `Poll.modify_fd`. Delegates the slice loop to
+/// `http.poll.wait_until`, so if the calling task scope is cancelled during `Poll.wait`,
+/// cancellation takes precedence over a non-`EINTR` `Poll.wait` error (matching `socket_wait_fd`
+/// and `stream_client`; `Poll.modify_fd` errors still propagate directly).
+priv fn poll_wait_deadline(
+    fd: std.os.BorrowedFd,
+    mut poll: std.sys.Poller,
+    mut events: Vec<std.sys.PollEvent>,
+    want: std.sys.Interest,
+    deadline_ns: u64,
+) -> DeadlineWait needs { std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+    if std.tasks.scope_cancelled() {
+        return DeadlineWait.Cancelled
+    }
+    if std.sys.Clock.now() >= deadline_ns {
+        return DeadlineWait.TimedOut
+    }
+    std.sys.Poll.modify_fd(mut poll, fd, std.sys.Token { raw: 1u64 }, want)?
+    match http.poll.wait_until(mut poll, mut events, Option.Some(deadline_ns))? {
+        .Ready => DeadlineWait.Ready,
+        .TimedOut => DeadlineWait.TimedOut,
+        .Cancelled => DeadlineWait.Cancelled,
+    }
+}
+
+priv fn poll_wait_one_slice(
+    store: std.sync.Shared<std.sync.Mutex<NativeTlsState>>,
+    issuer: u64,
+    slot: u32,
+    gen: u32,
+    mut poll: std.sys.Poller,
+    mut events: Vec<std.sys.PollEvent>,
+    slice_ns: u64,
+) -> SliceOutcome needs { std.sys.Poll } fails { std.sys.IoError } {
+    let step: SliceOutcome = try {
+        let ready: u64 = http.poll.wait_once(mut poll, mut events, Option.Some(slice_ns))?
+        if ready > 0u64 { SliceOutcome.Ready } else { SliceOutcome.Idle }
+    } catch {
+        err => {
+            if slot_is_closing(store, issuer, slot, gen) {
+                SliceOutcome.Closing
+            } else {
+                fail err
+            }
+        },
+    }
+    if slot_is_closing(store, issuer, slot, gen) {
+        SliceOutcome.Closing
+    } else {
+        step
+    }
+}
+
+/// Waits for `want` readiness on `fd` in bounded slices until ready, `Closing`, `Cancelled`,
+/// or `TimedOut`. `Closing` takes precedence over `Cancelled`.
+priv fn poll_wait_leased_until(
+    store: std.sync.Shared<std.sync.Mutex<NativeTlsState>>,
+    issuer: u64,
+    slot: u32,
+    gen: u32,
+    fd: std.os.BorrowedFd,
+    mut poll: std.sys.Poller,
+    mut events: Vec<std.sys.PollEvent>,
+    want: std.sys.Interest,
+    deadline: Option<u64>,
+) -> LeasedWait needs { std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+    if slot_is_closing(store, issuer, slot, gen) {
+        return LeasedWait.Closing
+    }
+    if std.tasks.scope_cancelled() {
+        return LeasedWait.Cancelled
+    }
+    if deadline is .Some(d) {
+        if std.sys.Clock.now() >= d {
+            return LeasedWait.TimedOut
+        }
+    }
+    try {
+        std.sys.Poll.modify_fd(mut poll, fd, std.sys.Token { raw: 1u64 }, want)?
+    } catch {
+        err => if slot_is_closing(store, issuer, slot, gen) { return LeasedWait.Closing } else { fail err },
+    }
+    loop {
+        if slot_is_closing(store, issuer, slot, gen) {
+            break LeasedWait.Closing
+        }
+        if std.tasks.scope_cancelled() {
+            break LeasedWait.Cancelled
+        }
+        let remaining: Option<u64> = match http.poll.timeout_until(deadline, Option.Some(CLOSE_POLL_SLICE_NS)) {
+            .Some(t) => t,
+            .None => break LeasedWait.TimedOut,
+        }
+        let slice_ns: u64 = match remaining {
+            .Some(ns) => ns,
+            .None => CLOSE_POLL_SLICE_NS,
+        }
+        match poll_wait_one_slice(store, issuer, slot, gen, mut poll, mut events, slice_ns)? {
+            SliceOutcome.Closing => break LeasedWait.Closing,
+            SliceOutcome.Ready => if std.tasks.scope_cancelled() {
+                break LeasedWait.Cancelled
+            } else {
+                break LeasedWait.Ready
+            },
+            SliceOutcome.Idle => if std.tasks.scope_cancelled() {
+                break LeasedWait.Cancelled
+            },
+        }
+    }
+}
+
+priv fn wait_leased_until(
+    store: std.sync.Shared<std.sync.Mutex<NativeTlsState>>,
+    issuer: u64,
+    slot: u32,
+    gen: u32,
+    fd: std.os.BorrowedFd,
+    mut poll: std.sys.Poller,
+    mut events: Vec<std.sys.PollEvent>,
+    want: std.sys.Interest,
+    deadline: Option<u64>,
+) -> WaitOutcome needs { std.sys.Poll, std.sys.Clock } {
+    try {
+        match poll_wait_leased_until(store, issuer, slot, gen, fd, mut poll, mut events, want, deadline)? {
+            LeasedWait.Ready => WaitOutcome.Ready,
+            LeasedWait.TimedOut => WaitOutcome.TimedOut,
+            LeasedWait.Cancelled => WaitOutcome.Cancelled,
+            LeasedWait.Closing => WaitOutcome.Failed {
+                error: tls.Error.Io { fault: std.sys.io(std.sys.IoKind.BrokenPipe, "TLS stream closed") },
+            },
+        }
+    } catch {
+        fault => WaitOutcome.Failed { error: tls.Error.Io { fault } },
+    }
+}
+
+priv fn draw_seed(url: str) -> [u8; 32] needs { std.sys.Random } fails { http.ClientError } {
+    let seed_vec: Vec<u8> = try {
+        std.sys.Random.bytes(32u64)?
+    } catch {
+        err => fail make_io_error(url, http.TlsErrorKind.Handshake, "random: ", std.sys.io_of(err.code, "random")),
+    }
+    let raw_seed: std.bytes.Bytes = std.bytes.Bytes.from_vec(move seed_vec)
+    if raw_seed.len() != 32u64 {
+        raw_seed.zeroize()
+        fail make_tls_error(url, http.TlsErrorKind.Handshake, "random source did not return 32 bytes")
+    }
+    let seed: [u8; 32] = tls.array32(raw_seed.view_of())
+    raw_seed.zeroize()
+    seed
+}
+
+priv fn deadline_expired(deadline: Option<u64>) -> bool needs { std.sys.Clock } {
+    match deadline {
+        .Some(d) => std.sys.Clock.now() >= d,
+        .None => false,
+    }
+}
+
+priv fn wait_handshake_until(
+    store: std.sync.Shared<std.sync.Mutex<NativeTlsState>>,
+    lease: Option<(u64, u32, u32)>,
+    fd: std.os.BorrowedFd,
+    mut poll: std.sys.Poller,
+    mut events: Vec<std.sys.PollEvent>,
+    want: std.sys.Interest,
+    deadline: Option<u64>,
+) -> WaitOutcome needs { std.sys.Poll, std.sys.Clock } {
+    match lease {
+        .Some((issuer, slot, gen)) =>
+            wait_leased_until(store, issuer, slot, gen, fd, mut poll, mut events, want, deadline),
+        .None => {
+            let deadline_ns: u64 = deadline ?? std.u64.MAX
+            try {
+                match poll_wait_deadline(fd, mut poll, mut events, want, deadline_ns)? {
+                    DeadlineWait.Ready => WaitOutcome.Ready,
+                    DeadlineWait.TimedOut => WaitOutcome.TimedOut,
+                    DeadlineWait.Cancelled => WaitOutcome.Cancelled,
+                }
+            } catch {
+                fault => WaitOutcome.Failed { error: tls.Error.Io { fault } },
+            }
+        },
+    }
+}
+
+priv fn fail_wire(
+    move wire: tls.io.Wire,
+    mut poll: std.sys.Poller,
+    move err: tls.Error,
+    move url: str,
+) -> (NativeConn, HsOutcome) needs { std.sys.Poll } {
+    close_poll(mut poll)
+    (NativeConn.Failed { fd: wire.into_fd() }, HsOutcome.Failed { err, url })
+}
+
+priv fn fail_stream(
+    move stream: tls.io.Stream,
+    mut poll: std.sys.Poller,
+    move err: tls.Error,
+    move url: str,
+) -> (NativeConn, HsOutcome) needs { std.sys.Poll } {
+    close_poll(mut poll)
+    (NativeConn.Failed { fd: stream.into_fd() }, HsOutcome.Failed { err, url })
+}
+
+priv fn drain_flushing_until(
+    store: std.sync.Shared<std.sync.Mutex<NativeTlsState>>,
+    lease: Option<(u64, u32, u32)>,
+    move initial: tls.io.Stream,
+    alpn: http.TlsAlpn,
+    move initial_server_name: str,
+    move initial_poll: std.sys.Poller,
+    move initial_events: Vec<std.sys.PollEvent>,
+    deadline: Option<u64>,
+    overall_deadline_ns: u64,
+) -> (NativeConn, HsOutcome) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    loop (
+        cur: tls.io.Stream = initial,
+        poll: std.sys.Poller = initial_poll,
+        events: Vec<std.sys.PollEvent> = initial_events,
+        server_name: str = initial_server_name,
+    ) {
+        if std.tasks.scope_cancelled() {
+            break (
+                NativeConn.Flushing {
+                    stream: cur,
+                    alpn,
+                    server_name,
+                    poll,
+                    events,
+                    deadline_ns: overall_deadline_ns,
+                },
+                HsOutcome.Cancelled,
+            )
+        }
+        if std.sys.Clock.now() >= overall_deadline_ns {
+            break (
+                NativeConn.Flushing {
+                    stream: cur,
+                    alpn,
+                    server_name,
+                    poll,
+                    events,
+                    deadline_ns: overall_deadline_ns,
+                },
+                HsOutcome.Pending,
+            )
+        }
+        if !cur.wants_write() {
+            let entry: NativeStream = NativeStream {
+                stream: cur,
+                plain: std.bytes.Bytes.new(),
+                poll,
+                events,
+            }
+            break (NativeConn.Open { entry, server_name, alpn }, HsOutcome.Established { alpn })
+        }
+        let flush = cur.flush()
+        match move flush {
+            tls.io.Flush.Done => {
+                let entry: NativeStream = NativeStream {
+                    stream: cur,
+                    plain: std.bytes.Bytes.new(),
+                    poll,
+                    events,
+                }
+                break (NativeConn.Open { entry, server_name, alpn }, HsOutcome.Established { alpn })
+            },
+            tls.io.Flush.Failed { error } =>
+                break fail_stream(move cur, mut poll, move error, server_name),
+            tls.io.Flush.Pending => {
+                let waited = wait_handshake_until(store, lease, cur.borrow_fd(), mut poll, mut events, std.sys.Interest.of(.Writable), deadline)
+                match move waited {
+                    WaitOutcome.Ready => continue(cur, poll, events, server_name),
+                    WaitOutcome.TimedOut => break (
+                        NativeConn.Flushing {
+                            stream: cur,
+                            alpn,
+                            server_name,
+                            poll,
+                            events,
+                            deadline_ns: overall_deadline_ns,
+                        },
+                        HsOutcome.Pending,
+                    ),
+                    WaitOutcome.Cancelled => break (
+                        NativeConn.Flushing {
+                            stream: cur,
+                            alpn,
+                            server_name,
+                            poll,
+                            events,
+                            deadline_ns: overall_deadline_ns,
+                        },
+                        HsOutcome.Cancelled,
+                    ),
+                    WaitOutcome.Failed { error } =>
+                        break fail_stream(move cur, mut poll, move error, server_name),
+                }
+            },
+        }
+    }
+}
+
+priv fn step_handshaking_until(
+    store: std.sync.Shared<std.sync.Mutex<NativeTlsState>>,
+    lease: Option<(u64, u32, u32)>,
+    move initial_hs: tls.TlsHandshake,
+    move initial_wire: tls.io.Wire,
+    move initial_server_name: str,
+    move initial_poll: std.sys.Poller,
+    move initial_events: Vec<std.sys.PollEvent>,
+    deadline: Option<u64>,
+    overall_deadline_ns: u64,
+) -> (NativeConn, HsOutcome) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    loop (
+        hs: tls.TlsHandshake = initial_hs,
+        wire: tls.io.Wire = initial_wire,
+        poll: std.sys.Poller = initial_poll,
+        events: Vec<std.sys.PollEvent> = initial_events,
+        server_name: str = initial_server_name,
+        stepped: bool = false,
+    ) {
+        if std.tasks.scope_cancelled() {
+            break (
+                NativeConn.Handshaking {
+                    hs,
+                    wire,
+                    server_name,
+                    poll,
+                    events,
+                    deadline_ns: overall_deadline_ns,
+                },
+                HsOutcome.Cancelled,
+            )
+        }
+        if stepped && deadline_expired(deadline) {
+            break (
+                NativeConn.Handshaking {
+                    hs,
+                    wire,
+                    server_name,
+                    poll,
+                    events,
+                    deadline_ns: overall_deadline_ns,
+                },
+                HsOutcome.Pending,
+            )
+        }
+        let step: HsStep = try {
+            HsStep.Ok { progress: wire.step_client_handshake(move hs)? }
+        } catch {
+            err => HsStep.Err { err },
+        }
+        match move step {
+            HsStep.Err { err } => {
+                let _ = wire.flush()
+                break fail_wire(move wire, mut poll, move err, server_name)
+            },
+            HsStep.Ok { progress } => match progress {
+                tls.Progress.NeedMore { hs: next_hs } => {
+                    let drained: Result<bool, tls.Error> = wire.drain()
+                    match move drained {
+                        .Err(error) => {
+                            let _ = next_hs.abort()
+                            break fail_wire(move wire, mut poll, move error, server_name)
+                        },
+                        .Ok(_) => (),
+                    }
+                    if wire.needs_recv() {
+                        let rx = wire.receive()
+                        match move rx {
+                            tls.io.Flow.Moved { n: _ } => continue(next_hs, wire, poll, events, server_name, true),
+                            tls.io.Flow.Blocked => (),
+                            tls.io.Flow.Ended => {
+                                let at: tls.Phase = next_hs.abort()
+                                break fail_wire(move wire, mut poll, tls.Error.Truncated { at }, server_name)
+                            },
+                            tls.io.Flow.Failed { error } => {
+                                let _ = next_hs.abort()
+                                break fail_wire(move wire, mut poll, move error, server_name)
+                            },
+                        }
+                    } else if !wire.wants_write() {
+                        continue(next_hs, wire, poll, events, server_name, true)
+                    }
+                    let want: std.sys.Interest = if wire.wants_write() { std.sys.Interest.of(.Writable) } else { std.sys.Interest.of(.Readable) }
+                    let waited = wait_handshake_until(store, lease, wire.borrow(), mut poll, mut events, want, deadline)
+                    match move waited {
+                        WaitOutcome.Ready => continue(next_hs, wire, poll, events, server_name, true),
+                        WaitOutcome.TimedOut => break (
+                            NativeConn.Handshaking {
+                                hs: next_hs,
+                                wire,
+                                server_name,
+                                poll,
+                                events,
+                                deadline_ns: overall_deadline_ns,
+                            },
+                            HsOutcome.Pending,
+                        ),
+                        WaitOutcome.Cancelled => break (
+                            NativeConn.Handshaking {
+                                hs: next_hs,
+                                wire,
+                                server_name,
+                                poll,
+                                events,
+                                deadline_ns: overall_deadline_ns,
+                            },
+                            HsOutcome.Cancelled,
+                        ),
+                        WaitOutcome.Failed { error } => {
+                            let _ = next_hs.abort()
+                            break fail_wire(move wire, mut poll, move error, server_name)
+                        },
+                    }
+                },
+                tls.Progress.Established { session, peer } => {
+                    let alpn: http.TlsAlpn = map_opt_alpn(peer.alpn)
+                    let stream: tls.io.Stream = tls.io.Stream.from_session(move wire, move session, peer.alpn)
+                    break drain_flushing_until(
+                        store,
+                        lease,
+                        move stream,
+                        alpn,
+                        move server_name,
+                        move poll,
+                        move events,
+                        deadline,
+                        overall_deadline_ns,
+                    )
+                },
+            },
+        }
+    }
+}
+
+priv fn take_plain(mut plain: std.bytes.Bytes, max_bytes: u64) -> Vec<u8> {
+    let avail: u64 = plain.len()
+    let take: u64 = std.num.min<u64>(max_bytes, avail)
+    let out: Vec<u8> = Vec.with_capacity_u8(take)
+    if take > 0u64 {
+        out.push_bytes(plain.view_range(0u64, take))
+        let rem: u64 = avail - take
+        if rem > 0u64 { plain.copy_within(0u64, take, rem) }
+        plain.truncate_zeroize(rem)
+    }
+    out
+}
+
+priv fn native_read_inner(
+    store: std.sync.Shared<std.sync.Mutex<NativeTlsState>>,
+    issuer: u64,
+    slot: u32,
+    gen: u32,
+    move entry: NativeStream,
+    max_bytes: u64,
+    deadline: Option<u64>,
+) -> (NativeStream, Result<Option<Vec<u8>>, NativeIoErr>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let NativeStream { stream, plain, poll, events } = move entry
+    if max_bytes == 0u64 || plain.len() > 0u64 {
+        let out: Vec<u8> = take_plain(mut plain, max_bytes)
+        return (
+            NativeStream { stream, plain, poll, events },
+            Result<Option<Vec<u8>>, NativeIoErr>.Ok { value: Option.Some(out) },
+        )
+    }
+    loop (
+        cur: tls.io.Stream = stream,
+        pbuf: std.bytes.Bytes = plain,
+        pl: std.sys.Poller = poll,
+        ev: Vec<std.sys.PollEvent> = events,
+    ) {
+        if std.tasks.scope_cancelled() {
+            break (
+                NativeStream { stream: cur, plain: pbuf, poll: pl, events: ev },
+                Result<Option<Vec<u8>>, NativeIoErr>.Err { error: NativeIoErr.Cancelled },
+            )
+        }
+        let (next, flow): (tls.io.Stream, tls.io.Flow) = cur.read(mut pbuf)
+        match flow {
+            tls.io.Flow.Moved { n: _ } => {
+                let out: Vec<u8> = take_plain(mut pbuf, max_bytes)
+                break (
+                    NativeStream { stream: next, plain: pbuf, poll: pl, events: ev },
+                    Result<Option<Vec<u8>>, NativeIoErr>.Ok { value: Option.Some(out) },
+                )
+            },
+            tls.io.Flow.Ended => {
+                let empty: Vec<u8> = []
+                break (
+                    NativeStream { stream: next, plain: pbuf, poll: pl, events: ev },
+                    Result<Option<Vec<u8>>, NativeIoErr>.Ok { value: Option.Some(empty) },
+                )
+            },
+            tls.io.Flow.Failed { error } => {
+                break (
+                    NativeStream { stream: next, plain: pbuf, poll: pl, events: ev },
+                    Result<Option<Vec<u8>>, NativeIoErr>.Err { error: NativeIoErr.Tls { error } },
+                )
+            },
+            tls.io.Flow.Blocked => {
+                let want: std.sys.Interest = if next.wants_write() { std.sys.Interest.of(.Readable).with(.Writable) } else { std.sys.Interest.of(.Readable) }
+                match wait_leased_until(store, issuer, slot, gen, next.borrow_fd(), mut pl, mut ev, want, deadline) {
+                    WaitOutcome.Ready => continue(next, pbuf, pl, ev),
+                    WaitOutcome.TimedOut => {
+                        break (
+                            NativeStream { stream: next, plain: pbuf, poll: pl, events: ev },
+                            Result<Option<Vec<u8>>, NativeIoErr>.Ok { value: Option.None },
+                        )
+                    },
+                    WaitOutcome.Cancelled => {
+                        break (
+                            NativeStream { stream: next, plain: pbuf, poll: pl, events: ev },
+                            Result<Option<Vec<u8>>, NativeIoErr>.Err { error: NativeIoErr.Cancelled },
+                        )
+                    },
+                    WaitOutcome.Failed { error } => {
+                        break (
+                            NativeStream { stream: next, plain: pbuf, poll: pl, events: ev },
+                            Result<Option<Vec<u8>>, NativeIoErr>.Err { error: NativeIoErr.Tls { error } },
+                        )
+                    },
+                }
+            },
+        }
+    }
+}
+
+priv fn flush_stream_leased_until(
+    store: std.sync.Shared<std.sync.Mutex<NativeTlsState>>,
+    issuer: u64,
+    slot: u32,
+    gen: u32,
+    move initial: tls.io.Stream,
+    mut poll: std.sys.Poller,
+    mut events: Vec<std.sys.PollEvent>,
+    deadline: Option<u64>,
+) -> (tls.io.Stream, FlushWait) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    loop (cur: tls.io.Stream = initial) {
+        if !cur.wants_write() {
+            break (cur, FlushWait.Done)
+        }
+        if std.tasks.scope_cancelled() {
+            break (cur, FlushWait.Cancelled)
+        }
+        match cur.flush() {
+            tls.io.Flush.Done => break (cur, FlushWait.Done),
+            tls.io.Flush.Failed { error } => break (cur, FlushWait.Failed { error }),
+            tls.io.Flush.Pending => {
+                match wait_leased_until(store, issuer, slot, gen, cur.borrow_fd(), mut poll, mut events, std.sys.Interest.of(.Writable), deadline) {
+                    WaitOutcome.Ready => continue(cur),
+                    WaitOutcome.TimedOut => break (cur, FlushWait.TimedOut),
+                    WaitOutcome.Cancelled => break (cur, FlushWait.Cancelled),
+                    WaitOutcome.Failed { error } => break (cur, FlushWait.Failed { error }),
+                }
+            },
+        }
+    }
+}
+
+priv fn native_write_inner(
+    store: std.sync.Shared<std.sync.Mutex<NativeTlsState>>,
+    issuer: u64,
+    slot: u32,
+    gen: u32,
+    move entry: NativeStream,
+    data: [u8],
+    deadline: Option<u64>,
+) -> (NativeStream, Result<Option<u64>, NativeIoErr>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let NativeStream { stream, plain, poll, events } = move entry
+    if data.len == 0u64 {
+        if !stream.wants_write() {
+            return (
+                NativeStream { stream, plain, poll, events },
+                Result<Option<u64>, NativeIoErr>.Ok { value: Option.Some(0u64) },
+            )
+        }
+        let (drained, flush_res): (tls.io.Stream, FlushWait) =
+            flush_stream_leased_until(store, issuer, slot, gen, move stream, mut poll, mut events, deadline)
+        let res: Result<Option<u64>, NativeIoErr> = match flush_res {
+            FlushWait.Done => Result<Option<u64>, NativeIoErr>.Ok { value: Option.Some(0u64) },
+            FlushWait.TimedOut => Result<Option<u64>, NativeIoErr>.Ok { value: Option.None },
+            FlushWait.Cancelled => Result<Option<u64>, NativeIoErr>.Err { error: NativeIoErr.Cancelled },
+            FlushWait.Failed { error } => Result<Option<u64>, NativeIoErr>.Err { error: NativeIoErr.Tls { error } },
+        }
+        return (NativeStream { stream: drained, plain, poll, events }, res)
+    }
+    let take: u64 = std.num.min<u64>(WRITE_CHUNK_MAX, data.len)
+    let chunk: [u8] = data[0u64..take]
+    loop (
+        cur: tls.io.Stream = stream,
+        pbuf: std.bytes.Bytes = plain,
+        pl: std.sys.Poller = poll,
+        ev: Vec<std.sys.PollEvent> = events,
+    ) {
+        if std.tasks.scope_cancelled() {
+            break (
+                NativeStream { stream: cur, plain: pbuf, poll: pl, events: ev },
+                Result<Option<u64>, NativeIoErr>.Err { error: NativeIoErr.Cancelled },
+            )
+        }
+        let (next, flow): (tls.io.Stream, tls.io.Flow) = cur.write(chunk)
+        match flow {
+            tls.io.Flow.Moved { n } => {
+                // Once `cur.write` accepted `n` plaintext bytes into `wire.tx`, report `Some(n)`
+                // even if flushing hits `deadline` or scope cancellation so the caller never
+                // double-seals those bytes; a subsequent `write_some_within` observes cancellation
+                // or drains the remaining ciphertext.
+                let (drained, flush_res): (tls.io.Stream, FlushWait) =
+                    flush_stream_leased_until(store, issuer, slot, gen, move next, mut pl, mut ev, deadline)
+                let res: Result<Option<u64>, NativeIoErr> = match flush_res {
+                    FlushWait.Done | FlushWait.TimedOut | FlushWait.Cancelled =>
+                        Result<Option<u64>, NativeIoErr>.Ok { value: Option.Some(n) },
+                    FlushWait.Failed { error } => Result<Option<u64>, NativeIoErr>.Err { error: NativeIoErr.Tls { error } },
+                }
+                break (NativeStream { stream: drained, plain: pbuf, poll: pl, events: ev }, res)
+            },
+            tls.io.Flow.Blocked => {
+                match wait_leased_until(store, issuer, slot, gen, next.borrow_fd(), mut pl, mut ev, std.sys.Interest.of(.Writable), deadline) {
+                    WaitOutcome.Ready => continue(next, pbuf, pl, ev),
+                    WaitOutcome.TimedOut => {
+                        break (
+                            NativeStream { stream: next, plain: pbuf, poll: pl, events: ev },
+                            Result<Option<u64>, NativeIoErr>.Ok { value: Option.None },
+                        )
+                    },
+                    WaitOutcome.Cancelled => {
+                        break (
+                            NativeStream { stream: next, plain: pbuf, poll: pl, events: ev },
+                            Result<Option<u64>, NativeIoErr>.Err { error: NativeIoErr.Cancelled },
+                        )
+                    },
+                    WaitOutcome.Failed { error } => {
+                        break (
+                            NativeStream { stream: next, plain: pbuf, poll: pl, events: ev },
+                            Result<Option<u64>, NativeIoErr>.Err { error: NativeIoErr.Tls { error } },
+                        )
+                    },
+                }
+            },
+            tls.io.Flow.Ended => {
+                break (
+                    NativeStream { stream: next, plain: pbuf, poll: pl, events: ev },
+                    Result<Option<u64>, NativeIoErr>.Err { error: NativeIoErr.Tls { error: tls.Error.Truncated { at: tls.Phase.Connected } } },
+                )
+            },
+            tls.io.Flow.Failed { error } => {
+                break (
+                    NativeStream { stream: next, plain: pbuf, poll: pl, events: ev },
+                    Result<Option<u64>, NativeIoErr>.Err { error: NativeIoErr.Tls { error } },
+                )
+            },
+        }
+    }
+}

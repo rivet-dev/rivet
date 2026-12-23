@@ -1,0 +1,1240 @@
+/// EARLY PRE-ALPHA and UNAUDITED. Do not use in production.
+/// APIs will change.
+///
+/// NIST P-256 and P-384 (FIPS 186-5, SEC 1): ECDSA verification on both curves for certificates
+/// and CertificateVerify, and ECDHE on P-256, the group a HelloRetryRequest may ask for.
+/// Verification reads only public values and may take any time; library scalar multiplication
+/// (`ec_p256_mul`, `ec_p256_mul_gen`, `ec_p384_mul`) runs constant-time windowed/comb ladders
+/// with incomplete Jacobian formulas (safe because `1 <= k < n`), selecting through opaque
+/// `std.crypto.ct_mask_u64` masks. The generic complete RCB helpers (`ec_point_mul`,
+/// `ec_point_mul2`, `ec_mod_inv`) live in `ecdsa_rcb_tests.blood`. Tests: ecdsa_tests.blood.
+///
+/// A number is six 64-bit limbs, least significant first, of which P-256 uses four, so one body
+/// of arithmetic serves both curves and both moduli of each: the field prime p and the group
+/// order n. Products are taken in Montgomery form. Under the two scalar loops nothing branches,
+/// compares or indexes on the value of a limb: a carry is bit arithmetic, and the one
+/// conditional subtraction selects through `ct.blood`.
+namespace tls
+
+@derive(Eq, Show, Copy)
+pub enum Curve { P256, P384 }
+
+/// Bytes of a field element, and of a scalar.
+pub fn Curve.len(c: Curve) -> u64 {
+    match c {
+        Curve.P256 => 32
+        Curve.P384 => 48
+    }
+}
+
+/// Whether `point` is the uncompressed encoding 0x04 || X || Y (SEC 1 §2.3.3) of a point on
+/// `curve`: the right length, X and Y below the field prime, and y^2 = x^3 - 3x + b. A
+/// compressed or hybrid encoding and the point at infinity are not.
+pub fn ec_point_valid(curve: Curve, point: [u8]) -> bool {
+    match ec_point_read(ec_curve(curve), point) { .Some(pt) => { ec_wipe_point(move pt); true }, .None => false }
+}
+
+/// ECDSA verification (FIPS 186-5 §6.4.2) of `sig` over a message whose hash is `digest`, under
+/// the uncompressed public key `point`. `digest` may be any length: its leftmost
+/// `curve.len()` bytes are the integer e (§6.4.2 step 3). `sig` is the DER
+/// `Ecdsa-Sig-Value ::= SEQUENCE { r INTEGER, s INTEGER }` (RFC 3279 §2.2.3), read with
+/// `DerReader`, so a non-minimal length, a padded or negative integer and trailing bytes are
+/// refused, and r and s must each lie in [1, n-1]. A `point` that `ec_point_valid` refuses
+/// fails too.
+pub fn ecdsa_verify(curve: Curve, point: [u8], digest: [u8], sig: [u8]) fails { BadSignature } {
+    // An r or an s below n is at most a sign octet and `curve.len()` bytes under a two-byte
+    // header, and the SEQUENCE of both has a two-byte header too: nothing longer is a signature.
+    if sig.len > 2 * curve.len() + 8 { fail BadSignature {} }
+    let rs: EcSig = try { ec_sig_read(sig)? } catch { BadDer { .. } => fail BadSignature {} }
+    if !ec_verify_raw(curve, point, digest, span_bytes(sig, rs.r), span_bytes(sig, rs.s)) { fail BadSignature {} }
+}
+
+/// Whether `d` is a P-256 private scalar: 1 <= d < n. The handshake draws 32 bytes and draws
+/// again on false, which happens once in 2^32. The scalar is read into a number that is wiped
+/// before the answer is returned.
+pub fn p256_scalar_valid(d: [u8; 32]) -> bool {
+    let k: [u64; 6] = [0; 6]
+    ec_int_load32(d, mut k)
+    let valid: bool = ec_scalar_in_range(EC_P256.n, k) == 1
+    ec_wipe_int(mut k)
+    valid
+}
+
+/// Whether `d` is a P-384 private scalar: 1 <= d < n.
+pub fn p384_scalar_valid(d: [u8; 48]) -> bool {
+    let k: [u64; 6] = [0; 6]
+    ec_int_load48(d, mut k)
+    let valid: bool = ec_scalar_in_range(EC_P384.n, k) == 1
+    ec_wipe_int(mut k)
+    valid
+}
+
+/// Writes the 65-byte uncompressed public point d·G into `out` for a `d` that
+/// `p256_scalar_valid` accepts.
+pub fn p256_public_into(d: [u8; 32], mut out: [u8]) requires out.len == 65 {
+    let at: EcAffine = EcAffine { guard: WipeGuard.new(), x: [0; 6], y: [0; 6] }
+    ec_p256_mul_gen(d, mut at)
+    let raw: [u8; 32] = [0; 32]
+    out[0] = 0x04
+    ec_int_store32(at.x, mut raw)
+    for i: u64 in 0..32 { out[1 + i] = raw[i] }
+    ec_int_store32(at.y, mut raw)
+    for i: u64 in 0..32 { out[33 + i] = raw[i] }
+    zeroize_bytes(mut raw)
+    ec_int_wipe_affine(mut at)
+    ec_disarm_affine(move at)
+}
+
+/// Appends the 65-byte uncompressed public point d·G for a `d` that `p256_scalar_valid` accepts.
+pub fn p256_public(d: [u8; 32], mut out: std.bytes.Bytes) {
+    let buf: [u8; 65] = [0; 65]
+    p256_public_into(d, mut buf)
+    out.push_bytes(buf)
+}
+
+/// Writes the 97-byte uncompressed public point d·G into `out` for a `d` that
+/// `p384_scalar_valid` accepts.
+pub fn p384_public_into(d: [u8; 48], mut out: [u8]) requires out.len == 97 {
+    let at: EcAffine = EcAffine { guard: WipeGuard.new(), x: [0; 6], y: [0; 6] }
+    let g: EcPoint = ec_point_zero(EC_P384)
+    ec_p384_mul(d, g, true, mut at)
+    ec_disarm_point(move g)
+    let raw: [u8; 48] = [0; 48]
+    out[0] = 0x04
+    ec_int_store48(at.x, mut raw)
+    for i: u64 in 0..48 { out[1 + i] = raw[i] }
+    ec_int_store48(at.y, mut raw)
+    for i: u64 in 0..48 { out[49 + i] = raw[i] }
+    zeroize_bytes(mut raw)
+    ec_int_wipe_affine(mut at)
+    ec_disarm_affine(move at)
+}
+
+/// Appends the 97-byte uncompressed public point d·G for a `d` that `p384_scalar_valid` accepts.
+pub fn p384_public(d: [u8; 48], mut out: std.bytes.Bytes) {
+    let buf: [u8; 97] = [0; 97]
+    p384_public_into(d, mut buf)
+    out.push_bytes(buf)
+}
+
+/// ECDH (SEC 1 §3.3.1; RFC 8446 §7.4.2): the x-coordinate of d·Q written directly into `out`.
+/// `peer` is refused unless `ec_point_valid(Curve.P256, peer)` (RFC 8446 §4.2.8.2), wiping
+/// `out` on error. The product's coordinates and the bytes of x are wiped once the secret holds
+/// them.
+priv fn p256_shared_into(d: [u8; 32], peer: [u8], mut out: Secret32) fails { BadKeyShare } {
+    let q: EcPoint = match ec_point_read(EC_P256, peer) {
+        .Some(value) => value
+        .None => {
+            out.zeroize()
+            fail BadKeyShare { group: Group.Secp256r1 }
+        }
+    }
+    let at: EcAffine = EcAffine { guard: WipeGuard.new(), x: [0; 6], y: [0; 6] }
+    ec_p256_mul(d, q, mut at)
+    ec_int_wipe_point(mut q)
+    ec_disarm_point(move q)
+    let raw: [u8; 32] = [0; 32]
+    ec_int_store32(at.x, mut raw)
+    let _ = std.slice.copy_bytes(mut out.bytes, raw)
+    zeroize_bytes(mut raw)
+    ec_int_wipe_affine(mut at)
+    ec_disarm_affine(move at)
+}
+
+/// Computes ECDH (SEC 1 §3.3.1; RFC 8446 §7.4.2), the x-coordinate of d·Q, and returns it.
+/// Handshake paths call `p256_shared_into` directly to write into a caller-owned slot without
+/// returning a `Secret32` through `fails`. `peer` is an uncompressed point (`0x04`, then X and Y).
+/// Check `d` with [[p256_scalar_valid]] first: an invalid one can trap.
+pub fn p256_shared(d: [u8; 32], peer: [u8]) -> Secret32 fails { BadKeyShare } {
+    let s = Secret32.from_array([0u8; 32])
+    try {
+        p256_shared_into(d, peer, mut s)?
+    } catch {
+        err => {
+            s.wipe()
+            fail err
+        }
+    }
+    s
+}
+
+/// ECDH (SEC 1 §3.3.1; RFC 8446 §7.4.2) on P-384 for a `d` accepted by `p384_scalar_valid`
+/// (traps otherwise): the x-coordinate of d·Q written directly into `out`. `peer` is refused
+/// unless `ec_point_valid(Curve.P384, peer)` (RFC 8446 §4.2.8.2), wiping `out` on error. The
+/// product's coordinates and the bytes of x are wiped once the secret holds them.
+pub fn p384_shared_into(d: [u8; 48], peer: [u8], mut out: Secret48) fails { BadKeyShare } {
+    let q: EcPoint = match ec_point_read(EC_P384, peer) {
+        .Some(value) => value
+        .None => {
+            out.zeroize()
+            fail BadKeyShare { group: Group.Secp384r1 }
+        }
+    }
+    let at: EcAffine = EcAffine { guard: WipeGuard.new(), x: [0; 6], y: [0; 6] }
+    ec_p384_mul(d, q, false, mut at)
+    ec_int_wipe_point(mut q)
+    ec_disarm_point(move q)
+    let raw: [u8; 48] = [0; 48]
+    ec_int_store48(at.x, mut raw)
+    let _ = std.slice.copy_bytes(mut out.bytes, raw)
+    zeroize_bytes(mut raw)
+    ec_int_wipe_affine(mut at)
+    ec_disarm_affine(move at)
+}
+
+/// Computes ECDH (SEC 1 §3.3.1; RFC 8446 §7.4.2) on P-384 for a `d` accepted by
+/// `p384_scalar_valid` (traps otherwise), the x-coordinate of d·Q, and returns it. Callers with a
+/// reusable slot may call `p384_shared_into` directly without returning a `Secret48` through
+/// `fails`.
+pub fn p384_shared(d: [u8; 48], peer: [u8]) -> Secret48 fails { BadKeyShare } {
+    let s = Secret48.from_array([0u8; 48])
+    try {
+        p384_shared_into(d, peer, mut s)?
+    } catch {
+        err => {
+            s.wipe()
+            fail err
+        }
+    }
+    s
+}
+
+/// One modulus m of a curve, its field prime or its group order, with what Montgomery
+/// arithmetic on it needs (Montgomery 1985). R is 2^(64·limbs), and a number x below m is
+/// worked on as x·R mod m, its Montgomery form.
+@derive(Copy)
+priv struct EcMod {
+    /// Limbs in use: 4 on P-256 and 6 on P-384. The rest are zero in every number.
+    priv limbs: u64
+    priv m: [u64; 6]
+    /// -1/m mod 2^64.
+    priv n0: u64
+    /// R mod m, which is 1 in Montgomery form.
+    priv one: [u64; 6]
+    /// R^2 mod m: the Montgomery product of x with it is x in Montgomery form.
+    priv rr: [u64; 6]
+}
+
+/// A point of a curve in projective coordinates, each in Montgomery form: (X : Y : Z) is the
+/// affine point (X/Z, Y/Z), and the point at infinity is (0 : Y : 0) for any Y but 0.
+priv struct EcPoint { priv guard: WipeGuard, priv x: [u64; 6], priv y: [u64; 6], priv z: [u64; 6] }
+
+/// The affine coordinates of a point, as plain numbers below the field prime.
+priv struct EcAffine { priv guard: WipeGuard, priv x: [u64; 6], priv y: [u64; 6] }
+
+/// Public domain parameters of y^2 = x^3 - 3x + b over `p` with generator `(gx, gy)` of prime
+/// order `n`, all in Montgomery form (no secrets).
+@derive(Copy)
+priv struct EcCurve { priv p: EcMod, priv n: EcMod, priv b: [u64; 6], priv gx: [u64; 6], priv gy: [u64; 6] }
+
+/// A curve's domain parameters as its standard prints them (SEC 1 §3.1.1; a is p - 3 and the
+/// cofactor is 1 on both curves): each number in 64-bit words, most significant first.
+@derive(Copy)
+priv struct EcDomain { priv curve: Curve, priv p: [u64; 6], priv n: [u64; 6], priv b: [u64; 6], priv gx: [u64; 6], priv gy: [u64; 6] }
+
+/// P-256, also secp256r1 (FIPS 186-4 §D.1.2.3; SEC 2 §2.4.2).
+priv const EC_P256: EcCurve = ec_curve_new(EcDomain {
+    curve: Curve.P256
+    p: [0, 0, 0xffffffff00000001, 0x0000000000000000, 0x00000000ffffffff, 0xffffffffffffffff]
+    n: [0, 0, 0xffffffff00000000, 0xffffffffffffffff, 0xbce6faada7179e84, 0xf3b9cac2fc632551]
+    b: [0, 0, 0x5ac635d8aa3a93e7, 0xb3ebbd55769886bc, 0x651d06b0cc53b0f6, 0x3bce3c3e27d2604b]
+    gx: [0, 0, 0x6b17d1f2e12c4247, 0xf8bce6e563a440f2, 0x77037d812deb33a0, 0xf4a13945d898c296]
+    gy: [0, 0, 0x4fe342e2fe1a7f9b, 0x8ee7eb4a7c0f9e16, 0x2bce33576b315ece, 0xcbb6406837bf51f5]
+})
+
+/// P-384, also secp384r1 (FIPS 186-4 §D.1.2.4; SEC 2 §2.5.1).
+priv const EC_P384: EcCurve = ec_curve_new(EcDomain {
+    curve: Curve.P384
+    p: [0xffffffffffffffff, 0xffffffffffffffff, 0xffffffffffffffff, 0xfffffffffffffffe, 0xffffffff00000000, 0x00000000ffffffff]
+    n: [0xffffffffffffffff, 0xffffffffffffffff, 0xffffffffffffffff, 0xc7634d81f4372ddf, 0x581a0db248b0a77a, 0xecec196accc52973]
+    b: [0xb3312fa7e23ee7e4, 0x988e056be3f82d19, 0x181d9c6efe814112, 0x0314088f5013875a, 0xc656398d8a2ed19d, 0x2a85c8edd3ec2aef]
+    gx: [0xaa87ca22be8b0537, 0x8eb1c71ef320ad74, 0x6e1d3b628ba79b98, 0x59f741e082542a38, 0x5502f25dbf55296c, 0x3a545e3872760ab7]
+    gy: [0x3617de4a96262c6f, 0x5d9e98bf9292dc29, 0xf8f41dbd289a147c, 0xe9da3113b5f0b8c0, 0x0a60b1ce1d7e819d, 0x7a431d7c90ea0e5f]
+})
+
+priv fn ec_curve(curve: Curve) -> EcCurve {
+    match curve {
+        Curve.P256 => EC_P256
+        Curve.P384 => EC_P384
+    }
+}
+
+/// The working form of a curve: each modulus with its Montgomery constants, and b and the
+/// generator carried into Montgomery form. It runs once a curve, when its constant is built.
+priv fn ec_curve_new(d: EcDomain) -> EcCurve {
+    let limbs: u64 = d.curve.len() / 8
+    let p: EcMod = ec_mod_new(limbs, ec_int_from_words(d.p))
+    let n: EcMod = ec_mod_new(limbs, ec_int_from_words(d.n))
+    let b: [u64; 6] = ec_mod_enter(p, ec_int_from_words(d.b))
+    EcCurve { p, n, b, gx: ec_mod_enter(p, ec_int_from_words(d.gx)), gy: ec_mod_enter(p, ec_int_from_words(d.gy)) }
+}
+
+/// The Montgomery constants of an odd modulus above 1, worked out from the modulus alone.
+priv fn ec_mod_new(limbs: u64, m: [u64; 6]) -> EcMod {
+    // R mod m is 1 doubled mod m once for each bit of R, and R^2 mod m is that doubled again.
+    let bare: EcMod = EcMod { limbs, m, n0: mont_n0inv(m[0]), one: [0; 6], rr: [0; 6] }
+    let one: [u64; 6] = [1, 0, 0, 0, 0, 0]
+    for _: u64 in 0..64 * limbs { one = ec_mod_add(bare, one, one) }
+    let rr: [u64; 6] = one
+    for _: u64 in 0..64 * limbs { rr = ec_mod_add(bare, rr, rr) }
+    EcMod { one, rr, ..bare }
+}
+
+/// The limbs of a sum or a difference, and the carry or borrow out of its top limb.
+@derive(Copy)
+priv struct EcSum { priv limbs: [u64; 6], priv carry: u64 }
+
+/// a + b over the low `limbs` limbs.
+priv fn ec_int_add(a: [u64; 6], b: [u64; 6], limbs: u64) -> EcSum {
+    let out: [u64; 6] = [0; 6]
+    let carry: u64 = mont_add_into(mut out, a, b, limbs)
+    EcSum { limbs: out, carry }
+}
+
+/// a - b over the low `limbs` limbs. The borrow is 1 exactly when a < b.
+priv fn ec_int_sub(a: [u64; 6], b: [u64; 6], limbs: u64) -> EcSum {
+    let out: [u64; 6] = [0; 6]
+    let carry: u64 = mont_sub_into(mut out, a, b, limbs)
+    EcSum { limbs: out, carry }
+}
+
+/// `a` when `bit` is 1 and `b` when it is 0, over the low `limbs` limbs.
+priv fn ec_int_select(bit: u64, a: [u64; 6], b: [u64; 6], limbs: u64) -> [u64; 6] {
+    let out: [u64; 6] = [0; 6]
+    mont_select_into(bit, mut out, a, b, limbs)
+    out
+}
+
+/// 1 when `a` is zero and 0 otherwise, with no branch.
+priv fn ec_int_is_zero(a: [u64; 6]) -> u64 { mont_is_zero(a, 6) }
+
+priv fn ec_int_eq(a: [u64; 6], b: [u64; 6]) -> bool { mont_eq(a, b, 6) }
+
+/// The number whose 64-bit words `w` lists most significant first, as a standard prints it.
+priv fn ec_int_from_words(w: [u64; 6]) -> [u64; 6] {
+    let out: [u64; 6] = [0; 6]
+    for i: u64 in 0..6 { out[i] = w[5 - i] }
+    out
+}
+
+/// The number `src` spells, most significant byte first (SEC 1 §2.3.8).
+priv fn ec_int_from_be(src: [u8]) -> [u64; 6] requires src.len <= 48 {
+    let out: [u64; 6] = [0; 6]
+    mont_load_be(mut out, src)
+    out
+}
+
+/// `ec_int_from_be` for 32 bytes held as an array, as a private scalar is, written over `out`:
+/// a secret scalar gets one home, which its caller wipes, and is never handed back by value.
+priv fn ec_int_load32(d: [u8; 32], mut out: [u64; 6]) { mont_load_be(mut out, d) }
+
+/// `ec_int_from_be` for 48 bytes held as an array, as a P-384 private scalar is.
+priv fn ec_int_load48(d: [u8; 48], mut out: [u64; 6]) { mont_load_be(mut out, d) }
+
+/// The low 256 bits of `a`, most significant byte first (SEC 1 §2.3.7), written over `out`.
+priv fn ec_int_store32(a: [u64; 6], mut out: [u8; 32]) { mont_store_be_slice(a, mut out) }
+
+/// The 384 bits of `a`, most significant byte first, written over `out`.
+priv fn ec_int_store48(a: [u64; 6], mut out: [u8; 48]) { mont_store_be_slice(a, mut out) }
+
+/// Overwrites a 6-limb secret integer in place via `std.mem.volatile_zero_slice`.
+@inline
+priv fn ec_wipe_int(mut a: [u64; 6]) { std.mem.volatile_zero_slice(mut a) }
+
+priv fn ec_int_wipe_point(mut p: EcPoint) {
+    ec_wipe_int(mut p.x)
+    ec_wipe_int(mut p.y)
+    ec_wipe_int(mut p.z)
+}
+
+priv fn ec_disarm_point(move p: EcPoint) {
+    let EcPoint { guard, .. } = p
+    tls.internal.disarm_wipe_guard(move guard)
+}
+
+priv fn ec_int_wipe_affine(mut a: EcAffine) {
+    ec_wipe_int(mut a.x)
+    ec_wipe_int(mut a.y)
+}
+
+priv fn ec_disarm_affine(move a: EcAffine) {
+    let EcAffine { guard, .. } = a
+    tls.internal.disarm_wipe_guard(move guard)
+}
+
+/// `ec_wipe_int` over the three coordinates of a point, wiping in place then consuming it.
+priv fn ec_wipe_point(move p: EcPoint) {
+    ec_int_wipe_point(mut p)
+    ec_disarm_point(move p)
+}
+
+/// carry·R + a mod m, for a value below 2m: m comes off once, when the value carried past R or
+/// m subtracts from it with no borrow. Every modular operation ends here.
+@inline
+priv fn ec_mod_trim(m: EcMod, a: [u64; 6], carry: u64) -> [u64; 6] {
+    let less: EcSum = ec_int_sub(a, m.m, m.limbs)
+    ec_int_select(carry | (less.carry ^ 1), less.limbs, a, m.limbs)
+}
+
+/// a + b mod m, for a and b below m.
+@inline
+priv fn ec_mod_add(m: EcMod, a: [u64; 6], b: [u64; 6]) -> [u64; 6] {
+    let sum: EcSum = ec_int_add(a, b, m.limbs)
+    ec_mod_trim(m, sum.limbs, sum.carry)
+}
+
+/// a - b mod m, for a and b below m: m goes back on when the difference borrowed.
+@inline
+priv fn ec_mod_sub(m: EcMod, a: [u64; 6], b: [u64; 6]) -> [u64; 6] {
+    let diff: EcSum = ec_int_sub(a, b, m.limbs)
+    ec_int_select(diff.carry, ec_int_add(diff.limbs, m.m, m.limbs).limbs, diff.limbs, m.limbs)
+}
+
+/// 2a mod m and 3a mod m.
+@inline
+priv fn ec_mod_dbl(m: EcMod, a: [u64; 6]) -> [u64; 6] { ec_mod_add(m, a, a) }
+@inline
+priv fn ec_mod_triple(m: EcMod, a: [u64; 6]) -> [u64; 6] { ec_mod_add(m, ec_mod_dbl(m, a), a) }
+
+/// The Montgomery product a·b/R mod m (Montgomery 1985), in the coarsely integrated operand
+/// scanning of Koç, Acar and Kaliski (1996): each round adds a times one limb of b, then the
+/// multiple of m that zeroes the low limb, and drops that limb. One of a and b must be below m;
+/// the other may be any number of `limbs` limbs, and the running value stays below their sum
+/// plus m, so one limb past the top holds it and `mont_reduce` ends it. Reuses caller scratch `t`
+/// (`mont_mul_raw` overwrites `t[0..=m.limbs]` without a separate zero pass); callers with secret operands wipe `t` once outside.
+@inline
+priv fn ec_mod_mul_scratch(m: EcMod, a: [u64; 6], b: [u64; 6], mut t: [u64; 7]) -> [u64; 6] {
+    mont_mul_raw(mut t, a, b, m.m, m.limbs, m.n0)
+    let out: [u64; 6] = [0; 6]
+    mont_reduce(mut out, t, m.m, m.limbs)
+    out
+}
+
+/// Public-input wrapper around `ec_mod_mul_scratch`; does not wipe its local accumulator.
+/// Callers with secret operands must pass reusable scratch to `ec_mod_mul_scratch`.
+priv fn ec_mod_mul(m: EcMod, a: [u64; 6], b: [u64; 6]) -> [u64; 6] {
+    let t: [u64; 7] = [0; 7]
+    ec_mod_mul_scratch(m, a, b, mut t)
+}
+
+/// `a` below m carried into Montgomery form (public inputs only).
+priv fn ec_mod_enter(m: EcMod, a: [u64; 6]) -> [u64; 6] { ec_mod_mul(m, a, m.rr) }
+
+/// The point at infinity, the zero of the group.
+priv fn ec_point_zero(c: EcCurve) -> EcPoint { EcPoint { guard: WipeGuard.new(), x: [0; 6], y: c.p.one, z: [0; 6] } }
+
+/// The point `point` encodes, when it is one `ec_point_valid` takes (SEC 1 §2.3.4, §3.2.2.1):
+/// whoever holds an `EcPoint` from here holds a point of the curve other than its zero.
+priv fn ec_point_read(c: EcCurve, point: [u8]) -> Option<EcPoint> {
+    let f: EcMod = c.p
+    let len: u64 = 8 * f.limbs
+    if point.len != 1 + 2 * len { return .None }
+    if point[0] != 0x04 { return .None }
+    let x: [u64; 6] = ec_int_from_be(point[1..1 + len])
+    let y: [u64; 6] = ec_int_from_be(point[1 + len..point.len])
+    if ec_int_sub(x, f.m, f.limbs).carry == 0 || ec_int_sub(y, f.m, f.limbs).carry == 0 { return .None }
+    let at: EcPoint = EcPoint { guard: WipeGuard.new(), x: ec_mod_enter(f, x), y: ec_mod_enter(f, y), z: f.one }
+    let cube: [u64; 6] = ec_mod_mul(f, ec_mod_mul(f, at.x, at.x), at.x)
+    let curve: [u64; 6] = ec_mod_add(f, ec_mod_sub(f, cube, ec_mod_triple(f, at.x)), c.b)
+    if ec_int_eq(ec_mod_mul(f, at.y, at.y), curve) { Option.Some(at) } else { ec_wipe_point(move at); Option.None }
+}
+
+/// 1 when 1 <= k < n and 0 otherwise, with no branch: the range of a private scalar, and of
+/// the r and the s of a signature. `black_box` keeps the combined bit opaque so callers such as
+/// `ec_scalar_accepted` cannot be split into separate `carry` and `is_zero` branches under LTO.
+/// Callers must pass `k[n.limbs..6] == 0`.
+priv fn ec_scalar_in_range(n: EcMod, k: [u64; 6]) -> u64 requires n.limbs <= 6 {
+    let borrow = false
+    for i: u64 in 0..n.limbs {
+        let (_, b) = std.u64.borrowing_sub(k[i], n.m[i], borrow)
+        borrow = b
+    }
+    let (bw, _) = std.u64.carrying_add(0u64, 0u64, borrow)
+    (bw & (ec_int_is_zero(k) ^ 1)).black_box()
+}
+
+/// What `p256_public` and `p256_shared` ask of their scalar: zero has no public point, and a
+/// scalar past n is the twin of one below it. A caller that did not ask `p256_scalar_valid`
+/// first traps here, before the scalar is used.
+priv fn ec_scalar_accepted(valid: bool) requires valid { () }
+
+/// The r and the s of a signature, as the ranges of it that hold their magnitudes.
+@derive(Copy)
+priv struct EcSig { priv r: std.bytes.Span, priv s: std.bytes.Span }
+
+/// `Ecdsa-Sig-Value ::= SEQUENCE { r INTEGER, s INTEGER }` (RFC 3279 §2.2.3) and nothing
+/// after it, in strict DER.
+priv fn ec_sig_read(sig: [u8]) -> EcSig fails { BadDer } requires sig.len <= 0xffffffff {
+    let top: DerReader = DerReader.new(sig)
+    let seq: DerItem = top.expect(sig, DER_SEQUENCE)?
+    top.finish()?
+    let inner: DerReader = top.enter(seq)?
+    let r: std.bytes.Span = der_uint(sig, inner.expect(sig, DER_INTEGER)?)?
+    let s: std.bytes.Span = der_uint(sig, inner.expect(sig, DER_INTEGER)?)?
+    inner.finish()?
+    EcSig { r, s }
+}
+
+/// ECDSA verification (FIPS 186-5 §6.4.2) on the numbers themselves: `r` and `s` are
+/// big-endian magnitudes of at most `curve.len()` bytes. Everything here is public.
+priv fn ec_verify_raw(curve: Curve, point: [u8], digest: [u8], r: [u8], s: [u8]) -> bool {
+    let c: EcCurve = ec_curve(curve)
+    let len: u64 = curve.len()
+    if r.len > len || s.len > len { return false }
+    let rn: [u64; 6] = ec_int_from_be(r)
+    let sn: [u64; 6] = ec_int_from_be(s)
+    // Step 1: r and s in [1, n-1].
+    if ec_scalar_in_range(c.n, rn) == 0 || ec_scalar_in_range(c.n, sn) == 0 { return false }
+    let q: EcPoint = match ec_point_read(c, point) {
+        .Some(value) => value
+        .None => return false
+    }
+    // Step 3: e is the leftmost bits of the digest, as many as n has. Both orders fill their
+    // top byte, so e is below 2n and one subtraction brings it below n.
+    let e: [u64; 6] = ec_mod_trim(c.n, ec_int_from_be(digest[0..if digest.len < len { digest.len } else { len }]), 0)
+    if curve is Curve.P256 {
+        let ok: bool = ec_p256_verify(e, rn, sn, q)
+        ec_wipe_point(move q)
+        return ok
+    }
+    let ok: bool = ec_p384_verify(e, rn, sn, q)
+    ec_wipe_point(move q)
+    ok
+}
+
+// --- Dedicated 6-limb NIST P-384 arithmetic (zero-multiply Montgomery reduction + Jacobian) ---
+
+priv const P384_P: [u64; 6] = EC_P384.p.m
+priv const P384_ONE: [u64; 6] = EC_P384.p.one
+priv const P384_N: [u64; 6] = EC_P384.n.m
+priv const P384_N_INV0: u64 = EC_P384.n.n0
+priv const P384_N_RR: [u64; 6] = EC_P384.n.rr
+priv const P384_N_ONE: [u64; 6] = EC_P384.n.one
+priv const P384_N_INV_SQ: [u8; 39] = [2,6,3,7,6,1,10,3,8,2,6,4,5,3,3,10,9,4,6,3,7,7,5,5,5,4,5,3,7,6,4,3,4,4,6,5,6,1,4]
+priv const P384_N_INV_IX: [u8; 39] = [1,3,1,6,6,0,7,2,6,1,5,3,7,2,1,6,6,5,4,0,5,2,3,7,5,5,3,1,1,5,2,1,1,1,2,2,5,0,0]
+
+priv struct P384Pt { priv x: [u64; 6], priv y: [u64; 6], priv z: [u64; 6] }
+
+/// Affine P-384 point `(x, y)` with Montgomery-encoded coordinates (`Z = 1`).
+@derive(Copy)
+priv struct P384Aff { priv x: [u64; 6], priv y: [u64; 6] }
+
+priv fn p384_pt_inf() -> P384Pt { P384Pt { x: [0; 6], y: P384_ONE, z: [0; 6] } }
+priv fn p384_aff_zero() -> P384Aff { P384Aff { x: [0; 6], y: [0; 6] } }
+priv fn p384_pt_copy_into(src: P384Pt, mut dst: P384Pt) { dst.x = src.x; dst.y = src.y; dst.z = src.z }
+
+priv const P384_GEN_COMB: [[P384Aff; 15]; 4] = p384_build_gen_comb()
+priv const P384_GEN_ODD: [P384Aff; 16] = p384_build_gen_odd()
+
+/// Reusable caller-owned scratch for P-384 Jacobian point arithmetic (non-`Copy`).
+priv struct P384Scratch {
+    priv a: [u64; 6], priv b: [u64; 6], priv c: [u64; 6], priv d: [u64; 6], priv e: [u64; 6],
+    priv f: [u64; 6], priv g: [u64; 6], priv h: [u64; 6], priv u: [u64; 6],
+}
+
+priv fn p384_scratch_new() -> P384Scratch {
+    P384Scratch {
+        a: [0; 6], b: [0; 6], c: [0; 6], d: [0; 6], e: [0; 6],
+        f: [0; 6], g: [0; 6], h: [0; 6], u: [0; 6],
+    }
+}
+
+priv fn p384_wipe_scratch(mut sc: P384Scratch) {
+    ec_wipe_int(mut sc.a); ec_wipe_int(mut sc.b); ec_wipe_int(mut sc.c); ec_wipe_int(mut sc.d)
+    ec_wipe_int(mut sc.e); ec_wipe_int(mut sc.f); ec_wipe_int(mut sc.g); ec_wipe_int(mut sc.h); ec_wipe_int(mut sc.u)
+}
+
+@inline(always)
+priv fn p384_sel6(bit: u64, a: [u64; 6], b: [u64; 6]) -> [u64; 6] {
+    let m = std.crypto.ct_mask_u64(bit)
+    [
+        std.crypto.ct_pick_u64(m, a[0], b[0]), std.crypto.ct_pick_u64(m, a[1], b[1]),
+        std.crypto.ct_pick_u64(m, a[2], b[2]), std.crypto.ct_pick_u64(m, a[3], b[3]),
+        std.crypto.ct_pick_u64(m, a[4], b[4]), std.crypto.ct_pick_u64(m, a[5], b[5]),
+    ]
+}
+
+/// Chain `bool` carries directly via `carrying_add`/`borrowing_sub` (widening only once per chain)
+/// so the 6-limb P-384 ops stay branchless even under `--opt 0`/`--dev` without blowing the
+/// non-freeing comptime VM's `VM_MAX_BYTES` budget while building `P384_GEN_COMB`.
+@inline(always)
+priv fn p384_sub_m_cond(t: [u64; 6], carry: u64, m: [u64; 6]) -> [u64; 6] {
+    let (d0, b) = std.u64.borrowing_sub(t[0], m[0], false); let (d1, b) = std.u64.borrowing_sub(t[1], m[1], b)
+    let (d2, b) = std.u64.borrowing_sub(t[2], m[2], b); let (d3, b) = std.u64.borrowing_sub(t[3], m[3], b)
+    let (d4, b) = std.u64.borrowing_sub(t[4], m[4], b); let (d5, b) = std.u64.borrowing_sub(t[5], m[5], b)
+    let (bw, _) = std.u64.carrying_add(0u64, 0u64, b)
+    p384_sel6(carry | (bw ^ 1u64), [d0, d1, d2, d3, d4, d5], t)
+}
+
+@inline(always)
+priv fn p384_fe_add(a: [u64; 6], b: [u64; 6]) -> [u64; 6] {
+    let (s0, c) = std.u64.carrying_add(a[0], b[0], false); let (s1, c) = std.u64.carrying_add(a[1], b[1], c)
+    let (s2, c) = std.u64.carrying_add(a[2], b[2], c); let (s3, c) = std.u64.carrying_add(a[3], b[3], c)
+    let (s4, c) = std.u64.carrying_add(a[4], b[4], c); let (s5, c) = std.u64.carrying_add(a[5], b[5], c)
+    let (cout, _) = std.u64.carrying_add(0u64, 0u64, c)
+    p384_sub_m_cond([s0, s1, s2, s3, s4, s5], cout, P384_P)
+}
+
+@inline(always)
+priv fn p384_fe_sub(a: [u64; 6], b: [u64; 6]) -> [u64; 6] {
+    let (d0, bw) = std.u64.borrowing_sub(a[0], b[0], false); let (d1, bw) = std.u64.borrowing_sub(a[1], b[1], bw)
+    let (d2, bw) = std.u64.borrowing_sub(a[2], b[2], bw); let (d3, bw) = std.u64.borrowing_sub(a[3], b[3], bw)
+    let (d4, bw) = std.u64.borrowing_sub(a[4], b[4], bw); let (d5, bw) = std.u64.borrowing_sub(a[5], b[5], bw)
+    let (s0, c) = std.u64.carrying_add(d0, P384_P[0], false); let (s1, c) = std.u64.carrying_add(d1, P384_P[1], c)
+    let (s2, c) = std.u64.carrying_add(d2, P384_P[2], c); let (s3, c) = std.u64.carrying_add(d3, P384_P[3], c)
+    let (s4, c) = std.u64.carrying_add(d4, P384_P[4], c); let (s5, _) = std.u64.carrying_add(d5, P384_P[5], c)
+    let (bout, _) = std.u64.carrying_add(0u64, 0u64, bw)
+    p384_sel6(bout, [s0, s1, s2, s3, s4, s5], [d0, d1, d2, d3, d4, d5])
+}
+
+@inline(always) priv fn p384_fe_dbl(a: [u64; 6]) -> [u64; 6] { p384_fe_add(a, a) }
+@inline(always) priv fn p384_fe_tri(a: [u64; 6]) -> [u64; 6] { p384_fe_add(p384_fe_add(a, a), a) }
+@inline(always) priv fn p384_fe_neg(a: [u64; 6]) -> [u64; 6] { p384_fe_sub([0; 6], a) }
+@inline(always) priv fn p384_is_zero(a: [u64; 6]) -> u64 { std.crypto.ct_is_zero_u64(a[0]|a[1]|a[2]|a[3]|a[4]|a[5]) }
+@inline(always) priv fn p384_eq6(a: [u64; 6], b: [u64; 6]) -> bool { ((a[0]^b[0])|(a[1]^b[1])|(a[2]^b[2])|(a[3]^b[3])|(a[4]^b[4])|(a[5]^b[5])) == 0 }
+
+/// Zero-multiply P-384 Montgomery step `(s + q * p) / 2^64` with `q = s0 * (2^32 + 1) mod 2^64`.
+@inline(always) @overflow(wrap)
+priv fn p384_red1(s: [u64; 6]) -> [u64; 6] {
+    let q = s[0] + (s[0] << 32); let ql = q << 32; let qh = q >> 32
+    // `s[0] + ql == s[0] + (s[0] << 32) == q (mod 2^64)`, so subtracting `q` leaves `0` with borrow `0`.
+    let (_, c) = std.u64.carrying_add(s[0], ql, false); let (p1, c) = std.u64.carrying_add(s[1], qh, c)
+    let (p2, c) = std.u64.carrying_add(s[2], 0u64, c); let (p3, c) = std.u64.carrying_add(s[3], 0u64, c)
+    let (p4, c) = std.u64.carrying_add(s[4], 0u64, c); let (p5, c) = std.u64.carrying_add(s[5], 0u64, c)
+    let (n2, nc) = std.u64.carrying_add(q, qh, false)
+    let (nc_u, _) = std.u64.carrying_add(0u64, 0u64, nc)
+    let (d1, b) = std.u64.borrowing_sub(p1, ql, false)
+    let (d2, b) = std.u64.borrowing_sub(p2, n2, b); let (d3, b) = std.u64.borrowing_sub(p3, nc_u, b)
+    let (d4, b) = std.u64.borrowing_sub(p4, 0u64, b); let (d5, b) = std.u64.borrowing_sub(p5, 0u64, b)
+    let (qc, _) = std.u64.carrying_add(q, 0u64, c)
+    let (d6, _) = std.u64.borrowing_sub(qc, 0u64, b)
+    [d1, d2, d3, d4, d5, d6]
+}
+
+@inline(always) @overflow(wrap)
+priv fn p384_red6_add(lo: [u64; 6], hi: [u64; 6]) -> [u64; 6] {
+    let u = p384_red1(p384_red1(p384_red1(p384_red1(p384_red1(p384_red1(lo))))))
+    let (s0, c) = std.u64.carrying_add(hi[0], u[0], false); let (s1, c) = std.u64.carrying_add(hi[1], u[1], c)
+    let (s2, c) = std.u64.carrying_add(hi[2], u[2], c); let (s3, c) = std.u64.carrying_add(hi[3], u[3], c)
+    let (s4, c) = std.u64.carrying_add(hi[4], u[4], c); let (s5, c) = std.u64.carrying_add(hi[5], u[5], c)
+    let (cout, _) = std.u64.carrying_add(0u64, 0u64, c)
+    p384_sub_m_cond([s0, s1, s2, s3, s4, s5], cout, P384_P)
+}
+
+@inline(always) @overflow(wrap)
+priv fn p384_mul_row(
+    d0: u64, d1: u64, d2: u64, d3: u64, d4: u64, d5: u64,
+    ai: u64, b0: u64, b1: u64, b2: u64, b3: u64, b4: u64, b5: u64,
+) -> (u64, u64, u64, u64, u64, u64, u64) {
+    let p0 = ai.mul_wide(b0); let p1 = ai.mul_wide(b1); let p2 = ai.mul_wide(b2)
+    let p3 = ai.mul_wide(b3); let p4 = ai.mul_wide(b4); let p5 = ai.mul_wide(b5)
+    let (r0, c) = std.u64.carrying_add(d0, p0.lo, false); let (r1, c) = std.u64.carrying_add(d1, p1.lo, c)
+    let (r2, c) = std.u64.carrying_add(d2, p2.lo, c); let (r3, c) = std.u64.carrying_add(d3, p3.lo, c)
+    let (r4, c) = std.u64.carrying_add(d4, p4.lo, c); let (r5, c) = std.u64.carrying_add(d5, p5.lo, c)
+    let (r6, _) = std.u64.carrying_add(p5.hi, 0u64, c)
+    let (r1, c) = std.u64.carrying_add(r1, p0.hi, false); let (r2, c) = std.u64.carrying_add(r2, p1.hi, c)
+    let (r3, c) = std.u64.carrying_add(r3, p2.hi, c); let (r4, c) = std.u64.carrying_add(r4, p3.hi, c)
+    let (r5, c) = std.u64.carrying_add(r5, p4.hi, c)
+    let (r6, _) = std.u64.carrying_add(r6, 0u64, c);
+    (r0, r1, r2, r3, r4, r5, r6)
+}
+
+/// Constant-time P-384 Montgomery product `a * b / 2^384 mod p` (36 muls, 0-mul reduction; scalar
+/// intermediates with no named wide stack array), written directly into `out` so secret callers
+/// avoid returning `[u64; 6]` by value across a non-inlined call boundary.
+@overflow(wrap)
+priv fn p384_fe_mul_into(a: [u64; 6], b: [u64; 6], mut out: [u64; 6]) {
+    let b0 = b[0]; let b1 = b[1]; let b2 = b[2]; let b3 = b[3]; let b4 = b[4]; let b5 = b[5]
+    let (w0, t1, t2, t3, t4, t5, t6) = p384_mul_row(0, 0, 0, 0, 0, 0, a[0], b0, b1, b2, b3, b4, b5)
+    let (w1, t2, t3, t4, t5, t6, t7) = p384_mul_row(t1, t2, t3, t4, t5, t6, a[1], b0, b1, b2, b3, b4, b5)
+    let (w2, t3, t4, t5, t6, t7, t8) = p384_mul_row(t2, t3, t4, t5, t6, t7, a[2], b0, b1, b2, b3, b4, b5)
+    let (w3, t4, t5, t6, t7, t8, t9) = p384_mul_row(t3, t4, t5, t6, t7, t8, a[3], b0, b1, b2, b3, b4, b5)
+    let (w4, t5, t6, t7, t8, t9, t10) = p384_mul_row(t4, t5, t6, t7, t8, t9, a[4], b0, b1, b2, b3, b4, b5)
+    let (w5, w6, w7, w8, w9, w10, w11) = p384_mul_row(t5, t6, t7, t8, t9, t10, a[5], b0, b1, b2, b3, b4, b5)
+    out = p384_red6_add([w0, w1, w2, w3, w4, w5], [w6, w7, w8, w9, w10, w11])
+}
+
+/// Constant-time P-384 Montgomery product `a * b / 2^384 mod p` for public and comptime callers.
+@inline(always)
+@overflow(wrap)
+priv fn p384_fe_mul(a: [u64; 6], b: [u64; 6]) -> [u64; 6] {
+    let out: [u64; 6] = [0; 6]
+    p384_fe_mul_into(a, b, mut out)
+    out
+}
+
+/// 768-bit unsigned square `a^2` (15 cross products doubled + 6 diagonal squares = 21 `mul_wide`s).
+@inline(always) @overflow(wrap)
+priv fn p384_sqr6(a: [u64; 6]) -> ([u64; 6], [u64; 6]) {
+    let p01 = mont_mac(0, a[0], a[1], 0); let p02 = mont_mac(0, a[0], a[2], p01.hi)
+    let p03 = mont_mac(0, a[0], a[3], p02.hi); let p04 = mont_mac(0, a[0], a[4], p03.hi)
+    let p05 = mont_mac(0, a[0], a[5], p04.hi)
+    let p12 = mont_mac(p03.lo, a[1], a[2], 0); let p13 = mont_mac(p04.lo, a[1], a[3], p12.hi)
+    let p14 = mont_mac(p05.lo, a[1], a[4], p13.hi); let p15 = mont_mac(p05.hi, a[1], a[5], p14.hi)
+    let p23 = mont_mac(p14.lo, a[2], a[3], 0); let p24 = mont_mac(p15.lo, a[2], a[4], p23.hi)
+    let p25 = mont_mac(p15.hi, a[2], a[5], p24.hi)
+    let p34 = mont_mac(p25.lo, a[3], a[4], 0); let p35 = mont_mac(p25.hi, a[3], a[5], p34.hi)
+    let p45 = mont_mac(p35.hi, a[4], a[5], 0)
+    let d0 = a[0].mul_wide(a[0]); let d1 = a[1].mul_wide(a[1]); let d2 = a[2].mul_wide(a[2])
+    let d3 = a[3].mul_wide(a[3]); let d4 = a[4].mul_wide(a[4]); let d5 = a[5].mul_wide(a[5])
+    let (u1, c) = std.u64.carrying_add(p01.lo << 1, d0.hi, false)
+    let (u2, c) = std.u64.carrying_add((p02.lo << 1) | (p01.lo >> 63), d1.lo, c)
+    let (u3, c) = std.u64.carrying_add((p12.lo << 1) | (p02.lo >> 63), d1.hi, c)
+    let (u4, c) = std.u64.carrying_add((p13.lo << 1) | (p12.lo >> 63), d2.lo, c)
+    let (u5, c) = std.u64.carrying_add((p23.lo << 1) | (p13.lo >> 63), d2.hi, c)
+    let (u6, c) = std.u64.carrying_add((p24.lo << 1) | (p23.lo >> 63), d3.lo, c)
+    let (u7, c) = std.u64.carrying_add((p34.lo << 1) | (p24.lo >> 63), d3.hi, c)
+    let (u8, c) = std.u64.carrying_add((p35.lo << 1) | (p34.lo >> 63), d4.lo, c)
+    let (u9, c) = std.u64.carrying_add((p45.lo << 1) | (p35.lo >> 63), d4.hi, c)
+    let (u10, c) = std.u64.carrying_add((p45.hi << 1) | (p45.lo >> 63), d5.lo, c)
+    let (u11, _) = std.u64.carrying_add(p45.hi >> 63, d5.hi, c);
+    ([d0.lo, u1, u2, u3, u4, u5], [u6, u7, u8, u9, u10, u11])
+}
+
+/// Constant-time P-384 Montgomery squaring `a^2 / 2^384 mod p` (21 muls, 0-mul reduction, fully unrolled).
+@inline(always)
+@overflow(wrap)
+priv fn p384_fe_sq(a: [u64; 6]) -> [u64; 6] {
+    let (lo, hi) = p384_sqr6(a)
+    p384_red6_add(lo, hi)
+}
+
+priv fn p384_fe_sqn_into(mut out: [u64; 6], n: u64) {
+    let r = out; let rem = n
+    while rem >= 2u64 { r = p384_fe_sq(p384_fe_sq(r)); rem -= 2u64 }
+    if rem != 0u64 { r = p384_fe_sq(r) }
+    out = r; ec_wipe_int(mut r)
+}
+
+priv fn p384_fe_inv_into(x: [u64; 6], mut out: [u64; 6]) {
+    let sq = p384_fe_sq(x); let f2: [u64; 6] = [0; 6]; p384_fe_mul_into(sq, x, mut f2)
+    sq = p384_fe_sq(f2); let f3: [u64; 6] = [0; 6]; p384_fe_mul_into(sq, x, mut f3)
+    sq = f3; p384_fe_sqn_into(mut sq, 3); let f6: [u64; 6] = [0; 6]; p384_fe_mul_into(sq, f3, mut f6)
+    sq = f6; p384_fe_sqn_into(mut sq, 6); let f12: [u64; 6] = [0; 6]; p384_fe_mul_into(sq, f6, mut f12)
+    sq = f12; p384_fe_sqn_into(mut sq, 3); let f15: [u64; 6] = [0; 6]; p384_fe_mul_into(sq, f3, mut f15)
+    sq = f15; p384_fe_sqn_into(mut sq, 15); let f30: [u64; 6] = [0; 6]; p384_fe_mul_into(sq, f15, mut f30)
+    sq = p384_fe_sq(f30); let f31: [u64; 6] = [0; 6]; p384_fe_mul_into(sq, x, mut f31)
+    sq = p384_fe_sq(f31); let f32: [u64; 6] = [0; 6]; p384_fe_mul_into(sq, x, mut f32)
+    sq = f32; p384_fe_sqn_into(mut sq, 31); let f63: [u64; 6] = [0; 6]; p384_fe_mul_into(sq, f31, mut f63)
+    sq = p384_fe_sq(f63); let f64: [u64; 6] = [0; 6]; p384_fe_mul_into(sq, x, mut f64)
+    sq = f64; p384_fe_sqn_into(mut sq, 63); let f127: [u64; 6] = [0; 6]; p384_fe_mul_into(sq, f63, mut f127)
+    sq = p384_fe_sq(f127); let f128: [u64; 6] = [0; 6]; p384_fe_mul_into(sq, x, mut f128)
+    sq = f128; p384_fe_sqn_into(mut sq, 127); let f255: [u64; 6] = [0; 6]; p384_fe_mul_into(sq, f127, mut f255)
+    sq = f255; p384_fe_sqn_into(mut sq, 33); let t: [u64; 6] = [0; 6]; p384_fe_mul_into(sq, f32, mut t)
+    sq = t; p384_fe_sqn_into(mut sq, 94); p384_fe_mul_into(sq, f30, mut t)
+    sq = t; p384_fe_sqn_into(mut sq, 2); p384_fe_mul_into(sq, x, mut out)
+    ec_wipe_int(mut sq); ec_wipe_int(mut f2); ec_wipe_int(mut f3); ec_wipe_int(mut f6); ec_wipe_int(mut f12)
+    ec_wipe_int(mut f15); ec_wipe_int(mut f30); ec_wipe_int(mut f31); ec_wipe_int(mut f32); ec_wipe_int(mut t)
+    ec_wipe_int(mut f63); ec_wipe_int(mut f64); ec_wipe_int(mut f127); ec_wipe_int(mut f128); ec_wipe_int(mut f255)
+}
+
+priv fn p384_pt_dbl(p: P384Pt, mut out: P384Pt, mut sc: P384Scratch) {
+    sc.a = p384_fe_sq(p.z); sc.b = p384_fe_sq(p.y); p384_fe_mul_into(p.x, sc.b, mut sc.c)
+    sc.g = p384_fe_sub(p.x, sc.a); sc.h = p384_fe_add(p.x, sc.a)
+    p384_fe_mul_into(sc.g, sc.h, mut sc.u); sc.d = p384_fe_tri(sc.u)
+    sc.e = p384_fe_dbl(p384_fe_dbl(sc.c))
+    sc.f = p384_fe_sub(p384_fe_sq(sc.d), p384_fe_dbl(sc.e))
+    out.z = p384_fe_sub(p384_fe_sub(p384_fe_sq(p384_fe_add(p.y, p.z)), sc.b), sc.a)
+    sc.g = p384_fe_sub(sc.e, sc.f); p384_fe_mul_into(sc.d, sc.g, mut sc.h)
+    out.y = p384_fe_sub(sc.h, p384_fe_dbl(p384_fe_dbl(p384_fe_dbl(p384_fe_sq(sc.b)))))
+    out.x = sc.f
+}
+
+/// On return, `sc.b` retains `H = qx * p.z^2 - p.x` (so `out.z = 2 * sc.b * p.z` when `p != O, ±q`).
+priv fn p384_pt_madd_neq(p: P384Pt, qx: [u64; 6], qy: [u64; 6], mut out: P384Pt, mut sc: P384Scratch) {
+    sc.a = p384_fe_sq(p.z)
+    p384_fe_mul_into(qx, sc.a, mut sc.u); sc.b = p384_fe_sub(sc.u, p.x)
+    p384_fe_mul_into(p.z, sc.a, mut sc.u); p384_fe_mul_into(qy, sc.u, mut sc.c)
+    sc.c = p384_fe_dbl(p384_fe_sub(sc.c, p.y))
+    sc.d = p384_fe_sq(sc.b); sc.e = p384_fe_dbl(p384_fe_dbl(sc.d))
+    p384_fe_mul_into(sc.b, sc.e, mut sc.f); p384_fe_mul_into(p.x, sc.e, mut sc.g)
+    sc.h = p384_fe_sub(p384_fe_sub(p384_fe_sq(sc.c), sc.f), p384_fe_dbl(sc.g))
+    sc.e = p384_fe_sub(sc.g, sc.h); p384_fe_mul_into(sc.c, sc.e, mut sc.u)
+    p384_fe_mul_into(p.y, sc.f, mut sc.e); sc.u = p384_fe_sub(sc.u, p384_fe_dbl(sc.e))
+    sc.e = p384_fe_sub(p384_fe_sub(p384_fe_sq(p384_fe_add(p.z, sc.b)), sc.a), sc.d)
+    let p_inf = p384_is_zero(p.z)
+    out.x = p384_sel6(p_inf, qx, sc.h); out.y = p384_sel6(p_inf, qy, sc.u); out.z = p384_sel6(p_inf, P384_ONE, sc.e)
+}
+
+/// Variable-time Jacobian addition `p + q` for public inputs with precomputed `qz2 = q.z^2`, `qz3 = q.z^3`.
+priv fn p384_pt_add_z23_vt(p: P384Pt, q: P384Pt, qz2: [u64; 6], qz3: [u64; 6], mut out: P384Pt, mut sc: P384Scratch) {
+    if p384_eq6(p.z, [0; 6]) { out.x = q.x; out.y = q.y; out.z = q.z; return }
+    if p384_eq6(q.z, [0; 6]) { out.x = p.x; out.y = p.y; out.z = p.z; return }
+    let z1z1 = p384_fe_sq(p.z)
+    let u1 = p384_fe_mul(p.x, qz2); let s1 = p384_fe_mul(p.y, qz3)
+    let h = p384_fe_sub(p384_fe_mul(q.x, z1z1), u1)
+    let r = p384_fe_dbl(p384_fe_sub(p384_fe_mul(q.y, p384_fe_mul(p.z, z1z1)), s1))
+    if p384_eq6(h, [0; 6]) {
+        if p384_eq6(r, [0; 6]) { p384_pt_dbl(p, mut out, mut sc) } else { out.x = [0; 6]; out.y = P384_ONE; out.z = [0; 6] }
+        return
+    }
+    let i4 = p384_fe_sq(p384_fe_dbl(h)); let j = p384_fe_mul(h, i4); let v = p384_fe_mul(u1, i4)
+    let x3 = p384_fe_sub(p384_fe_sub(p384_fe_sq(r), j), p384_fe_dbl(v))
+    out.x = x3
+    out.y = p384_fe_sub(p384_fe_mul(r, p384_fe_sub(v, x3)), p384_fe_dbl(p384_fe_mul(s1, j)))
+    out.z = p384_fe_mul(p384_fe_sub(p384_fe_sub(p384_fe_sq(p384_fe_add(p.z, q.z)), z1z1), qz2), h)
+}
+
+@inline
+priv fn p384_pt_add_vt(p: P384Pt, q: P384Pt, mut out: P384Pt, mut sc: P384Scratch) {
+    let z2 = p384_fe_sq(q.z)
+    p384_pt_add_z23_vt(p, q, z2, p384_fe_mul(q.z, z2), mut out, mut sc)
+}
+
+/// Variable-time mixed addition `p + q` (`q != O`) for public inputs only.
+priv fn p384_pt_madd_vt(p: P384Pt, q: P384Aff, mut out: P384Pt, mut sc: P384Scratch) {
+    if p384_eq6(p.z, [0; 6]) { out.x = q.x; out.y = q.y; out.z = P384_ONE; return }
+    let z1z1 = p384_fe_sq(p.z)
+    let h = p384_fe_sub(p384_fe_mul(q.x, z1z1), p.x)
+    let r = p384_fe_dbl(p384_fe_sub(p384_fe_mul(q.y, p384_fe_mul(p.z, z1z1)), p.y))
+    if p384_eq6(h, [0; 6]) {
+        if p384_eq6(r, [0; 6]) { p384_pt_dbl(p, mut out, mut sc) } else { out.x = [0; 6]; out.y = P384_ONE; out.z = [0; 6] }
+        return
+    }
+    let hh = p384_fe_sq(h); let i4 = p384_fe_dbl(p384_fe_dbl(hh))
+    let j = p384_fe_mul(h, i4); let v = p384_fe_mul(p.x, i4)
+    let x3 = p384_fe_sub(p384_fe_sub(p384_fe_sq(r), j), p384_fe_dbl(v))
+    out.x = x3
+    out.y = p384_fe_sub(p384_fe_mul(r, p384_fe_sub(v, x3)), p384_fe_dbl(p384_fe_mul(p.y, j)))
+    out.z = p384_fe_sub(p384_fe_sub(p384_fe_sq(p384_fe_add(p.z, h)), z1z1), hh)
+}
+
+/// Builds the 4-comb * 15 nonzero affine point table for `G` at compile time via batch inversion.
+/// Stride 96 split into 4 rows of 24 doublings (`2^(96*t + 24*c) * G`); every combination scalar
+/// is in `[1, 2^361) < n`, so all 60 points and their `Z` coordinates are nonzero.
+priv fn p384_build_gen_comb() -> [[P384Aff; 15]; 4] {
+    let sc = p384_scratch_new()
+    let cur = P384Pt { x: EC_P384.gx, y: EC_P384.gy, z: P384_ONE }
+    let tmp = p384_pt_inf()
+    let pows: [[u64; 6]; 48] = [[0; 6]; 48]
+    for i: u64 in 0..16 {
+        pows[i * 3] = cur.x; pows[i * 3 + 1] = cur.y; pows[i * 3 + 2] = cur.z
+        if i < 15 {
+            for _: u64 in 0..12 { p384_pt_dbl(cur, mut tmp, mut sc); p384_pt_dbl(tmp, mut cur, mut sc) }
+        }
+    }
+    let px: [[u64; 6]; 60] = [[0; 6]; 60]; let py: [[u64; 6]; 60] = [[0; 6]; 60]; let pz: [[u64; 6]; 60] = [P384_ONE; 60]
+    for c: u64 in 0..4 {
+        let b0 = P384Pt { x: pows[c * 3], y: pows[c * 3 + 1], z: pows[c * 3 + 2] }
+        let b1 = P384Pt { x: pows[(4 + c) * 3], y: pows[(4 + c) * 3 + 1], z: pows[(4 + c) * 3 + 2] }
+        let b2 = P384Pt { x: pows[(8 + c) * 3], y: pows[(8 + c) * 3 + 1], z: pows[(8 + c) * 3 + 2] }
+        let b3 = P384Pt { x: pows[(12 + c) * 3], y: pows[(12 + c) * 3 + 1], z: pows[(12 + c) * 3 + 2] }
+        for d: u64 in 1..16 {
+            let acc = p384_pt_inf()
+            if (d & 1) != 0 { p384_pt_add_vt(acc, b0, mut tmp, mut sc); p384_pt_copy_into(tmp, mut acc) }
+            if (d & 2) != 0 { p384_pt_add_vt(acc, b1, mut tmp, mut sc); p384_pt_copy_into(tmp, mut acc) }
+            if (d & 4) != 0 { p384_pt_add_vt(acc, b2, mut tmp, mut sc); p384_pt_copy_into(tmp, mut acc) }
+            if (d & 8) != 0 { p384_pt_add_vt(acc, b3, mut tmp, mut sc); p384_pt_copy_into(tmp, mut acc) }
+            let idx: u64 = c * 15 + (d - 1)
+            px[idx] = acc.x; py[idx] = acc.y; pz[idx] = acc.z
+        }
+    }
+    let pref: [[u64; 6]; 60] = [P384_ONE; 60]; let prod = P384_ONE
+    for i: u64 in 0..60 { pref[i] = prod; prod = p384_fe_mul(prod, pz[i]) }
+    let inv: [u64; 6] = [0; 6]; p384_fe_inv_into(prod, mut inv)
+    let out: [[P384Aff; 15]; 4] = [[p384_aff_zero(); 15]; 4]
+    for rev: u64 in 0..60 {
+        let i: u64 = 59 - rev
+        let zi = p384_fe_mul(inv, pref[i]); inv = p384_fe_mul(inv, pz[i])
+        let zi2 = p384_fe_sq(zi)
+        out[i / 15][i % 15] = P384Aff { x: p384_fe_mul(px[i], zi2), y: p384_fe_mul(py[i], p384_fe_mul(zi2, zi)) }
+    }
+    out
+}
+
+/// Builds odd affine multiples `1G, 3G, ..., 31G` at compile time for 6-bit wNAF verification.
+priv fn p384_build_gen_odd() -> [P384Aff; 16] {
+    let sc = p384_scratch_new()
+    let g = P384Pt { x: EC_P384.gx, y: EC_P384.gy, z: P384_ONE }
+    let g2 = p384_pt_inf(); p384_pt_dbl(g, mut g2, mut sc)
+    let px: [[u64; 6]; 16] = [[0; 6]; 16]; let py: [[u64; 6]; 16] = [[0; 6]; 16]; let pz: [[u64; 6]; 16] = [P384_ONE; 16]
+    let cur = P384Pt { x: EC_P384.gx, y: EC_P384.gy, z: P384_ONE }; let tmp = p384_pt_inf()
+    for i: u64 in 0..16 {
+        px[i] = cur.x; py[i] = cur.y; pz[i] = cur.z
+        if i < 15 { p384_pt_add_vt(cur, g2, mut tmp, mut sc); p384_pt_copy_into(tmp, mut cur) }
+    }
+    let pref: [[u64; 6]; 16] = [P384_ONE; 16]; let prod = P384_ONE
+    for i: u64 in 1..16 { pref[i] = prod; prod = p384_fe_mul(prod, pz[i]) }
+    let inv: [u64; 6] = [0; 6]; p384_fe_inv_into(prod, mut inv)
+    let out: [P384Aff; 16] = [p384_aff_zero(); 16]
+    out[0] = P384Aff { x: EC_P384.gx, y: EC_P384.gy }
+    for rev: u64 in 0..15 {
+        let i: u64 = 15 - rev
+        let zi = p384_fe_mul(inv, pref[i]); inv = p384_fe_mul(inv, pz[i])
+        let zi2 = p384_fe_sq(zi)
+        out[i] = P384Aff { x: p384_fe_mul(px[i], zi2), y: p384_fe_mul(py[i], p384_fe_mul(zi2, zi)) }
+    }
+    out
+}
+
+/// Constant-time scan writing `row[digit - 1]` into `(qx, qy)` for `1 <= digit <= row.len`, or zeros for `0`.
+@inline(always)
+priv fn p384_select_aff_into(row: [P384Aff], digit: u64, mut qx: [u64; 6], mut qy: [u64; 6]) {
+    let target = digit.black_box()
+    let x0: u64 = 0; let x1: u64 = 0; let x2: u64 = 0; let x3: u64 = 0; let x4: u64 = 0; let x5: u64 = 0
+    let y0: u64 = 0; let y1: u64 = 0; let y2: u64 = 0; let y3: u64 = 0; let y4: u64 = 0; let y5: u64 = 0
+    for i: u64 in 0..row.len {
+        let m: u64 = std.crypto.ct_mask_u64(std.crypto.ct_is_zero_u64(target ^ (i + 1)))
+        let e: P384Aff = row[i]
+        x0 = x0 | (e.x[0] & m); x1 = x1 | (e.x[1] & m); x2 = x2 | (e.x[2] & m)
+        x3 = x3 | (e.x[3] & m); x4 = x4 | (e.x[4] & m); x5 = x5 | (e.x[5] & m)
+        y0 = y0 | (e.y[0] & m); y1 = y1 | (e.y[1] & m); y2 = y2 | (e.y[2] & m)
+        y3 = y3 | (e.y[3] & m); y4 = y4 | (e.y[4] & m); y5 = y5 | (e.y[5] & m)
+    }
+    qx = [x0, x1, x2, x3, x4, x5]; qy = [y0, y1, y2, y3, y4, y5]
+}
+
+priv fn p384_store_affine(acc: P384Pt, mut at: EcAffine) {
+    let zi: [u64; 6] = [0; 6]; p384_fe_inv_into(acc.z, mut zi)
+    let z2 = p384_fe_sq(zi); let z3: [u64; 6] = [0; 6]; p384_fe_mul_into(z2, zi, mut z3)
+    let pxm: [u64; 6] = [0; 6]; p384_fe_mul_into(acc.x, z2, mut pxm)
+    let pym: [u64; 6] = [0; 6]; p384_fe_mul_into(acc.y, z3, mut pym)
+    let px = p384_red6_add(pxm, [0; 6]); let py = p384_red6_add(pym, [0; 6])
+    at.x = px; at.y = py
+    ec_wipe_int(mut zi); ec_wipe_int(mut z2); ec_wipe_int(mut z3)
+    ec_wipe_int(mut pxm); ec_wipe_int(mut pym); ec_wipe_int(mut px); ec_wipe_int(mut py)
+}
+
+/// Constant-time scalar multiplication on P-384 written over `at`, for private scalar `d`
+/// (`1 <= d < n`). When `use_gen_comb` is true (public), multiplies the fixed generator `G` via
+/// the 4-comb table `P384_GEN_COMB` (23 doublings, 96 mixed additions; disjoint bit supports
+/// summing to `<= d < n` guarantee `acc != +-q`). Otherwise multiplies nonzero **public** curve
+/// point `p` via 5-bit signed Booth recoding (branches on `p.z != 1` without wiping normalization
+/// temporaries; `n mod 32 = 19` guarantees `tmp != +-q`). Both paths stay in `ec_p384_mul` so the
+/// single `ec_scalar_accepted` check keeps one canonical caller frame. Named locals, tables, and
+/// scratch are wiped via opaque stores on exit (best-effort source-level erasure; compiler
+/// registers/spills may remain).
+priv fn ec_p384_mul(d: [u8; 48], p: EcPoint, use_gen_comb: bool, mut at: EcAffine) {
+    let k: [u64; 6] = [0; 6]
+    ec_int_load48(d, mut k)
+    ec_scalar_accepted(ec_scalar_in_range(EC_P384.n, k) == 1)
+    let sc = p384_scratch_new()
+    if use_gen_comb {
+        let acc = p384_pt_inf(); let tmp = p384_pt_inf()
+        let qx: [u64; 6] = [0; 6]; let qy: [u64; 6] = [0; 6]
+        for step: u64 in 0..24 {
+            if step > 0 { p384_pt_dbl(acc, mut tmp, mut sc); p384_pt_copy_into(tmp, mut acc) }
+            let j: u64 = 23 - step
+            for c: u64 in 0..4 {
+                let s: u64 = c * 24 + j
+                let p1: u64 = s + 96; let p2: u64 = s + 192; let p3: u64 = s + 288
+                let digit: u64 = ((k[s >> 6] >> (s & 63)) & 1u64)
+                    | (((k[p1 >> 6] >> (p1 & 63)) & 1u64) << 1)
+                    | (((k[p2 >> 6] >> (p2 & 63)) & 1u64) << 2)
+                    | (((k[p3 >> 6] >> (p3 & 63)) & 1u64) << 3)
+                p384_select_aff_into(P384_GEN_COMB[c], digit, mut qx, mut qy)
+                p384_pt_madd_neq(acc, qx, qy, mut tmp, mut sc)
+                let nz = std.crypto.ct_is_zero_u64(digit) ^ 1u64
+                acc.x = p384_sel6(nz, tmp.x, acc.x); acc.y = p384_sel6(nz, tmp.y, acc.y); acc.z = p384_sel6(nz, tmp.z, acc.z)
+            }
+        }
+        p384_store_affine(acc, mut at)
+        ec_wipe_int(mut k); ec_wipe_int(mut qx); ec_wipe_int(mut qy)
+        ec_wipe_int(mut tmp.x); ec_wipe_int(mut tmp.y); ec_wipe_int(mut tmp.z)
+        ec_wipe_int(mut acc.x); ec_wipe_int(mut acc.y); ec_wipe_int(mut acc.z)
+        p384_wipe_scratch(mut sc)
+        return
+    }
+    let bx = p.x; let by = p.y
+    if !p384_eq6(p.z, P384_ONE) {
+        let zn: [u64; 6] = [0; 6]; p384_fe_inv_into(p.z, mut zn)
+        bx = p384_fe_mul(bx, zn); by = p384_fe_mul(by, zn); ec_wipe_int(mut zn)
+    }
+    let tx: [[u64; 6]; 16] = [[0; 6]; 16]; let ty: [[u64; 6]; 16] = [[0; 6]; 16]; let fac: [[u64; 6]; 14] = [[0; 6]; 14]
+    tx[0] = bx; ty[0] = by
+    let cur = P384Pt { x: bx, y: by, z: P384_ONE }; let tmp = P384Pt { x: [0; 6], y: P384_ONE, z: [0; 6] }
+    p384_pt_dbl(cur, mut tmp, mut sc); tx[1] = tmp.x; ty[1] = tmp.y
+    cur.x = tmp.x; cur.y = tmp.y; cur.z = tmp.z
+    // Prime-order P-384 guarantees `cur = i * base` (`2..=15`) is never `O` or `±base`, so
+    // `tmp.z = 2 * sc.b * cur.z`; invert only `z_15` and walk `inv` backward via `fac`.
+    for i: u64 in 2..16 {
+        p384_pt_madd_neq(cur, bx, by, mut tmp, mut sc)
+        fac[i - 2] = p384_fe_dbl(sc.b); tx[i] = tmp.x; ty[i] = tmp.y
+        cur.x = tmp.x; cur.y = tmp.y; cur.z = tmp.z
+    }
+    let inv: [u64; 6] = [0; 6]; p384_fe_inv_into(cur.z, mut inv)
+    for rev: u64 in 0..15 {
+        let i: u64 = 15 - rev; let zi2 = p384_fe_sq(inv); let zi3 = p384_fe_mul(zi2, inv)
+        tx[i] = p384_fe_mul(tx[i], zi2); ty[i] = p384_fe_mul(ty[i], zi3)
+        if i >= 2 { inv = p384_fe_mul(inv, fac[i - 2]) }
+    }
+    let acc = P384Pt { x: [0; 6], y: P384_ONE, z: [0; 6] }; let sum = P384Pt { x: [0; 6], y: P384_ONE, z: [0; 6] }
+    let qx: [u64; 6] = [0; 6]; let qy: [u64; 6] = [0; 6]
+    for step: u64 in 0..77 {
+        let s: u64 = 76 - step
+        let w: u64 = if s == 0 { (k[0] << 1) & 0x3fu64 } else {
+            let bp = 5 * s - 1; let wi = bp >> 6; let bo = bp & 63
+            ((k[wi] >> bo) | if bo > 58 && wi < 5 { k[wi + 1] << (64 - bo) } else { 0u64 }) & 0x3fu64
+        }
+        let (digit, sign) = p256_booth5(w); let target = digit.black_box()
+        qx = [0; 6]; qy = [0; 6]
+        for i: u64 in 0..16 {
+            let m = std.crypto.ct_mask_u64(std.crypto.ct_is_zero_u64(target ^ (i + 1)))
+            for l: u64 in 0..6 { qx[l] = qx[l] | (tx[i][l] & m); qy[l] = qy[l] | (ty[i][l] & m) }
+        }
+        qy = p384_sel6(sign, p384_fe_neg(qy), qy)
+        let nz = std.crypto.ct_is_zero_u64(digit) ^ 1u64
+        if step == 0 {
+            acc.x = p384_sel6(nz, qx, acc.x); acc.y = p384_sel6(nz, qy, acc.y); acc.z = p384_sel6(nz, P384_ONE, acc.z)
+        } else {
+            p384_pt_dbl(acc, mut tmp, mut sc); p384_pt_dbl(tmp, mut acc, mut sc); p384_pt_dbl(acc, mut tmp, mut sc)
+            p384_pt_dbl(tmp, mut acc, mut sc); p384_pt_dbl(acc, mut tmp, mut sc)
+            p384_pt_madd_neq(tmp, qx, qy, mut sum, mut sc)
+            acc.x = p384_sel6(nz, sum.x, tmp.x); acc.y = p384_sel6(nz, sum.y, tmp.y); acc.z = p384_sel6(nz, sum.z, tmp.z)
+        }
+    }
+    p384_store_affine(acc, mut at)
+    ec_wipe_int(mut k); ec_wipe_int(mut bx); ec_wipe_int(mut by); ec_wipe_int(mut qx); ec_wipe_int(mut qy)
+    ec_wipe_int(mut inv)
+    ec_wipe_int(mut cur.x); ec_wipe_int(mut cur.y); ec_wipe_int(mut cur.z)
+    ec_wipe_int(mut tmp.x); ec_wipe_int(mut tmp.y); ec_wipe_int(mut tmp.z)
+    ec_wipe_int(mut sum.x); ec_wipe_int(mut sum.y); ec_wipe_int(mut sum.z)
+    ec_wipe_int(mut acc.x); ec_wipe_int(mut acc.y); ec_wipe_int(mut acc.z)
+    for i: u64 in 0..14 { ec_wipe_int(mut fac[i]) }
+    for i: u64 in 0..16 { ec_wipe_int(mut tx[i]); ec_wipe_int(mut ty[i]) }
+    p384_wipe_scratch(mut sc)
+}
+
+/// Variable-time width-`w` NAF (`w in {5, 6}`) of a 384-bit public scalar. Returns length `<= 385`.
+priv fn p384_wnaf(k_in: [u64; 6], w: u64, mut out: [i8; 385]) -> u64 requires w >= 2 && w <= 6 {
+    let k: [u64; 7] = [k_in[0], k_in[1], k_in[2], k_in[3], k_in[4], k_in[5], 0]
+    let mask: u64 = (1u64 << w) - 1u64
+    let half: u64 = 1u64 << (w - 1)
+    let modu: u64 = 1u64 << w
+    let i: u64 = 0
+    while (k[0]|k[1]|k[2]|k[3]|k[4]|k[5]|k[6]) != 0 {
+        if (k[0] & 1) != 0 {
+            let d = k[0] & mask
+            if d >= half {
+                let add: u64 = modu - d; let c = add
+                for l: u64 in 0..7 { let (v, nc) = mont_adc2(k[l], c, 0); k[l] = v; c = nc }
+                out[i] = (0i64 - add.to_i64()).to_i8()
+            } else { k[0] = k[0].wrapping_sub(d); out[i] = d.to_i8() }
+        } else {
+            out[i] = 0i8
+        }
+        for l: u64 in 0..6 { k[l] = (k[l] >> 1) | (k[l + 1] << 63) }
+        k[6] = k[6] >> 1; i += 1
+    }
+    i
+}
+
+/// P-384 scalar-order Montgomery step `(s + q * n) / 2^64` (3 `mul_wide` + 1 low multiply), using
+/// `P384_N[3] == P384_N[4] == P384_N[5] == 2^64 - 1` (`q * (n_hi << 192) = (q << 384) - (q << 192)`).
+@inline(always) @overflow(wrap)
+priv fn p384_n_red1(s: [u64; 6]) -> [u64; 6] {
+    let q: u64 = s[0] * P384_N_INV0
+    let p0 = q.mul_wide(P384_N[0]); let p1 = q.mul_wide(P384_N[1]); let p2 = q.mul_wide(P384_N[2])
+    let (_, c) = mont_adc2(s[0], p0.lo, 0); let (u1, c) = mont_adc2(s[1], p1.lo, c)
+    let (u2, c) = mont_adc2(s[2], p2.lo, c); let (u3, c) = mont_adc2(s[3], p2.hi, c)
+    let (u4, c) = mont_adc2(s[4], 0, c); let (u5, c) = mont_adc2(s[5], 0, c); let u6 = c
+    let (v1, c) = mont_adc2(u1, p0.hi, 0); let (v2, c) = mont_adc2(u2, p1.hi, c)
+    let (v3, c) = mont_adc2(u3, 0, c); let (v4, c) = mont_adc2(u4, 0, c)
+    let (v5, c) = mont_adc2(u5, 0, c); let v6 = u6 + c
+    let (w3, b) = mont_sbb2(v3, q, 0); let (w4, b) = mont_sbb2(v4, 0, b); let (w5, b) = mont_sbb2(v5, 0, b)
+    [v1, v2, w3, w4, w5, v6 + q - b]
+}
+
+@inline(always) @overflow(wrap)
+priv fn p384_n_red6_add(lo: [u64; 6], hi: [u64; 6]) -> [u64; 6] {
+    let u = p384_n_red1(p384_n_red1(p384_n_red1(p384_n_red1(p384_n_red1(p384_n_red1(lo))))))
+    let (s0, c) = mont_adc2(hi[0], u[0], 0); let (s1, c) = mont_adc2(hi[1], u[1], c)
+    let (s2, c) = mont_adc2(hi[2], u[2], c); let (s3, c) = mont_adc2(hi[3], u[3], c)
+    let (s4, c) = mont_adc2(hi[4], u[4], c); let (s5, c) = mont_adc2(hi[5], u[5], c)
+    p384_sub_m_cond([s0, s1, s2, s3, s4, s5], c, P384_N)
+}
+
+/// Constant-time 6-limb Montgomery product `a * b / 2^384 mod n`, written directly into `out` so
+/// secret scalar callers avoid returning `[u64; 6]` by value across a non-inlined call boundary.
+/// At least one operand `< n`.
+@overflow(wrap)
+priv fn p384_n_mul_into(a: [u64; 6], b: [u64; 6], mut out: [u64; 6]) {
+    let b0 = b[0]; let b1 = b[1]; let b2 = b[2]; let b3 = b[3]; let b4 = b[4]; let b5 = b[5]
+    let (w0, t1, t2, t3, t4, t5, t6) = p384_mul_row(0, 0, 0, 0, 0, 0, a[0], b0, b1, b2, b3, b4, b5)
+    let (w1, t2, t3, t4, t5, t6, t7) = p384_mul_row(t1, t2, t3, t4, t5, t6, a[1], b0, b1, b2, b3, b4, b5)
+    let (w2, t3, t4, t5, t6, t7, t8) = p384_mul_row(t2, t3, t4, t5, t6, t7, a[2], b0, b1, b2, b3, b4, b5)
+    let (w3, t4, t5, t6, t7, t8, t9) = p384_mul_row(t3, t4, t5, t6, t7, t8, a[3], b0, b1, b2, b3, b4, b5)
+    let (w4, t5, t6, t7, t8, t9, t10) = p384_mul_row(t4, t5, t6, t7, t8, t9, a[4], b0, b1, b2, b3, b4, b5)
+    let (w5, w6, w7, w8, w9, w10, w11) = p384_mul_row(t5, t6, t7, t8, t9, t10, a[5], b0, b1, b2, b3, b4, b5)
+    out = p384_n_red6_add([w0, w1, w2, w3, w4, w5], [w6, w7, w8, w9, w10, w11])
+}
+
+/// Constant-time 6-limb Montgomery product `a * b / 2^384 mod n` for public-scalar callers.
+@inline(always)
+@overflow(wrap)
+priv fn p384_n_mul(a: [u64; 6], b: [u64; 6]) -> [u64; 6] {
+    let out: [u64; 6] = [0; 6]
+    p384_n_mul_into(a, b, mut out)
+    out
+}
+
+/// Constant-time 6-limb Montgomery squaring `a^2 / 2^384 mod n` (21 sq + 18 red `mul_wide`, 6 low muls).
+@inline(always)
+@overflow(wrap)
+priv fn p384_n_sq(a: [u64; 6]) -> [u64; 6] {
+    let (lo, hi) = p384_sqr6(a)
+    p384_n_red6_add(lo, hi)
+}
+
+priv fn p384_n_sqn_into(mut out: [u64; 6], n: u64) {
+    let r = out; let rem = n
+    while rem >= 2u64 { r = p384_n_sq(p384_n_sq(r)); rem -= 2u64 }
+    if rem != 0u64 { r = p384_n_sq(r) }
+    out = r; ec_wipe_int(mut r)
+}
+
+@inline(always)
+priv fn p384_n_add(a: [u64; 6], b: [u64; 6]) -> [u64; 6] {
+    let (s0, c) = mont_adc2(a[0], b[0], 0); let (s1, c) = mont_adc2(a[1], b[1], c)
+    let (s2, c) = mont_adc2(a[2], b[2], c); let (s3, c) = mont_adc2(a[3], b[3], c)
+    let (s4, c) = mont_adc2(a[4], b[4], c); let (s5, c) = mont_adc2(a[5], b[5], c)
+    p384_sub_m_cond([s0, s1, s2, s3, s4, s5], c, P384_N)
+}
+
+/// Constant-time modular inverse `a^(n - 2) mod n` in Montgomery form via fixed addition chain
+/// (381 squarings, 52 multiplies; indices depend only on the public curve order `n`).
+/// Writes directly into `out` and wipes every named scratch buffer and accumulator.
+priv fn p384_n_inv_into(a: [u64; 6], mut out: [u64; 6]) {
+    let odd: [[u64; 6]; 8] = [[0; 6]; 8]
+    let a2 = p384_n_sq(a)
+    let cur: [u64; 6] = [0; 6]; let rhs: [u64; 6] = [0; 6]
+    odd[0] = a
+    for i: u64 in 1..8 {
+        cur = odd[i - 1]
+        p384_n_mul_into(cur, a2, mut odd[i])
+    }
+    let t = odd[7]
+    let run_sq: [u64; 6] = [4, 8, 16, 32, 64, 64]
+    let f8 = odd[7]; let f16 = odd[7]; let f32 = odd[7]; let f64 = odd[7]
+    for s: u64 in 0..6 {
+        cur = t
+        p384_n_sqn_into(mut cur, run_sq[s])
+        rhs = if s == 0 { odd[7] } else if s == 1 { f8 } else if s == 2 { f16 } else if s == 3 { f32 } else { f64 }
+        p384_n_mul_into(cur, rhs, mut t)
+        if s == 0 { f8 = t } else if s == 1 { f16 = t } else if s == 2 { f32 = t } else if s == 3 { f64 = t }
+    }
+    for i: u64 in 0..39 {
+        p384_n_sqn_into(mut t, P384_N_INV_SQ[i].to_u64())
+        cur = t
+        p384_n_mul_into(cur, odd[P384_N_INV_IX[i].to_u64()], mut t)
+    }
+    out = t
+    ec_wipe_int(mut a2); ec_wipe_int(mut t); ec_wipe_int(mut cur); ec_wipe_int(mut rhs)
+    ec_wipe_int(mut f8); ec_wipe_int(mut f16); ec_wipe_int(mut f32); ec_wipe_int(mut f64)
+    for i: u64 in 0..8 { ec_wipe_int(mut odd[i]) }
+}
+
+/// Variable-time binary extended GCD returning `s^-1 * 2^384 mod n` for public `1 <= s < n`.
+/// Do not call with secret scalars (used only by [[ec_p384_verify]]).
+@overflow(wrap)
+priv fn p384_n_inv_vt(s: [u64; 6]) -> [u64; 6] {
+    let u = s
+    let ge_n: bool = if u[5] != P384_N[5] { u[5] > P384_N[5] } else if u[4] != P384_N[4] { u[4] > P384_N[4] } else if u[3] != P384_N[3] { u[3] > P384_N[3] } else if u[2] != P384_N[2] { u[2] > P384_N[2] } else if u[1] != P384_N[1] { u[1] > P384_N[1] } else { u[0] >= P384_N[0] }
+    if (u[0] | u[1] | u[2] | u[3] | u[4] | u[5]) == 0u64 || ge_n { return [0u64; 6] }
+    let v: [u64; 6] = P384_N
+    let x: [u64; 6] = P384_N_ONE
+    let y: [u64; 6] = [0u64; 6]
+    let n0 = P384_N[0]; let n1 = P384_N[1]; let n2 = P384_N[2]
+    let n3 = P384_N[3]; let n4 = P384_N[4]; let n5 = P384_N[5]
+    while ((u[0] ^ 1u64) | u[1] | u[2] | u[3] | u[4] | u[5]) != 0u64 && ((v[0] ^ 1u64) | v[1] | v[2] | v[3] | v[4] | v[5]) != 0u64 {
+        while (u[0] & 1u64) == 0u64 {
+            u = [(u[0] >> 1) | (u[1] << 63), (u[1] >> 1) | (u[2] << 63), (u[2] >> 1) | (u[3] << 63), (u[3] >> 1) | (u[4] << 63), (u[4] >> 1) | (u[5] << 63), u[5] >> 1]
+            let xc: u64 = if (x[0] & 1u64) != 0u64 {
+                let (a0, c) = mont_adc2(x[0], n0, 0); let (a1, c) = mont_adc2(x[1], n1, c)
+                let (a2, c) = mont_adc2(x[2], n2, c); let (a3, c) = mont_adc2(x[3], n3, c)
+                let (a4, c) = mont_adc2(x[4], n4, c); let (a5, c) = mont_adc2(x[5], n5, c)
+                x = [a0, a1, a2, a3, a4, a5]; c
+            } else { 0u64 }
+            x = [(x[0] >> 1) | (x[1] << 63), (x[1] >> 1) | (x[2] << 63), (x[2] >> 1) | (x[3] << 63), (x[3] >> 1) | (x[4] << 63), (x[4] >> 1) | (x[5] << 63), (x[5] >> 1) | (xc << 63)]
+        }
+        while (v[0] & 1u64) == 0u64 {
+            v = [(v[0] >> 1) | (v[1] << 63), (v[1] >> 1) | (v[2] << 63), (v[2] >> 1) | (v[3] << 63), (v[3] >> 1) | (v[4] << 63), (v[4] >> 1) | (v[5] << 63), v[5] >> 1]
+            let yc: u64 = if (y[0] & 1u64) != 0u64 {
+                let (a0, c) = mont_adc2(y[0], n0, 0); let (a1, c) = mont_adc2(y[1], n1, c)
+                let (a2, c) = mont_adc2(y[2], n2, c); let (a3, c) = mont_adc2(y[3], n3, c)
+                let (a4, c) = mont_adc2(y[4], n4, c); let (a5, c) = mont_adc2(y[5], n5, c)
+                y = [a0, a1, a2, a3, a4, a5]; c
+            } else { 0u64 }
+            y = [(y[0] >> 1) | (y[1] << 63), (y[1] >> 1) | (y[2] << 63), (y[2] >> 1) | (y[3] << 63), (y[3] >> 1) | (y[4] << 63), (y[4] >> 1) | (y[5] << 63), (y[5] >> 1) | (yc << 63)]
+        }
+        let ge: bool = if u[5] != v[5] { u[5] > v[5] } else if u[4] != v[4] { u[4] > v[4] } else if u[3] != v[3] { u[3] > v[3] } else if u[2] != v[2] { u[2] > v[2] } else if u[1] != v[1] { u[1] > v[1] } else { u[0] >= v[0] }
+        if ge {
+            let (d0, b) = mont_sbb2(u[0], v[0], 0); let (d1, b) = mont_sbb2(u[1], v[1], b)
+            let (d2, b) = mont_sbb2(u[2], v[2], b); let (d3, b) = mont_sbb2(u[3], v[3], b)
+            let (d4, b) = mont_sbb2(u[4], v[4], b); let (d5, _) = mont_sbb2(u[5], v[5], b)
+            u = [d0, d1, d2, d3, d4, d5]
+            let (r0, bw) = mont_sbb2(x[0], y[0], 0); let (r1, bw) = mont_sbb2(x[1], y[1], bw)
+            let (r2, bw) = mont_sbb2(x[2], y[2], bw); let (r3, bw) = mont_sbb2(x[3], y[3], bw)
+            let (r4, bw) = mont_sbb2(x[4], y[4], bw); let (r5, bw) = mont_sbb2(x[5], y[5], bw)
+            if bw != 0u64 {
+                let (r0, c) = mont_adc2(r0, n0, 0); let (r1, c) = mont_adc2(r1, n1, c)
+                let (r2, c) = mont_adc2(r2, n2, c); let (r3, c) = mont_adc2(r3, n3, c)
+                let (r4, c) = mont_adc2(r4, n4, c); let (r5, _) = mont_adc2(r5, n5, c)
+                x = [r0, r1, r2, r3, r4, r5]
+            } else {
+                x = [r0, r1, r2, r3, r4, r5]
+            }
+        } else {
+            let (d0, b) = mont_sbb2(v[0], u[0], 0); let (d1, b) = mont_sbb2(v[1], u[1], b)
+            let (d2, b) = mont_sbb2(v[2], u[2], b); let (d3, b) = mont_sbb2(v[3], u[3], b)
+            let (d4, b) = mont_sbb2(v[4], u[4], b); let (d5, _) = mont_sbb2(v[5], u[5], b)
+            v = [d0, d1, d2, d3, d4, d5]
+            let (r0, bw) = mont_sbb2(y[0], x[0], 0); let (r1, bw) = mont_sbb2(y[1], x[1], bw)
+            let (r2, bw) = mont_sbb2(y[2], x[2], bw); let (r3, bw) = mont_sbb2(y[3], x[3], bw)
+            let (r4, bw) = mont_sbb2(y[4], x[4], bw); let (r5, bw) = mont_sbb2(y[5], x[5], bw)
+            if bw != 0u64 {
+                let (r0, c) = mont_adc2(r0, n0, 0); let (r1, c) = mont_adc2(r1, n1, c)
+                let (r2, c) = mont_adc2(r2, n2, c); let (r3, c) = mont_adc2(r3, n3, c)
+                let (r4, c) = mont_adc2(r4, n4, c); let (r5, _) = mont_adc2(r5, n5, c)
+                y = [r0, r1, r2, r3, r4, r5]
+            } else {
+                y = [r0, r1, r2, r3, r4, r5]
+            }
+        }
+    }
+    if ((u[0] ^ 1u64) | u[1] | u[2] | u[3] | u[4] | u[5]) == 0u64 { x } else { y }
+}
+
+/// Variable-time ECDSA P-384 verification on validated public inputs (6-bit wNAF on `G`, 5-bit wNAF
+/// on `Q`, Shamir's trick with precomputed affine `P384_GEN_ODD`).
+priv fn ec_p384_verify(e: [u64; 6], r: [u64; 6], s: [u64; 6], q: EcPoint) -> bool {
+    let w: [u64; 6] = p384_n_inv_vt(s)
+    let naf1: [i8; 385] = [0i8; 385]; let naf2: [i8; 385] = [0i8; 385]
+    let n1 = p384_wnaf(p384_n_mul(e, w), 6, mut naf1)
+    let n2 = p384_wnaf(p384_n_mul(r, w), 5, mut naf2)
+    let top = if n1 > n2 { n1 } else { n2 }
+    if top == 0 { return false }
+    let qx: [[u64; 6]; 8] = [[0; 6]; 8]; let qy: [[u64; 6]; 8] = [[0; 6]; 8]; let qz: [[u64; 6]; 8] = [P384_ONE; 8]
+    let qz2: [[u64; 6]; 8] = [P384_ONE; 8]; let qz3: [[u64; 6]; 8] = [P384_ONE; 8]
+    let sc = p384_scratch_new(); let tmp = p384_pt_inf()
+    let c2 = P384Pt { x: q.x, y: q.y, z: P384_ONE }; let d2 = p384_pt_inf()
+    p384_pt_dbl(c2, mut d2, mut sc)
+    let d2z2 = p384_fe_sq(d2.z); let d2z3 = p384_fe_mul(d2.z, d2z2)
+    for i: u64 in 0..8 {
+        qx[i] = c2.x; qy[i] = c2.y; qz[i] = c2.z
+        if i > 0 { let z2 = p384_fe_sq(c2.z); qz2[i] = z2; qz3[i] = p384_fe_mul(c2.z, z2) }
+        if i < 7 { p384_pt_add_z23_vt(c2, d2, d2z2, d2z3, mut tmp, mut sc); p384_pt_copy_into(tmp, mut c2) }
+    }
+    let acc = p384_pt_inf(); let pt = p384_pt_inf()
+    for step: u64 in 0..top {
+        let i = top - 1 - step
+        if step > 0 { p384_pt_dbl(acc, mut tmp, mut sc); p384_pt_copy_into(tmp, mut acc) }
+        let v1 = naf1[i].to_i64()
+        if v1 != 0 {
+            let g = P384_GEN_ODD[(if v1 > 0 { v1 } else { 0i64 - v1 }).to_u64() >> 1]
+            let ga = if v1 > 0 { g } else { P384Aff { x: g.x, y: p384_fe_neg(g.y) } }
+            p384_pt_madd_vt(acc, ga, mut tmp, mut sc); p384_pt_copy_into(tmp, mut acc)
+        }
+        let v2 = naf2[i].to_i64()
+        if v2 != 0 {
+            let ix = (if v2 > 0 { v2 } else { 0 - v2 }).to_u64() >> 1
+            pt.x = qx[ix]; pt.y = if v2 > 0 { qy[ix] } else { p384_fe_neg(qy[ix]) }; pt.z = qz[ix]
+            p384_pt_add_z23_vt(acc, pt, qz2[ix], qz3[ix], mut tmp, mut sc); p384_pt_copy_into(tmp, mut acc)
+        }
+    }
+    if p384_eq6(acc.z, [0; 6]) { return false }
+    let zz = p384_fe_sq(acc.z); let x_raw = p384_red6_add(acc.x, [0; 6])
+    if p384_eq6(x_raw, p384_fe_mul(r, zz)) { return true }
+    let lifted = ec_int_add(r, EC_P384.n.m, 6)
+    lifted.carry == 0 && ec_int_sub(lifted.limbs, EC_P384.p.m, 6).carry == 1 && p384_eq6(x_raw, p384_fe_mul(lifted.limbs, zz))
+}
