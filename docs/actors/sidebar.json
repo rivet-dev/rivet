@@ -95,6 +95,12 @@
 					"icon": "faRust"
 				},
 				{
+					"title": "Go",
+					"href": "/docs/sdks/go",
+					"icon": "faGolang",
+					"badge": "Experimental"
+				},
+				{
 					"title": "Effect",
 					"href": "/docs/sdks/effect",
 					"icon": {

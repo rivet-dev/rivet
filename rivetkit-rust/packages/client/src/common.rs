@@ -74,3 +74,29 @@ impl ToString for EncodingKind {
 
 // Max size of each entry is 128 bytes
 pub type ActorKey = Vec<String>;
+
+/// Builds the error for a failed action so the structured error stays in the
+/// chain: `rivet_error::RivetError::extract` finds the group, code, message
+/// and metadata, while `Display` keeps the human-readable `context`.
+pub(crate) fn action_error(
+	group: String,
+	code: String,
+	message: String,
+	metadata: Option<serde_json::Value>,
+	context: String,
+) -> anyhow::Error {
+	let meta = metadata
+		.filter(|value| !value.is_null())
+		.and_then(|value| serde_json::value::to_raw_value(&value).ok());
+	anyhow::Error::new(rivet_error::RivetError {
+		kind: rivet_error::RivetErrorKind::Dynamic {
+			group,
+			code,
+			default_message: message.clone(),
+		},
+		meta,
+		message: Some(message),
+		actor: None,
+	})
+	.context(context)
+}

@@ -1,7 +1,7 @@
 use std::future::Future;
 use std::pin::Pin;
 
-use tokio::task::JoinHandle;
+use tokio::task::{JoinError, JoinHandle, JoinSet};
 
 #[cfg(feature = "native-runtime")]
 pub type RuntimeBoxFuture<T> = Pin<Box<dyn Future<Output = T> + Send>>;
@@ -77,6 +77,51 @@ impl RuntimeSpawner {
 		F::Output: RuntimeFutureOutput,
 	{
 		tokio::task::spawn_local(future)
+	}
+}
+
+/// Child tasks owned by one actor loop. Finished tasks are reaped with
+/// `join_next` so the set does not retain their allocations; it is never torn
+/// down with `JoinSet::shutdown`, which aborts in-flight work and breaks the
+/// sleep and destroy ordering.
+#[derive(Default)]
+pub struct TaskSet {
+	inner: JoinSet<()>,
+}
+
+impl TaskSet {
+	pub fn new() -> Self {
+		Self {
+			inner: JoinSet::new(),
+		}
+	}
+
+	#[cfg(not(feature = "wasm-runtime"))]
+	pub fn spawn<F>(&mut self, future: F)
+	where
+		F: Future<Output = ()> + Send + 'static,
+	{
+		self.inner.spawn(future);
+	}
+
+	#[cfg(feature = "wasm-runtime")]
+	pub fn spawn<F>(&mut self, future: F)
+	where
+		F: Future<Output = ()> + 'static,
+	{
+		self.inner.spawn_local(future);
+	}
+
+	pub fn is_empty(&self) -> bool {
+		self.inner.is_empty()
+	}
+
+	pub fn len(&self) -> usize {
+		self.inner.len()
+	}
+
+	pub async fn join_next(&mut self) -> Option<Result<(), JoinError>> {
+		self.inner.join_next().await
 	}
 }
 

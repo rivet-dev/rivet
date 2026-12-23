@@ -1,4 +1,6 @@
 use super::*;
+
+use crate::error::ActionTimedOut;
 use crate::error::ActorLifecycle as ActorLifecycleError;
 use crate::telemetry::IncomingInvocationContext;
 use crate::time;

@@ -25,6 +25,7 @@ type LocalAlarmTask = JoinHandle<()>;
 #[cfg(feature = "wasm-runtime")]
 type LocalAlarmTask = futures::future::AbortHandle;
 
+use crate::actor::callback_runtime::CallbackActorState;
 use crate::actor::connection::{
 	ConnHandle, ConnHandles, HibernatableConnectionMetadata, PendingHibernationChanges,
 	hibernatable_id_from_slice,
@@ -206,6 +207,9 @@ pub(crate) struct ActorContextInner {
 	actor_events: RwLock<Option<mpsc::UnboundedSender<ActorEvent>>>,
 	pub(super) lifecycle_events: RwLock<Option<mpsc::UnboundedSender<LifecycleEvent>>>,
 	hibernated_connection_liveness_override: RwLock<Option<BTreeSet<(Vec<u8>, Vec<u8>)>>>,
+	/// Per-start state of the callback runtime. Set once when an actor runs under
+	/// `callback_actor_factory`; absent for raw receive-loop runtimes.
+	callback_state: OnceLock<Arc<CallbackActorState>>,
 	pub(super) metrics: ActorMetrics,
 	diagnostics: ActorDiagnostics,
 	telemetry_identity: Arc<ActorTelemetryIdentity>,
@@ -400,6 +404,25 @@ impl ActorContext {
 		Arc::ptr_eq(&self.0, &other.0)
 	}
 
+	/// Per-start state of the callback runtime, present once this generation runs
+	/// under `callback_actor_factory`. Host bindings reach their restart hook,
+	/// dispatch abort token and host slot through it.
+	pub fn callback_state(&self) -> Option<Arc<CallbackActorState>> {
+		self.0.callback_state.get().cloned()
+	}
+
+	/// Installs the callback runtime state for this generation. Each core context
+	/// is built once per actor start, so a second install is a programming error.
+	pub(crate) fn install_callback_state(&self, state: Arc<CallbackActorState>) -> Result<()> {
+		self.0.callback_state.set(state).map_err(|_| {
+			ActorRuntime::InvalidOperation {
+				operation: "install callback state".to_owned(),
+				reason: "already installed for this actor generation".to_owned(),
+			}
+			.build()
+		})
+	}
+
 	/// Identifies the running actor generation this handle belongs to. Every handle of one
 	/// generation returns the same value, and no two live generations share one, even when they
 	/// have the same actor id. A value may be reused only after every handle of its generation
@@ -524,6 +547,7 @@ impl ActorContext {
 			actor_events: RwLock::new(None),
 			lifecycle_events: RwLock::new(None),
 			hibernated_connection_liveness_override: RwLock::new(None),
+			callback_state: OnceLock::new(),
 			metrics,
 			diagnostics,
 			tracing_config,

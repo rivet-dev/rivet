@@ -1,6 +1,5 @@
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::time::Duration;
 
 use anyhow::Result;
 use napi::bindgen_prelude::Promise;
@@ -11,7 +10,7 @@ use rivetkit_core::inspector::InspectorTabEntry;
 use rivetkit_core::{
 	ActionDefinition, ActorConfig, ActorConfigInput, ActorContext as CoreActorContext,
 	ActorFactory as CoreActorFactory, ActorTracingConfig, ConnHandle as CoreConnHandle, Request,
-	SqliteProfilingConfigInput, WebSocket as CoreWebSocket,
+	SqliteProfilingConfigInput, WebSocket as CoreWebSocket, callback_actor_factory,
 };
 
 use crate::actor_context::{ActorContext, StateDeltaPayload};
@@ -20,7 +19,7 @@ use crate::cancellation_token::CancellationToken;
 use crate::connection::ConnHandle;
 use crate::http::{HttpRequestPayload, build_http_request_payload, build_request_object};
 use crate::js_callback::{JsCallback, skip_call};
-use crate::napi_actor_events::run_adapter_loop;
+use crate::napi_actor_events::NapiCallbacks;
 use crate::websocket::WebSocket;
 use crate::{BRIDGE_RIVET_ERROR_PREFIX, NapiInvalidArgument, napi_anyhow_error};
 
@@ -332,22 +331,6 @@ pub(crate) struct SerializeStatePayload {
 	pub(crate) reason: String,
 }
 
-#[derive(Clone, Debug)]
-pub(crate) struct AdapterConfig {
-	pub(crate) create_state_timeout: Duration,
-	pub(crate) on_create_timeout: Duration,
-	pub(crate) create_vars_timeout: Duration,
-	pub(crate) on_migrate_timeout: Duration,
-	pub(crate) on_wake_timeout: Duration,
-	pub(crate) on_before_actor_start_timeout: Duration,
-	pub(crate) create_conn_state_timeout: Duration,
-	pub(crate) on_before_connect_timeout: Duration,
-	pub(crate) on_connect_timeout: Duration,
-	pub(crate) action_timeout: Duration,
-	pub(crate) on_request_timeout: Duration,
-}
-
-#[allow(dead_code)]
 pub(crate) struct CallbackBindings {
 	pub(crate) create_state: Option<CallbackTsfn<CreateStatePayload>>,
 	pub(crate) on_create: Option<CallbackTsfn<CreateStatePayload>>,
@@ -411,8 +394,6 @@ impl std::error::Error for BridgeRivetErrorContext {}
 #[napi]
 pub struct NapiActorFactory {
 	#[allow(dead_code)]
-	_bindings: Arc<CallbackBindings>,
-	#[allow(dead_code)]
 	inner: Arc<CoreActorFactory>,
 }
 
@@ -440,23 +421,13 @@ impl NapiActorFactory {
 			can_hibernate_websocket = ?js_config.can_hibernate_websocket,
 			"constructed napi class"
 		);
-		let adapter_config = Arc::new(AdapterConfig::from_js_config(&js_config));
-		let adapter_bindings = Arc::clone(&bindings);
-		let loop_config = Arc::clone(&adapter_config);
 		let actor_config = actor_config_from_js(js_config)?;
-		let inner = Arc::new(
-			CoreActorFactory::new_with_manual_startup_ready(actor_config, move |start| {
-				let bindings = Arc::clone(&adapter_bindings);
-				let config = Arc::clone(&loop_config);
-				Box::pin(async move { run_adapter_loop(bindings, config, start).await })
-			})
-			.with_streaming_request_body(),
-		);
+		let inner = Arc::new(callback_actor_factory(
+			actor_config,
+			Arc::new(NapiCallbacks::new(bindings)),
+		));
 
-		Ok(Self {
-			_bindings: bindings,
-			inner,
-		})
+		Ok(Self { inner })
 	}
 }
 
@@ -472,30 +443,6 @@ pub(crate) fn actor_config_from_js(js_config: JsActorConfig) -> napi::Result<Act
 impl Drop for NapiActorFactory {
 	fn drop(&mut self) {
 		tracing::debug!(class = "NapiActorFactory", "dropped napi class");
-	}
-}
-
-impl AdapterConfig {
-	fn from_js_config(config: &JsActorConfig) -> Self {
-		Self {
-			create_state_timeout: duration_ms_or(config.create_state_timeout_ms, 5_000),
-			on_create_timeout: duration_ms_or(config.on_create_timeout_ms, 5_000),
-			create_vars_timeout: duration_ms_or(config.create_vars_timeout_ms, 5_000),
-			on_migrate_timeout: duration_ms_or(config.on_migrate_timeout_ms, 30_000),
-			on_wake_timeout: duration_ms_or(config.on_wake_timeout_ms, 30_000),
-			on_before_actor_start_timeout: duration_ms_or(
-				config.on_before_actor_start_timeout_ms,
-				5_000,
-			),
-			create_conn_state_timeout: duration_ms_or(config.create_conn_state_timeout_ms, 5_000),
-			on_before_connect_timeout: duration_ms_or(config.on_before_connect_timeout_ms, 5_000),
-			on_connect_timeout: duration_ms_or(config.on_connect_timeout_ms, 5_000),
-			action_timeout: duration_ms_or(config.action_timeout_ms, 60_000),
-			on_request_timeout: duration_ms_or(
-				config.on_request_timeout_ms.or(config.action_timeout_ms),
-				60_000,
-			),
-		}
 	}
 }
 
@@ -1210,12 +1157,17 @@ impl From<JsActorConfig> for ActorConfigInput {
 			has_state: value.has_state,
 			can_hibernate_websocket: value.can_hibernate_websocket,
 			state_save_interval_ms: value.state_save_interval_ms,
+			create_state_timeout_ms: value.create_state_timeout_ms,
+			on_create_timeout_ms: value.on_create_timeout_ms,
 			create_vars_timeout_ms: value.create_vars_timeout_ms,
 			create_conn_state_timeout_ms: value.create_conn_state_timeout_ms,
 			on_before_connect_timeout_ms: value.on_before_connect_timeout_ms,
 			on_connect_timeout_ms: value.on_connect_timeout_ms,
 			on_migrate_timeout_ms: value.on_migrate_timeout_ms,
+			on_wake_timeout_ms: value.on_wake_timeout_ms,
+			on_before_actor_start_timeout_ms: value.on_before_actor_start_timeout_ms,
 			action_timeout_ms: value.action_timeout_ms,
+			on_request_timeout_ms: value.on_request_timeout_ms,
 			sleep_timeout_ms: value.sleep_timeout_ms,
 			no_sleep: value.no_sleep,
 			sleep_grace_period_ms: value.sleep_grace_period_ms,
@@ -1301,7 +1253,3 @@ impl From<JsSqliteProfilingConfig> for SqliteProfilingConfigInput {
 }
 
 // Test shim keeps moved tests in crate-root tests/ with private-module access.
-
-fn duration_ms_or(value: Option<u32>, default_ms: u64) -> Duration {
-	Duration::from_millis(value.map(u64::from).unwrap_or(default_ms))
-}

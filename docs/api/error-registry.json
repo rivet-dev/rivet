@@ -30,6 +30,16 @@
 					]
 				},
 				{
+					"code": "callback_not_configured",
+					"message": "Actor callback is not configured",
+					"statuses": []
+				},
+				{
+					"code": "callback_timed_out",
+					"message": "Lifecycle callback timed out",
+					"statuses": []
+				},
+				{
 					"code": "create_pending",
 					"message": "Actor creation may still be in progress; do not retry creation automatically.",
 					"statuses": [
@@ -1262,8 +1272,28 @@
 					"statuses": []
 				},
 				{
+					"code": "metadata_unavailable",
+					"message": "Registry metadata is not available.",
+					"statuses": []
+				},
+				{
+					"code": "not_registering",
+					"message": "Registry is already serving or shut down.",
+					"statuses": []
+				},
+				{
+					"code": "register_busy",
+					"message": "Registry registration is busy.",
+					"statuses": []
+				},
+				{
 					"code": "shut_down",
 					"message": "Registry is shut down.",
+					"statuses": []
+				},
+				{
+					"code": "wrong_mode",
+					"message": "Registry mode conflict.",
 					"statuses": []
 				}
 			]

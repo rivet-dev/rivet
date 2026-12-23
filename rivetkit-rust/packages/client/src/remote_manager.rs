@@ -572,19 +572,39 @@ impl RemoteManager {
 	}
 
 	pub fn gateway_url(&self, query: &ActorQuery) -> Result<String> {
+		self.gateway_url_with_path(query, "")
+	}
+
+	/// The gateway URL for `path` on the actor `query` names. A query URL
+	/// carries the key and create options as `rvt-*` parameters, so a plain
+	/// HTTP client can reach a keyed actor without resolving it first.
+	pub fn gateway_url_with_path(&self, query: &ActorQuery, path: &str) -> Result<String> {
 		self.check_connection()?;
 		let config = self.base_config();
 		match query {
 			ActorQuery::GetForId { get_for_id } => {
-				Ok(self.build_actor_gateway_url_with(&config, &get_for_id.actor_id, ""))
+				Ok(self.build_actor_gateway_url_with(&config, &get_for_id.actor_id, path))
 			}
 			ActorQuery::GetForKey { .. } | ActorQuery::GetOrCreateForKey { .. } => {
-				self.build_query_gateway_url(&config, query, "")
+				self.build_query_gateway_url(&config, query, path)
 			}
 			ActorQuery::Create { .. } => {
 				Err(anyhow!("gateway URL does not support create actor queries"))
 			}
 		}
+	}
+
+	/// The `ws://` or `wss://` URL for a raw websocket at `path` on the actor
+	/// `query` names, for clients that open the socket themselves. They must
+	/// still send the `rivet` subprotocol and the token and connection
+	/// parameter subprotocols `open_raw_websocket` sends.
+	pub fn websocket_gateway_url_with_path(
+		&self,
+		query: &ActorQuery,
+		path: &str,
+	) -> Result<String> {
+		let url = self.gateway_url_with_path(query, &normalize_raw_websocket_path(path))?;
+		self.websocket_url(&url)
 	}
 
 	/// The URL of a request the client sends itself. The token travels in a header or subprotocol

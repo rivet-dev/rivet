@@ -1,0 +1,455 @@
+---
+title: "Go"
+description: "Define Rivet Actors in Go, store data in SQLite, and call them from Go with typed handles, actions, realtime events and connections."
+skill: true
+---
+
+import { Hosting } from "@/components/docs/Hosting";
+
+<Note>
+Go support is experimental. The `rivetkit-go` API may change between releases. The supported public Go API is the `rivetkit`, `client`, `host` and `rivetkittest` packages of the `github.com/rivet-dev/rivetkit-go/v3` module; everything under `internal/` is an implementation detail.
+</Note>
+
+The `rivetkit` package defines Rivet Actors and runs them, and the `client` package calls Actors by name and key.
+
+## Quickstart
+
+<Steps>
+<Step title="Add Rivet">
+
+```sh
+go get github.com/rivet-dev/rivetkit-go/v3
+```
+
+The server binary links a prebuilt archive of the RivetKit runtime through cgo, so a C compiler (`gcc` or `clang`) must be available where you build it. The archive comes from a separate module for your platform (Linux amd64 and arm64 with glibc or musl, macOS amd64 and arm64), fetched automatically; on Alpine, build with `-tags musl`. Packages that only define Actors or call them stay pure Go.
+
+</Step>
+
+<Step title="Define Your Actor">
+
+Put the Actor in its own package so your server and your client share it. Durable data lives in the Actor's SQLite database (`ctx.DB()`). See [Defining Actors in Go](#defining-actors-in-go) for what each piece does.
+
+```go counter/counter.go
+package counter
+
+import (
+	"github.com/rivet-dev/rivetkit-go/v3/rivetkit"
+)
+
+type IncrementArgs struct {
+	Amount int64 `json:"amount"`
+}
+
+// The payload type names the event, so clients subscribe with the type alone.
+type NewCountEvent struct {
+	Count int64 `json:"count"`
+}
+
+func (NewCountEvent) EventName() string { return "newCount" }
+
+// One Actor instance. Durable data lives in the Actor's SQLite database;
+// fields hold in-memory data only.
+type Counter struct {
+	db *rivetkit.DB
+}
+
+// The constructor runs once per start. An Exec with no parameters runs a
+// multi-statement script.
+func NewCounter(ctx *rivetkit.Context) (*Counter, error) {
+	db := ctx.DB()
+	if _, err := db.Exec(ctx, `
+		CREATE TABLE IF NOT EXISTS counter (id INTEGER PRIMARY KEY, count INTEGER NOT NULL);
+		INSERT OR IGNORE INTO counter (id, count) VALUES (0, 0);`); err != nil {
+		return nil, err
+	}
+	return &Counter{db: db}, nil
+}
+
+// Actions are methods with this one signature. Clients call this one as
+// "increment": the method name with a lowercase first letter. An action that
+// takes nothing uses struct{} as its argument.
+func (c *Counter) Increment(ctx *rivetkit.Context, args IncrementArgs) (int64, error) {
+	var count int64
+	err := c.db.QueryRow(ctx,
+		"UPDATE counter SET count = count + ? WHERE id = 0 RETURNING count", args.Amount).Scan(&count)
+	if err != nil {
+		return 0, err
+	}
+	return count, ctx.Emit(NewCountEvent{Count: count})
+}
+
+// The definition ties the wire name to the type, its constructor, actions and
+// events. Lifecycle hooks such as OnConnect or OnSleep are fields set the same
+// way: OnConnect: (*Counter).OnConnect.
+var CounterDefinition = rivetkit.Define("counter", rivetkit.ActorDef[*Counter]{
+	New: NewCounter,
+	Actions: rivetkit.Actions(
+		rivetkit.Action((*Counter).Increment),
+	),
+	Events: rivetkit.Events(NewCountEvent{}),
+})
+
+func Registry() *rivetkit.Registry {
+	return rivetkit.NewRegistry(CounterDefinition)
+}
+```
+
+</Step>
+
+<Step title="Serve The Registry">
+
+The server binary links the runtime by importing the `host` package, starts the registry and runs until it receives `SIGINT` or `SIGTERM`. Replace `example.com/myapp` with your module path.
+
+```go cmd/server/main.go
+package main
+
+import (
+	"log"
+
+	"example.com/myapp/counter"
+	_ "github.com/rivet-dev/rivetkit-go/v3/host"
+	"github.com/rivet-dev/rivetkit-go/v3/rivetkit"
+)
+
+func main() {
+	if err := rivetkit.InitTracing("", false); err != nil {
+		log.Fatal(err)
+	}
+	if err := counter.Registry().Start(); err != nil {
+		log.Fatal(err)
+	}
+}
+```
+
+Run it. `RIVETKIT_ENGINE_AUTO_DOWNLOAD=1` downloads and caches a matching control plane binary on the first run:
+
+```sh
+RIVETKIT_ENGINE_AUTO_DOWNLOAD=1 go run ./cmd/server
+```
+
+The control plane now listens on `http://localhost:6420`, and clients connect to it there.
+
+<Note>
+Already have a control plane binary? Set `RIVET_ENGINE_BINARY_PATH=/path/to/rivet-engine` instead. Inside the [Rivet monorepo](https://github.com/rivet-dev/rivet), a local `cargo build -p rivet-engine` is found automatically in `target/debug`.
+</Note>
+
+</Step>
+
+<Step title="Connect A Client And Call An Action">
+
+The client imports the same Actor package and calls actions by the Actor's methods, so there is nothing to redefine and a typo does not compile:
+
+```go cmd/client/main.go
+package main
+
+import (
+	"context"
+	"fmt"
+	"log"
+	"time"
+
+	"example.com/myapp/counter"
+	"github.com/rivet-dev/rivetkit-go/v3/client"
+)
+
+func main() {
+	ctx := context.Background()
+	cli, err := client.New("http://localhost:6420")
+	if err != nil {
+		log.Fatal(err)
+	}
+	defer cli.Close()
+
+	handle, err := client.GetOrCreate(cli, counter.CounterDefinition, []string{"my-counter"})
+	if err != nil {
+		log.Fatal(err)
+	}
+	count, err := client.Call(ctx, handle, (*counter.Counter).Increment, counter.IncrementArgs{Amount: 3})
+	if err != nil {
+		log.Fatal(err)
+	}
+	fmt.Println("New count:", count)
+
+	conn := handle.Connect()
+	defer conn.Close()
+	sub, err := client.On(ctx, conn, func(event counter.NewCountEvent) {
+		fmt.Println("Count changed:", event.Count)
+	})
+	if err != nil {
+		log.Fatal(err)
+	}
+	defer sub.Unsubscribe(ctx)
+	if _, err := client.Call(ctx, conn, (*counter.Counter).Increment, counter.IncrementArgs{Amount: 1}); err != nil {
+		log.Fatal(err)
+	}
+	time.Sleep(200 * time.Millisecond)
+}
+```
+
+With the server still running, start the client in another terminal:
+
+```sh
+go run ./cmd/client
+```
+
+[TypeScript](/docs/sdks/typescript) and [React](/docs/sdks/react) clients call the same Actor by name (`counter`) through the control plane. Names are resolved at runtime, so those clients are untyped. The [`hello-world-go`](https://github.com/rivet-dev/rivet/tree/main/examples/hello-world-go) example is a complete runnable counter.
+
+</Step>
+
+<Step title="Test Your Actor">
+
+The `rivetkittest` package serves your registry on a local control plane and gives you a typed Actor, so a test calls actions with no setup of its own:
+
+```go counter/counter_test.go
+package counter_test
+
+import (
+	"context"
+	"testing"
+
+	"example.com/myapp/counter"
+	"github.com/rivet-dev/rivetkit-go/v3/client"
+	"github.com/rivet-dev/rivetkit-go/v3/rivetkittest"
+)
+
+func TestIncrement(t *testing.T) {
+	h := rivetkittest.Setup(t, counter.Registry())
+	actor := rivetkittest.Actor(h, counter.CounterDefinition)
+	count, err := client.Call(context.Background(), actor, (*counter.Counter).Increment, counter.IncrementArgs{Amount: 2})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if count != 2 {
+		t.Fatalf("count = %d, want 2", count)
+	}
+}
+```
+
+</Step>
+
+<Step title="Deploy">
+
+<Hosting />
+
+</Step>
+</Steps>
+
+## Calling Actors
+
+The excerpts below assume this setup. `counter` is the package from the [quickstart](#quickstart):
+
+```go @nocheck
+import (
+	"example.com/myapp/counter"
+	"github.com/rivet-dev/rivetkit-go/v3/client"
+)
+
+cli, err := client.New("http://localhost:6420")
+```
+
+The `client` package is pure Go: it needs no cgo and no runtime library, so a backend that only calls Actors builds like any Go program. The client is safe for concurrent use, so a backend can hold one and call Actors from request handlers. Actors can call other Actors too: `client.FromActor(ctx)` returns a client configured from the Actor's own runtime.
+
+### Getting Actors
+
+A handle names one Actor. Getting a handle makes no request; the first call does.
+
+| Function | Behavior |
+|---|---|
+| `client.GetOrCreate(cli, def, key, opts...)` | Creates the Actor on first use if it does not exist. |
+| `client.Get(cli, def, key, opts...)` | Existing Actor only. Calls fail if it does not exist. |
+| `client.Create(ctx, cli, def, key, opts...)` | Creates a new Actor now. |
+| `client.GetForID(cli, def, actorID, opts...)` | The Actor with this ID. |
+
+```go @nocheck
+room, err := client.GetOrCreate(cli, counter.CounterDefinition, []string{"room-42"})
+existing, err := client.Get(cli, counter.CounterDefinition, []string{"room-42"})
+created, err := client.Create(ctx, cli, counter.CounterDefinition, []string{"game-1"},
+	client.WithInput(map[string]any{"mode": "ranked"}))
+byID, err := client.GetForID(cli, counter.CounterDefinition, "actor-id")
+actorID, err := room.Resolve(ctx)
+```
+
+The package-level functions take a definition and return a typed handle. The methods on `*client.Client` (`Get`, `GetOrCreate`, `GetForID`, `Create`) take the Actor name as a string and return an untyped `*client.Handle`, for Actors written in another language; call those with `client.CallRaw` and subscribe with `client.OnRaw`.
+
+| Option | Description |
+|---|---|
+| `client.WithParams` | Connection parameters. See [Events and Connections](#events-and-connections). |
+| `client.WithInput` | Input passed to the Actor when it is created. |
+| `client.WithRegion` | Region to create the Actor in. |
+| `client.WithActorPool` | Node pool for this Actor, overriding the client's pool. |
+
+Keys are `[]string`, such as `[]string{"org-acme", "general"}`. Use separate segments instead of building keys with `fmt.Sprintf("org:%s", userID)` from user data, which allows key injection. See [Keys](/docs/actors/keys).
+
+### Actions
+
+A call on a handle is stateless: each action is its own request. `(*counter.Counter).Increment` is a method expression, the action's method as a value, which gives `client.Call` the argument type, the result type and the wire name:
+
+```go @nocheck
+count, err := client.Call(ctx, room, (*counter.Counter).Increment, counter.IncrementArgs{Amount: 1})
+```
+
+An action that takes no argument is called with the empty struct: `client.Call(ctx, room, (*counter.Counter).GetCount, struct{}{})`. Every action takes one argument value, and how it crosses the wire follows its type, the same way the Rust and TypeScript runtimes encode positional arguments:
+
+- `struct{}` sends no arguments.
+- A struct sends one argument, the object. This matches a TypeScript action that takes an options object.
+- A struct embedding `rivetkit.Positional` sends one argument per field, in order, which matches a TypeScript action that takes several parameters.
+- A slice sends its elements as the arguments.
+
+### Events and Connections
+
+`Connect()` opens a WebSocket that receives events and carries actions. It returns at once and connects in the background; calls made before it is connected wait for it. `client.Call` accepts a handle or a connection, since both are a `client.Target` for the Actor type. `client.On` registers a callback for an event by its payload type and returns once the subscription is registered:
+
+```go @nocheck
+conn := room.Connect()
+sub, err := client.On(ctx, conn, func(event counter.NewCountEvent) {
+	fmt.Println("count:", event.Count)
+})
+count, err := client.Call(ctx, conn, (*counter.Counter).Increment, counter.IncrementArgs{Amount: 1})
+
+sub.Unsubscribe(ctx)
+conn.Disconnect(ctx)
+```
+
+The event name comes from the payload's `EventName` method, so it is spelled once, in the Actor package. Callbacks run in order on one goroutine per connection, never on the runtime's threads, so a callback may call back into the client. For an event emitted by an Actor written in another language, `client.OnRaw[T](ctx, conn, "name", fn)` subscribes by name.
+
+Connections reconnect automatically with backoff (one second, doubling to thirty) until you call `Disconnect`, which also fails any call still in flight. `Close` is `Disconnect` with a bounded wait, for `defer`:
+
+```go @nocheck
+err := conn.OnStatusChange(ctx, func(status client.Status) {
+	fmt.Println("status:", status)
+})
+fmt.Println("current status:", conn.Status())
+```
+
+`client.Status` is `StatusIdle`, `StatusConnecting`, `StatusConnected` or `StatusDisconnected`.
+
+Pass connection parameters in the handle options. The Actor receives them in `OnBeforeConnect` and reads them later with `conn.Params()`:
+
+```go @nocheck
+chat, err := client.GetOrCreate(cli, counter.CounterDefinition, []string{"general"},
+	client.WithParams(map[string]any{"authToken": "jwt-token-here"}))
+conn := chat.Connect()
+```
+
+### Errors
+
+Actor errors arrive as a `*rivetkit.Error` (the same type as `*client.Error`) carrying the error group, code, message and metadata. Match them with `errors.As` or `rivetkit.IsError`:
+
+```go @nocheck
+_, err := client.Call(ctx, handle, (*agent.Agent).SendMessage, agent.SendMessageArgs{Content: ""})
+if rivetkit.IsError(err, rivetkit.UserErrorGroup, "empty_message") {
+	fmt.Println("the message was empty")
+}
+var rivetErr *rivetkit.Error
+if errors.As(err, &rivetErr) {
+	fmt.Println(rivetErr.Group, rivetErr.Code, rivetErr.Message)
+}
+```
+
+An Actor returns an error its clients should see with `rivetkit.NewUserError(code, message)`, which uses the `user` group. Other groups are reserved for the runtime and their messages are masked, and any error that is not a `*rivetkit.Error` is sanitized into an internal error before it reaches clients.
+
+### Raw HTTP and WebSocket
+
+An Actor with an `OnRequest` hook answers raw HTTP requests. `Fetch` sends a request to it through the gateway and returns the response, so routers, middleware and streaming work the way they do with `net/http`:
+
+```go @nocheck
+req, _ := http.NewRequestWithContext(ctx, http.MethodGet, "/events", nil)
+resp, err := handle.Fetch(req)
+if err != nil {
+	return err
+}
+defer resp.Body.Close()
+
+// A handler that calls Flush streams its body; read it as it arrives.
+scanner := bufio.NewScanner(resp.Body)
+for scanner.Scan() {
+	fmt.Println(scanner.Text())
+}
+```
+
+Only the request path and query address the Actor; the method, headers, body and context are sent as given. `handle.GatewayURL(path)` returns the same URL for clients that speak HTTP themselves.
+
+On the Actor side, the `http.ResponseWriter` buffers the body and sends it when the hook returns. Calling `Flush` sends the status and headers at once and streams every later `Write`, with backpressure from the reader. The request context is cancelled when the reader goes away:
+
+```go @nocheck
+func (a *Feed) ServeHTTP(ctx *rivetkit.Context, w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "text/event-stream")
+	flusher := w.(http.Flusher)
+	for event := range a.events {
+		fmt.Fprintf(w, "data: %s\n\n", event)
+		flusher.Flush()
+	}
+}
+
+var FeedDefinition = rivetkit.Define("feed", rivetkit.ActorDef[*Feed]{
+	New:       NewFeed,
+	OnRequest: (*Feed).ServeHTTP,
+})
+```
+
+An Actor with an `OnWebSocket` hook accepts raw WebSockets. `WebSocket` opens one through the gateway and returns a [`github.com/coder/websocket`](https://pkg.go.dev/github.com/coder/websocket) connection. Its connection parameters reach `OnBeforeConnect` and `conn.Params()` like those of a stateful connection, and `handle.WebSocketURL(path)` returns the URL for other WebSocket libraries:
+
+```go @nocheck
+conn, err := handle.WebSocket(ctx, "/stream",
+	client.WithWebSocketParams(map[string]any{"room": "general"}))
+if err != nil {
+	return err
+}
+defer conn.Close(websocket.StatusNormalClosure, "")
+
+if err := conn.Write(ctx, websocket.MessageText, []byte("hello")); err != nil {
+	return err
+}
+_, reply, err := conn.Read(ctx)
+```
+
+## Configuration
+
+`client.New(endpoint, opts...)` validates the endpoint up front. It accepts the same URL auth syntax as `RIVET_ENDPOINT`, so `https://my-namespace:my-token@api.rivet.dev` sets the namespace and token in one value. See [Endpoints](/docs/endpoints#url-auth-syntax).
+
+```go @nocheck
+cli, err := client.New("https://api.rivet.dev",
+	client.WithNamespace("my-namespace"),
+	client.WithToken("<scoped-token>"),
+	client.WithPool("my-pool"),
+	client.WithHeader("x-custom", "value"))
+```
+
+| Option | Default | Description |
+|---|---|---|
+| `WithNamespace` | `RIVET_NAMESPACE`, then `default` | Target namespace. |
+| `WithToken` | `RIVET_TOKEN` | Token for the control plane. A local control plane (`localhost` or a loopback address) gets the `default` token automatically, which is why the quickstart passes only an endpoint. |
+| `WithPool` | `RIVET_POOL`, then `default` | Node pool new Actors are created in. `default` matches the pool a `Registry` joins when `RIVET_POOL` is unset. |
+| `WithHeader` | none | Extra HTTP headers sent with each request. |
+| `WithEncoding` | `client.EncodingCBOR` | Wire encoding: `client.EncodingCBOR` or `client.EncodingJSON`. |
+| `WithMaxInputSize` | 4096 bytes | Maximum encoded size of the create input a gateway URL may carry. |
+| `WithoutMetadataLookup` | off | Skip the startup request in which the control plane can supply a different client endpoint, namespace and token. |
+| `WithHTTPClient` | `http.DefaultClient` | The `*http.Client` used for requests and WebSocket handshakes. |
+
+The runtime logs through Rust `tracing`. `rivetkit.InitTracing` writes those records to stderr as text or JSON; `rivetkit.InitTracingSlog` routes them into your `slog.Logger` instead, with the Rust target and every structured field as attributes. The filter uses `RUST_LOG` directive syntax, and the destination is chosen once per process:
+
+```go @nocheck
+if err := rivetkit.InitTracingSlog("info", slog.Default()); err != nil {
+	log.Fatal(err)
+}
+```
+
+## Defining Actors in Go
+
+The [quickstart](#quickstart) Actor uses these building blocks:
+
+| Item | Role |
+|---|---|
+| `type Counter struct` | The Actor type. Its fields are in-memory data; durable data goes in `ctx.DB()`. |
+| `New` | The constructor, `func(*rivetkit.Context) (*A, error)`. It builds the value each time the Actor starts, including after sleep. |
+| Action methods | `func (a *A) M(ctx *rivetkit.Context, in In) (Out, error)`, listed with `rivetkit.Action((*A).M)` inside `rivetkit.Actions(...)`. The wire name is the method name with a lowercase first letter. Arguments and results must be JSON-compatible. |
+| Event types | Payload structs with an `EventName() string` method, listed with `rivetkit.Events(...)` and sent with `ctx.Emit`. |
+| `rivetkit.Define(name, rivetkit.ActorDef[*A]{...})` | Ties the wire name to the type, constructor, actions, events and hooks. Panics at package init on a duplicate wire name or a closure passed to `Action`. |
+| `rivetkit.NewRegistry(defs...)` | Registers definitions; `Start()` runs them. |
+
+Lifecycle hooks (`OnCreate`, `OnStart`, `Run`, `OnBeforeConnect`, `OnConnect`, `OnDisconnect`, `OnSubscribe`, `OnSleep`, `OnDestroy`, `OnRequest`, `OnWebSocket`) are optional fields on `ActorDef`, set from method expressions such as `OnConnect: (*Counter).OnConnect`. Their behavior matches [Lifecycle](/docs/actors/lifecycle) and [Connections](/docs/actors/connections).
+
+## API Reference
+
+- [`rivetkit-go` on pkg.go.dev](https://pkg.go.dev/github.com/rivet-dev/rivetkit-go/v3): Actor definition, registry, client and test harness.
+- [`hello-world-go`](https://github.com/rivet-dev/rivet/tree/main/examples/hello-world-go): a complete runnable counter.

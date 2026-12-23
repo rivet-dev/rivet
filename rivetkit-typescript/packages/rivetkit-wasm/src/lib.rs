@@ -2,6 +2,7 @@
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
+use std::future::pending;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -9,20 +10,20 @@ use std::time::Duration;
 
 use anyhow::{Result, anyhow};
 use js_sys::{Array, Function, Object, Promise, Reflect, Uint8Array};
-use rivet_error::{
-	ActorSpecifier, MacroMarker, RivetError as RivetTransportError, RivetErrorKind,
-	RivetErrorSchema,
-};
-use rivetkit_core::error::public_error_status_code;
+use rivet_error::{ActorSpecifier, RivetError as RivetTransportError, RivetErrorKind};
+use rivetkit_core::error::{CallbackNotConfigured, action_not_found, public_error_status_code};
 use rivetkit_core::inspector::InspectorAuth;
 use rivetkit_core::{
-	ActorConfig, ActorConfigInput, ActorEvent, ActorFactory as CoreActorFactory, ActorHttpResponse,
-	ActorStart, ActorWorkKind, BindParam, ColumnValue, CoreRegistry as NativeCoreRegistry,
-	CoreServerlessRuntime, EngineSpawnMode, EnqueueAndWaitOpts, KeepAwakeRegion, ListOpts,
-	QueueMessage, QueueNextBatchOpts, QueueSendResult, QueueSendStatus, QueueTryNextBatchOpts,
-	QueueWaitOpts, Request, RequestSaveOpts, Response, RuntimeSpawner, SerializeStateReason,
+	ActionCall, ActorConfig, ActorConfigInput, ActorContext as CoreActorContext,
+	ActorFactory as CoreActorFactory, ActorHttpResponse, ActorInvocationTelemetry, ActorWorkKind,
+	BindParam, CallbackActorState, CallbackKind, ColumnValue, ConnHandle,
+	CoreRegistry as NativeCoreRegistry, CoreServerlessRuntime, EngineSpawnMode, EnqueueAndWaitOpts,
+	HostRegistry, KeepAwakeRegion, ListOpts, MigrateCall, QueueMessage, QueueNextBatchOpts,
+	QueueSendCall, QueueSendResult, QueueSendStatus, QueueTryNextBatchOpts, QueueWaitOpts, Request,
+	RequestSaveOpts, Response, RunWake, RuntimeBoxFuture, RuntimeCallbacks, SerializeStateReason,
 	ServeConfig, ServerlessRequest, SqliteBatchStatement, SqliteProfilingConfigInput, StateDelta,
-	WebSocket, WebSocketCallbackRegion, WorkflowKvWrite, WsMessage,
+	WebSocket, WebSocketCallbackRegion, WorkflowKvWrite, WsMessage, boxed_runtime_future,
+	callback_actor_factory,
 };
 use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken as CoreCancellationToken;
@@ -245,12 +246,17 @@ impl From<WasmActorConfig> for ActorConfigInput {
 			has_state: config.has_state,
 			can_hibernate_websocket: config.can_hibernate_websocket,
 			state_save_interval_ms: config.state_save_interval_ms,
+			create_state_timeout_ms: config.create_state_timeout_ms,
+			on_create_timeout_ms: config.on_create_timeout_ms,
 			create_vars_timeout_ms: config.create_vars_timeout_ms,
 			create_conn_state_timeout_ms: config.create_conn_state_timeout_ms,
 			on_before_connect_timeout_ms: config.on_before_connect_timeout_ms,
 			on_connect_timeout_ms: config.on_connect_timeout_ms,
 			on_migrate_timeout_ms: config.on_migrate_timeout_ms,
+			on_wake_timeout_ms: config.on_wake_timeout_ms,
+			on_before_actor_start_timeout_ms: config.on_before_actor_start_timeout_ms,
 			action_timeout_ms: config.action_timeout_ms,
+			on_request_timeout_ms: config.on_request_timeout_ms,
 			sleep_timeout_ms: config.sleep_timeout_ms,
 			no_sleep: config.no_sleep,
 			sleep_grace_period_ms: config.sleep_grace_period_ms,
@@ -295,26 +301,14 @@ impl From<WasmSqliteProfilingConfig> for SqliteProfilingConfigInput {
 	}
 }
 
-enum RegistryState {
-	Registering(Option<NativeCoreRegistry>),
-	BuildingServerless,
-	Serving,
-	Serverless(WasmServerlessRuntime),
-	ShuttingDown,
-	ShutDown,
-}
-
-#[derive(Clone)]
-struct WasmServerlessRuntime {
-	runtime: CoreServerlessRuntime,
-}
-
+/// Registry handle exposed to JavaScript. Lifecycle phases, mode
+/// exclusivity, the serverless build waiter and shutdown during a build live in
+/// core's `HostRegistry`; this wrapper converts JS config and runs core inside
+/// the `LocalSet` wasm needs.
 #[wasm_bindgen(js_name = CoreRegistry)]
 #[derive(Clone)]
 pub struct WasmCoreRegistry {
-	state: Rc<RefCell<RegistryState>>,
-	shutdown_token: CoreCancellationToken,
-	build_waiters: Rc<RefCell<Vec<oneshot::Sender<()>>>>,
+	host: HostRegistry,
 }
 
 #[wasm_bindgen(js_class = CoreRegistry)]
@@ -322,95 +316,30 @@ impl WasmCoreRegistry {
 	#[wasm_bindgen(constructor)]
 	pub fn new() -> Self {
 		Self {
-			state: Rc::new(RefCell::new(RegistryState::Registering(Some(
-				NativeCoreRegistry::new(),
-			)))),
-			shutdown_token: CoreCancellationToken::new(),
-			build_waiters: Rc::new(RefCell::new(Vec::new())),
-		}
-	}
-
-	fn notify_serverless_build_complete(&self) {
-		let waiters = std::mem::take(&mut *self.build_waiters.borrow_mut());
-		for waiter in waiters {
-			let _ = waiter.send(());
+			host: HostRegistry::new(NativeCoreRegistry::new()),
 		}
 	}
 
 	#[wasm_bindgen]
 	pub fn register(&self, name: String, factory: &WasmActorFactory) -> Result<(), JsValue> {
-		let mut state = self.state.borrow_mut();
-		match &mut *state {
-			RegistryState::Registering(registry) => {
-				let registry = registry
-					.as_mut()
-					.ok_or_else(|| js_error("registry is already serving"))?;
-				registry.register_shared(&name, factory.inner.clone());
-				Ok(())
-			}
-			RegistryState::BuildingServerless
-			| RegistryState::Serving
-			| RegistryState::Serverless(_)
-			| RegistryState::ShuttingDown
-			| RegistryState::ShutDown => Err(registry_not_registering_error()),
-		}
+		self.host
+			.register(&name, factory.inner.clone())
+			.map_err(anyhow_to_js_error)
 	}
 
 	#[wasm_bindgen]
 	pub async fn serve(&self, config: JsValue) -> Result<(), JsValue> {
-		let config: WasmServeConfig = serde_wasm_bindgen::from_value(config)?;
-		validate_wasm_serve_config(&config).map_err(anyhow_to_js_error)?;
-		rivetkit_core::inspector::set_test_inspector_token_override(
-			config.inspector_test_token.clone(),
-		);
-		let registry = {
-			let mut state = self.state.borrow_mut();
-			match &mut *state {
-				RegistryState::Registering(registry) => {
-					let registry = registry.take().ok_or_else(registry_not_registering_error)?;
-					*state = RegistryState::Serving;
-					registry
-				}
-				RegistryState::BuildingServerless | RegistryState::Serverless(_) => {
-					return Err(registry_wrong_mode_error());
-				}
-				RegistryState::Serving => return Err(registry_not_registering_error()),
-				RegistryState::ShuttingDown | RegistryState::ShutDown => {
-					return Err(registry_shut_down_error());
-				}
-			}
-		};
-
+		let config = wasm_serve_config_from_js(config)?;
 		let local = tokio::task::LocalSet::new();
 		local
-			.run_until(registry.serve_with_config(config.into(), self.shutdown_token.clone()))
+			.run_until(self.host.serve(config.into()))
 			.await
 			.map_err(anyhow_to_js_error)
 	}
 
 	#[wasm_bindgen]
 	pub async fn shutdown(&self) -> Result<(), JsValue> {
-		self.shutdown_token.cancel();
-		let serverless = {
-			let mut state = self.state.borrow_mut();
-			let previous = std::mem::replace(&mut *state, RegistryState::ShutDown);
-			match previous {
-				RegistryState::Serverless(serverless) => Some(serverless.runtime),
-				RegistryState::BuildingServerless => {
-					*state = RegistryState::ShuttingDown;
-					None
-				}
-				RegistryState::Registering(_)
-				| RegistryState::Serving
-				| RegistryState::ShuttingDown
-				| RegistryState::ShutDown => None,
-			}
-		};
-		self.notify_serverless_build_complete();
-		if let Some(serverless) = serverless {
-			serverless.shutdown().await;
-			*self.state.borrow_mut() = RegistryState::ShutDown;
-		}
+		self.host.shutdown().await;
 		Ok(())
 	}
 
@@ -422,86 +351,28 @@ impl WasmCoreRegistry {
 		cancel_token: &WasmCancellationToken,
 		config: JsValue,
 	) -> Result<JsValue, JsValue> {
-		let serverless = self.serverless_runtime(config).await?;
+		let config = wasm_serve_config_from_js(config)?;
+		let runtime = self
+			.host
+			.serverless_runtime(config.into())
+			.await
+			.map_err(anyhow_to_js_error)?;
 		let req = serverless_request_from_js(req, cancel_token.inner.clone())
 			.map_err(anyhow_to_js_error)?;
-		start_wasm_serverless_request(serverless.runtime, req, on_stream_event).await
+		start_wasm_serverless_request(runtime, req, on_stream_event).await
 	}
+}
 
-	async fn serverless_runtime(&self, config: JsValue) -> Result<WasmServerlessRuntime, JsValue> {
-		let config: WasmServeConfig = serde_wasm_bindgen::from_value(config)?;
-		validate_wasm_serve_config(&config).map_err(anyhow_to_js_error)?;
-		rivetkit_core::inspector::set_test_inspector_token_override(
-			config.inspector_test_token.clone(),
-		);
-		loop {
-			let maybe_registry = {
-				let mut state = self.state.borrow_mut();
-				match &mut *state {
-					RegistryState::Registering(registry) => {
-						let registry =
-							registry.take().ok_or_else(registry_not_registering_error)?;
-						*state = RegistryState::BuildingServerless;
-						Some(registry)
-					}
-					RegistryState::Serverless(serverless) => return Ok(serverless.clone()),
-					RegistryState::BuildingServerless => {
-						let (tx, rx) = oneshot::channel();
-						self.build_waiters.borrow_mut().push(tx);
-						drop(state);
-						let _ = rx.await;
-						continue;
-					}
-					RegistryState::Serving => return Err(registry_wrong_mode_error()),
-					RegistryState::ShuttingDown | RegistryState::ShutDown => {
-						return Err(registry_shut_down_error());
-					}
-				}
-			};
-
-			let registry = maybe_registry.ok_or_else(registry_not_registering_error)?;
-			let runtime = match registry.into_serverless_runtime(config.into()).await {
-				Ok(runtime) => runtime,
-				Err(error) => {
-					*self.state.borrow_mut() = RegistryState::ShutDown;
-					self.notify_serverless_build_complete();
-					return Err(anyhow_to_js_error(error));
-				}
-			};
-			let serverless = WasmServerlessRuntime { runtime };
-			if self.shutdown_token.is_cancelled() {
-				serverless.runtime.shutdown().await;
-				*self.state.borrow_mut() = RegistryState::ShutDown;
-				self.notify_serverless_build_complete();
-				return Err(registry_shut_down_error());
-			}
-			{
-				let mut state = self.state.borrow_mut();
-				match &*state {
-					RegistryState::BuildingServerless => {
-						*state = RegistryState::Serverless(serverless.clone());
-					}
-					RegistryState::ShuttingDown | RegistryState::ShutDown => {
-						drop(state);
-						serverless.runtime.shutdown().await;
-						*self.state.borrow_mut() = RegistryState::ShutDown;
-						self.notify_serverless_build_complete();
-						return Err(registry_shut_down_error());
-					}
-					RegistryState::Registering(_)
-					| RegistryState::Serving
-					| RegistryState::Serverless(_) => {
-						drop(state);
-						serverless.runtime.shutdown().await;
-						self.notify_serverless_build_complete();
-						return Err(registry_wrong_mode_error());
-					}
-				}
-			}
-			self.notify_serverless_build_complete();
-			return Ok(serverless);
-		}
-	}
+/// Decodes and validates the JS serve config and applies the test inspector
+/// token override it carries. Wasm-only constraints are checked here, before
+/// core sees the config or starts any side effect.
+fn wasm_serve_config_from_js(config: JsValue) -> Result<WasmServeConfig, JsValue> {
+	let config: WasmServeConfig = serde_wasm_bindgen::from_value(config)?;
+	validate_wasm_serve_config(&config).map_err(anyhow_to_js_error)?;
+	rivetkit_core::inspector::set_test_inspector_token_override(
+		config.inspector_test_token.clone(),
+	);
+	Ok(config)
 }
 
 impl Default for WasmCoreRegistry {
@@ -529,18 +400,18 @@ impl WasmActorFactory {
 		config
 			.validate()
 			.map_err(|e| JsValue::from_str(&format!("{e:?}")))?;
-		let callbacks = WasmCallbacks::new(callbacks);
-		let factory = CoreActorFactory::new_with_manual_startup_ready(config, move |start| {
-			let callbacks = callbacks.clone();
-			Box::pin(async move { run_actor_adapter(callbacks, start).await })
-		});
+		let callbacks: Arc<dyn RuntimeCallbacks> = Arc::new(WasmCallbacks::new(callbacks));
+		let factory = callback_actor_factory(config, callbacks);
 		Ok(WasmActorFactory {
 			inner: Arc::new(factory),
 		})
 	}
 }
 
-#[derive(Clone)]
+/// The JavaScript callback object handed to `ActorFactory`. Each slot holds the
+/// host function for one `CallbackKind`; core calls only the slots that are
+/// present, so the lifecycle order, per-callback budgets, missing-callback
+/// defaults and the `run` handler all live in `callback_actor_factory`.
 struct WasmCallbacks {
 	create_state: Option<Function>,
 	on_create: Option<Function>,
@@ -565,10 +436,16 @@ struct WasmCallbacks {
 	get_workflow_history: Option<Function>,
 	replay_workflow: Option<Function>,
 	actions: JsValue,
+	has_actions: bool,
 }
 
 impl WasmCallbacks {
 	fn new(callbacks: JsValue) -> Self {
+		let actions =
+			Reflect::get(&callbacks, &JsValue::from_str("actions")).unwrap_or(JsValue::UNDEFINED);
+		let has_actions = actions
+			.dyn_ref::<Object>()
+			.is_some_and(|actions| Object::keys(actions).length() > 0);
 		Self {
 			create_state: function_property(&callbacks, "createState"),
 			on_create: function_property(&callbacks, "onCreate"),
@@ -593,639 +470,499 @@ impl WasmCallbacks {
 			run: function_property(&callbacks, "run"),
 			get_workflow_history: function_property(&callbacks, "getWorkflowHistory"),
 			replay_workflow: function_property(&callbacks, "replayWorkflow"),
-			actions: Reflect::get(&callbacks, &JsValue::from_str("actions"))
-				.unwrap_or(JsValue::UNDEFINED),
+			actions,
+			has_actions,
 		}
 	}
 }
 
-async fn run_actor_adapter(callbacks: WasmCallbacks, start: ActorStart) -> Result<()> {
-	let ActorStart {
-		ctx: core_ctx,
-		input,
-		is_new,
-		snapshot,
-		hibernated: _,
-		fork,
-		mut events,
-		startup_ready,
-	} = start;
-
-	let ctx = WasmActorContext::from_core(core_ctx.clone(), callbacks.clone());
-	let preamble = run_preamble(&callbacks, &ctx, input, is_new, snapshot, fork).await;
-	if preamble.is_err()
-		&& let Some(callback) = callbacks.on_destroy.as_ref()
-	{
-		core_ctx
-			.run_destroy_after_migration_abort(call_cleanup_callback(callback, &ctx))
-			.await;
-	}
-	if let Some(reply) = startup_ready {
-		let _ = reply.send(
-			preamble
-				.as_ref()
-				.map(|_| ())
-				.map_err(|error| anyhow!(RivetTransportError::extract(error))),
-		);
-	}
-	preamble?;
-	if callbacks.run.is_some() {
-		start_run_handler(&callbacks, &ctx)?;
-	}
-
-	// Connection callbacks may call this actor again. Keep their futures owned by
-	// the adapter while continuing to receive the nested request's events.
-	let mut connection_tasks = tokio::task::JoinSet::new();
-	loop {
-		tokio::select! {
-			Some(result) = connection_tasks.join_next(), if !connection_tasks.is_empty() => {
-				if let Err(error) = result {
-					console_error(&format!("wasm connection callback task failed: {error:#}"));
-				}
-			}
-			event = events.recv() => {
-				let Some(event) = event else { break };
-				dispatch_event(&callbacks, &ctx, event, &mut connection_tasks).await;
-			}
+impl RuntimeCallbacks for WasmCallbacks {
+	fn implements(&self, callback: CallbackKind) -> bool {
+		match callback {
+			CallbackKind::StartBegin => false,
+			CallbackKind::Migrate => self.on_migrate.is_some(),
+			CallbackKind::CreateState => self.create_state.is_some(),
+			CallbackKind::Create => self.on_create.is_some(),
+			CallbackKind::CreateVars => self.create_vars.is_some(),
+			CallbackKind::Fork => self.on_fork.is_some(),
+			CallbackKind::Wake => self.on_wake.is_some(),
+			CallbackKind::BeforeActorStart => self.on_before_actor_start.is_some(),
+			CallbackKind::Run => self.run.is_some(),
+			CallbackKind::Action => self.has_actions,
+			CallbackKind::BeforeActionResponse => self.on_before_action_response.is_some(),
+			CallbackKind::Request => self.on_request.is_some(),
+			CallbackKind::QueueSend => self.on_queue_send.is_some(),
+			CallbackKind::WebSocket => self.on_websocket.is_some(),
+			CallbackKind::BeforeConnect => self.on_before_connect.is_some(),
+			CallbackKind::CreateConnState => self.create_conn_state.is_some(),
+			CallbackKind::Connect => self.on_connect.is_some(),
+			CallbackKind::DisconnectFinal => self.on_disconnect_final.is_some(),
+			CallbackKind::BeforeSubscribe => self.on_before_subscribe.is_some(),
+			CallbackKind::SerializeState => self.serialize_state.is_some(),
+			CallbackKind::WorkflowHistory => self.get_workflow_history.is_some(),
+			CallbackKind::WorkflowReplay => self.replay_workflow.is_some(),
+			CallbackKind::Sleep => self.on_sleep.is_some(),
+			CallbackKind::Destroy => self.on_destroy.is_some(),
 		}
 	}
-	connection_tasks.abort_all();
-	while connection_tasks.join_next().await.is_some() {}
 
-	Ok(())
-}
-
-fn start_run_handler(callbacks: &WasmCallbacks, ctx: &WasmActorContext) -> Result<()> {
-	let Some(callback) = callbacks.run.clone() else {
-		return Err(anyhow!("wasm run handler is not configured"));
-	};
-	if ctx.inner.run_handler_active() {
-		return Err(anyhow!("wasm run handler is already active"));
-	}
-	let ctx = ctx.clone();
-	ctx.inner.begin_run_handler();
-	spawn_local(async move {
-		let result = async {
-			let payload = object();
-			set_anyhow(&payload, "ctx", JsValue::from(ctx.clone()))?;
+	fn on_migrate(&self, ctx: CoreActorContext, call: MigrateCall) -> RuntimeBoxFuture<Result<()>> {
+		let callback = self.on_migrate.clone();
+		boxed_runtime_future(async move {
+			let callback = required_callback(callback, CallbackKind::Migrate)?;
+			let payload = lifecycle_payload(&ctx)?;
+			set_anyhow(&payload, "isNew", JsValue::from_bool(call.is_new))?;
+			set_anyhow(
+				&payload,
+				"cancelToken",
+				JsValue::from(WasmCancellationToken { inner: call.cancel }),
+			)?;
+			set_anyhow(
+				&payload,
+				"destroyToken",
+				JsValue::from(WasmCancellationToken {
+					inner: call.destroy,
+				}),
+			)?;
 			call_callback(&callback, &payload.into()).await?;
-			Ok::<_, anyhow::Error>(())
+			Ok(())
+		})
+	}
+
+	fn on_fork(
+		&self,
+		ctx: CoreActorContext,
+		fork: rivetkit_core::ActorForkStart,
+	) -> RuntimeBoxFuture<Result<()>> {
+		let callback = self.on_fork.clone();
+		boxed_runtime_future(async move {
+			let callback = required_callback(callback, CallbackKind::Fork)?;
+			let payload = lifecycle_payload(&ctx)?;
+			let fork_object = object();
+			set_anyhow(
+				&fork_object,
+				"actorId",
+				JsValue::from_str(&fork.link.actor_id),
+			)?;
+			set_anyhow(
+				&fork_object,
+				"key",
+				serde_wasm_bindgen::to_value(&wasm_actor_key(&fork.link.key))
+					.map_err(|error| anyhow!("serialize fork key: {error}"))?,
+			)?;
+			set_anyhow(
+				&fork_object,
+				"forkedAt",
+				JsValue::from_f64(fork.link.forked_at as f64),
+			)?;
+			if let Some(input) = fork.input.as_ref() {
+				set_anyhow(&fork_object, "input", bytes_to_js(input))?;
+			}
+			set_anyhow(&payload, "fork", fork_object.into())?;
+			call_callback(&callback, &payload.into()).await?;
+			Ok(())
+		})
+	}
+
+	fn create_state(
+		&self,
+		ctx: CoreActorContext,
+		input: Option<Vec<u8>>,
+	) -> RuntimeBoxFuture<Result<Vec<u8>>> {
+		let callback = self.create_state.clone();
+		boxed_runtime_future(async move {
+			let callback = required_callback(callback, CallbackKind::CreateState)?;
+			let payload = lifecycle_payload(&ctx)?;
+			set_optional_input(&payload, input.as_deref())?;
+			call_callback_bytes(&callback, &payload.into()).await
+		})
+	}
+
+	fn on_create(
+		&self,
+		ctx: CoreActorContext,
+		input: Option<Vec<u8>>,
+	) -> RuntimeBoxFuture<Result<()>> {
+		let callback = self.on_create.clone();
+		boxed_runtime_future(async move {
+			let callback = required_callback(callback, CallbackKind::Create)?;
+			let payload = lifecycle_payload(&ctx)?;
+			set_optional_input(&payload, input.as_deref())?;
+			call_callback(&callback, &payload.into()).await?;
+			Ok(())
+		})
+	}
+
+	fn create_vars(&self, ctx: CoreActorContext) -> RuntimeBoxFuture<Result<()>> {
+		boxed_runtime_future(call_lifecycle(
+			self.create_vars.clone(),
+			CallbackKind::CreateVars,
+			ctx,
+		))
+	}
+
+	fn on_wake(&self, ctx: CoreActorContext) -> RuntimeBoxFuture<Result<()>> {
+		boxed_runtime_future(call_lifecycle(
+			self.on_wake.clone(),
+			CallbackKind::Wake,
+			ctx,
+		))
+	}
+
+	fn on_before_actor_start(&self, ctx: CoreActorContext) -> RuntimeBoxFuture<Result<()>> {
+		boxed_runtime_future(call_lifecycle(
+			self.on_before_actor_start.clone(),
+			CallbackKind::BeforeActorStart,
+			ctx,
+		))
+	}
+
+	/// The JavaScript `run` wrapper resolves to whether it accepted the run, so
+	/// core can restore a wake the host suppressed. The wake itself is not
+	/// handed to JavaScript, matching the NAPI payload.
+	fn run(&self, ctx: CoreActorContext, _wake: Option<RunWake>) -> RuntimeBoxFuture<Result<bool>> {
+		let callback = self.run.clone();
+		boxed_runtime_future(async move {
+			let callback = required_callback(callback, CallbackKind::Run)?;
+			let payload = lifecycle_payload(&ctx)?;
+			let value = call_callback(&callback, &payload.into()).await?;
+			run_accepted_from_js(value)
+		})
+	}
+
+	fn action(
+		&self,
+		ctx: CoreActorContext,
+		call: ActionCall,
+		cancel: CoreCancellationToken,
+	) -> RuntimeBoxFuture<Result<Vec<u8>>> {
+		let callback = action_callback(&self.actions, &call.name);
+		boxed_runtime_future(async move {
+			let Some(callback) = callback else {
+				return Err(action_not_found(call.name));
+			};
+			let payload = lifecycle_payload(&ctx)?;
+			set_anyhow(
+				&payload,
+				"conn",
+				call.conn.map(conn_to_js).unwrap_or(JsValue::NULL),
+			)?;
+			set_anyhow(&payload, "name", JsValue::from_str(&call.name))?;
+			set_anyhow(&payload, "args", bytes_to_js(&call.args))?;
+			if let Some(scheduled_fire) = &call.scheduled_fire {
+				let scheduled_fire = serde_wasm_bindgen::to_value(scheduled_fire)
+					.map_err(|error| anyhow!("serialize scheduled fire metadata: {error:?}"))?;
+				set_anyhow(&payload, "scheduledFire", scheduled_fire)?;
+			}
+			set_anyhow(&payload, "cancelToken", cancellation_token_to_js(cancel))?;
+			call_callback_bytes(&callback, &payload.into()).await
+		})
+	}
+
+	fn on_before_action_response(
+		&self,
+		ctx: CoreActorContext,
+		name: String,
+		args: Vec<u8>,
+		output: Vec<u8>,
+	) -> RuntimeBoxFuture<Result<Vec<u8>>> {
+		let callback = self.on_before_action_response.clone();
+		boxed_runtime_future(async move {
+			let callback = required_callback(callback, CallbackKind::BeforeActionResponse)?;
+			let payload = lifecycle_payload(&ctx)?;
+			set_anyhow(&payload, "name", JsValue::from_str(&name))?;
+			set_anyhow(&payload, "args", bytes_to_js(&args))?;
+			set_anyhow(&payload, "output", bytes_to_js(&output))?;
+			call_callback_bytes(&callback, &payload.into()).await
+		})
+	}
+
+	fn on_request(
+		&self,
+		ctx: CoreActorContext,
+		request: Request,
+		_invocation_telemetry: Option<ActorInvocationTelemetry>,
+	) -> RuntimeBoxFuture<Result<ActorHttpResponse>> {
+		let callback = self.on_request.clone();
+		boxed_runtime_future(async move {
+			let callback = required_callback(callback, CallbackKind::Request)?;
+			let payload = lifecycle_payload(&ctx)?;
+			set_anyhow(
+				&payload,
+				"cancelToken",
+				cancellation_token_to_js(request.cancellation_token()),
+			)?;
+			set_anyhow(&payload, "request", request_to_js(request)?)?;
+			let value = call_callback(&callback, &payload.into()).await?;
+			response_from_js(value).map(ActorHttpResponse::from)
+		})
+	}
+
+	fn on_queue_send(
+		&self,
+		ctx: CoreActorContext,
+		send: QueueSendCall,
+		cancel: CoreCancellationToken,
+	) -> RuntimeBoxFuture<Result<QueueSendResult>> {
+		let callback = self.on_queue_send.clone();
+		boxed_runtime_future(async move {
+			let callback = required_callback(callback, CallbackKind::QueueSend)?;
+			let payload = lifecycle_payload(&ctx)?;
+			set_anyhow(&payload, "conn", conn_to_js(send.conn))?;
+			set_anyhow(&payload, "request", request_to_js(send.request)?)?;
+			set_anyhow(&payload, "name", JsValue::from_str(&send.name))?;
+			set_anyhow(&payload, "body", bytes_to_js(&send.body))?;
+			set_anyhow(&payload, "wait", JsValue::from_bool(send.wait))?;
+			set_anyhow(
+				&payload,
+				"timeoutMs",
+				send.timeout_ms
+					.map(|value| JsValue::from_f64(value as f64))
+					.unwrap_or(JsValue::UNDEFINED),
+			)?;
+			set_anyhow(&payload, "cancelToken", cancellation_token_to_js(cancel))?;
+			let value = call_callback(&callback, &payload.into()).await?;
+			queue_send_result_from_js(value)
+		})
+	}
+
+	fn on_websocket(
+		&self,
+		ctx: CoreActorContext,
+		conn: ConnHandle,
+		ws: WebSocket,
+		request: Option<Request>,
+	) -> RuntimeBoxFuture<Result<()>> {
+		let callback = self.on_websocket.clone();
+		boxed_runtime_future(async move {
+			let callback = required_callback(callback, CallbackKind::WebSocket)?;
+			let payload = lifecycle_payload(&ctx)?;
+			set_anyhow(&payload, "conn", conn_to_js(conn))?;
+			set_anyhow(&payload, "ws", JsValue::from(WasmWebSocket::from_core(ws)))?;
+			set_optional_request(&payload, request)?;
+			call_callback(&callback, &payload.into()).await?;
+			Ok(())
+		})
+	}
+
+	fn on_before_connect(
+		&self,
+		ctx: CoreActorContext,
+		params: Vec<u8>,
+		request: Option<Request>,
+	) -> RuntimeBoxFuture<Result<()>> {
+		let callback = self.on_before_connect.clone();
+		boxed_runtime_future(async move {
+			let callback = required_callback(callback, CallbackKind::BeforeConnect)?;
+			let payload = lifecycle_payload(&ctx)?;
+			set_anyhow(&payload, "params", bytes_to_js(&params))?;
+			set_optional_request(&payload, request)?;
+			call_callback(&callback, &payload.into()).await?;
+			Ok(())
+		})
+	}
+
+	fn create_conn_state(
+		&self,
+		ctx: CoreActorContext,
+		conn: ConnHandle,
+		params: Vec<u8>,
+		request: Option<Request>,
+	) -> RuntimeBoxFuture<Result<Vec<u8>>> {
+		let callback = self.create_conn_state.clone();
+		boxed_runtime_future(async move {
+			let callback = required_callback(callback, CallbackKind::CreateConnState)?;
+			let payload = lifecycle_payload(&ctx)?;
+			set_anyhow(&payload, "conn", conn_to_js(conn))?;
+			set_anyhow(&payload, "params", bytes_to_js(&params))?;
+			set_optional_request(&payload, request)?;
+			call_callback_bytes(&callback, &payload.into()).await
+		})
+	}
+
+	fn on_connect(
+		&self,
+		ctx: CoreActorContext,
+		conn: ConnHandle,
+		request: Option<Request>,
+	) -> RuntimeBoxFuture<Result<()>> {
+		let callback = self.on_connect.clone();
+		boxed_runtime_future(async move {
+			let callback = required_callback(callback, CallbackKind::Connect)?;
+			let payload = lifecycle_payload(&ctx)?;
+			set_anyhow(&payload, "conn", conn_to_js(conn))?;
+			set_optional_request(&payload, request)?;
+			call_callback(&callback, &payload.into()).await?;
+			Ok(())
+		})
+	}
+
+	fn on_disconnect_final(
+		&self,
+		ctx: CoreActorContext,
+		conn: ConnHandle,
+	) -> RuntimeBoxFuture<Result<()>> {
+		let callback = self.on_disconnect_final.clone();
+		boxed_runtime_future(async move {
+			let callback = required_callback(callback, CallbackKind::DisconnectFinal)?;
+			let payload = lifecycle_payload(&ctx)?;
+			set_anyhow(&payload, "conn", conn_to_js(conn))?;
+			call_callback(&callback, &payload.into()).await?;
+			Ok(())
+		})
+	}
+
+	fn on_before_subscribe(
+		&self,
+		ctx: CoreActorContext,
+		conn: ConnHandle,
+		event_name: String,
+	) -> RuntimeBoxFuture<Result<()>> {
+		let callback = self.on_before_subscribe.clone();
+		boxed_runtime_future(async move {
+			let callback = required_callback(callback, CallbackKind::BeforeSubscribe)?;
+			let payload = lifecycle_payload(&ctx)?;
+			set_anyhow(&payload, "conn", conn_to_js(conn))?;
+			set_anyhow(&payload, "eventName", JsValue::from_str(&event_name))?;
+			call_callback(&callback, &payload.into()).await?;
+			Ok(())
+		})
+	}
+
+	fn serialize_state(
+		&self,
+		ctx: CoreActorContext,
+		reason: SerializeStateReason,
+	) -> RuntimeBoxFuture<Result<Vec<StateDelta>>> {
+		let callback = self.serialize_state.clone();
+		boxed_runtime_future(async move {
+			let callback = required_callback(callback, CallbackKind::SerializeState)?;
+			serialize_state(&callback, &ctx, reason).await
+		})
+	}
+
+	fn workflow_history(&self, ctx: CoreActorContext) -> RuntimeBoxFuture<Result<Option<Vec<u8>>>> {
+		let callback = self.get_workflow_history.clone();
+		boxed_runtime_future(async move {
+			let callback = required_callback(callback, CallbackKind::WorkflowHistory)?;
+			let payload = lifecycle_payload(&ctx)?;
+			let value = call_callback(&callback, &payload.into()).await?;
+			Ok(optional_bytes_from_js(value))
+		})
+	}
+
+	fn workflow_replay(
+		&self,
+		ctx: CoreActorContext,
+		entry_id: Option<String>,
+	) -> RuntimeBoxFuture<Result<Option<Vec<u8>>>> {
+		let callback = self.replay_workflow.clone();
+		boxed_runtime_future(async move {
+			let callback = required_callback(callback, CallbackKind::WorkflowReplay)?;
+			let payload = lifecycle_payload(&ctx)?;
+			if let Some(entry_id) = entry_id {
+				set_anyhow(&payload, "entryId", JsValue::from_str(&entry_id))?;
+			}
+			let value = call_callback(&callback, &payload.into()).await?;
+			Ok(optional_bytes_from_js(value))
+		})
+	}
+
+	fn on_sleep(&self, ctx: CoreActorContext) -> RuntimeBoxFuture<Result<()>> {
+		boxed_runtime_future(call_cleanup_callback(
+			self.on_sleep.clone(),
+			CallbackKind::Sleep,
+			ctx,
+		))
+	}
+
+	fn on_destroy(&self, ctx: CoreActorContext) -> RuntimeBoxFuture<Result<()>> {
+		boxed_runtime_future(call_cleanup_callback(
+			self.on_destroy.clone(),
+			CallbackKind::Destroy,
+			ctx,
+		))
+	}
+}
+
+/// Resolves a slot core asked for. Core only calls a method whose kind
+/// `implements` reported, so an absent slot here is a programming error that
+/// surfaces as `actor.callback_not_configured` instead of a panic.
+fn required_callback(callback: Option<Function>, kind: CallbackKind) -> Result<Function> {
+	callback.ok_or_else(|| {
+		CallbackNotConfigured {
+			callback: kind.name().to_owned(),
 		}
-		.await;
-		if let Err(error) = &result {
-			console_error(&format!("wasm run callback failed: {error:#}"));
-		}
-		ctx.inner.end_run_handler();
-	});
+		.build()
+	})
+}
+
+/// Calls a lifecycle slot whose payload is only the actor context.
+async fn call_lifecycle(
+	callback: Option<Function>,
+	kind: CallbackKind,
+	ctx: CoreActorContext,
+) -> Result<()> {
+	let callback = required_callback(callback, kind)?;
+	let payload = lifecycle_payload(&ctx)?;
+	call_callback(&callback, &payload.into()).await?;
 	Ok(())
 }
 
-async fn run_preamble(
-	callbacks: &WasmCallbacks,
-	ctx: &WasmActorContext,
-	input: Option<Vec<u8>>,
-	is_new: bool,
-	snapshot: Option<Vec<u8>>,
-	fork: Option<rivetkit_core::ActorForkStart>,
-) -> Result<()> {
-	if let Some(callback) = &callbacks.on_migrate {
-		let cancel_token = CoreCancellationToken::new();
-		let destroy_token = CoreCancellationToken::new();
-		let payload = object();
-		set_anyhow(&payload, "ctx", JsValue::from(ctx.clone()))?;
-		set_anyhow(&payload, "isNew", JsValue::from_bool(is_new))?;
-		set_anyhow(
-			&payload,
-			"cancelToken",
-			JsValue::from(WasmCancellationToken {
-				inner: cancel_token.clone(),
-			}),
-		)?;
-		set_anyhow(
-			&payload,
-			"destroyToken",
-			JsValue::from(WasmCancellationToken {
-				inner: destroy_token.clone(),
-			}),
-		)?;
-		ctx.inner
-			.run_migration(
-				call_callback(callback, &payload.into()),
-				cancel_token,
-				destroy_token,
-			)
-			.await?;
-	}
-
-	if is_new {
-		if let Some(callback) = &callbacks.create_state {
-			let payload = object();
-			set_anyhow(&payload, "ctx", JsValue::from(ctx.clone()))?;
-			if let Some(input) = input.as_ref() {
-				set_anyhow(&payload, "input", bytes_to_js(input))?;
-			}
-			let state = call_callback_bytes(callback, &payload.into()).await?;
-			ctx.inner.set_state_initial(state);
-		}
-		if let Some(callback) = &callbacks.on_create {
-			let payload = object();
-			set_anyhow(&payload, "ctx", JsValue::from(ctx.clone()))?;
-			if let Some(input) = input.as_ref() {
-				set_anyhow(&payload, "input", bytes_to_js(input))?;
-			}
-			call_callback(callback, &payload.into()).await?;
-		}
-	} else if let Some(snapshot) = snapshot {
-		ctx.inner.set_state_initial(snapshot);
-	} else if let Some(callback) = &callbacks.create_state {
-		let payload = object();
-		set_anyhow(&payload, "ctx", JsValue::from(ctx.clone()))?;
-		if let Some(input) = input.as_ref() {
-			set_anyhow(&payload, "input", bytes_to_js(input))?;
-		}
-		let state = call_callback_bytes(callback, &payload.into()).await?;
-		ctx.inner.set_state_initial(state.clone());
-		ctx.inner
-			.save_state(vec![StateDelta::ActorState(state)])
-			.await?;
-	}
-
-	if let Some(callback) = &callbacks.create_vars {
-		let payload = object();
-		set_anyhow(&payload, "ctx", JsValue::from(ctx.clone()))?;
-		call_callback(callback, &payload.into()).await?;
-	}
-
-	// A fork's first start runs its hook once its state is loaded and before `onWake`; core
-	// decides when a fork's hook is due.
-	if let (Some(fork), Some(callback)) = (fork, &callbacks.on_fork) {
-		let payload = object();
-		set_anyhow(&payload, "ctx", JsValue::from(ctx.clone()))?;
-		let fork_object = object();
-		set_anyhow(
-			&fork_object,
-			"actorId",
-			JsValue::from_str(&fork.link.actor_id),
-		)?;
-		set_anyhow(
-			&fork_object,
-			"key",
-			serde_wasm_bindgen::to_value(&wasm_actor_key(&fork.link.key))
-				.map_err(|error| anyhow!("serialize fork key: {error}"))?,
-		)?;
-		set_anyhow(
-			&fork_object,
-			"forkedAt",
-			JsValue::from_f64(fork.link.forked_at as f64),
-		)?;
-		if let Some(input) = fork.input.as_ref() {
-			set_anyhow(&fork_object, "input", bytes_to_js(input))?;
-		}
-		set_anyhow(&payload, "fork", fork_object.into())?;
-		call_callback(callback, &payload.into()).await?;
-	}
-
-	if let Some(callback) = &callbacks.on_wake {
-		let payload = object();
-		set_anyhow(&payload, "ctx", JsValue::from(ctx.clone()))?;
-		call_callback(callback, &payload.into()).await?;
-	}
-
-	if let Some(callback) = &callbacks.on_before_actor_start {
-		let payload = object();
-		set_anyhow(&payload, "ctx", JsValue::from(ctx.clone()))?;
-		call_callback(callback, &payload.into()).await?;
-	}
-
-	Ok(())
-}
-
-async fn dispatch_event(
-	callbacks: &WasmCallbacks,
-	ctx: &WasmActorContext,
-	event: ActorEvent,
-	connection_tasks: &mut tokio::task::JoinSet<()>,
-) {
-	match event {
-		ActorEvent::Action {
-			name,
-			args,
-			conn,
-			scheduled_fire,
-			invocation_telemetry: _,
-			reply,
-		} => {
-			let Some(callback) = action_callback(&callbacks.actions, &name) else {
-				console_error(&format!("wasm action callback `{name}` was not found"));
-				reply.send(Err(rivetkit_core::error::action_not_found(name)));
-				return;
-			};
-
-			let ctx = ctx.clone();
-			let on_before_action_response = callbacks.on_before_action_response.clone();
-			RuntimeSpawner::spawn(async move {
-				let result = async {
-					let payload = object();
-					set_anyhow(&payload, "ctx", JsValue::from(ctx.clone()))?;
-					set_anyhow(
-						&payload,
-						"conn",
-						conn.clone()
-							.map(WasmConnHandle::from_core)
-							.map(JsValue::from)
-							.unwrap_or(JsValue::NULL),
-					)?;
-					set_anyhow(&payload, "name", JsValue::from_str(&name))?;
-					set_anyhow(&payload, "args", bytes_to_js(&args))?;
-					if let Some(scheduled_fire) = &scheduled_fire {
-						let scheduled_fire =
-							serde_wasm_bindgen::to_value(scheduled_fire).map_err(|error| {
-								anyhow!("serialize scheduled fire metadata: {error:?}")
-							})?;
-						set_anyhow(&payload, "scheduledFire", scheduled_fire)?;
-					}
-					let mut output = call_callback_bytes(&callback, &payload.into()).await?;
-
-					if let Some(callback) = &on_before_action_response {
-						let payload = object();
-						set_anyhow(&payload, "ctx", JsValue::from(ctx.clone()))?;
-						set_anyhow(&payload, "name", JsValue::from_str(&name))?;
-						set_anyhow(&payload, "args", bytes_to_js(&args))?;
-						set_anyhow(&payload, "output", bytes_to_js(&output))?;
-						output = call_callback_bytes(callback, &payload.into()).await?;
-					}
-
-					Ok(output)
-				}
-				.await;
-				if let Err(error) = &result {
-					console_error(&format!("wasm action callback `{name}` failed: {error:#}"));
-				}
-				reply.send(result);
-			});
-		}
-		ActorEvent::SerializeState { reason, reply } => {
-			let result = match callbacks.serialize_state.as_ref() {
-				Some(callback) => serialize_state(callback, ctx, reason).await,
-				None => Ok(Vec::new()),
-			};
-			reply.send(result);
-		}
-		ActorEvent::RunGracefulCleanup { reason, reply } => {
-			let callback = match reason {
-				rivetkit_core::ShutdownKind::Sleep => callbacks.on_sleep.as_ref(),
-				rivetkit_core::ShutdownKind::Destroy => callbacks.on_destroy.as_ref(),
-			};
-			let result = match callback {
-				Some(callback) => call_cleanup_callback(callback, ctx).await,
-				None => Ok(()),
-			};
-			reply.send(result);
-		}
-		ActorEvent::WorkflowHistoryRequested { reply } => {
-			let Some(callback) = callbacks.get_workflow_history.as_ref() else {
-				// Dropped means unsupported; `Ok(None)` means supported without history.
-				drop(reply);
-				return;
-			};
-			let result = async {
-				let payload = object();
-				set_anyhow(&payload, "ctx", JsValue::from(ctx.clone()))?;
-				let value = call_callback(callback, &payload.into()).await?;
-				if value.is_null() || value.is_undefined() {
-					Ok(None)
-				} else {
-					Ok(Some(js_to_bytes(value)))
-				}
-			}
-			.await;
-			if let Err(error) = &result {
-				console_error(&format!("wasm workflow history callback failed: {error:#}"));
-			}
-			reply.send(result);
-		}
-		ActorEvent::WorkflowReplayRequested { entry_id, reply } => {
-			let Some(callback) = callbacks.replay_workflow.as_ref() else {
-				drop(reply);
-				return;
-			};
-			let result = async {
-				let payload = object();
-				set_anyhow(&payload, "ctx", JsValue::from(ctx.clone()))?;
-				if let Some(entry_id) = entry_id {
-					set_anyhow(&payload, "entryId", JsValue::from_str(&entry_id))?;
-				}
-				let value = call_callback(callback, &payload.into()).await?;
-				if value.is_null() || value.is_undefined() {
-					Ok(None)
-				} else {
-					Ok(Some(js_to_bytes(value)))
-				}
-			}
-			.await;
-			if let Err(error) = &result {
-				console_error(&format!("wasm workflow replay callback failed: {error:#}"));
-			}
-			reply.send(result);
-		}
-		ActorEvent::RunWake { reply, .. } => {
-			reply.send(
-				if callbacks.run.is_none() || ctx.inner.run_handler_active() {
-					Ok(())
-				} else {
-					start_run_handler(callbacks, ctx)
-				},
-			);
-		}
-		ActorEvent::HttpRequest {
-			request,
-			invocation_telemetry: _,
-			reply,
-		} => {
-			let callback = callbacks.on_request.clone();
-			let ctx = ctx.clone();
-			RuntimeSpawner::spawn(async move {
-				let result = async {
-					let callback = callback
-						.as_ref()
-						.ok_or_else(|| anyhow!("wasm onRequest callback is not implemented"))?;
-					let payload = object();
-					set_anyhow(&payload, "ctx", JsValue::from(ctx.clone()))?;
-					set_anyhow(
-						&payload,
-						"cancelToken",
-						JsValue::from(WasmCancellationToken {
-							inner: request.cancellation_token(),
-						}),
-					)?;
-					set_anyhow(&payload, "request", request_to_js(request)?)?;
-					let value = call_callback(callback, &payload.into()).await?;
-					response_from_js(value).map(ActorHttpResponse::from)
-				}
-				.await;
-				if let Err(error) = &result {
-					console_error(&format!("wasm onRequest callback failed: {error:#}"));
-				}
-				reply.send(result);
-			});
-		}
-		ActorEvent::QueueSend {
-			name,
-			body,
-			conn,
-			request,
-			wait,
-			timeout_ms,
-			invocation_telemetry: _,
-			reply,
-		} => {
-			let callback = callbacks.on_queue_send.clone();
-			let ctx = ctx.clone();
-			RuntimeSpawner::spawn(async move {
-				let result = async {
-					let callback = callback
-						.as_ref()
-						.ok_or_else(|| anyhow!("wasm onQueueSend callback is not implemented"))?;
-					let payload = object();
-					set_anyhow(&payload, "ctx", JsValue::from(ctx.clone()))?;
-					set_anyhow(
-						&payload,
-						"conn",
-						JsValue::from(WasmConnHandle::from_core(conn)),
-					)?;
-					set_anyhow(&payload, "request", request_to_js(request)?)?;
-					set_anyhow(&payload, "name", JsValue::from_str(&name))?;
-					set_anyhow(&payload, "body", bytes_to_js(&body))?;
-					set_anyhow(&payload, "wait", JsValue::from_bool(wait))?;
-					set_anyhow(
-						&payload,
-						"timeoutMs",
-						timeout_ms
-							.map(|value| JsValue::from_f64(value as f64))
-							.unwrap_or(JsValue::UNDEFINED),
-					)?;
-					let value = call_callback(callback, &payload.into()).await?;
-					queue_send_result_from_js(value)
-				}
-				.await;
-				if let Err(error) = &result {
-					console_error(&format!("wasm onQueueSend callback failed: {error:#}"));
-				}
-				reply.send(result);
-			});
-		}
-		ActorEvent::WebSocketOpen {
-			conn,
-			ws,
-			request,
-			reply,
-		} => {
-			let result = async {
-				let callback = callbacks
-					.on_websocket
-					.as_ref()
-					.ok_or_else(|| anyhow!("wasm onWebSocket callback is not implemented"))?;
-				let payload = object();
-				set_anyhow(&payload, "ctx", JsValue::from(ctx.clone()))?;
-				set_anyhow(
-					&payload,
-					"conn",
-					JsValue::from(WasmConnHandle::from_core(conn)),
-				)?;
-				set_anyhow(&payload, "ws", JsValue::from(WasmWebSocket::from_core(ws)))?;
-				if let Some(request) = request {
-					set_anyhow(&payload, "request", request_to_js(request)?)?;
-				}
-				call_callback(callback, &payload.into()).await?;
-				Ok(())
-			}
-			.await;
-			if let Err(error) = &result {
-				console_error(&format!("wasm websocket callback failed: {error:#}"));
-			}
-			reply.send(result);
-		}
-		ActorEvent::ConnectionPreflight {
-			conn,
-			params,
-			request,
-			reply,
-		} => {
-			let callbacks = callbacks.clone();
-			let ctx = ctx.clone();
-			connection_tasks.spawn_local(reply.send_or_cancel(async move {
-				let result =
-					run_connection_preflight(&callbacks, &ctx, conn, params, request).await;
-				if let Err(error) = &result {
-					console_error(&format!(
-						"wasm connection preflight callback failed: {error:#}"
-					));
-				}
-				result
-			}));
-		}
-		ActorEvent::ConnectionOpen {
-			conn,
-			request,
-			reply,
-		} => {
-			let callbacks = callbacks.clone();
-			let ctx = ctx.clone();
-			connection_tasks.spawn_local(reply.send_or_cancel(async move {
-				let result = run_connection_open(&callbacks, &ctx, conn, request).await;
-				if let Err(error) = &result {
-					console_error(&format!("wasm connection open callback failed: {error:#}"));
-				}
-				result
-			}));
-		}
-		ActorEvent::SubscribeRequest {
-			conn,
-			event_name,
-			reply,
-		} => {
-			let callback = callbacks.on_before_subscribe.clone();
-			let ctx = ctx.clone();
-			RuntimeSpawner::spawn(async move {
-				let result = async {
-					let Some(callback) = callback.as_ref() else {
-						return Ok(());
-					};
-					let payload = object();
-					set_anyhow(&payload, "ctx", JsValue::from(ctx.clone()))?;
-					set_anyhow(
-						&payload,
-						"conn",
-						JsValue::from(WasmConnHandle::from_core(conn)),
-					)?;
-					set_anyhow(&payload, "eventName", JsValue::from_str(&event_name))?;
-					call_callback(callback, &payload.into()).await?;
-					Ok(())
-				}
-				.await;
-				if let Err(error) = &result {
-					console_error(&format!(
-						"wasm onBeforeSubscribe callback failed: {error:#}"
-					));
-				}
-				reply.send(result);
-			});
-		}
-		ActorEvent::DisconnectConn {
-			conn_id,
-			reason,
-			reply,
-		} => {
-			let result = async {
-				// The transport closes before the user callback runs, so a callback that fails or
-				// outlasts the grace period cannot keep the client from seeing the reason.
-				ctx.inner
-					.disconnect_conn_with_reason(conn_id, reason)
-					.await?;
-				if let Some(callback) = &callbacks.on_disconnect_final {
-					let payload = object();
-					set_anyhow(&payload, "ctx", JsValue::from(ctx.clone()))?;
-					set_anyhow(&payload, "conn", JsValue::NULL)?;
-					call_callback(callback, &payload.into()).await?;
-				}
-				Ok::<_, anyhow::Error>(())
-			}
-			.await;
-			if let Err(error) = result {
-				console_error(&format!("wasm disconnect callback failed: {error:#}"));
-			}
-			reply.send(Ok(()));
-		}
-		ActorEvent::ConnectionClosed { conn } => {
-			if let Some(callback) = &callbacks.on_disconnect_final {
-				let result = async {
-					let payload = object();
-					set_anyhow(&payload, "ctx", JsValue::from(ctx.clone()))?;
-					set_anyhow(
-						&payload,
-						"conn",
-						JsValue::from(WasmConnHandle::from_core(conn)),
-					)?;
-					call_callback(callback, &payload.into()).await?;
-					Ok::<_, anyhow::Error>(())
-				}
-				.await;
-				if let Err(error) = result {
-					console_error(&format!(
-						"wasm connection closed callback failed: {error:#}"
-					));
-				}
-			}
-		}
-	}
-}
-
-async fn run_connection_preflight(
-	callbacks: &WasmCallbacks,
-	ctx: &WasmActorContext,
-	conn: rivetkit_core::ConnHandle,
-	params: Vec<u8>,
-	request: Option<Request>,
-) -> Result<()> {
-	if let Some(callback) = &callbacks.on_before_connect {
-		let payload = object();
-		set_anyhow(&payload, "ctx", JsValue::from(ctx.clone()))?;
-		set_anyhow(&payload, "params", bytes_to_js(&params))?;
-		if let Some(request) = request.as_ref() {
-			set_anyhow(&payload, "request", request_to_js(request.clone())?)?;
-		}
-		call_callback(callback, &payload.into()).await?;
-	}
-
-	if let Some(callback) = &callbacks.create_conn_state {
-		let payload = object();
-		set_anyhow(&payload, "ctx", JsValue::from(ctx.clone()))?;
-		set_anyhow(
-			&payload,
-			"conn",
-			JsValue::from(WasmConnHandle::from_core(conn.clone())),
-		)?;
-		set_anyhow(&payload, "params", bytes_to_js(&params))?;
-		if let Some(request) = request.as_ref() {
-			set_anyhow(&payload, "request", request_to_js(request.clone())?)?;
-		}
-		let state = call_callback_bytes(callback, &payload.into()).await?;
-		conn.set_state_initial(state);
-	}
-
-	Ok(())
-}
-
-async fn run_connection_open(
-	callbacks: &WasmCallbacks,
-	ctx: &WasmActorContext,
-	conn: rivetkit_core::ConnHandle,
-	request: Option<Request>,
-) -> Result<()> {
-	let Some(callback) = &callbacks.on_connect else {
-		return Ok(());
-	};
+fn lifecycle_payload(ctx: &CoreActorContext) -> Result<Object> {
 	let payload = object();
-	set_anyhow(&payload, "ctx", JsValue::from(ctx.clone()))?;
 	set_anyhow(
 		&payload,
-		"conn",
-		JsValue::from(WasmConnHandle::from_core(conn)),
+		"ctx",
+		JsValue::from(WasmActorContext::from_core(ctx.clone())),
 	)?;
-	if let Some(request) = request {
-		set_anyhow(&payload, "request", request_to_js(request)?)?;
+	Ok(payload)
+}
+
+fn set_optional_input(payload: &Object, input: Option<&[u8]>) -> Result<()> {
+	if let Some(input) = input {
+		set_anyhow(payload, "input", bytes_to_js(input))?;
 	}
-	call_callback(callback, &payload.into()).await?;
 	Ok(())
+}
+
+fn set_optional_request(payload: &Object, request: Option<Request>) -> Result<()> {
+	if let Some(request) = request {
+		set_anyhow(payload, "request", request_to_js(request)?)?;
+	}
+	Ok(())
+}
+
+fn conn_to_js(conn: ConnHandle) -> JsValue {
+	JsValue::from(WasmConnHandle::from_core(conn))
+}
+
+fn cancellation_token_to_js(token: CoreCancellationToken) -> JsValue {
+	JsValue::from(WasmCancellationToken { inner: token })
+}
+
+fn optional_bytes_from_js(value: JsValue) -> Option<Vec<u8>> {
+	if value.is_null() || value.is_undefined() {
+		None
+	} else {
+		Some(js_to_bytes(value))
+	}
+}
+
+/// The `run` wrapper resolves to a boolean; anything else is a host bug and
+/// must not be read as either outcome.
+fn run_accepted_from_js(value: JsValue) -> Result<bool> {
+	value
+		.as_bool()
+		.ok_or_else(|| anyhow!("run callback must resolve to a boolean"))
 }
 
 async fn serialize_state(
 	callback: &Function,
-	ctx: &WasmActorContext,
+	ctx: &CoreActorContext,
 	reason: SerializeStateReason,
 ) -> Result<Vec<StateDelta>> {
-	let payload = object();
-	set_anyhow(&payload, "ctx", JsValue::from(ctx.clone()))?;
+	let payload = lifecycle_payload(ctx)?;
 	set_anyhow(
 		&payload,
 		"reason",
@@ -1309,50 +1046,138 @@ impl Default for WasmCancellationToken {
 	}
 }
 
-#[wasm_bindgen(js_name = ActorContext)]
-#[derive(Clone)]
-pub struct WasmActorContext {
-	inner: rivetkit_core::ActorContext,
-	callbacks: WasmCallbacks,
+/// Per-start wasm data hung on the host slot of core's `CallbackActorState`:
+/// the JavaScript runtime state bag and the region tables behind the
+/// `beginKeepAwake` / `beginWebsocketCallback` exports. It is installed by the
+/// first export that needs it, so it lives exactly as long as the generation.
+struct WasmHostState {
 	runtime_state: JsValue,
-	keep_awake_regions: Rc<RefCell<HashMap<u32, KeepAwakeRegion>>>,
-	websocket_callback_regions: Rc<RefCell<HashMap<u32, WebSocketCallbackRegion>>>,
-	next_keep_awake_region_id: Rc<Cell<u32>>,
-	next_websocket_callback_region_id: Rc<Cell<u32>>,
+	keep_awake_regions: RefCell<HashMap<u32, KeepAwakeRegion>>,
+	websocket_callback_regions: RefCell<HashMap<u32, WebSocketCallbackRegion>>,
+	next_keep_awake_region_id: Cell<u32>,
+	next_websocket_callback_region_id: Cell<u32>,
 }
 
-impl WasmActorContext {
-	fn from_core(inner: rivetkit_core::ActorContext, callbacks: WasmCallbacks) -> Self {
+impl WasmHostState {
+	fn new() -> Self {
 		Self {
-			inner,
-			callbacks,
 			runtime_state: Object::new().into(),
-			keep_awake_regions: Rc::new(RefCell::new(HashMap::new())),
-			websocket_callback_regions: Rc::new(RefCell::new(HashMap::new())),
-			next_keep_awake_region_id: Rc::new(Cell::new(0)),
-			next_websocket_callback_region_id: Rc::new(Cell::new(0)),
+			keep_awake_regions: RefCell::new(HashMap::new()),
+			websocket_callback_regions: RefCell::new(HashMap::new()),
+			next_keep_awake_region_id: Cell::new(0),
+			next_websocket_callback_region_id: Cell::new(0),
 		}
 	}
 
-	fn allocate_websocket_callback_region_id(
-		&self,
-		regions: &HashMap<u32, WebSocketCallbackRegion>,
-	) -> Option<u32> {
-		let start_id = self.next_websocket_callback_region_id.get();
-		let mut region_id = start_id;
+	fn begin_keep_awake(&self, region: KeepAwakeRegion) -> u32 {
+		let mut regions = self.keep_awake_regions.borrow_mut();
+		let Some(region_id) = allocate_region_id(&self.next_keep_awake_region_id, &regions) else {
+			console_error("failed to begin keep-awake region: no region ids available");
+			return 0;
+		};
+		regions.insert(region_id, region);
+		region_id
+	}
 
-		for _ in 0..u32::MAX {
-			region_id = region_id.wrapping_add(1);
-			if region_id == 0 {
-				region_id = 1;
+	fn end_keep_awake(&self, region_id: u32) {
+		if region_id == 0 {
+			return;
+		}
+		self.keep_awake_regions.borrow_mut().remove(&region_id);
+	}
+
+	fn begin_websocket_callback(&self, region: WebSocketCallbackRegion) -> u32 {
+		let mut regions = self.websocket_callback_regions.borrow_mut();
+		let Some(region_id) = allocate_region_id(&self.next_websocket_callback_region_id, &regions)
+		else {
+			console_error("failed to begin websocket callback region: no region ids available");
+			return 0;
+		};
+		regions.insert(region_id, region);
+		region_id
+	}
+
+	fn end_websocket_callback(&self, region_id: u32) {
+		if region_id == 0 {
+			return;
+		}
+		self.websocket_callback_regions
+			.borrow_mut()
+			.remove(&region_id);
+	}
+}
+
+/// Allocates the next region id after `next` that is not live in `regions`.
+/// Id `0` is the untracked sentinel a failed begin returns, so it is never
+/// handed out; ids wrap around live entries instead of panicking.
+fn allocate_region_id<T>(next: &Cell<u32>, regions: &HashMap<u32, T>) -> Option<u32> {
+	let mut region_id = next.get();
+	for _ in 0..u32::MAX {
+		region_id = region_id.wrapping_add(1);
+		if region_id == 0 {
+			region_id = 1;
+		}
+		if !regions.contains_key(&region_id) {
+			next.set(region_id);
+			return Some(region_id);
+		}
+	}
+	None
+}
+
+#[wasm_bindgen(js_name = ActorContext)]
+#[derive(Clone)]
+pub struct WasmActorContext {
+	inner: CoreActorContext,
+}
+
+impl WasmActorContext {
+	fn from_core(inner: CoreActorContext) -> Self {
+		Self { inner }
+	}
+
+	/// The callback runtime state core installed for this generation. It is
+	/// absent only for a context built outside `callback_actor_factory`.
+	fn callback_state(&self) -> Result<Arc<CallbackActorState>> {
+		self.inner.callback_state().ok_or_else(|| {
+			WasmInvalidState {
+				state: "actor context".to_owned(),
+				reason: "callback runtime state is not installed for this actor generation"
+					.to_owned(),
 			}
-			if !regions.contains_key(&region_id) {
-				self.next_websocket_callback_region_id.set(region_id);
-				return Some(region_id);
+			.build()
+		})
+	}
+
+	/// Runs `with` against this generation's host state, installing it on first
+	/// use. A failed install means an earlier caller installed one, so the slot
+	/// is read back rather than reported.
+	fn with_host_state<T>(&self, with: impl FnOnce(&WasmHostState) -> T) -> Result<T> {
+		let state = self.callback_state()?;
+		if state.host_state::<WasmHostState>().is_none() {
+			let install = state.set_host_state(Box::new(WasmHostState::new()));
+			if let Err(error) = install
+				&& state.host_state::<WasmHostState>().is_none()
+			{
+				return Err(error);
 			}
 		}
+		let host = state.host_state::<WasmHostState>().ok_or_else(|| {
+			WasmInvalidState {
+				state: "actor context".to_owned(),
+				reason: "host state slot holds a value of another type".to_owned(),
+			}
+			.build()
+		})?;
+		Ok(with(host))
+	}
 
-		None
+	/// Host-state access for exports whose signature cannot carry an error. The
+	/// only failure is a context built outside the callback runtime, which no
+	/// caller can recover from, so it surfaces as a thrown JavaScript error.
+	fn host_state_or_throw<T>(&self, with: impl FnOnce(&WasmHostState) -> T) -> T {
+		self.with_host_state(with)
+			.unwrap_or_else(|error| wasm_bindgen::throw_val(anyhow_to_js_error(error)))
 	}
 }
 
@@ -1372,7 +1197,7 @@ impl WasmActorContext {
 
 	#[wasm_bindgen(js_name = runtimeState)]
 	pub fn runtime_state(&self) -> JsValue {
-		self.runtime_state.clone()
+		self.host_state_or_throw(|host| host.runtime_state.clone())
 	}
 
 	#[wasm_bindgen]
@@ -1380,20 +1205,6 @@ impl WasmActorContext {
 		WasmSqliteDb {
 			inner: self.inner.sql().clone(),
 		}
-	}
-
-	fn allocate_keep_awake_region_id(
-		&self,
-		regions: &HashMap<u32, KeepAwakeRegion>,
-	) -> Option<u32> {
-		for _ in 0..=u32::MAX {
-			let next = self.next_keep_awake_region_id.get().wrapping_add(1);
-			self.next_keep_awake_region_id.set(next);
-			if next != 0 && !regions.contains_key(&next) {
-				return Some(next);
-			}
-		}
-		None
 	}
 
 	#[wasm_bindgen]
@@ -1641,16 +1452,36 @@ impl WasmActorContext {
 		self.inner.destroy().map_err(anyhow_to_js_error)
 	}
 
+	/// Aborts when the actor enters its sleep grace or when the callback loop
+	/// exits and cancels in-flight dispatches, the same two sources the NAPI
+	/// binding combines.
 	#[wasm_bindgen(js_name = abortSignal)]
 	pub fn abort_signal(&self) -> Result<JsValue, JsValue> {
 		let controller = new_js_class("AbortController")?;
-		if self.inner.actor_aborted() {
+		let actor_token = self.inner.actor_abort_signal();
+		let dispatch_token = self
+			.inner
+			.callback_state()
+			.map(|state| state.dispatch_abort());
+		let already_aborted = actor_token.is_cancelled()
+			|| dispatch_token
+				.as_ref()
+				.is_some_and(|token| token.is_cancelled());
+		if already_aborted {
 			call_js_method0(&controller, "abort")?;
 		} else {
-			let token = self.inner.actor_abort_signal();
 			let controller_for_task = controller.clone();
 			spawn_local(async move {
-				token.cancelled().await;
+				let dispatch_cancelled = async move {
+					match dispatch_token {
+						Some(token) => token.cancelled().await,
+						None => pending::<()>().await,
+					}
+				};
+				tokio::select! {
+					_ = actor_token.cancelled() => {}
+					_ = dispatch_cancelled => {}
+				}
 				if let Err(error) = call_js_method0(&controller_for_task, "abort") {
 					console_error(&format!(
 						"failed to abort wasm actor abort signal: {}",
@@ -1719,47 +1550,31 @@ impl WasmActorContext {
 
 	#[wasm_bindgen(js_name = restartRunHandler)]
 	pub fn restart_run_handler(&self) -> Result<(), JsValue> {
-		start_run_handler(&self.callbacks, self).map_err(anyhow_to_js_error)
+		self.callback_state()
+			.and_then(|state| state.restart_run_handler(None))
+			.map_err(anyhow_to_js_error)
 	}
 
 	#[wasm_bindgen(js_name = beginKeepAwake)]
 	pub fn begin_keep_awake(&self) -> u32 {
-		let mut regions = self.keep_awake_regions.borrow_mut();
-		let Some(region_id) = self.allocate_keep_awake_region_id(&regions) else {
-			console_error("failed to begin keep-awake region: no region ids available");
-			return 0;
-		};
-		regions.insert(region_id, self.inner.keep_awake_region());
-		region_id
+		self.host_state_or_throw(|host| host.begin_keep_awake(self.inner.keep_awake_region()))
 	}
 
 	#[wasm_bindgen(js_name = endKeepAwake)]
 	pub fn end_keep_awake(&self, region_id: u32) {
-		if region_id == 0 {
-			return;
-		}
-		self.keep_awake_regions.borrow_mut().remove(&region_id);
+		self.host_state_or_throw(|host| host.end_keep_awake(region_id));
 	}
 
 	#[wasm_bindgen(js_name = beginWebsocketCallback)]
 	pub fn begin_websocket_callback(&self) -> u32 {
-		let mut regions = self.websocket_callback_regions.borrow_mut();
-		let Some(region_id) = self.allocate_websocket_callback_region_id(&regions) else {
-			console_error("failed to begin websocket callback region: no region ids available");
-			return 0;
-		};
-		regions.insert(region_id, self.inner.websocket_callback_region());
-		region_id
+		self.host_state_or_throw(|host| {
+			host.begin_websocket_callback(self.inner.websocket_callback_region())
+		})
 	}
 
 	#[wasm_bindgen(js_name = endWebsocketCallback)]
 	pub fn end_websocket_callback(&self, region_id: u32) {
-		if region_id == 0 {
-			return;
-		}
-		self.websocket_callback_regions
-			.borrow_mut()
-			.remove(&region_id);
+		self.host_state_or_throw(|host| host.end_websocket_callback(region_id));
 	}
 
 	#[wasm_bindgen]
@@ -3122,19 +2937,25 @@ fn action_callback(actions: &JsValue, name: &str) -> Option<Function> {
 	function_property(actions, name)
 }
 
-async fn call_cleanup_callback(callback: &Function, ctx: &WasmActorContext) -> Result<()> {
-	let payload = object();
-	set_anyhow(&payload, "ctx", JsValue::from(ctx.clone()))?;
-	if ctx.inner.migration_aborted_for_destroy() {
+/// Calls `onSleep` or `onDestroy`. When a destroy cancelled the migration, the
+/// payload carries `startupDeadline` so the hook can stop with the grace period.
+async fn call_cleanup_callback(
+	callback: Option<Function>,
+	kind: CallbackKind,
+	ctx: CoreActorContext,
+) -> Result<()> {
+	let callback = required_callback(callback, kind)?;
+	let payload = lifecycle_payload(&ctx)?;
+	if ctx.migration_aborted_for_destroy() {
 		set_anyhow(
 			&payload,
 			"startupDeadline",
 			JsValue::from(WasmCancellationToken {
-				inner: ctx.inner.shutdown_deadline_token(),
+				inner: ctx.shutdown_deadline_token(),
 			}),
 		)?;
 	}
-	call_callback(callback, &payload.into()).await?;
+	call_callback(&callback, &payload.into()).await?;
 	Ok(())
 }
 
@@ -3343,36 +3164,6 @@ fn console_error(message: &str) {
 
 fn js_error(message: &str) -> JsValue {
 	js_sys::Error::new(message).into()
-}
-
-fn registry_not_registering_error() -> JsValue {
-	anyhow_to_js_error(
-		WasmInvalidState {
-			state: "core registry".to_owned(),
-			reason: "already serving or shut down".to_owned(),
-		}
-		.build(),
-	)
-}
-
-fn registry_wrong_mode_error() -> JsValue {
-	anyhow_to_js_error(
-		WasmInvalidState {
-			state: "core registry".to_owned(),
-			reason: "mode conflict: another run mode is already active".to_owned(),
-		}
-		.build(),
-	)
-}
-
-fn registry_shut_down_error() -> JsValue {
-	anyhow_to_js_error(
-		WasmInvalidState {
-			state: "core registry".to_owned(),
-			reason: "shut down".to_owned(),
-		}
-		.build(),
-	)
 }
 
 fn anyhow_to_js_error(error: anyhow::Error) -> JsValue {

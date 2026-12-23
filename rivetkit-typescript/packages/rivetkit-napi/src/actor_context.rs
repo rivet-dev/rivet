@@ -1,11 +1,9 @@
 // State management contract:
 use std::collections::{BTreeMap, BTreeSet};
 use std::convert::TryFrom;
-use std::future::Future;
 use std::future::pending;
-use std::pin::Pin;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::{Arc, LazyLock, Weak};
 
 use anyhow::Error;
 use napi::bindgen_prelude::Promise;
@@ -15,15 +13,12 @@ use parking_lot::Mutex;
 use rivetkit_core::types::ActorKeySegment;
 use rivetkit_core::{
 	ActorContext as CoreActorContext, ActorInvocationSpanContext, ActorInvocationTraceContext,
-	ActorWorkKind, ConnHandle as CoreConnHandle, KeepAwakeRegion,
+	ActorWorkKind, CallbackActorState, ConnHandle as CoreConnHandle, KeepAwakeRegion,
 	OutboundCallInvocation as CoreOutboundCallInvocation, Request as CoreRequest, RequestSaveOpts,
 	StateDelta, WebSocketCallbackRegion, WorkflowKvWrite,
 	WorkflowRunInvocation as CoreWorkflowRunInvocation, WorkflowRunOutcome, WorkflowStepOutcome,
 	WorkflowStepSpan as CoreWorkflowStepSpan,
 };
-use scc::HashMap as SccHashMap;
-use tokio::sync::mpsc::UnboundedSender;
-use tokio_util::sync::CancellationToken as CoreCancellationToken;
 
 use crate::actor_factory::{BridgeRivetErrorContext, anyhow_error_from_js_reason, create_tsfn};
 use crate::async_promise::spawn_promise;
@@ -38,43 +33,25 @@ use crate::{NapiInvalidArgument, NapiInvalidState, napi_anyhow_error};
 
 type AbortSignalTsfn = JsCallback<()>;
 type DisconnectPredicateTsfn = JsCallback<DisconnectPredicatePayload>;
-type RunRestartHook = Arc<dyn Fn(Option<(i64, u64)>) -> anyhow::Result<()> + Send + Sync + 'static>;
-pub(crate) type RegisteredTask = Pin<Box<dyn Future<Output = ()> + Send + 'static>>;
-
-/// Shared runtime slots per running actor generation, keyed by the core context's
-/// `instance_key`. Keying by actor id instead lets an old generation that is still stopping
-/// clear or replace the slots of a newer generation of the same actor in this process.
-static ACTOR_CONTEXT_SHARED: LazyLock<SccHashMap<usize, Weak<ActorContextShared>>> =
-	LazyLock::new(SccHashMap::new);
 
 /// N-API wrapper around `rivetkit-core::ActorContext`.
 #[derive(Clone)]
 #[napi]
 pub struct ActorContext {
 	inner: CoreActorContext,
-	shared: Arc<ActorContextShared>,
 }
 
+/// JavaScript-only state of one actor start, stored in the host slot of the
+/// core callback runtime so it lives and dies with the generation.
 #[derive(Default)]
-struct ActorContextShared {
-	// Runtime slots are touched from synchronous N-API methods and TSF callback
-	// paths; locks stay short and are never held across awaits.
-	abort_token: Mutex<Option<CoreCancellationToken>>,
-	run_restart: Mutex<Option<RunRestartHook>>,
-	task_sender: Mutex<Option<UnboundedSender<RegisteredTask>>>,
+pub(crate) struct NapiHostState {
+	// Slots are touched from synchronous N-API methods and TSF callback paths;
+	// locks stay short and are never held across awaits.
 	runtime_state: Mutex<Option<Ref<()>>>,
-	end_reason: Mutex<Option<EndReason>>,
 	keep_awake_regions: Mutex<BTreeMap<u32, KeepAwakeRegion>>,
 	websocket_callback_regions: Mutex<BTreeMap<u32, WebSocketCallbackRegion>>,
 	next_keep_awake_region_id: AtomicU32,
 	next_websocket_callback_region_id: AtomicU32,
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-#[allow(dead_code)]
-pub(crate) enum EndReason {
-	Sleep,
-	Destroy,
 }
 
 #[napi(object)]
@@ -222,96 +199,48 @@ struct DisconnectPredicatePayload {
 
 impl ActorContext {
 	pub(crate) fn new(inner: CoreActorContext) -> Self {
-		let actor_id = inner.actor_id().to_owned();
-		let shared = actor_context_shared(&actor_id, inner.instance_key());
 		tracing::debug!(
 			class = "ActorContext",
-			%actor_id,
-			shared_strong_count = Arc::strong_count(&shared),
+			actor_id = %inner.actor_id(),
 			"constructed napi class"
 		);
-		Self { inner, shared }
+		Self { inner }
 	}
 
-	#[allow(dead_code)]
-	pub(crate) fn inner(&self) -> &CoreActorContext {
-		&self.inner
+	/// The callback runtime state of this generation. Every wrapper is built
+	/// from a context that `callback_actor_factory` started, so its absence
+	/// is a programming error rather than a lifecycle condition.
+	fn callback_state(&self) -> napi::Result<Arc<CallbackActorState>> {
+		self.inner.callback_state().ok_or_else(|| {
+			napi_anyhow_error(
+				NapiInvalidState {
+					state: "actor callback runtime".to_owned(),
+					reason: "not configured".to_owned(),
+				}
+				.build(),
+			)
+		})
 	}
 
-	pub(crate) fn attach_napi_abort_token(&self, token: CoreCancellationToken) {
-		tracing::debug!(
-			actor_id = %self.inner.actor_id(),
-			"attached napi abort cancellation token"
-		);
-		self.shared.set_abort_token(token);
-	}
-
-	pub(crate) fn reset_runtime_shared_state(&self) {
-		tracing::debug!(
-			actor_id = %self.inner.actor_id(),
-			"reset actor context shared runtime state"
-		);
-		self.shared.reset_runtime_state();
-	}
-
-	pub(crate) fn attach_run_restart<F>(&self, restart: F)
-	where
-		F: Fn(Option<(i64, u64)>) -> anyhow::Result<()> + Send + Sync + 'static,
-	{
-		self.shared.set_run_restart(Arc::new(restart));
-	}
-
-	pub(crate) fn attach_task_sender(&self, sender: UnboundedSender<RegisteredTask>) {
-		self.shared.set_task_sender(sender);
-	}
-
-	#[allow(dead_code)]
-	pub(crate) fn set_end_reason(&self, reason: EndReason) {
-		self.shared.set_end_reason(reason);
-	}
-
-	#[cfg_attr(not(test), allow(dead_code))]
-	pub(crate) fn take_end_reason(&self) -> Option<EndReason> {
-		self.shared.take_end_reason()
-	}
-
-	pub(crate) fn has_end_reason(&self) -> bool {
-		self.shared.has_end_reason()
-	}
-
-	pub(crate) fn set_state_initial(&self, state: Vec<u8>) -> anyhow::Result<()> {
-		self.inner.set_state_initial(state);
-		Ok(())
-	}
-
-	pub(crate) async fn mark_has_initialized_and_flush(&self) -> anyhow::Result<()> {
-		self.inner.set_has_initialized(true);
-		self.inner
-			.save_state(vec![StateDelta::ActorState(self.inner.state())])
-			.await
-	}
-
-	pub(crate) fn restore_hibernatable_conn(
-		&self,
-		conn: CoreConnHandle,
-		bytes: Vec<u8>,
-	) -> anyhow::Result<()> {
-		conn.set_state_initial(bytes);
-		Ok(())
-	}
-
-	pub(crate) fn set_conn_state_initial(
-		&self,
-		conn: &CoreConnHandle,
-		bytes: Vec<u8>,
-	) -> anyhow::Result<()> {
-		conn.set_state_initial(bytes);
-		Ok(())
-	}
-
-	#[allow(dead_code)]
-	pub(crate) fn has_conn_changes(&self) -> bool {
-		self.inner.conns().any(|conn| conn.is_hibernatable())
+	/// Runs `f` against the JavaScript-only state of this generation,
+	/// installing it on first use. A concurrent first use may install it
+	/// first; that installation is read back instead of being treated as an
+	/// error.
+	fn with_host_state<R>(&self, f: impl FnOnce(&NapiHostState) -> R) -> napi::Result<R> {
+		let state = self.callback_state()?;
+		if state.host_state::<NapiHostState>().is_none() {
+			let _ = state.set_host_state(Box::new(NapiHostState::default()));
+		}
+		let host = state.host_state::<NapiHostState>().ok_or_else(|| {
+			napi_anyhow_error(
+				NapiInvalidState {
+					state: "actor host state".to_owned(),
+					reason: "owned by another runtime".to_owned(),
+				}
+				.build(),
+			)
+		})?;
+		Ok(f(host))
 	}
 }
 
@@ -365,7 +294,6 @@ impl ActorContext {
 			inner: self
 				.inner
 				.with_application_span(traceparent.as_deref(), tracestate.as_deref()),
-			shared: self.shared.clone(),
 		}
 	}
 
@@ -389,12 +317,10 @@ impl ActorContext {
 	#[napi(ts_return_type = "Promise<WorkflowSpan>")]
 	pub fn start_workflow_span(&self, env: Env) -> napi::Result<JsObject> {
 		let inner = self.inner.clone();
-		let shared = self.shared.clone();
 		spawn_promise(env, async move {
 			let span = inner.start_workflow_span().await;
 			Ok(WorkflowSpan {
 				ctx: span.ctx(),
-				shared,
 				span: Arc::new(Mutex::new(Some(span))),
 			})
 		})
@@ -411,7 +337,6 @@ impl ActorContext {
 			.start_workflow_step_span(&step_name, attempt)
 			.map(|step| WorkflowStepSpan {
 				ctx: step.ctx(),
-				shared: self.shared.clone(),
 				step: Some(step),
 			})
 	}
@@ -666,31 +591,30 @@ impl ActorContext {
 		self.inner.prevent_sleep()
 	}
 
+	// True once either the actor's own abort signal (sleep grace) or the
+	// callback runtime's dispatch abort (loop exit) has fired.
 	#[napi]
 	pub fn aborted(&self) -> bool {
 		self.inner.actor_aborted()
 			|| self
-				.shared
-				.configured_abort_token()
-				.is_some_and(|token| token.is_cancelled())
+				.inner
+				.callback_state()
+				.is_some_and(|state| state.dispatch_aborted())
 	}
 
+	// Whether a `run` callback is configured for this generation.
 	#[napi]
 	pub fn run_handler_active(&self) -> bool {
-		self.shared.run_restart_configured()
+		self.inner
+			.callback_state()
+			.is_some_and(|state| state.run_restart_configured())
 	}
 
 	#[napi]
 	pub fn restart_run_handler(&self) -> napi::Result<()> {
-		self.shared.run_restart(None).map_err(napi_anyhow_error)
-	}
-
-	pub(crate) fn restart_run_handler_for_wake(
-		&self,
-		wake_at: i64,
-		wake_revision: u64,
-	) -> anyhow::Result<()> {
-		self.shared.run_restart(Some((wake_at, wake_revision)))
+		self.callback_state()?
+			.restart_run_handler(None)
+			.map_err(napi_anyhow_error)
 	}
 
 	#[napi(ts_return_type = "Promise<void>")]
@@ -704,14 +628,33 @@ impl ActorContext {
 		})
 	}
 
+	// Returns 0, which `end_keep_awake` ignores, when no region could be
+	// opened; the actor then stays governed by its other sleep inputs.
 	#[napi]
 	pub fn begin_keep_awake(&self) -> u32 {
-		self.shared.begin_keep_awake(self.inner.keep_awake_region())
+		let region = self.inner.keep_awake_region();
+		match self.with_host_state(|host| host.begin_keep_awake(region)) {
+			Ok(region_id) => region_id,
+			Err(error) => {
+				tracing::error!(
+					actor_id = %self.inner.actor_id(),
+					?error,
+					"failed to begin keep-awake region: host state unavailable"
+				);
+				0
+			}
+		}
 	}
 
 	#[napi]
 	pub fn end_keep_awake(&self, region_id: u32) {
-		self.shared.end_keep_awake(region_id);
+		if let Err(error) = self.with_host_state(|host| host.end_keep_awake(region_id)) {
+			tracing::error!(
+				actor_id = %self.inner.actor_id(),
+				?error,
+				"failed to end keep-awake region: host state unavailable"
+			);
+		}
 	}
 
 	#[napi]
@@ -724,22 +667,45 @@ impl ActorContext {
 		Ok(())
 	}
 
+	// Returns 0 when no region could be opened; the websocket handler then
+	// runs without its own sleep guard.
 	#[napi]
 	pub fn begin_websocket_callback(&self) -> u32 {
-		self.shared
-			.begin_websocket_callback(self.inner.websocket_callback_region())
+		let region = self.inner.websocket_callback_region();
+		match self.with_host_state(|host| host.begin_websocket_callback(region)) {
+			Ok(region_id) => region_id,
+			Err(error) => {
+				tracing::error!(
+					actor_id = %self.inner.actor_id(),
+					?error,
+					"failed to begin websocket callback region: host state unavailable"
+				);
+				0
+			}
+		}
 	}
 
 	#[napi]
 	pub fn end_websocket_callback(&self, region_id: u32) {
-		self.shared.end_websocket_callback(region_id);
+		if let Err(error) = self.with_host_state(|host| host.end_websocket_callback(region_id)) {
+			tracing::error!(
+				actor_id = %self.inner.actor_id(),
+				?error,
+				"failed to end websocket callback region: host state unavailable"
+			);
+		}
 	}
 
+	// Fires on the actor's own abort signal or on the callback runtime's
+	// dispatch abort, whichever comes first.
 	#[napi(ts_return_type = "AbortSignal")]
 	pub fn abort_signal(&self, env: Env) -> napi::Result<JsObject> {
 		let (signal, abort) = create_abort_signal(env)?;
 		let actor_token = self.inner.actor_abort_signal();
-		let runtime_token = self.shared.configured_abort_token();
+		let runtime_token = self
+			.inner
+			.callback_state()
+			.map(|state| state.dispatch_abort());
 		let actor_id = self.inner.actor_id().to_owned();
 
 		napi::bindgen_prelude::spawn(async move {
@@ -860,25 +826,25 @@ impl ActorContext {
 		})
 	}
 
+	// Registers runtime-owned work that core drains during shutdown.
 	#[napi]
 	pub fn register_task(&self, promise: Promise<serde_json::Value>) -> napi::Result<()> {
-		self.shared
-			.register_task(Box::pin(async move {
-				if let Err(error) = promise.await {
-					tracing::warn!(?error, "actor keep_awake promise rejected");
-				}
-			}))
-			.map_err(napi_anyhow_error)
+		self.inner.register_task(async move {
+			if let Err(error) = promise.await {
+				tracing::warn!(?error, "actor registered task promise rejected");
+			}
+		});
+		Ok(())
 	}
 
 	#[napi]
 	pub fn runtime_state(&self, env: Env) -> napi::Result<JsObject> {
-		self.shared.runtime_state(env)
+		self.with_host_state(|host| host.runtime_state(env))?
 	}
 
 	#[napi]
 	pub fn clear_runtime_state(&self, env: Env) -> napi::Result<()> {
-		self.shared.clear_runtime_state(env)
+		self.with_host_state(|host| host.clear_runtime_state(env))?
 	}
 }
 
@@ -887,61 +853,12 @@ impl Drop for ActorContext {
 		tracing::debug!(
 			class = "ActorContext",
 			actor_id = %self.inner.actor_id(),
-			shared_strong_count = Arc::strong_count(&self.shared),
 			"dropped napi class"
 		);
 	}
 }
 
-impl ActorContextShared {
-	fn configured_abort_token(&self) -> Option<CoreCancellationToken> {
-		self.abort_token.lock().clone()
-	}
-
-	fn set_abort_token(&self, token: CoreCancellationToken) {
-		*self.abort_token.lock() = Some(token);
-	}
-
-	fn set_run_restart(&self, restart: RunRestartHook) {
-		*self.run_restart.lock() = Some(restart);
-	}
-
-	fn set_task_sender(&self, sender: UnboundedSender<RegisteredTask>) {
-		*self.task_sender.lock() = Some(sender);
-	}
-
-	fn register_task(&self, task: RegisteredTask) -> anyhow::Result<()> {
-		let sender = self.task_sender.lock().clone().ok_or_else(|| {
-			NapiInvalidState {
-				state: "actor task registration".to_owned(),
-				reason: "not configured".to_owned(),
-			}
-			.build()
-		})?;
-		sender.send(task).map_err(|_| {
-			NapiInvalidState {
-				state: "actor task registration".to_owned(),
-				reason: "closed".to_owned(),
-			}
-			.build()
-		})
-	}
-
-	fn run_restart(&self, wake: Option<(i64, u64)>) -> anyhow::Result<()> {
-		let restart = self.run_restart.lock().clone().ok_or_else(|| {
-			NapiInvalidState {
-				state: "run handler restart".to_owned(),
-				reason: "not configured".to_owned(),
-			}
-			.build()
-		})?;
-		restart(wake)
-	}
-
-	fn run_restart_configured(&self) -> bool {
-		self.run_restart.lock().is_some()
-	}
-
+impl NapiHostState {
 	fn runtime_state(&self, env: Env) -> napi::Result<JsObject> {
 		let mut runtime_state = self.runtime_state.lock();
 		if let Some(reference) = runtime_state.as_ref() {
@@ -961,11 +878,6 @@ impl ActorContextShared {
 
 		reference.unref(env)?;
 		Ok(())
-	}
-
-	#[allow(dead_code)]
-	fn set_end_reason(&self, reason: EndReason) {
-		*self.end_reason.lock() = Some(reason);
 	}
 
 	fn begin_websocket_callback(&self, region: WebSocketCallbackRegion) -> u32 {
@@ -1013,79 +925,18 @@ impl ActorContextShared {
 	fn end_websocket_callback(&self, region_id: u32) {
 		self.websocket_callback_regions.lock().remove(&region_id);
 	}
-
-	#[cfg_attr(not(test), allow(dead_code))]
-	fn take_end_reason(&self) -> Option<EndReason> {
-		self.end_reason.lock().take()
-	}
-
-	fn has_end_reason(&self) -> bool {
-		self.end_reason.lock().is_some()
-	}
-
-	fn reset_runtime_state(&self) {
-		*self.abort_token.lock() = None;
-		*self.run_restart.lock() = None;
-		*self.task_sender.lock() = None;
-		// napi Ref::unref requires an Env; this function runs on tokio workers
-		// with no Env available. Dropping without unref panics a debug_assert in
-		// napi-rs and silently leaks the napi reference slot in release. Forget
-		// instead so debug matches release behavior. Leak is bounded to one
-		// JsObject per actor wake cycle until the process exits.
-		if let Some(old) = self.runtime_state.lock().take() {
-			std::mem::forget(old);
-		}
-		*self.end_reason.lock() = None;
-		*self.keep_awake_regions.lock() = BTreeMap::new();
-		*self.websocket_callback_regions.lock() = BTreeMap::new();
-		self.next_keep_awake_region_id.store(0, Ordering::SeqCst);
-		self.next_websocket_callback_region_id
-			.store(0, Ordering::SeqCst);
-	}
 }
 
-impl Drop for ActorContextShared {
+impl Drop for NapiHostState {
 	fn drop(&mut self) {
-		// Same Env-less drop problem as reset_runtime_state. See comment there.
+		// napi Ref::unref requires an Env; this drop runs with the core actor
+		// generation on tokio workers with no Env available. Dropping without
+		// unref panics a debug_assert in napi-rs and silently leaks the napi
+		// reference slot in release. Forget instead so debug matches release
+		// behavior. The leak is bounded to one JsObject per actor generation
+		// that created runtime state and was not cleared from JavaScript.
 		if let Some(old) = self.runtime_state.lock().take() {
 			std::mem::forget(old);
-		}
-	}
-}
-
-fn actor_context_shared(actor_id: &str, instance_key: usize) -> Arc<ActorContextShared> {
-	ACTOR_CONTEXT_SHARED.retain_sync(|_, shared| shared.strong_count() > 0);
-
-	match ACTOR_CONTEXT_SHARED.entry_sync(instance_key) {
-		scc::hash_map::Entry::Occupied(mut entry) => {
-			if let Some(shared) = entry.get().upgrade() {
-				tracing::debug!(
-					%actor_id,
-					outcome = "hit",
-					strong_count = Arc::strong_count(&shared),
-					"actor context shared-state cache lookup"
-				);
-				return shared;
-			}
-
-			let shared = Arc::new(ActorContextShared::default());
-			*entry.get_mut() = Arc::downgrade(&shared);
-			tracing::debug!(
-				%actor_id,
-				outcome = "stale",
-				"actor context shared-state cache lookup"
-			);
-			shared
-		}
-		scc::hash_map::Entry::Vacant(entry) => {
-			let shared = Arc::new(ActorContextShared::default());
-			entry.insert_entry(Arc::downgrade(&shared));
-			tracing::debug!(
-				%actor_id,
-				outcome = "miss",
-				"actor context shared-state cache lookup"
-			);
-			shared
 		}
 	}
 }
@@ -1250,7 +1101,6 @@ impl OutboundCall {
 #[napi]
 pub struct WorkflowSpan {
 	ctx: CoreActorContext,
-	shared: Arc<ActorContextShared>,
 	span: Arc<Mutex<Option<CoreWorkflowRunInvocation>>>,
 }
 
@@ -1261,7 +1111,6 @@ impl WorkflowSpan {
 	pub fn ctx(&self) -> ActorContext {
 		ActorContext {
 			inner: self.ctx.clone(),
-			shared: self.shared.clone(),
 		}
 	}
 
@@ -1284,7 +1133,6 @@ impl WorkflowSpan {
 #[napi]
 pub struct WorkflowStepSpan {
 	ctx: CoreActorContext,
-	shared: Arc<ActorContextShared>,
 	step: Option<CoreWorkflowStepSpan>,
 }
 
@@ -1295,7 +1143,6 @@ impl WorkflowStepSpan {
 	pub fn ctx(&self) -> ActorContext {
 		ActorContext {
 			inner: self.ctx.clone(),
-			shared: self.shared.clone(),
 		}
 	}
 

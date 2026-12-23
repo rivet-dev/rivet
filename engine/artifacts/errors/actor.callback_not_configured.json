@@ -1,0 +1,5 @@
+{
+  "code": "callback_not_configured",
+  "group": "actor",
+  "message": "Actor callback is not configured"
+}

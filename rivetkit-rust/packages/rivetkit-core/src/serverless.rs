@@ -165,7 +165,7 @@ struct IncomingMessageTooLong {
 	"Registry is shut down.",
 	"Registry is shut down; no new requests can be accepted."
 )]
-struct RuntimeShutDown;
+pub(crate) struct RuntimeShutDown;
 
 #[derive(rivet_error::RivetError, Serialize)]
 #[error(

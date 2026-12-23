@@ -587,12 +587,16 @@ impl ActorConnectionInner {
 					Value::Null
 				};
 
-				Err(anyhow::anyhow!(
+				let context = format!(
 					"RPC Error({}/{}): {}, {:#}",
+					err.group, err.code, err.message, metadata
+				);
+				Err(crate::common::action_error(
 					err.group,
 					err.code,
 					err.message,
-					metadata
+					serde_json::to_value(&metadata).ok(),
+					context,
 				))
 			}
 		}
