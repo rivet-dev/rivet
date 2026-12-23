@@ -70,6 +70,7 @@ members = [
   "rivetkit-rust/packages/rivetkit-core",
   "rivetkit-rust/packages/shared-types",
   "rivetkit-typescript/packages/rivetkit-napi",
+  "rivetkit-rust/packages/rivetkit-ffi",
   "rivetkit-typescript/packages/rivetkit-wasm",
 #   "examples/ai-agent-rust",
 #   "examples/chat-room-rust",
@@ -98,6 +99,7 @@ members = [
   tikv-jemalloc-sys = { version = "0.6.1", default-features = false }
   bytes = "1.6.0"
   crc32c = "0.6"
+  crossbeam-channel = "0.5"
   crossterm = "0.29"
   console-subscriber = "0.4"
   dirs = "5.0.1"

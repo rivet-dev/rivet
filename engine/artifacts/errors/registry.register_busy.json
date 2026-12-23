@@ -1,0 +1,5 @@
+{
+  "code": "register_busy",
+  "group": "registry",
+  "message": "Registry registration is busy."
+}

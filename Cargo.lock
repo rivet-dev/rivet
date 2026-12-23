@@ -5200,6 +5200,7 @@ dependencies = [
  "opentelemetry_sdk",
  "parking_lot",
  "reqwest 0.12.28",
+ "rivet-error",
  "rivetkit-client-protocol",
  "rivetkit-shared-types",
  "rustls",
@@ -5306,6 +5307,29 @@ dependencies = [
  "tokio",
  "tracing",
  "url",
+]
+
+[[package]]
+name = "rivetkit-ffi"
+version = "3.1.4"
+dependencies = [
+ "anyhow",
+ "ciborium",
+ "crossbeam-channel",
+ "futures",
+ "lazy_static",
+ "parking_lot",
+ "prometheus",
+ "rivet-error",
+ "rivet-metrics",
+ "rivetkit-core",
+ "scc",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tokio-util",
+ "tracing",
+ "tracing-subscriber",
 ]
 
 [[package]]

@@ -10,11 +10,15 @@ use sha2::{Digest, Sha256};
 use crate::inspector::InspectorTabEntry;
 
 const DEFAULT_STATE_SAVE_INTERVAL: Duration = Duration::from_secs(1);
+const DEFAULT_CREATE_STATE_TIMEOUT: Duration = Duration::from_secs(5);
+const DEFAULT_ON_CREATE_TIMEOUT: Duration = Duration::from_secs(5);
 const DEFAULT_CREATE_VARS_TIMEOUT: Duration = Duration::from_secs(5);
 const DEFAULT_CREATE_CONN_STATE_TIMEOUT: Duration = Duration::from_secs(5);
 const DEFAULT_ON_BEFORE_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const DEFAULT_ON_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const DEFAULT_ON_MIGRATE_TIMEOUT: Duration = Duration::from_secs(30);
+const DEFAULT_ON_WAKE_TIMEOUT: Duration = Duration::from_secs(30);
+const DEFAULT_ON_BEFORE_ACTOR_START_TIMEOUT: Duration = Duration::from_secs(5);
 const DEFAULT_ACTION_TIMEOUT: Duration = Duration::from_secs(60);
 const DEFAULT_SLEEP_TIMEOUT: Duration = Duration::from_secs(30);
 const DEFAULT_SLEEP_GRACE_PERIOD: Duration = Duration::from_secs(15);
@@ -402,12 +406,19 @@ pub struct ActorConfig {
 	pub has_state: bool,
 	pub can_hibernate_websocket: CanHibernateWebSocket,
 	pub state_save_interval: Duration,
+	pub create_state_timeout: Duration,
+	pub on_create_timeout: Duration,
 	pub create_vars_timeout: Duration,
 	pub create_conn_state_timeout: Duration,
 	pub on_before_connect_timeout: Duration,
 	pub on_connect_timeout: Duration,
 	pub on_migrate_timeout: Duration,
+	pub on_wake_timeout: Duration,
+	pub on_before_actor_start_timeout: Duration,
 	pub action_timeout: Duration,
+	/// Budget for a raw HTTP or queue-send callback. Falls back to
+	/// `action_timeout` when the input leaves it unset.
+	pub on_request_timeout: Duration,
 	pub sleep_timeout: Duration,
 	pub no_sleep: bool,
 	pub sleep_grace_period: Duration,
@@ -438,12 +449,17 @@ pub struct ActorConfigInput {
 	pub has_state: Option<bool>,
 	pub can_hibernate_websocket: Option<bool>,
 	pub state_save_interval_ms: Option<u32>,
+	pub create_state_timeout_ms: Option<u32>,
+	pub on_create_timeout_ms: Option<u32>,
 	pub create_vars_timeout_ms: Option<u32>,
 	pub create_conn_state_timeout_ms: Option<u32>,
 	pub on_before_connect_timeout_ms: Option<u32>,
 	pub on_connect_timeout_ms: Option<u32>,
 	pub on_migrate_timeout_ms: Option<u32>,
+	pub on_wake_timeout_ms: Option<u32>,
+	pub on_before_actor_start_timeout_ms: Option<u32>,
 	pub action_timeout_ms: Option<u32>,
+	pub on_request_timeout_ms: Option<u32>,
 	pub sleep_timeout_ms: Option<u32>,
 	pub no_sleep: Option<bool>,
 	pub sleep_grace_period_ms: Option<u32>,
@@ -489,6 +505,12 @@ impl ActorConfig {
 		if let Some(value) = config.state_save_interval_ms {
 			actor_config.state_save_interval = duration_ms(value);
 		}
+		if let Some(value) = config.create_state_timeout_ms {
+			actor_config.create_state_timeout = duration_ms(value);
+		}
+		if let Some(value) = config.on_create_timeout_ms {
+			actor_config.on_create_timeout = duration_ms(value);
+		}
 		if let Some(value) = config.create_vars_timeout_ms {
 			actor_config.create_vars_timeout = duration_ms(value);
 		}
@@ -504,9 +526,20 @@ impl ActorConfig {
 		if let Some(value) = config.on_migrate_timeout_ms {
 			actor_config.on_migrate_timeout = duration_ms(value);
 		}
+		if let Some(value) = config.on_wake_timeout_ms {
+			actor_config.on_wake_timeout = duration_ms(value);
+		}
+		if let Some(value) = config.on_before_actor_start_timeout_ms {
+			actor_config.on_before_actor_start_timeout = duration_ms(value);
+		}
 		if let Some(value) = config.action_timeout_ms {
 			actor_config.action_timeout = duration_ms(value);
 		}
+		// The request budget follows the action budget unless set on its own.
+		actor_config.on_request_timeout = match config.on_request_timeout_ms {
+			Some(value) => duration_ms(value),
+			None => actor_config.action_timeout,
+		};
 		if let Some(value) = config.sleep_timeout_ms {
 			actor_config.sleep_timeout = duration_ms(value);
 		}
@@ -607,12 +640,17 @@ impl Default for ActorConfig {
 			has_state: false,
 			can_hibernate_websocket: CanHibernateWebSocket::default(),
 			state_save_interval: DEFAULT_STATE_SAVE_INTERVAL,
+			create_state_timeout: DEFAULT_CREATE_STATE_TIMEOUT,
+			on_create_timeout: DEFAULT_ON_CREATE_TIMEOUT,
 			create_vars_timeout: DEFAULT_CREATE_VARS_TIMEOUT,
 			create_conn_state_timeout: DEFAULT_CREATE_CONN_STATE_TIMEOUT,
 			on_before_connect_timeout: DEFAULT_ON_BEFORE_CONNECT_TIMEOUT,
 			on_connect_timeout: DEFAULT_ON_CONNECT_TIMEOUT,
 			on_migrate_timeout: DEFAULT_ON_MIGRATE_TIMEOUT,
+			on_wake_timeout: DEFAULT_ON_WAKE_TIMEOUT,
+			on_before_actor_start_timeout: DEFAULT_ON_BEFORE_ACTOR_START_TIMEOUT,
 			action_timeout: DEFAULT_ACTION_TIMEOUT,
+			on_request_timeout: DEFAULT_ACTION_TIMEOUT,
 			sleep_timeout: DEFAULT_SLEEP_TIMEOUT,
 			no_sleep: false,
 			sleep_grace_period: DEFAULT_SLEEP_GRACE_PERIOD,

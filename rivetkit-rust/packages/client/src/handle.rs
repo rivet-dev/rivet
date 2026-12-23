@@ -117,8 +117,10 @@ impl ActorHandleStateless {
 			if let Ok((group, code, message, metadata)) =
 				codec::decode_http_error(self.encoding_kind, &body)
 			{
-				return Err(anyhow!(
-					"action failed ({group}/{code}): {message}, metadata={metadata:?}"
+				let context =
+					format!("action failed ({group}/{code}): {message}, metadata={metadata:?}");
+				return Err(crate::common::action_error(
+					group, code, message, metadata, context,
 				));
 			}
 			return Err(anyhow!("action failed: {status}"));
@@ -264,6 +266,22 @@ impl ActorHandleStateless {
 	pub fn gateway_url(&self) -> Result<String> {
 		let query = self.query.lock().expect("query lock poisoned").clone();
 		self.remote_manager.gateway_url(&query)
+	}
+
+	/// The gateway URL for `path` on this actor, for callers that speak HTTP
+	/// themselves instead of going through `fetch`.
+	pub fn gateway_url_for_path(&self, path: &str) -> Result<String> {
+		let query = self.query.lock().expect("query lock poisoned").clone();
+		let path = normalize_fetch_path(path);
+		self.remote_manager.gateway_url_with_path(&query, &path)
+	}
+
+	/// The websocket URL for `path` on this actor, for callers that open the
+	/// socket themselves instead of going through `web_socket`.
+	pub fn websocket_gateway_url(&self, path: &str) -> Result<String> {
+		let query = self.query.lock().expect("query lock poisoned").clone();
+		self.remote_manager
+			.websocket_gateway_url_with_path(&query, path)
 	}
 
 	pub fn get_gateway_url(&self) -> Result<String> {

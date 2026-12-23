@@ -10,6 +10,7 @@ repository.workspace = true
 
 [dependencies]
 anyhow = "1.0"
+rivet-error.workspace = true
 base64 = "0.22.1"
 bytes = { workspace = true }
 futures-util = "0.3.31"

@@ -1,0 +1,5 @@
+{
+  "code": "not_registering",
+  "group": "registry",
+  "message": "Registry is already serving or shut down."
+}

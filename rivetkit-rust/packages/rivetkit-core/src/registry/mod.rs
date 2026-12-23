@@ -65,6 +65,7 @@ mod cbor_payload;
 mod dispatch;
 mod envoy_callbacks;
 pub(crate) use envoy_callbacks::actor_key_from_protocol;
+pub mod host;
 mod http;
 mod inspector;
 mod inspector_ws;
@@ -482,10 +483,6 @@ struct IncomingMessageTooLong;
 #[derive(RivetError)]
 #[error("message", "outgoing_too_long", "Outgoing message too long")]
 struct OutgoingMessageTooLong;
-
-#[derive(RivetError)]
-#[error("actor", "action_timed_out", "Action timed out")]
-struct ActionTimedOut;
 
 #[derive(RivetError, Serialize)]
 #[error("actor", "method_not_allowed", "Method not allowed")]

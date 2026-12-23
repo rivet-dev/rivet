@@ -1,4 +1,5 @@
 pub mod action;
+pub mod callback_runtime;
 pub mod config;
 pub mod connection;
 pub mod context;
@@ -24,6 +25,10 @@ pub mod task_types;
 pub(crate) mod work_registry;
 
 pub use action::ActionDispatchError;
+pub use callback_runtime::{
+	ActionCall, CallbackActorState, CallbackKind, HostState, MigrateCall, QueueSendCall, RunWake,
+	RuntimeCallbacks, StartInfo, callback_actor_factory, run_callback_actor,
+};
 pub use config::{ActionDefinition, ActorConfig, ActorConfigOverrides, CanHibernateWebSocket};
 pub use connection::ConnHandle;
 pub use context::{ActorContext, ActorWorkRegion, KeepAwakeRegion, WebSocketCallbackRegion};

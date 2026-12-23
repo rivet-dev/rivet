@@ -214,6 +214,38 @@ pub enum ActorLifecycle {
 	},
 }
 
+/// A host lifecycle callback exceeded its configured budget.
+#[derive(RivetError, Debug, Clone, Serialize)]
+#[error(
+	"actor",
+	"callback_timed_out",
+	"Lifecycle callback timed out",
+	"callback `{callback_name}` timed out after {duration_ms} ms"
+)]
+pub struct CallbackTimedOut {
+	pub callback_name: String,
+	pub duration_ms: u64,
+}
+
+/// The host never declared a callback that core needed for an event. Kept
+/// apart from `actor.not_configured`, which clients treat as a transient
+/// lifecycle error and retry.
+#[derive(RivetError, Debug, Clone, Serialize)]
+#[error(
+	"actor",
+	"callback_not_configured",
+	"Actor callback is not configured",
+	"Actor callback `{callback}` is not configured."
+)]
+pub struct CallbackNotConfigured {
+	pub callback: String,
+}
+
+/// An action, raw request or queue send exceeded its configured budget.
+#[derive(RivetError, Debug, Clone)]
+#[error("actor", "action_timed_out", "Action timed out")]
+pub struct ActionTimedOut;
+
 #[derive(RivetError, Debug, Clone, Deserialize, Serialize)]
 #[error("actor")]
 pub enum ActorRuntime {

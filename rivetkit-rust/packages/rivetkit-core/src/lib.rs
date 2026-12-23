@@ -129,6 +129,10 @@ pub mod websocket;
 pub use actor::{kv, sqlite};
 
 pub use actor::action::ActionDispatchError;
+pub use actor::callback_runtime::{
+	ActionCall, CallbackActorState, CallbackKind, HostState, MigrateCall, QueueSendCall, RunWake,
+	RuntimeCallbacks, StartInfo, callback_actor_factory, run_callback_actor,
+};
 pub use actor::config::{
 	ActionDefinition, ActorConfig, ActorConfigInput, ActorConfigOverrides, ActorTracingConfig,
 	CanHibernateWebSocket, SqliteProfilingConfig, SqliteProfilingConfigInput,
@@ -162,6 +166,7 @@ pub use actor::task_types::ShutdownKind;
 pub use actor::work_registry::{ActorWorkKind, ActorWorkPolicy};
 pub use error::ActorLifecycle;
 pub use inspector::{Inspector, InspectorSnapshot};
+pub use registry::host::{HostRegistry, HostRegistryError, RouteResponse};
 pub use registry::{CoreRegistry, EngineSpawnMode, RuntimeMode, ServeConfig};
 pub use rivet_envoy_client::config::{
 	HTTP_BODY_MAX_CHUNK_SIZE, HTTP_BODY_STREAM_CHANNEL_CAPACITY, HttpRequestBodyQueue,
