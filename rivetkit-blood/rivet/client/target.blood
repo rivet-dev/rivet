@@ -1,0 +1,211 @@
+/// The URLs that reach an actor, and how the endpoint, its key, params and create input go into them.
+/// Pure functions: any task may call them.
+namespace rivet
+
+// --- URLs ---
+
+/// The gateway URL for `path`, such as `/action/join`. The gateway finds the actor itself, and creates
+/// it if the call may do that.
+priv fn gateway_url(gateway: Gateway, actor: ActorRef, path: str) -> str fails { Error } {
+    let selector = if actor.id == "" { actor.name.clone() } else { actor.id.clone() }
+    let url = "${endpoint_url(gateway)?}/gateway/${url_escape(selector)}$path"
+    url.push(if path.contains("?") { "&" } else { "?" })
+    url.push("rvt-namespace=${url_escape(gateway.namespace_name)}")
+    if actor.id != "" { return url }
+    url.push(if actor.may_create { "&rvt-method=getOrCreate&rvt-pool=${url_escape(pool_of(gateway, actor))}&rvt-crash-policy=sleep" } else { "&rvt-method=get" })
+    if !actor.key.is_empty() { url.push("&rvt-key=${url_escape(join_key(actor.key, ","))}") }
+    if actor.may_create && actor.input != "null" {
+        let input = encode_create_input(actor.input, .UrlNoPad)?
+        let size = input.len() * 3 / 4
+        if size > gateway.max_input_bytes {
+            fail Error.new("client", "input_too_large", "the create input has $size bytes, and at most ${gateway.max_input_bytes} fit into a URL: call `create_new` first")
+        }
+        url.push("&rvt-input=$input")
+    }
+    if actor.may_create && actor.region_name != "" { url.push("&rvt-region=${url_escape(actor.region_name)}") }
+    url
+}
+
+priv fn pool_of(gateway: Gateway, actor: ActorRef) -> str { if actor.pool == "" { gateway.pool.clone() } else { actor.pool.clone() } }
+
+/// `path` as the actor's own HTTP handler gets it.
+priv fn request_path(path: str) -> str { if path.starts_with("/") { "/request$path" } else { "/request/$path" } }
+
+/// The URL of the actor's live connection.
+priv fn connect_url(gateway: Gateway, actor: ActorRef) -> str fails { Error } { websocket_url(gateway, actor, "/connect")? }
+
+/// The URL of a WebSocket that the actor itself handles.
+priv fn socket_url(gateway: Gateway, actor: ActorRef, path: str) -> str fails { Error } {
+    websocket_url(gateway, actor, if path.starts_with("/") { "/websocket$path" } else { "/websocket/$path" })?
+}
+
+/// `ws://` for `http://`, and `wss://` for `https://`. A handshake cannot carry the token header, so
+/// the URL has the token.
+priv fn websocket_url(gateway: Gateway, actor: ActorRef, path: str) -> str fails { Error } {
+    let url = with_token(gateway, gateway_url(gateway, actor, path)?)
+    "ws${url["http".len()..url.len()]}"
+}
+
+/// For callers that cannot send the token as a header. Such a URL is a secret.
+priv fn with_token(gateway: Gateway, url: str) -> str {
+    if gateway.token == "" { url.clone() } else { "$url&rvt-token=${url_escape(gateway.token)}" }
+}
+
+/// The URL of the Engine's own list of actors.
+priv fn actors_url(gateway: Gateway) -> str fails { Error } {
+    "${endpoint_url(gateway)?}/actors?namespace=${url_escape(gateway.namespace_name)}"
+}
+
+/// The subprotocol of a connection. It also carries the params, percent-encoded.
+priv fn subprotocol(actor: ActorRef) -> str {
+    if actor.params == "null" { "rivet" } else { "rivet_conn_params.${url_escape(actor.params)}" }
+}
+
+// --- Endpoints ---
+
+/// An endpoint such as `https://namespace:token@host`, taken apart. Empty is not given.
+priv struct Endpoint { url: str, namespace_name: str, token: str }
+
+/// Its errors never repeat the endpoint, because there may be a token in it.
+priv fn parse_endpoint(text: str) -> Endpoint fails { Error } {
+    let start = if text.starts_with("https://") { "https://".len() } else if text.starts_with("http://") { "http://".len() }
+        else { fail bad_endpoint("must start with http:// or https://") }
+    if text.contains("?") || text.contains("#") { fail bad_endpoint("cannot have a query or a fragment") }
+    let end = text.find_from("/", start) ?? text.len()
+    // A URL ends its login there, so the token would stay in the address, which may be logged.
+    if text[end..text.len()].contains("@") { fail bad_endpoint("has a / in front of its @: write %2F for one in the namespace or the token") }
+    let host_at = start
+    for i in start..end { if text.byte(i) == '@' { host_at = i + 1 } }
+    if host_at == end { fail bad_endpoint("has no host") }
+    let url = without_slash("${text[0..start]}${text[host_at..text.len()]}")
+    if host_at == start { return Endpoint { url, namespace_name: "", token: "" } }
+
+    let login = text[start..host_at - 1]
+    let colon = login.find(":") ?? login.len()
+    let namespace_name = unescape(login[0..colon])?
+    let token = if colon == login.len() { "" } else { unescape(login[colon + 1..login.len()])? }
+    if namespace_name == "" && token != "" { fail bad_endpoint("has a token without a namespace") }
+    Endpoint { url, namespace_name, token }
+}
+
+priv fn bad_endpoint(problem: str) -> Error { Error.new("client", "invalid_endpoint", "the endpoint $problem") }
+
+/// The endpoint without a slash at the end. `Gateway.from_env` takes the namespace and the token out
+/// of it, so whatever is still there was given twice.
+priv fn endpoint_url(gateway: Gateway) -> str fails { Error } {
+    let endpoint = parse_endpoint(gateway.endpoint)?
+    if endpoint.namespace_name != "" || endpoint.token != "" {
+        fail bad_endpoint("has a namespace or token in it that is also given separately: give each only once")
+    }
+    endpoint.url
+}
+
+/// What is in the endpoint counts. Giving the same thing separately too is an error, which the first
+/// call reports. Only an Engine on this machine takes the token `default`.
+priv fn gateway_from(endpoint: str, namespace_name: Option<str>, token: Option<str>, pool: Option<str>) -> Gateway {
+    let gateway = Gateway {
+        endpoint: endpoint.clone(), namespace_name: (namespace_name ?? "default").clone(), token: (token ?? "").clone()
+        pool: (pool ?? "default").clone()
+    }
+    let parsed = parse_endpoint(endpoint) catch { _ => return gateway }
+    if (parsed.namespace_name != "" && namespace_name.is_some()) || (parsed.token != "" && token.is_some()) { return gateway }
+    if parsed.namespace_name != "" { gateway.namespace_name = parsed.namespace_name.clone() }
+    if parsed.token != "" { gateway.token = parsed.token.clone() }
+    else if token.is_none() && is_local(parsed.url) { gateway.token = "default" }
+    gateway.endpoint = parsed.url.clone()
+    gateway
+}
+
+priv fn is_local(url: str) -> bool {
+    let host = std.text.lower(url[(url.find("://") ?? 0) + 3..url.len()].clone())
+    for name in ["localhost", "0.0.0.0", "[::1]", "[::]"] {
+        if host == name || host.starts_with("$name:") || host.starts_with("$name/") { return true }
+    }
+    // Every address of 127.0.0.0/8, but not a name such as `127.example.com`.
+    let end = host.find(":") ?? host.find("/") ?? host.len()
+    host.starts_with("127.") && (try std.sys.SocketAddr.parse_ip(host[0..end].clone(), 1)).is_ok()
+}
+
+priv fn unescape(text: str) -> str fails { Error } {
+    let out = ""
+    std.url.decode_component(text, mut out) catch { _ => fail bad_endpoint("has a broken % escape in it") }
+    out
+}
+
+// --- Encoding ---
+
+/// Parts joined with `separator`, an empty part as `\0`, `\` and the separator escaped with `\`. The
+/// gateway takes keys with `,` and the list of actors takes them with `/`.
+priv fn join_key(parts: Vec<str>, separator: str) -> str {
+    let key = ""
+    for i in 0..parts.len() {
+        if i > 0 { key.push(separator) }
+        key.push(if parts[i].is_empty() { "\\0" } else { parts[i].replace("\\", "\\\\").replace(separator, "\\$separator") })
+    }
+    key
+}
+
+/// JSON with every character outside ASCII written as `\u`, because a header must be ASCII. The
+/// actor would silently see no params otherwise.
+priv fn ascii_json(json: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for c in json.chars() {
+        if c < 0x80 { out.push_byte(c.to_u8()) }
+        else if c < 0x10000 { push_unicode_escape(mut out, c) }
+        else {
+            push_unicode_escape(mut out, 0xd800 + ((c - 0x10000) >> 10))
+            push_unicode_escape(mut out, 0xdc00 + ((c - 0x10000) & 0x3ff))
+        }
+    }
+    out.to_str() ?? "null"
+}
+
+priv fn push_unicode_escape(mut out: std.bytes.Bytes, unit: u32) {
+    let digits = "0123456789abcdef"
+    out.push_str("\\u")
+    for shift in [12u32, 8u32, 4u32, 0u32] { out.push_byte(digits.byte(((unit >> shift) & 15).to_u64())) }
+}
+
+priv fn url_escape(text: str) -> str {
+    let out = ""
+    std.url.encode_component(mut out, text)
+    out
+}
+
+priv fn without_slash(endpoint: str) -> str {
+    if endpoint.ends_with("/") { endpoint[0..endpoint.len() - 1].clone() } else { endpoint.clone() }
+}
+
+/// The create input is CBOR on the wire, whatever the encoding of the request.
+priv fn encode_create_input(json: str, alphabet: std.enc.Base64) -> str fails { Error } {
+    let value = std.json.Value.parse(json) catch {
+        std.json.Bad { .. } => fail Error.new("client", "invalid_input", "the create input is not JSON"),
+    }
+    let bytes = cbor.encode(json_value_to_cbor(value)) catch {
+        _ => fail Error.new("client", "invalid_input", "the create input has no CBOR form"),
+    }
+    std.enc.base64_str(bytes, alphabet)
+}
+
+priv fn json_value_to_cbor(value: std.json.Value) -> cbor.Value {
+    match value {
+        .Null => .Null,
+        .Bool(b) => .Bool(b),
+        .Str(s) => .Text(s.clone()),
+        .Number(n) => {
+            if (try std.num.parse_i64(n.text)).ok() is .Some(i) { return cbor.Value.from_i64(i) }
+            if (try std.num.parse_u64(n.text)).ok() is .Some(u) { return .Unsigned { v: u } }
+            .Float(std.num.parse_f64(n.text) ?? 0.0)
+        },
+        .List(items) => {
+            let out: Vec<cbor.Value> = []
+            for i in 0..items.len() { out.push(json_value_to_cbor(items[i])) }
+            .Array(move out)
+        },
+        .Object { keys, values } => {
+            let out: Vec<cbor.MapEntry> = []
+            for i in 0..keys.len() { out.push(cbor.MapEntry { key: .Text(keys[i].clone()), value: json_value_to_cbor(values[i]) }) }
+            .Map(move out)
+        },
+    }
+}

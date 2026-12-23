@@ -1,0 +1,193 @@
+/// The order's implementation: one actor and one SQLite database per order.
+namespace order
+
+// --- Actor Implementation ---
+
+pub layer OrderLive: OrderActor
+    needs { rivet.Sql, rivet.Events, rivet.Schedule, std.sys.Clock }
+{
+    fn place(input: Place) -> Snapshot fails { NotAllowed, rivet.Error } {
+        apply(.Place { item: input.item.clone() })?
+    }
+
+    fn pay() -> Snapshot fails { NotAllowed, rivet.Error } { apply(.Pay)? }
+
+    fn ship(input: Ship) -> Snapshot fails { NotAllowed, rivet.Error } {
+        apply(.Ship { tracking: input.tracking.clone() })?
+    }
+
+    fn deliver() -> Snapshot fails { NotAllowed, rivet.Error } { apply(.Deliver)? }
+
+    fn cancel() -> Snapshot fails { NotAllowed, rivet.Error } { apply(.Cancel)? }
+
+    fn payment_timer() -> Snapshot fails { NotAllowed, rivet.Error } { apply(.PaymentTimer)? }
+
+    fn get() -> Snapshot fails { rivet.Error } { snapshot()? }
+}
+
+// --- Executor ---
+
+// The state machine decides; everything around that one line is input and output.
+priv fn apply(event: Event) -> Snapshot
+    needs { rivet.Sql, rivet.Events, rivet.Schedule, std.sys.Clock }
+    fails { NotAllowed, rivet.Error }
+{
+    // Decide, and save to this order's own SQLite database. Calls run at the same time; the transaction
+    // keeps any other event out until this one is saved: https://rivet.dev/docs/actors/sqlite
+    let now = rivet.now_ms()
+    let step = rivet.transaction() {
+        let step = transition(load()?, event, now)?
+        save(step, event, now)?
+        step
+    }?
+
+    // Send a realtime event to all connected clients: https://rivet.dev/docs/actors/events
+    rivet.Events.broadcast(snapshot()?)?
+
+    // Do the work that follows
+    for effect in step.effects {
+        perform(effect, step.order)?
+    }
+
+    snapshot()?
+}
+
+priv fn perform(effect: Effect, order: Order)
+    needs { rivet.Events, rivet.Schedule }
+    fails { rivet.Error }
+{
+    match effect {
+        // Run `payment_timer` later, even across restarts: https://rivet.dev/docs/actors/schedule
+        .ArmPaymentTimer { delay_ms } => { let _ = OrderActor.after(delay_ms).payment_timer()? },
+
+        .Refund => rivet.Events.broadcast(RefundIssued { item: (order.item ?? "").clone() })?,
+    }
+}
+
+// --- Storage ---
+
+@derive(std.Json)
+priv struct StateRow { state: str }
+
+@derive(std.Json)
+priv struct HistoryRow {
+    event: str
+    state: str
+    at: i64
+}
+
+@derive(std.Json)
+priv struct Count { n: u64 }
+
+priv fn load() -> Order needs { rivet.Sql } fails { rivet.Error } {
+    let rows: Vec<StateRow> = rivet.sql"SELECT state FROM current".all()?
+    for row in rows { return decode(row.state)? }
+
+    Order { item: .None, phase: .NotPlaced }
+}
+
+priv fn save(step: Step, event: Event, now: i64) needs { rivet.Sql } fails { rivet.Error } {
+    let state = std.json.encode(step.order)
+    let name = event.name()
+
+    rivet.sql"INSERT OR REPLACE INTO current (id, state) VALUES (1, $state)".exec()?
+    rivet.sql"INSERT INTO history (event, state, at) VALUES ($name, $state, $now)".exec()?
+
+    // A cancelled order and its refund are saved together.
+    if step.effects.contains(.Refund) {
+        let item = (step.order.item ?? "").clone()
+        rivet.sql"INSERT INTO refunds (item, at) VALUES ($item, $now)".exec()?
+    }
+}
+
+priv fn snapshot() -> Snapshot needs { rivet.Sql } fails { rivet.Error } {
+    let order = load()?
+    let refunds: Count = rivet.sql"SELECT COUNT(*) AS n FROM refunds".one()?
+
+    Snapshot { item: order.item, phase: order.phase, history: history()?, refunds: refunds.n }
+}
+
+priv fn history() -> Vec<Entry> needs { rivet.Sql } fails { rivet.Error } {
+    let rows: Vec<HistoryRow> = rivet.sql"""
+        SELECT event, state, at FROM history ORDER BY id
+        """.all()?
+
+    let entries: Vec<Entry> = []
+    for row in rows {
+        let order = decode(row.state)?
+        entries.push(Entry { event: row.event.clone(), phase: order.phase, at: row.at })
+    }
+    entries
+}
+
+priv fn decode(state: str) -> Order fails { rivet.Error } {
+    std.json.decode<Order>(state) catch {
+        std.json.Bad { .. } => fail rivet.Error.new("order", "bad_state", "cannot read the order"),
+    }
+}
+
+// --- Settings ---
+
+pub fn config() -> rivet.Config {
+    rivet.Config {
+        migrations: [
+            rivet.sql"""
+            CREATE TABLE IF NOT EXISTS current (
+                id INTEGER PRIMARY KEY CHECK (id = 1),
+                state TEXT NOT NULL
+            )
+            """,
+            rivet.sql"""
+            CREATE TABLE IF NOT EXISTS history (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                event TEXT NOT NULL,
+                state TEXT NOT NULL,
+                at INTEGER NOT NULL
+            )
+            """,
+            rivet.sql"""
+            CREATE TABLE IF NOT EXISTS refunds (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                item TEXT NOT NULL,
+                at INTEGER NOT NULL
+            )
+            """,
+        ]
+    }
+}
+
+// --- Wording ---
+
+pub fn Phase.describe(phase: Phase) -> str {
+    match phase {
+        .NotPlaced => "is not placed yet",
+        .AwaitingPayment { .. } => "is awaiting payment",
+        .Packing => "is being packed",
+        .InTransit { .. } => "is in transit",
+        .Delivered => "is delivered",
+        .Cancelled { .. } => "is cancelled",
+    }
+}
+
+pub fn Event.describe(event: Event) -> str {
+    match event {
+        .Place { .. } => "placed again",
+        .Pay => "paid",
+        .Ship { .. } => "shipped",
+        .Deliver => "delivered",
+        .Cancel => "cancelled",
+        .PaymentTimer => "expired",
+    }
+}
+
+/// The event's name in the history.
+pub fn Event.name(event: Event) -> str {
+    match event {
+        .Place { .. } => "place",
+        .Pay => "pay",
+        .Ship { .. } => "ship",
+        .Deliver => "deliver",
+        .Cancel => "cancel",
+        .PaymentTimer => "paymentTimer",
+    }
+}

@@ -1,0 +1,39 @@
+/// The counter's implementation: the number is one row in SQLite.
+namespace counter
+
+// --- Settings ---
+
+pub fn config() -> rivet.Config {
+    rivet.Config {
+        // Sleeps when idle, wakes on the next call: https://rivet.dev/docs/actors/lifecycle
+        sleep_after_ms: 2_000
+        // Each actor has its own SQLite database, set up here: https://rivet.dev/docs/actors/sqlite
+        migrations: [
+            rivet.sql"""
+            CREATE TABLE IF NOT EXISTS counter (
+                id INTEGER PRIMARY KEY,
+                value INTEGER NOT NULL
+            )
+            """,
+        ]
+    }
+}
+
+// --- Actor Implementation ---
+
+pub layer CounterLive: Counter needs { rivet.Sql, rivet.Events } {
+    fn increment(input: Increment) -> Count fails { NegativeAmount, rivet.Error } {
+        if input.amount < 0 { fail NegativeAmount { amount: input.amount } }
+
+        // Query the actor's own database. Each ${...} is a bound value, never pasted into the SQL.
+        let count: Count = rivet.sql"""
+            INSERT INTO counter VALUES (1, ${input.amount})
+            ON CONFLICT (id) DO UPDATE SET value = value + ${input.amount}
+            RETURNING value AS count
+            """.one()?
+
+        // Send a realtime event to all connected clients: https://rivet.dev/docs/actors/events
+        rivet.Events.broadcast(count)?
+        count
+    }
+}

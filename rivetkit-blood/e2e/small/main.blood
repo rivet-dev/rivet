@@ -1,0 +1,13 @@
+/// A program that runs only a few calls at once. Its limits are set here and nowhere else.
+/// `e2e.small.client` checks what callers see.
+namespace e2e.small
+
+pub fn main() -> u8 {
+    provide { rivet.Live, e2e.ProbeLive, e2e.Probe.Host(e2e.config()) } {
+        rivet.serve_with(rivet.ServeOptions {
+            engine_download: .Some(true)
+            max_running: 8, max_waiting: 20, max_wait_ms: 1_500
+            log_level: "error", log_calls: .Some(false)
+        })
+    }
+}

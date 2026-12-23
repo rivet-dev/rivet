@@ -1,0 +1,13 @@
+/// The program: it hosts the chat rooms and their moderator.
+namespace chat_room
+
+pub fn main() -> u8 {
+    // Register the actors, then connect this process to Rivet and serve them.
+    provide {
+        rivet.Live,
+        ChatRoomLive, ChatRoom.Host(config()),
+        moderator.ModeratorLive, moderator.Moderator.Host(moderator.config()),
+    } {
+        rivet.serve()
+    }
+}

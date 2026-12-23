@@ -1,0 +1,66 @@
+/// What the agent can do. Each tool is one call to an order actor.
+namespace tools
+
+// --- Types ---
+
+@derive(std.Json)
+pub struct PlaceOrder { pub item: str }
+
+@derive(std.Json)
+pub struct OrderId { pub order_id: str }
+
+@derive(std.Json)
+pub struct OrderStatus {
+    pub order_id: str
+    pub item: Option<str>
+    pub phase: order.Phase
+}
+
+// --- Tools ---
+
+// The model reads the doc comments. `call_id` is filled in for us; the model never sees it.
+@derive(llm.Tools)
+pub shareable service OrderTools {
+    /// Places an order for one item. The customer has 30 seconds to pay.
+    fn place_order(input: PlaceOrder, call_id: str) -> OrderStatus fails { rivet.Error };
+
+    /// Looks up an order: its item, its phase and its tracking code.
+    fn get_order(input: OrderId) -> OrderStatus fails { rivet.Error };
+
+    /// Cancels an order. A paid order is refunded.
+    fn cancel_order(input: OrderId) -> OrderStatus fails { rivet.Error };
+}
+
+pub layer OrderToolsLive: OrderTools needs { rivet.Actors } {
+    fn place_order(input: PlaceOrder, call_id: str) -> OrderStatus fails { rivet.Error } {
+        // The order is named after the tool call, so one call is one order.
+        let id = "order-${std.text.lower(call_id[call_id.len.saturating_sub(6)..call_id.len])}"
+        // Call another actor by key. The order actor is created on first use.
+        status(id, order.OrderActor.at(id).place(order.Place { item: input.item.clone() })?)
+    }
+
+    fn get_order(input: OrderId) -> OrderStatus fails { rivet.Error } {
+        status(input.order_id, order.OrderActor.at(input.order_id).get()?)
+    }
+
+    fn cancel_order(input: OrderId) -> OrderStatus fails { rivet.Error } {
+        status(input.order_id, order.OrderActor.at(input.order_id).cancel()?)
+    }
+}
+
+priv fn status(order_id: str, now: order.Snapshot) -> OrderStatus {
+    OrderStatus { order_id: order_id.clone(), item: now.item.clone(), phase: now.phase.clone() }
+}
+
+// --- Results ---
+
+/// All the results go back to the model as one turn. A refusal is a result too: the model reads it
+/// and explains it to the customer.
+pub fn run_all(content: str) -> str needs { OrderTools } fails { rivet.Error } {
+    std.json.encode([OrderTools.run(call) for call in llm.tool_calls(content)?])
+}
+
+pub fn interrupted(content: str) -> str fails { rivet.Error } {
+    let unknown = "interrupted: it may or may not have happened, look the order up first"
+    std.json.encode([llm.ToolResult.error(call, unknown) for call in llm.tool_calls(content)?])
+}

@@ -1,0 +1,5 @@
+Package {
+    name: "chat-room"
+    entry: "chat_room.main"
+    deps: [Dep { name: "rivet", allow_ffi: true, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }]
+}

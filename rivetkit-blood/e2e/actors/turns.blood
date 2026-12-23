@@ -1,0 +1,17 @@
+/// An actor whose actions take turns.
+namespace e2e.turns
+
+@derive(rivet.Actor)
+pub shareable service Turns {
+    fn nap(input: e2e.Pause) -> e2e.Span fails { rivet.Error };
+}
+
+pub layer TurnsLive: Turns needs { rivet.Services } {
+    fn nap(input: e2e.Pause) -> e2e.Span fails { rivet.Error } {
+        let from_ms = rivet.now_ms()
+        std.time.sleep(std.time.millis(input.ms))
+        e2e.Span { from_ms, to_ms: rivet.now_ms() }
+    }
+}
+
+pub fn config() -> rivet.Config { rivet.Config { one_at_a_time: true, action_timeout_ms: 3_000 } }

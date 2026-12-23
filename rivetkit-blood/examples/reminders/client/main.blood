@@ -1,0 +1,82 @@
+/// Sets, lists or cancels reminders: `blood run reminders.client -- 15 stand up`.
+namespace reminders.client
+
+pub fn main() needs { std.sys.Env } {
+    provide { rivet.Network, rivet.Client(rivet.Gateway.from_env()) } {
+        let args = std.os.args()
+
+        // `@name` first picks another actor.
+        let key = "demo"
+        if args.len() > 0 && args[0].starts_with("@") {
+            key = args[0].clone()
+            args = args.slice(1, args.len())
+        }
+
+        try {
+            if args.is_empty() {
+                reminders.show_all(key)?
+            } else if args[0] == "cancel" && args.len() == 2 {
+                reminders.cancel(key, std.num.parse_i64(args[1])?)?
+            } else {
+                let in_seconds = std.num.parse_u32(args[0])?
+                reminders.set(key, in_seconds, std.text.join(args.slice(1, args.len()), " "))?
+            }
+        } catch {
+            rivet.Error { group, code, message } => reminders.print("$group.$code: $message"),
+            _ => reminders.print("usage: blood run reminders.client -- [@name] [<seconds> <text> | cancel <id>]"),
+        }
+    }
+}
+
+// --- Set ---
+
+fn reminders.set(key: str, in_seconds: u32, text: str)
+    needs { rivet.Actors, std.sys.Stdio }
+    fails { rivet.Error }
+{
+    // Call the actor from outside, with the same typed client an actor uses.
+    let input = reminders.Remind { text: text.clone(), in_seconds }
+    let reminder = reminders.Reminders.at(key).remind(input)?
+
+    reminders.print("ok: #${reminder.id} \"${reminder.text}\" in ${reminders.seconds(in_seconds.to_i64() * 1_000)}")
+}
+
+// --- List ---
+
+fn reminders.show_all(key: str)
+    needs { rivet.Actors, std.sys.Clock, std.sys.Stdio }
+    fails { rivet.Error }
+{
+    let all = reminders.Reminders.at(key).list()?
+    if all.is_empty() { reminders.print("no reminders yet") }
+
+    let now = rivet.now_ms()
+    for reminder in all {
+        let status = match reminder.fired_at {
+            .Some(fired_at) => "fired ${reminders.seconds(now - fired_at)} ago",
+            .None => "due in ${reminders.seconds(reminder.due_at - now)}",
+        }
+        reminders.print("#${reminder.id} ${reminder.text}    $status")
+    }
+}
+
+// --- Cancel ---
+
+fn reminders.cancel(key: str, id: i64)
+    needs { rivet.Actors, std.sys.Stdio }
+    fails { rivet.Error }
+{
+    reminders.Reminders.at(key).cancel(reminders.Cancel { id })?
+    reminders.print("ok: #$id is cancelled")
+}
+
+// --- Helpers ---
+
+fn reminders.seconds(ms: i64) -> str {
+    let seconds = std.num.max(ms, 0) / 1_000
+    if seconds == 1 { "1 second" } else { "$seconds seconds" }
+}
+
+fn reminders.print(line: str) needs { std.sys.Stdio } {
+    let _ = try std.sys.Stdio.write_out("$line\n")
+}

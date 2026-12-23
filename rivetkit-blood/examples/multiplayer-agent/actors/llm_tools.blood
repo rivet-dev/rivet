@@ -1,0 +1,152 @@
+/// `@derive(llm.Tools)`: turns a service into tools a model can call.
+namespace llm
+
+/// For `service OrderTools` this writes:
+/// - `OrderTools.all()`: a `Tool` per op, with its doc comment and a schema of its input;
+/// - `OrderTools.run(call)`: decodes the input and runs the op. A failure is a result too.
+@deriver(
+    derive_tools,
+    outputs: ["fn {T}.all", "fn {T}.run"],
+    uses: [
+        Tool, Block, Block.input, ToolResult, ToolResult.ok, tool_failed, unknown_tool,
+        rivet.Error, std.json.encode, std.Vec,
+    ],
+)
+pub trait Tools {}
+
+// --- Called by the generated code ---
+
+pub fn unknown_tool(call: Block) -> rivet.Error {
+    rivet.Error.user("unknown_tool", "there is no tool named ${call.name}")
+}
+
+pub fn tool_failed(call: Block, error: rivet.Error) -> ToolResult {
+    ToolResult.error(call, "${error.group}.${error.code}: ${error.message}")
+}
+
+// --- Schema ---
+
+priv fn refuse(field: str, move reason: str) -> std.meta.Refused {
+    std.meta.Refused { field: field.clone(), reason }
+}
+
+priv fn json_type(s: std.meta.Schema, field: std.meta.Field) -> str fails { std.meta.Refused } {
+    match std.meta.ty_node(s, field.ty) {
+        .Str => "string",
+        .Bool => "boolean",
+        .Scalar { kind: .U8 | .U16 | .U32 | .U64 | .I8 | .I16 | .I32 | .I64 } => "integer",
+        _ => fail refuse(field.name, "a tool's input can hold `str`, `bool` and whole numbers"),
+    }
+}
+
+priv fn input_schema(
+    s: std.meta.Schema, op: str, ty: std.meta.Ty,
+) -> str fails { std.meta.Refused } {
+    let .Named { def, .. } = std.meta.ty_node(s, ty) else {
+        fail refuse(op, "the input must be a struct")
+    }
+    let .Struct { fields, .. } = std.meta.def_info(s, def).shape else {
+        fail refuse(op, "the input must be a struct")
+    }
+
+    let types: Vec<str> = []
+    let names: Vec<str> = []
+    for field in fields {
+        let kind = json_type(s, field)?
+        types.push("\"${field.name}\":{\"type\":\"$kind\"}")
+        names.push("\"${field.name}\"")
+    }
+    let properties = std.text.join(types, ",")
+    let required = std.text.join(names, ",")
+    "{\"type\":\"object\",\"properties\":{$properties},\"required\":[$required]}"
+}
+
+// --- Deriver ---
+
+/// An op is `fn name(input: Struct)`, or `fn name(input: Struct, call_id: str)` to be told the id
+/// of the call. The model never sees `call_id`.
+priv fn wants_call_id(op: std.meta.OpSig) -> bool fails { std.meta.Refused } {
+    let params = op.sig.params
+    if params.len() == 1 { return false }
+    if params.len() == 2 && params[1].name == "call_id" { return true }
+    fail refuse(op.sig.name, "a tool takes one input, and `call_id: str` if it needs it")
+}
+
+priv fn build_tools(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refused } {
+    let info = std.meta.def_info(s, s.target)
+    let std.meta.DefShape.Service { ops, .. } = info.shape else {
+        fail refuse("", "only a service derives `llm.Tools`")
+    }
+    let b = std.meta.builder(s)
+    let target = s.target
+    let tool = std.meta.declared_use(s, "llm.Tool")?
+    let input_fn = std.meta.declared_use(s, "llm.Block.input")?
+    let ok_fn = std.meta.declared_use(s, "llm.ToolResult.ok")?
+    let failed_fn = std.meta.declared_use(s, "llm.tool_failed")?
+    let unknown_fn = std.meta.declared_use(s, "llm.unknown_tool")?
+    let encode = std.meta.declared_use(s, "std.json.encode")?
+
+    let call = std.meta.param(mut b, 0)
+    let tools: Vec<std.meta.Expr> = []
+    let arms: Vec<std.meta.MatchArm> = []
+    for op in ops {
+        let name = op.sig.name
+        let description = op.doc.trim()
+        if description == "" { fail refuse(name, "a tool needs a doc comment: the model reads it") }
+
+        // One entry of the list
+        let with_id = wants_call_id(op)?
+        let input_ty = op.sig.params[0].ty
+        let schema = input_schema(s, name, input_ty)?
+        tools.push(quote {
+            $tool { name: $name, description: $description, input_schema: $schema }
+        })
+
+        // One arm of `run`
+        let input = quote { $(input_fn)::<$(input_ty)>($call)? }
+        let run = if with_id {
+            quote { $target.$(name)($input, $call.id) }
+        } else {
+            quote { $target.$(name)($input) }
+        }
+        if op.sig.fails.len() > 0 { run = quote { $run? } }
+        let output_ty = op.sig.return_type
+        let body = quote { $(ok_fn)($call, $encode::<$(output_ty)>($run)) }
+        let pattern = std.meta.str_pat(mut b, name)
+        arms.push(std.meta.arm(mut b, pattern, body))
+    }
+    let wild = std.meta.wild_pat(mut b)
+    let unknown = quote { fail $(unknown_fn)($call) }
+    arms.push(std.meta.arm(mut b, wild, unknown))
+
+    let all_body = quote { [..$tools] }
+    let picked = quote { match $call.name { ..$arms } }
+    let run_body = quote { try { $picked } catch { failure => $(failed_fn)($call, failure) } }
+
+    let tool_ty = std.meta.named_ty(mut b, tool)
+    let vec = std.meta.declared_use(s, "std.Vec")?
+    let list_ty = std.meta.push_ty(mut b, std.meta.TyNode.Named { def: vec, args: [tool_ty] })
+    let call_ty = std.meta.named_ty(mut b, std.meta.declared_use(s, "llm.Block")?)
+    let result_ty = std.meta.named_ty(mut b, std.meta.declared_use(s, "llm.ToolResult")?)
+    let target_ty = std.meta.named_ty(mut b, target)
+    let call_param = std.meta.ParamSig {
+        name: "call", ty: call_ty, convention: .Read, attrs: [], refined: .None,
+    }
+    std.meta.items(b, [
+        std.meta.Item.Fn {
+            name: "${info.name}.all", params: [], return_type: list_ty,
+            needs: [], overflow: .Default, body: all_body,
+        },
+        std.meta.Item.Fn {
+            name: "${info.name}.run", params: [call_param], return_type: result_ty,
+            needs: [target_ty], overflow: .Default, body: run_body,
+        },
+    ])
+}
+
+@budget(max_steps: 4000000)
+pub fn derive_tools(s: std.meta.Schema) -> std.meta.DerivePlan {
+    try { build_tools(s)? } catch {
+        std.meta.Refused { field, reason } => std.meta.DerivePlan.Refuse { field, reason },
+    }
+}

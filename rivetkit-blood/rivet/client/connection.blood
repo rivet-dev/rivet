@@ -1,0 +1,465 @@
+/// A live connection to one actor, or a raw WebSocket to it: the calls, the events, and which task
+/// drives the socket. Every function without a [[Driver]] parameter may be called by any number of tasks
+/// at once. The socket itself is in `driver.blood`.
+namespace rivet
+
+/// A handle. `share` makes another one, and each must be released.
+priv struct Connection {
+    actor: ActorRef
+    url: http.Url
+    /// A [[ClientSocket]]: messages pass through as they are, and a lost socket is the end.
+    raw: bool = false
+    state: std.sync.Shared<std.sync.Mutex<State>>
+    /// Ends the driver's wait for the socket.
+    waker: std.sys.Waker
+}
+
+priv struct State {
+    /// Set once, when the connection is over for good.
+    end: Option<Error> = .None
+    closing: bool = false
+    /// What to tell the actor then.
+    goodbye: SocketClose = SocketClose { code: 1000, reason: "" }
+    /// How the other side closed the last socket.
+    closed: Option<SocketClose> = .None
+    /// Which of the caller's subprotocols the Engine agreed to.
+    subprotocol: Option<str> = .None
+    /// The id of the actor that accepted the connection last.
+    actor_id: Option<str> = .None
+    /// Whether the actor accepted the current socket.
+    open: bool = false
+    /// How often the actor accepted the connection: 2 after the first reconnect.
+    times_opened: u64 = 0
+    next_id: u64 = 1
+    calls: Vec<PendingCall>
+    streams: Vec<EventQueue>
+    next_stream: u64 = 0
+    /// Events that the actor was asked for on the current socket. Every new socket has to ask again.
+    asked: Vec<str> = []
+    /// Events that the actor still sends although nobody wants them any more.
+    unwanted: Vec<str> = []
+    /// Has the driver in it while nobody drives.
+    turns: std.sync.Channel<Driver>
+    /// Kept for as long as the channel, which closes when its last receiver goes.
+    next_turn: std.sync.Receiver<Driver>
+    /// Never has anything in it. It closes when the connection ends, for those who wait for that.
+    over: std.sync.Channel<bool>
+    until_over: std.sync.Receiver<bool>
+}
+
+/// A caller that waits for an answer.
+priv struct PendingCall {
+    id: u64
+    /// `None` when the caller only waits for the connection to open, and after it was sent.
+    message: Option<SocketData>
+    sent: bool = false
+    reply: std.sync.Sink<Result<str, Error>>
+}
+
+/// What one stream has not read yet. Every stream has a queue of its own, so each gets everything.
+priv struct EventQueue {
+    id: u64
+    topic: Topic
+    queue: std.sync.Channel<Item>
+    /// Kept for as long as the queue, for the same reason as `State.next_turn`.
+    reader: std.sync.Receiver<Item>
+    dropped: u64 = 0
+}
+
+@derive(std.Eq)
+priv enum Topic {
+    /// The events of this name.
+    Event(str)
+    /// The messages of a raw WebSocket, which has only this one stream.
+    Messages
+    /// How the connection is doing.
+    Changes
+}
+
+/// The stream of a raw WebSocket is its first.
+priv const MESSAGES: u64 = 0
+
+/// What waits in an [[EventQueue]].
+priv enum Item {
+    /// The arguments of an event, each as JSON.
+    Event(Vec<str>)
+    /// A message of a raw WebSocket.
+    Message(SocketData)
+    Change(ConnectionState)
+}
+
+/// Unread events per stream. Later ones are dropped, so a slow reader cannot fill the memory.
+priv const MAX_UNREAD: u64 = 1024
+
+// --- Open and close ---
+
+/// Prepares a connection. It opens as soon as something waits on it.
+priv fn new_connection(gateway: Gateway, actor: ActorRef) -> Connection needs { Web } fails { Error } {
+    let url = http.ws_parse_url(connect_url(gateway, actor)?) catch {
+        _ => fail bad_endpoint("is not a URL"),
+    }
+    open_later(url, with_shared_headers(gateway, actor), false)?
+}
+
+/// Prepares a raw WebSocket to `path`, with its queue in place from the start.
+priv fn new_raw_connection(gateway: Gateway, actor: ActorRef, path: str) -> Connection needs { Web } fails { Error } {
+    let url = http.ws_parse_url(socket_url(gateway, actor, path)?) catch {
+        _ => fail Error.new("client", "invalid_path", "a WebSocket cannot be opened on this path"),
+    }
+    let connection = open_later(url, with_shared_headers(gateway, actor), true)?
+    connection.state.with_mutex() { mut state: State => let _ = add_stream(mut state, .Messages) }
+    connection
+}
+
+priv fn open_later(url: http.Url, actor: ActorRef, raw: bool) -> Connection needs { Web } fails { Error } {
+    for (name, value) in actor.headers { check_header(name, value)? }
+    for name in actor.subprotocols {
+        if name.is_empty() || http.token_end(name, 0, name.len()) != name.len() {
+            fail Error.new("client", "invalid_subprotocol", "$name cannot be offered as a subprotocol")
+        }
+    }
+    // The driver could only repeat a request that is refused before it is sent, so try it here.
+    let _ = upgrade_request(url, actor, subprotocol(actor), [0u8; 16]) catch {
+        Broken { problem } => fail Error.new("client", "invalid_header", problem),
+    }
+    let tls = if url.scheme is .Https { Option.Some(tls_settings(url.host)?) } else { Option<tls.ClientConfig>.None }
+    let (driver, waker) = new_driver(move tls)?
+    let turns = std.sync.Channel.new<Driver>(1)
+    let next_turn = receiver_of(turns)
+    let over = std.sync.Channel.new<bool>(1)
+    let until_over = receiver_of(over)
+    let state = State {
+        calls: Vec.new_linear<PendingCall>(), streams: Vec.new_linear<EventQueue>()
+        turns: move turns, next_turn: move next_turn, over: move over, until_over: move until_over
+    }
+    put_driver(mut state, move driver)
+    Connection { actor: actor.clone(), url: url.clone(), raw, waker: move waker, state: std.sync.Shared.new_mutex<State>(move state) }
+}
+
+/// Waits until the actor accepts the connection. A refusal fails with the actor's own error.
+priv fn wait_until_open(connection: Connection, until: u64) needs { Web } fails { Error } {
+    let _ = connection.request({ _ => .None }, until, connect_timed_out(connection.actor.name))?
+}
+
+/// Tells the actor and ends every wait. A task that drives right now does it instead.
+priv fn close_connection(connection: Connection) needs { Web } {
+    let driver = connection.state.with_mutex() { mut state: State =>
+        state.closing = true
+        state.next_turn.try_recv().ok()
+    }
+    match move driver {
+        .Some(driver) => stop_driving(connection, move driver),
+        .None => connection.waker.wake(),
+    }
+}
+
+priv fn share_connection(connection: Connection) -> Connection {
+    Connection {
+        actor: connection.actor.clone(), url: connection.url.clone(), raw: connection.raw
+        state: std.sync.Shared.share(connection.state), waker: connection.waker.share()
+    }
+}
+
+priv fn release_connection(move connection: Connection) needs { std.sys.Net, std.sys.Poll } {
+    let Connection { state, waker, .. } = move connection
+    std.sys.Waker.release(move waker)
+    // The driver has to be closed outside the lock.
+    match std.sync.Shared.try_unwrap_mutex(move state) {
+        .Ok(last) => drop_state(move last),
+        .Err(shared) => std.sync.Shared.release_mutex_with(move shared) { move last => drop_state(move last) },
+    }
+}
+
+priv fn drop_state(move state: State) needs { std.sys.Net, std.sys.Poll } {
+    let State { calls, streams, turns, next_turn, over, until_over, .. } = move state
+    calls.drain_with() { move call => answer(move call, .Err(Error.new("client", "disconnected", "the connection was closed"))) }
+    streams.drain_with() { move stream => drop_queue(move stream) }
+    std.sync.Receiver.release(move until_over)
+    std.sync.Channel.release(move over)
+    std.sync.Receiver.release(move next_turn)
+    std.sync.Channel.close_drain(move turns) { move driver => drop_driver(move driver) }
+}
+
+priv fn drop_queue(move stream: EventQueue) {
+    let EventQueue { queue, reader, .. } = move stream
+    std.sync.Receiver.release(move reader)
+    std.sync.Channel.release(move queue)
+}
+
+// --- Calls ---
+
+/// Calls an action over the connection. A call made while the connection is down is sent once it is
+/// back. A call that was sent but not answered then fails with `client.connection_lost`, because the
+/// actor may or may not have run it. `caller` has the time limit.
+priv fn call_over_connection(connection: Connection, caller: ActorRef, action: str, args: Vec<str>) -> str needs { Web } fails { Error } {
+    connection.request({ id => .Some(.Text(action_message(id, action, args))) }, deadline_of(caller), timed_out(caller))?
+}
+
+/// Sends a message on a raw WebSocket. Returns once the socket took it.
+priv fn send_over_connection(connection: Connection, caller: ActorRef, data: SocketData) needs { Web } fails { Error } {
+    let _ = connection.request({ _ => .Some(data.clone()) }, deadline_of(caller), timed_out(caller))?
+}
+
+/// None by default: a connection pings the other side, so it ends by itself when the network is gone.
+priv fn deadline_of(caller: ActorRef) -> u64 needs { std.sys.Clock } { deadline_after(caller.time_limit_ms ?? 0) }
+
+/// Adds a `PendingCall` and waits for its answer. Without a message it waits for the connection to
+/// open. `late` is the error after `until`.
+@inline
+priv fn Connection.request(connection: Connection, message: |u64| -> Option<SocketData>, until: u64, late: Error) -> str
+    needs { Web }
+    fails { Error }
+{
+    let answers = std.sync.Channel.new<Result<str, Error>>(1)
+    defer std.sync.Channel.release(move answers)
+    let id = connection.state.with_mutex() { mut state: State =>
+        if state.end is .Some(error) { fail error.clone() }
+        let id = state.next_id
+        state.next_id += 1
+        state.calls.push_linear(PendingCall { id, message: message(id), reply: answers.sink() })
+        id
+    }
+    connection.waker.wake()
+    if connection.wait_for(receiver_of(answers), until) is .Some(result) { return result? }
+    connection.forget_call(id)
+    if std.tasks.scope_cancelled() { fail Error.new("client", "cancelled", "the call was not needed any more") }
+    fail late.clone()
+}
+
+priv fn connect_timed_out(actor: str) -> Error {
+    Error.new("client", "connect_timed_out", "no answer in ${CONNECT_SECONDS} seconds: is the program that hosts $actor running?")
+}
+
+priv fn Connection.forget_call(connection: Connection, id: u64) {
+    connection.state.with_mutex() { mut state: State =>
+        let at = find_call(state, id)
+        if at is .Some(at) && (try state.calls.swap_remove(at)) is .Ok(call) {
+            let PendingCall { reply, .. } = move call
+            std.sync.Sink.release(move reply)
+        }
+    }
+}
+
+priv fn find_call(state: State, id: u64) -> Option<u64> {
+    for i in 0..state.calls.len() { if state.calls[i].id == id { return .Some(i) } }
+    .None
+}
+
+priv fn answer(move call: PendingCall, move result: Result<str, Error>) {
+    let PendingCall { reply, .. } = move call
+    let _ = reply.try_send(move result)
+    std.sync.Sink.release(move reply)
+}
+
+// --- Events ---
+
+/// Starts to collect the events or changes of `topic`, and returns the number of the stream. A call
+/// answered after this one means that the actor has the subscription.
+priv fn subscribe_over_connection(connection: Connection, topic: Topic) -> u64 needs { Web } fails { Error } {
+    let stream = connection.state.with_mutex() { mut state: State =>
+        if state.end is .Some(error) { fail error.clone() }
+        add_stream(mut state, topic)
+    }
+    if topic is .Event(_) { connection.send_now() }
+    stream
+}
+
+priv fn add_stream(mut state: State, topic: Topic) -> u64 {
+    let queue = std.sync.Channel.new<Item>(MAX_UNREAD)
+    let reader = receiver_of(queue)
+    let id = state.next_stream
+    state.next_stream += 1
+    state.streams.push_linear(EventQueue { id, topic: topic.clone(), queue: move queue, reader: move reader })
+    id
+}
+
+/// Ends a stream, drops what it has not read and ends every wait for it. The actor is told once no
+/// other stream wants its events.
+priv fn unsubscribe_over_connection(connection: Connection, stream: u64) needs { Web } {
+    let unwanted = connection.state.with_mutex() { mut state: State =>
+        let topic: Topic = .Changes
+        if find_stream(state, stream) is .Some(at) && (try state.streams.swap_remove(at)) is .Ok(ended) {
+            topic = ended.topic.clone()
+            ended.queue.close()
+            drop_queue(move ended)
+        }
+        if topic is .Event(event) && !is_wanted(state, event) && state.asked.contains(event) {
+            state.asked.retain({ one => one != event })
+            state.unwanted.push(event.clone())
+            true
+        } else { false }
+    }
+    if unwanted { connection.send_now() }
+}
+
+priv fn is_wanted(state: State, event: str) -> bool {
+    for i in 0..state.streams.len() { if state.streams[i].topic is .Event(name) && name == event { return true } }
+    false
+}
+
+/// Puts something into every stream of `topic`. One that is full misses it.
+priv fn deliver(mut state: State, topic: Topic, item: Item) {
+    for i in 0..state.streams.len() {
+        if state.streams[i].topic == topic && !(state.streams[i].queue.try_send(item.clone()) is .Ok(_)) { state.streams[i].dropped += 1 }
+    }
+}
+
+/// Counts an event that was read but is of no use.
+priv fn count_dropped_event(connection: Connection, stream: u64) {
+    connection.state.with_mutex() { mut state: State =>
+        if find_stream(state, stream) is .Some(at) { state.streams[at].dropped += 1 }
+    }
+}
+
+/// How many events a stream lost.
+priv fn dropped_from_connection(connection: Connection, stream: u64) -> u64 {
+    connection.state.with_mutex() { mut state: State =>
+        if find_stream(state, stream) is .Some(at) { state.streams[at].dropped } else { 0 }
+    }
+}
+
+priv fn state_of_connection(connection: Connection) -> ConnectionState {
+    connection.state.with_mutex() { mut state: State =>
+        if state.closing || state.end is .Some(_) { .Closed } else if state.open { .Open } else { .Connecting }
+    }
+}
+
+/// Waits for the next item of a stream. `None` when the connection is over or the caller's task was
+/// cancelled. If several tasks wait for the same stream, each item goes to one.
+priv fn next_connection_event(connection: Connection, stream: u64) -> Option<Item> needs { Web } {
+    let events = connection.state.with_mutex() { mut state: State =>
+        if find_stream(state, stream) is .Some(at) { Option.Some(state.streams[at].reader.share()) } else { Option<std.sync.Receiver<Item>>.None }
+    }
+    match move events {
+        .Some(events) => connection.wait_for(move events, NEVER),
+        .None => .None,
+    }
+}
+
+priv fn find_stream(state: State, id: u64) -> Option<u64> {
+    for i in 0..state.streams.len() { if state.streams[i].id == id { return .Some(i) } }
+    .None
+}
+
+/// Waits until the connection is over, and drives it all that time.
+priv fn drive_connection(connection: Connection) needs { Web } {
+    let until_over = connection.state.with_mutex() { mut state: State => state.until_over.share() }
+    let _ = connection.wait_for(move until_over, NEVER)
+}
+
+/// What to remember of a connection that ended by itself, once every event was read. `None` before.
+priv fn remains_of(connection: Connection) -> Option<Ended> {
+    connection.state.with_mutex() { mut state: State =>
+        let .Some(error) = state.end else { return .None }
+        let dropped: Vec<(u64, u64)> = []
+        for i in 0..state.streams.len() {
+            if state.streams[i].queue.len() > 0 { return .None }
+            if state.streams[i].dropped > 0 { dropped.push((state.streams[i].id, state.streams[i].dropped)) }
+        }
+        .Some(Ended { error: error.clone(), close: state.closed.clone(), dropped, actor_id: state.actor_id.clone() })
+    }
+}
+
+// --- Waiting and driving ---
+//
+// Whoever waits drives the socket. There is no task in the background, because Blood ends every task
+// with the block that started it, while a connection outlives `connect()`:
+//
+// - Every wait goes through `wait_for`. It watches two channels: the one its own answer or event
+//   arrives on, and `State.turns`, which holds the `Driver` while nobody drives.
+// - Whoever gets the driver reads and writes the socket for everybody, until its own item is there.
+//   Then it puts the driver back, which wakes the next waiter.
+// - `State` is all the others touch. After a change they wake the driver out of its wait.
+//
+// So the socket rests while no task waits. What arrives then stays in the system's buffer. If the
+// Engine hangs up in that time, the next wait connects again. A program that wants the connection to
+// live on meanwhile runs `drive_connection` in a task of its own, which is just one more wait.
+
+/// Waits for one item, and drives the socket while nobody else does. `None` after `until`, when the
+/// sender is gone or when the caller's task is cancelled.
+priv fn Connection.wait_for<T: std.Portable>(connection: Connection, move items: std.sync.Receiver<T>, until: u64) -> Option<T>
+    needs { Web }
+{
+    let slot = std.sync.IoSlot.new()
+    let item_source = slot.chan(items)
+    let next_turn = connection.state.with_mutex() { mut state: State => state.next_turn.share() }
+    let turn_source = slot.chan(next_turn)
+    std.sync.Receiver.release(move next_turn)
+
+    let found: Option<T> = .None
+    loop {
+        let received = slot.chan_recv(item_source)
+        if received is .Err(.Closed) { break }
+        found = received.ok()
+        if found is .Some(_) { break }
+        let turn = slot.chan_recv(turn_source)
+        if move turn is .Ok(driver) {
+            while items.len() == 0 && !items.is_closed() && !is_over(until) { take_turn(connection, mut driver, until) }
+            stop_driving(connection, move driver)
+            if is_over(until) && items.len() == 0 { break }
+            continue
+        }
+        if is_over(until) { break }
+        // The limit is on another clock here.
+        let deadline = if until == NEVER { Option<u64>.None } else { Option.Some(std.sync.wait_clock_ns() + until - std.sys.Clock.now()) }
+        let _ = try { std.sync.wait_any(mut slot, [item_source.source(), turn_source.source()], deadline)?; true } catch { _ => false }
+    }
+
+    // A channel may have handed something over just as the wait ended for another reason.
+    let late = slot.remove_chan(move item_source)
+    if found is .None { found = move late }
+    if slot.remove_chan(move turn_source) is .Some(driver) { stop_driving(connection, move driver) }
+    std.sync.IoSlot.close(move slot) ?? ()
+    std.sync.Receiver.release(move items)
+    found
+}
+
+priv const NEVER: u64 = std.u64.MAX
+
+priv fn is_over(until: u64) -> bool needs { std.sys.Clock } {
+    std.tasks.scope_cancelled() || is_late(until)
+}
+
+/// Sends what is new without waiting for anything.
+priv fn Connection.send_now(connection: Connection) needs { Web } {
+    let driver = connection.state.with_mutex() { mut state: State => state.next_turn.try_recv().ok() }
+    match move driver {
+        .Some(driver) => {
+            take_turn(connection, mut driver, 0)
+            stop_driving(connection, move driver)
+        },
+        .None => connection.waker.wake(),
+    }
+}
+
+/// Lets the next task drive. If the connection was closed meanwhile, this is the last turn.
+priv fn stop_driving(connection: Connection, move driver: Driver) needs { Web } {
+    if is_closing(connection) {
+        take_turn(connection, mut driver, 0)
+        drop_driver(move driver)
+        return
+    }
+    let left = connection.state.with_mutex() { mut state: State =>
+        if state.closing {
+            Option.Some(move driver)
+        } else {
+            put_driver(mut state, move driver)
+            Option<Driver>.None
+        }
+    }
+    if move left is .Some(driver) { stop_driving(connection, move driver) }
+}
+
+/// There is one driver and room for one, so it always fits.
+priv fn put_driver(mut state: State, move driver: Driver) needs { std.sys.Net, std.sys.Poll } {
+    let sent = state.turns.try_send(move driver)
+    if move sent is .Err(.Full { item } | .Closed { item }) { drop_driver(move item) }
+}
+
+priv fn is_closing(connection: Connection) -> bool {
+    connection.state.with_mutex() { mut state: State => state.closing || state.end is .Some(_) }
+}
+
+priv fn receiver_of<T: ?Discard + std.Portable>(channel: std.sync.Channel<T>) -> std.sync.Receiver<T> {
+    channel.with_receiver() { items => items.share() }
+}

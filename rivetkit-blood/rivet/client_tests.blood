@@ -1,0 +1,319 @@
+/// Tests of the client's pure parts: what it puts on the wire and how it reads the answers.
+namespace rivet
+
+priv fn test_gateway() -> Gateway {
+    Gateway { endpoint: "http://127.0.0.1:6420/", namespace_name: "my space", token: "a&b", pool: "default" }
+}
+
+// --- URLs ---
+
+test "a URL names the actor, the namespace and the pool" {
+    let url = gateway_url(test_gateway(), ActorRef.new("chatRoom", "lobby"), "/action/join")?
+    assert url == "http://127.0.0.1:6420/gateway/chatRoom/action/join?rvt-namespace=my%20space&rvt-method=getOrCreate&rvt-pool=default&rvt-crash-policy=sleep&rvt-key=lobby"
+}
+
+test "a path keeps its own query" {
+    let url = gateway_url(test_gateway(), ActorRef.new("probe", "x"), "/request/echo?a=1")?
+    assert url.contains("/gateway/probe/request/echo?a=1&rvt-namespace=")
+}
+
+test "a connection goes to ws:// with the token in the URL" {
+    let url = connect_url(test_gateway(), ActorRef.new("probe", "x"))?
+    assert url.starts_with("ws://127.0.0.1:6420/gateway/probe/connect?")
+    assert url.ends_with("&rvt-token=a%26b")
+}
+
+test "an https endpoint goes to wss:// for connections" {
+    let gateway = Gateway { endpoint: "https://example.com", ..test_gateway() }
+    assert gateway_url(gateway, ActorRef.new("probe", "x"), "/action/a")?.starts_with("https://example.com/gateway/probe/action/a?")
+    assert connect_url(gateway, ActorRef.new("probe", "x"))?.starts_with("wss://example.com/gateway/probe/connect?")
+    let refused = try gateway_url(Gateway { endpoint: "ftp://example.com", ..test_gateway() }, ActorRef.new("probe", "x"), "/connect")
+    assert refused is .Err(error) && error.code == "invalid_endpoint"
+}
+
+test "a WebSocket path keeps its query and may lack the slash" {
+    let actor = ActorRef.new("probe", "x")
+    assert socket_url(test_gateway(), actor, "/chat?room=1")?.starts_with("ws://127.0.0.1:6420/gateway/probe/websocket/chat?room=1&rvt-namespace=")
+    assert socket_url(test_gateway(), actor, "chat")?.contains("/gateway/probe/websocket/chat?rvt-namespace=")
+}
+
+test "key parts keep apart whatever is in them" {
+    assert join_key(["tenant", "room"], ",") == "tenant,room"
+    assert join_key(["a,b", "", "c\\d"], ",") == "a\\,b,\\0,c\\\\d"
+    let url = gateway_url(test_gateway(), ActorRef.from_parts("probe", ["a,b", ""]), "/connect")?
+    assert url.ends_with("&rvt-key=a%5C%2Cb%2C%5C0")
+    let without = gateway_url(test_gateway(), ActorRef.from_parts("probe", []), "/connect")?
+    assert !without.contains("rvt-key")
+}
+
+test "an existing actor is not created, and an id needs no key" {
+    let actor = ActorRef.new("probe", "x").with_input("{\"n\":1}")
+    let url = gateway_url(test_gateway(), actor.existing(), "/connect")?
+    assert url.ends_with("/gateway/probe/connect?rvt-namespace=my%20space&rvt-method=get&rvt-key=x")
+    assert gateway_url(test_gateway(), ActorRef.with_id("probe", "abc123"), "/action/log")? == "http://127.0.0.1:6420/gateway/abc123/action/log?rvt-namespace=my%20space"
+}
+
+test "URLs for other clients have the token" {
+    let actor = ActorRef.new("probe", "x")
+    assert shared_url(test_gateway(), actor, "echo?a=1", false)?.ends_with("&rvt-key=x&rvt-token=a%26b")
+    assert shared_url(test_gateway(), actor, "/echo?a=1", false)?.contains("/gateway/probe/request/echo?a=1&")
+    assert shared_url(test_gateway(), actor, "/chat", true)?.starts_with("ws://127.0.0.1:6420/gateway/probe/websocket/chat?")
+}
+
+test "creating an actor names its key with slashes and its input in base64" {
+    let actor = ActorRef.from_parts("probe", ["a/b", "", "c,d"]).with_input("{\"n\":1}")
+    assert create_body(test_gateway(), actor)? == "{\"name\":\"probe\",\"key\":\"a\\\\/b/\\\\0/c,d\",\"pool\":\"default\",\"input\":\"oWFuAQ==\"}"
+    assert create_body(test_gateway(), ActorRef.from_parts("probe", []))?.contains("\"key\":\"/\"")
+    assert created_id(bytes_of("{\"actor\":{\"actor_id\":\"abc\"},\"created\":true}"))? == "abc"
+    assert first_id(bytes_of("{\"actors\":[{\"actor_id\":\"abc\"}]}"))? == "abc"
+    assert (try first_id(bytes_of("{\"actors\":[]}"))) is .Err(error) && error.group == "actor" && error.code == "not_found"
+}
+
+test "an actor can have its own pool and region" {
+    let actor = ActorRef.new("probe", "x").with_pool("big one").with_region("eu")
+    let url = gateway_url(test_gateway(), actor, "/connect")?
+    assert url.contains("&rvt-pool=big%20one&") && url.ends_with("&rvt-region=eu")
+    assert create_body(test_gateway(), actor)?.contains("\"pool\":\"big one\",\"datacenter\":\"eu\"")
+    // Only what creates an actor may say where.
+    let existing = gateway_url(test_gateway(), actor.existing(), "/connect")?
+    assert !existing.contains("rvt-pool") && !existing.contains("rvt-region")
+}
+
+test "HTTP requests have five minutes, unless the caller sets a limit or none" {
+    let actor = ActorRef.new("probe", "x")
+    assert http_limit_ms(actor) == 300_000 && http_limit_ms(actor.with_time_limit(500)) == 500 && http_limit_ms(actor.with_time_limit(0)) == 0
+}
+
+test "a create input has to fit into the URL" {
+    // CBOR has two bytes more here: the length of the text.
+    let actor = ActorRef.new("probe", "x").with_input("\"${"a".repeat(98)}\"")
+    assert (try gateway_url(Gateway { max_input_bytes: 100, ..test_gateway() }, actor, "/connect")) is .Ok(_)
+    let refused = try gateway_url(Gateway { max_input_bytes: 99, ..test_gateway() }, actor, "/connect")
+    assert refused is .Err(error) && error.code == "input_too_large"
+    assert create_body(Gateway { max_input_bytes: 99, ..test_gateway() }, actor)?.contains("input")
+}
+
+// --- Endpoints ---
+
+test "an endpoint can send its clients to another gateway" {
+    let told = advertised_gateway(test_gateway(), bytes_of("{\"clientEndpoint\":\"https://example.com\",\"clientNamespace\":\"prod\",\"clientToken\":\"t\"}"))?
+    assert told.endpoint == "https://example.com" && told.namespace_name == "prod" && told.token == "t" && told.pool == "default"
+    // The Engine itself names none.
+    let same = advertised_gateway(test_gateway(), bytes_of("{\"runtime\":\"engine\",\"clientEndpoint\":null}"))?
+    assert same.endpoint == test_gateway().endpoint && same.namespace_name == "my space" && same.token == "a&b"
+}
+
+test "an endpoint can carry the namespace and the token" {
+    let gateway = gateway_from("https://my%20space:a%26b@example.com:8443/", .None, .None, .None)
+    assert gateway.endpoint == "https://example.com:8443" && gateway.namespace_name == "my space" && gateway.token == "a&b"
+    assert gateway_url(gateway, ActorRef.new("probe", "x"), "/connect")?.starts_with("https://example.com:8443/gateway/probe/connect?rvt-namespace=my%20space&")
+    let only_namespace = gateway_from("https://prod@example.com", .None, .Some("secret"), .Some("chat"))
+    assert only_namespace.namespace_name == "prod" && only_namespace.token == "secret" && only_namespace.pool == "chat"
+}
+
+test "a namespace or token that is given twice is an error, without showing the token" {
+    for (endpoint, name, token) in [
+        ("https://prod:hunter2@example.com", Option.Some("other"), Option<str>.None),
+        ("https://prod:hunter2@example.com", Option<str>.None, Option.Some("other")),
+        ("https://:hunter2@example.com", Option<str>.None, Option<str>.None),
+        ("https://prod:hunter2@", Option<str>.None, Option<str>.None),
+        ("prod:hunter2@example.com", Option<str>.None, Option<str>.None),
+        ("https://prod:hunter2@example.com?a=1", Option<str>.None, Option<str>.None),
+        ("https://prod:hunter2/3@example.com", Option<str>.None, Option<str>.None),
+    ] {
+        let refused = try gateway_url(gateway_from(endpoint, name, token, .None), ActorRef.new("probe", "x"), "/connect")
+        assert refused is .Err(error) && error.code == "invalid_endpoint"
+            && !error.message.contains("hunter2") && !error.metadata.contains("hunter2")
+    }
+}
+
+test "only an Engine on this machine gets the token `default`" {
+    for local in ["http://localhost:6420", "http://127.0.0.1:6420", "http://127.8.0.1", "http://[::1]:6420", "http://0.0.0.0:6420/"] {
+        assert gateway_from(local, .None, .None, .None).token == "default"
+    }
+    for remote in ["https://example.com", "https://localhost.example.com", "https://127.example.com", "http://10.0.0.1:6420"] {
+        assert gateway_from(remote, .None, .None, .None).token == ""
+    }
+    assert gateway_from("http://localhost:6420", .None, .Some(""), .None).token == ""
+}
+
+// --- Params and input ---
+
+test "params are ASCII in a header" {
+    assert ascii_json("{\"name\":\"ada\"}") == "{\"name\":\"ada\"}"
+    assert ascii_json("\"Zoë 🦀\"") == "\"Zo\\u00eb \\ud83e\\udd80\""
+}
+
+test "params travel in the subprotocol of a connection" {
+    let actor = ActorRef.new("probe", "x")
+    assert subprotocol(actor) == "rivet"
+    assert subprotocol(actor.with_params("{\"n\":1}")) == "rivet_conn_params.%7B%22n%22%3A1%7D"
+}
+
+test "the create input is CBOR in base64url" {
+    // a1 61 6e 01 is the CBOR map {"n": 1}.
+    assert encode_create_input("{\"n\":1}", .UrlNoPad)? == "oWFuAQ"
+    let url = gateway_url(test_gateway(), ActorRef.new("probe", "x").with_input("{\"n\":1}"), "/connect")?
+    assert url.ends_with("&rvt-input=oWFuAQ")
+    // Too large for a signed number, and for a float to be exact.
+    assert encode_create_input("18446744073709551615", .Standard)? == "G///////////"
+    let refused = try encode_create_input("{", .UrlNoPad)
+    assert refused is .Err(error) && error.code == "invalid_input"
+}
+
+test "headers and subprotocols go into the handshake" {
+    let url = http.ws_parse_url("ws://127.0.0.1:6420/x?rvt-token=hunter2")?
+    let actor = ActorRef { subprotocols: ["chat.v2", "chat.v1"], ..ActorRef.new("probe", "x").with_header("x-trace", "7") }
+    let request = text_of(upgrade_request(url, actor, "rivet", [0u8; 16])?.tx_view().to_vec())
+    assert request.contains("\r\nx-trace: 7\r\n") && request.contains("\r\nSec-WebSocket-Protocol: rivet, chat.v2, chat.v1\r\n")
+    let refused = try upgrade_request(url, actor.with_header("x-bad", "a\r\nb"), "rivet", [0u8; 16])
+    assert refused is .Err(Broken { problem }) && !problem.contains("hunter2")
+}
+
+// --- Messages ---
+
+test "a call without an input has no arguments" {
+    assert action_body([]) == "{\"args\":[]}"
+    assert single_argument("null").is_empty() && single_argument("[1,2]") == ["[1,2]"]
+    assert action_message(7, "join", ["{\"name\":\"ada\"}"])
+        == "{\"body\":{\"tag\":\"ActionRequest\",\"val\":{\"id\":7,\"name\":\"join\",\"args\":[{\"name\":\"ada\"}]}}}"
+    assert subscribe_message("said", true) == "{\"body\":{\"tag\":\"SubscriptionRequest\",\"val\":{\"eventName\":\"said\",\"subscribe\":true}}}"
+    assert subscribe_message("said", false).ends_with("\"subscribe\":false}}}")
+}
+
+test "an action can have any number of arguments" {
+    let args: Vec<str> = []
+    for (one, body) in [("1", "[1]"), ("null", "[1,null]"), ("{\"a\":[2]}", "[1,null,{\"a\":[2]}]")] {
+        args.push(one.clone())
+        assert action_body(args) == "{\"args\":$body}"
+        assert action_message(7, "add", args) == "{\"body\":{\"tag\":\"ActionRequest\",\"val\":{\"id\":7,\"name\":\"add\",\"args\":$body}}}"
+    }
+}
+
+/// Answers with what it was asked.
+priv layer OnlySend: Actors {
+    fn send(actor: ActorRef, action: str, json: str) -> str fails { Error } { "[${std.json.encode(action)},$json]" }
+}
+
+test "a stand-in that only has `send` gets calls with up to one argument" {
+    provide { OnlySend } {
+        let actor = ActorRef.new("probe", "x")
+        assert Actors.send_args(actor, "log", [])? == "[\"log\",null]"
+        assert actor.call<Vec<str>>("say", ["\"hi\""])? == ["say", "hi"]
+        assert (try actor.call<Vec<str>>("add", ["1", "2"])) is .Err(error) && error.code == "unsupported"
+        assert (try actor.call<i64>("log", [])) is .Err(error) && error.code == "invalid_output"
+    }
+}
+
+test "headers of the gateway go along, unless the actor has its own" {
+    let gateway = Gateway { headers: [("X-Trace", "all"), ("X-Team", "red"), ("Host", "elsewhere")], ..test_gateway() }
+    let actor = with_shared_headers(gateway, ActorRef.new("probe", "x").with_header("x-trace", "one"))
+    assert actor.headers == [("x-trace", "one"), ("X-Team", "red")]
+    let url = http.ws_parse_url("ws://127.0.0.1:6420/x")?
+    let sent = Request { headers: [("x-team", "blue")], ..Request.get("/x") }
+    let request = text_of(request_bytes(gateway, ActorRef.new("probe", "x"), sent, url)?)
+    assert request.contains("\r\nx-team: blue\r\n") && request.contains("\r\nX-Trace: all\r\n") && !request.contains("red") && !request.contains("elsewhere")
+}
+
+test "an answer names its call as a number or a big integer" {
+    for id in ["7", "[\"$$BigInt\",\"7\"]"] {
+        let message = "{\"body\":{\"tag\":\"ActionResponse\",\"val\":{\"id\":$id,\"output\":{\"count\":3}}}}"
+        assert read_message(bytes_of(message))? is .Reply { id: 7, result: .Ok(json) } && json == "{\"count\":3}"
+    }
+}
+
+test "an error answers a call or refuses the connection" {
+    let to_call = "{\"body\":{\"tag\":\"Error\",\"val\":{\"group\":\"user\",\"code\":\"full\",\"message\":\"no room\",\"actionId\":[\"$$BigInt\",\"9\"]}}}"
+    assert read_message(bytes_of(to_call))? is .Reply { id: 9, result: .Err(error) } && error.code == "full"
+    let to_all = "{\"body\":{\"tag\":\"Error\",\"val\":{\"group\":\"user\",\"code\":\"banned\",\"message\":\"go\",\"actionId\":null}}}"
+    assert read_message(bytes_of(to_all))? is .Refused { error } && error.message == "go"
+}
+
+test "an error keeps its metadata" {
+    let details = "{\"group\":\"user\",\"code\":\"out_of_stock\",\"message\":\"nothing left\",\"metadata\":{\"item\":\"coffee\",\"left\":0}"
+    assert reported_error(bytes_of("$details}")) is .Some(error) && error.metadata == "{\"item\":\"coffee\",\"left\":0}"
+    let answer = read_message(bytes_of("{\"body\":{\"tag\":\"Error\",\"val\":$details,\"actionId\":3}}}"))?
+    assert answer is .Reply { id: 3, result: .Err(error) } && error.code == "out_of_stock" && error.metadata == "{\"item\":\"coffee\",\"left\":0}"
+    assert reported_error(bytes_of("{\"group\":\"user\",\"code\":\"a\",\"metadata\":null}")) is .Some(error) && error.metadata == ""
+    let busy = "{\"group\":\"guard\",\"code\":\"service_unavailable\",\"message\":\"busy\",\"metadata\":{\"reason\":\"a\",\"retry_after_ms\":250}}"
+    assert reported_error(bytes_of(busy)) is .Some(error) && error.metadata.contains("\"retry_after_ms\":250")
+}
+
+test "an event has a name and any number of arguments" {
+    let full = "{\"body\":{\"tag\":\"Event\",\"val\":{\"name\":\"said\",\"args\":[{\"text\":\"hi\"}]}}}"
+    assert read_message(bytes_of(full))? is .Event { name, args } && name == "said" && args == ["{\"text\":\"hi\"}"]
+    let empty = "{\"body\":{\"tag\":\"Event\",\"val\":{\"name\":\"tick\",\"args\":[]}}}"
+    assert read_message(bytes_of(empty))? is .Event { args, .. } && args.is_empty()
+    let several = "{\"body\":{\"tag\":\"Event\",\"val\":{\"name\":\"moved\",\"args\":[3,[\"$$BigInt\",\"4\"],{\"by\":\"ada\"}]}}}"
+    assert read_message(bytes_of(several))? is .Event { args, .. } && args == ["3", "[\"$$BigInt\",\"4\"]", "{\"by\":\"ada\"}"]
+    // Not a list: the other clients read this as one argument.
+    let bare = "{\"body\":{\"tag\":\"Event\",\"val\":{\"name\":\"moved\",\"args\":{\"by\":\"ada\"}}}}"
+    assert read_message(bytes_of(bare))? is .Event { args, .. } && args == ["{\"by\":\"ada\"}"]
+}
+
+// --- Values from TypeScript ---
+
+@derive(std.Json, std.Eq)
+priv struct FromTypeScript { count: u64, data: Vec<u8>, tags: Vec<str>, note: Option<str> }
+
+test "big integers, bytes, sets and undefined decode into typed fields" {
+    let sent = "{\"count\":[\"$$BigInt\",\"9007199254740993\"],\"data\":[\"$$Uint8Array\",\"AAH/\"],\"tags\":[\"$$Set\",[\"a\",\"b\"]],\"note\":[\"$$Undefined\",0]}"
+    let wanted = FromTypeScript { count: 9_007_199_254_740_993, data: [0, 1, 255], tags: ["a", "b"], note: .None }
+    let body = "{\"output\":$sent}"
+    assert Actors.output<FromTypeScript>(output_of(bytes_of(body))?, "read")? == wanted
+    let reply = "{\"body\":{\"tag\":\"ActionResponse\",\"val\":{\"id\":7,\"output\":$sent}}}"
+    assert read_message(bytes_of(reply))? is .Reply { result: .Ok(json), .. } && Actors.output<FromTypeScript>(json, "read")? == wanted
+    let event = "{\"body\":{\"tag\":\"Event\",\"val\":{\"name\":\"said\",\"args\":[$sent]}}}"
+    assert read_message(bytes_of(event))? is .Event { args, .. } && Actors.output<FromTypeScript>(args[0], "read")? == wanted
+}
+
+/// Every way in which a value can arrive: the output of a call over HTTP and over a connection, and an event.
+priv fn every_way(sent: str) -> Vec<str> fails { std.json.Bad, Error } {
+    let ways: Vec<str> = [output_of(bytes_of("{\"output\":$sent}"))?]
+    if read_message(bytes_of("{\"body\":{\"tag\":\"ActionResponse\",\"val\":{\"id\":7,\"output\":$sent}}}"))? is .Reply { result: .Ok(json), .. } { ways.push(json.clone()) }
+    if read_message(bytes_of("{\"body\":{\"tag\":\"Event\",\"val\":{\"name\":\"said\",\"args\":[$sent]}}}"))? is .Event { args, .. } { ways.push(args[0].clone()) }
+    ways
+}
+
+test "texts of an actor that look like a pair stay as they are" {
+    for sent in ["[\"$$Undefined\",\"x\"]", "[\"$$$$a\",\"b\"]", "[\"$$BigInt\",\"7\"]", "[\"$$Uint8Array\",\"AAH/\"]"] {
+        let wanted = std.json.decode<Vec<str>>(sent)?
+        assert every_way(sent)? == [sent.clone(), sent.clone(), sent.clone()]
+        for json in every_way(sent)? { assert Actors.output<Vec<str>>(json, "read")? == wanted }
+    }
+}
+
+test "bytes and sets from TypeScript decode where a list is expected" {
+    for json in every_way("[\"$$Uint8Array\",\"AAH/\"]")? { assert Actors.output<Vec<u8>>(json, "read")? == [0, 1, 255] }
+    // The list in a set is not a pair, whatever it starts with.
+    for json in every_way("[\"$$Set\",[\"$$Undefined\",\"x\"]]")? { assert Actors.output<Vec<str>>(json, "read")? == ["$$Undefined", "x"] }
+    assert (try Actors.output<Vec<u8>>("[\"$$Uint8Array\",\"?\"]", "read")) is .Err(error) && error.code == "invalid_output"
+}
+
+test "a pair at the top or nested in lists is decoded too" {
+    assert plain_json("[\"$$BigInt\",\"-7\"]") == "-7"
+    assert plain_json("[\"$$ArrayBuffer\",\"AQI=\"]") == "[1,2]"
+    assert plain_json("[\"$$Uint8Array\",\"\"]") == "[]"
+    assert plain_json("[[\"$$BigInt\",\"1\"],[\"$$Set\",[[\"$$BigInt\",\"2\"]]]]") == "[1,[2]]"
+}
+
+test "arrays that only look like a pair stay as they are" {
+    for json in ["[\"$$BigInt\",\"seven\"]", "[\"$$BigInt\"]", "[\"$$other\",1]", "[\"$$Uint8Array\",\"?\"]", "[\"price\",\"$$5\"]", "{\"n\":1.50}"] {
+        assert plain_json(json) == json
+    }
+    assert plain_json("[\"$$$$BigInt\",\"7\"]") == "[\"$$BigInt\",\"7\"]"
+}
+
+// --- Retries ---
+
+test "retries wait 1 second, then twice as long each time, up to 30" {
+    assert [retry_delay(n) / SECOND for n in [0u64, 1u64, 2u64, 3u64, 4u64, 5u64, 6u64, 100u64]] == [0, 1, 2, 4, 8, 16, 30, 30]
+}
+
+test "a destroyed actor and a bad token end the connection, a restart does not" {
+    let error_for = close_error(.Clean(.Status { code: 1011, reason: "actor.destroyed#abc" }))
+    assert error_for.group == "actor" && error_for.code == "destroyed" && is_final(error_for)
+    assert is_final(close_error(.Clean(.Status { code: 1008, reason: "auth.invalid_token" })))
+    assert !is_final(close_error(.Clean(.Status { code: 1011, reason: "guard.websocket_closed" })))
+    assert !is_final(close_error(.Abnormal))
+}

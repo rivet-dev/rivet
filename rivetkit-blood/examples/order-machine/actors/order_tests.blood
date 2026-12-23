@@ -1,0 +1,55 @@
+/// The order actor on the wire, with an empty database and no Engine.
+namespace order
+
+layer NoRows: rivet.Sql {
+    fn run(query: rivet.Query) -> str fails { rivet.Error } {
+        if query.statement().contains("COUNT(*)") { "[{\"n\":0}]" } else { "[]" }
+    }
+}
+
+layer Quiet: rivet.Events {
+    fn send(name: str, json: str) fails { rivet.Error } {}
+}
+
+/// Accepts only the payment timer.
+layer OnlyTheTimer: rivet.Schedule {
+    fn add(when: rivet.When, action: str, json: str) -> str fails { rivet.Error } {
+        let expected = action == "paymentTimer" && when is .After { ms: 30_000 }
+        if !expected { fail rivet.Error.new("test", "unexpected_schedule", action) }
+        "timer-1"
+    }
+}
+
+/// What a caller of `order` gets back: the reply's JSON, or the error.
+priv fn wire(action: str, json: str) -> str needs { rivet.App } {
+    answer(rivet.Call.new("order", action, json))
+}
+
+priv fn answer(call: rivet.Call) -> str needs { rivet.App } {
+    try {
+        rivet.App.handle(call)?.text()
+    } catch {
+        rivet.Error { group, code, message } => "$group.$code: $message",
+    }
+}
+
+test "the wire names and error codes the page uses" {
+    provide {
+        NoRows, Quiet, OnlyTheTimer, std.sys.Clock.Fixed,
+        OrderLive, rivet.App.Empty, OrderActor.Host(config()),
+    } {
+        let nothing = wire("get", "null")
+        assert nothing.starts_with("{\"item\":null,\"phase\":{\"name\":\"not_placed\"}")
+        assert nothing.ends_with("\"history\":[],\"refunds\":0}")
+
+        assert wire("place", "{\"item\":\"lamp\"}") == nothing
+
+        // Only the order's own schedule runs the timer
+        let outside = wire("paymentTimer", "null")
+        assert outside == "actor.action_not_found: order has no action named paymentTimer"
+        assert answer(rivet.Call.from_schedule("order", "paymentTimer", "null")) == nothing
+
+        let refused = wire("ship", "{\"tracking\":\"T1\"}")
+        assert refused == "user.not_allowed: an order that is not placed yet cannot be shipped"
+    }
+}

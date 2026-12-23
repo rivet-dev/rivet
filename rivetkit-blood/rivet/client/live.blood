@@ -1,0 +1,458 @@
+/// The layer behind [[Actors]] for programs, and what it shares with the one for actors in
+/// `native/client.blood`: which gateway they use is the only difference. It owns the table of open
+/// connections. Any task may call these functions.
+namespace rivet
+
+// --- Layers ---
+
+/// What the client needs from its surroundings.
+priv bundle Web = {
+    std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup, std.tasks.Tasks,
+}
+
+/// The real network.
+priv bundle Internet = {
+    std.sys.Net.Live, std.sys.Dns.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.TlsRoots.Live, http.DnsLookup,
+}
+
+/// What `Client` runs on, plus the terminal and tasks.
+pub bundle Network = { Internet, std.sys.Clock.Live, std.sys.SystemStdio, std.tasks.PoolTasks }
+
+/// For programs that are not actors themselves:
+/// `provide { rivet.Network, rivet.Client(rivet.Gateway.from_env()) } { Counter.at(key)... }`.
+/// Connections close when the block ends.
+pub layer Client(gateway: Gateway): Actors needs { Web } {
+    let open: OpenConnections = no_connections()
+    defer close_all(move open)
+
+    fn send(actor: ActorRef, action: str, json: str) -> str fails { Error } { send_to(gateway, open, actor, action, single_argument(json))? }
+    fn send_args(actor: ActorRef, action: str, args: Vec<str>) -> str fails { Error } { send_to(gateway, open, actor, action, args)? }
+    fn create(actor: ActorRef) -> ActorRef fails { Error } { create_actor(gateway, open, actor)? }
+    fn resolve(actor: ActorRef) -> str fails { Error } { resolve_actor(gateway, open, actor)? }
+    fn url(actor: ActorRef, path: str, websocket: bool) -> str fails { Error } { url_of(gateway, open, actor, path, websocket)? }
+    fn connect(actor: ActorRef) -> ActorRef fails { Error } { connect_to(gateway, open, actor)? }
+    fn subscribe(actor: ActorRef, event: str) -> u64 fails { Error } { subscribe_to(open, actor, .Event(event.clone()))? }
+    fn next_event(actor: ActorRef, stream: u64) -> Option<str> { event_from(open, actor, stream) }
+    fn next_event_args(actor: ActorRef, stream: u64) -> Option<Vec<str>> { event_args_from(open, actor, stream) }
+    fn unsubscribe(actor: ActorRef, stream: u64) { unsubscribe_from(open, actor, stream) }
+    fn dropped_events(actor: ActorRef, stream: u64) -> u64 { dropped_from(open, actor, stream) }
+    fn count_dropped(actor: ActorRef, stream: u64) { count_dropped_of(open, actor, stream) }
+    fn connection_state(actor: ActorRef) -> ConnectionState { state_of(open, actor) }
+    fn watch_connection(actor: ActorRef) -> u64 fails { Error } { subscribe_to(open, actor, .Changes)? }
+    fn next_change(actor: ActorRef, stream: u64) -> Option<ConnectionState> { change_from(open, actor, stream) }
+    fn connected_actor(actor: ActorRef) -> Option<str> { actor_id_of(open, actor) }
+    fn drive(actor: ActorRef) { drive_from(open, actor) }
+    fn connection_error(actor: ActorRef) -> Option<Error> { reason_of(open, actor) }
+    fn disconnect(actor: ActorRef) { close_open(open, actor.connection) }
+    fn fetch(actor: ActorRef, request: Request) -> Response fails { Error } { fetch_from(gateway, open, actor, request)? }
+    fn open_response(actor: ActorRef, request: Request) -> (Response, u64) fails { Error } { open_response_to(gateway, open, actor, request)? }
+    fn next_piece(id: u64) -> Option<Vec<u8>> fails { Error } { next_piece_from(open, id)? }
+    fn close_response(id: u64) { close_open(open, id) }
+    fn open_socket(actor: ActorRef, path: str) -> ActorRef fails { Error } { open_socket_to(gateway, open, actor, path)? }
+    fn send_message(actor: ActorRef, data: SocketData) fails { Error } { send_message_to(open, actor, data)? }
+    fn next_message(actor: ActorRef) -> Option<SocketData> { message_from(open, actor) }
+    fn close_socket(actor: ActorRef, code: u16, reason: str) fails { Error } { close_socket_of(open, actor, code, reason)? }
+    fn socket_close(actor: ActorRef) -> Option<SocketClose> { close_of(open, actor) }
+    fn socket_subprotocol(actor: ActorRef) -> Option<str> { subprotocol_of(open, actor) }
+}
+
+// --- What is open ---
+
+/// The connections and streamed responses of a layer. An [[ActorRef]] and a [[ResponseStream]] only have
+/// a number, so that they stay plain data.
+priv struct OpenConnections {
+    table: std.sync.Shared<std.sync.Mutex<Vec<TableEntry>>>
+    ended: std.sync.Shared<std.sync.Mutex<Map<u64, Ended>>>
+    /// What the endpoint answered to the metadata lookup.
+    advertised: std.sync.Shared<std.sync.Mutex<Option<Gateway>>>
+}
+
+/// Entries are in the order of their ids, which only grow.
+priv struct TableEntry { id: u64, item: OpenItem }
+
+priv enum OpenItem {
+    Connection { connection: Connection }
+    Body { body: BodyStream }
+}
+
+/// What is left of a connection or response that ended by itself. It answers what callers ask later.
+priv struct Ended { error: Error, close: Option<SocketClose> = .None, dropped: Vec<(u64, u64)> = [], actor_id: Option<str> = .None }
+
+/// An actor can open connections for as long as it runs, so the oldest are forgotten.
+priv const MAX_ENDED: u64 = 1024
+
+priv fn no_connections() -> OpenConnections {
+    OpenConnections {
+        table: std.sync.Shared.new_mutex<Vec<TableEntry>>(Vec.new_linear<TableEntry>())
+        ended: std.sync.Shared.new_mutex<Map<u64, Ended>>(Map.new<u64, Ended>())
+        advertised: std.sync.Shared.new_mutex<Option<Gateway>>(.None)
+    }
+}
+
+/// Ids are never used twice, not even by another layer.
+priv fn add_open(open: OpenConnections, move item: OpenItem) -> u64 {
+    open.table.with_mutex() { mut entries: Vec<TableEntry> =>
+        let id = std.sync.next_unique_id()
+        entries.push_linear(TableEntry { id, item: move item })
+        id
+    }
+}
+
+priv fn OpenConnections.take(open: OpenConnections, id: u64, end: Option<Ended>) -> Option<OpenItem> {
+    let entry = open.table.with_mutex() { mut entries: Vec<TableEntry> =>
+        if place_of(entries, id) is .Some(at) {
+            if end is .Some(end) { remember_end(open, id, end) }
+            (try entries.remove(at)).ok()
+        } else { Option<TableEntry>.None }
+    }
+    match move entry {
+        .Some(entry) => {
+            let TableEntry { item, .. } = move entry
+            .Some(move item)
+        },
+        .None => .None,
+    }
+}
+
+priv fn place_of(entries: Vec<TableEntry>, id: u64) -> Option<u64> {
+    let (low, high) = (0u64, entries.len())
+    while low < high {
+        let middle = (low + high) / 2
+        if entries[middle].id < id { low = middle + 1 } else { high = middle }
+    }
+    if low < entries.len() && entries[low].id == id { .Some(low) } else { .None }
+}
+
+/// Another handle to the connection, which the caller gives back with `done_with`. Fails with what ended
+/// the connection.
+priv fn OpenConnections.get(open: OpenConnections, id: u64) -> Connection fails { Error } {
+    let found = open.table.with_mutex() { mut entries: Vec<TableEntry> =>
+        if place_of(entries, id) is .Some(at) && entries[at].item is .Connection { connection } { Option.Some(share_connection(connection)) }
+        else { Option<Connection>.None }
+    }
+    match move found {
+        .Some(connection) => move connection,
+        .None => fail if open.ended_of(id) is .Some(ended) { ended.error.clone() } else { disconnected() },
+    }
+}
+
+priv fn OpenConnections.get_body(open: OpenConnections, id: u64) -> Option<BodyStream> {
+    open.table.with_mutex() { mut entries: Vec<TableEntry> =>
+        if place_of(entries, id) is .Some(at) && entries[at].item is .Body { body } { Option.Some(share_body(body)) }
+        else { Option<BodyStream>.None }
+    }
+}
+
+priv fn OpenConnections.ended_of(open: OpenConnections, id: u64) -> Option<Ended> {
+    open.ended.with_mutex() { mut ended: Map<u64, Ended> => ended.lookup(id) }
+}
+
+priv fn remember_end(open: OpenConnections, id: u64, what: Ended) {
+    open.ended.with_mutex() { mut ended: Map<u64, Ended> =>
+        if ended.len() >= MAX_ENDED {
+            let oldest = ended.keys_view()[0]
+            let _ = ended.shift_remove(oldest)
+        }
+        ended.insert(id, what.clone())
+    }
+}
+
+/// Gives a handle back. A connection that ended by itself leaves the table once its events are read.
+priv fn done_with(open: OpenConnections, id: u64, move connection: Connection) needs { Web } {
+    if remains_of(connection) is .Some(remains) {
+        // What is not in the table any more did not end by itself: the program closed it.
+        if open.take(id, .Some(remains)) is .Some(item) { close_item(move item) }
+    }
+    release_connection(move connection)
+}
+
+/// Closes what has this id, if it is still open.
+priv fn close_open(open: OpenConnections, id: u64) needs { Web } {
+    if open.take(id, .None) is .Some(item) { close_item(move item) }
+}
+
+priv fn close_item(move item: OpenItem) needs { Web } {
+    match move item {
+        .Connection { connection } => {
+            close_connection(connection)
+            release_connection(move connection)
+        },
+        .Body { body } => {
+            close_body(body)
+            release_body(move body)
+        },
+    }
+}
+
+priv fn close_all(move open: OpenConnections) needs { Web } {
+    let OpenConnections { table, ended, advertised } = move open
+    std.sync.Shared.release_mutex_with(move table) { move entries =>
+        entries.drain_with() { move entry =>
+            let TableEntry { item, .. } = move entry
+            close_item(move item)
+        }
+    }
+    std.sync.Shared.release_mutex_with(move ended) { move _ => }
+    std.sync.Shared.release_mutex_with(move advertised) { move _ => }
+}
+
+// --- The gateway in use ---
+
+/// The gateway that the endpoint wants its clients to use. It is asked once. After a failure the next
+/// call asks again.
+priv fn open_gateway(gateway: Gateway, open: OpenConnections, actor: ActorRef, until: u64) -> Gateway needs { Web } fails { LookupFailed } {
+    if !gateway.metadata_lookup { return gateway.clone() }
+    if open.advertised.with_mutex({ mut known: Option<Gateway> => known.clone() }) is .Some(known) { return known.clone() }
+    let found = look_up_gateway(gateway, actor, until)?
+    open.advertised.with_mutex() { mut known: Option<Gateway> => known = .Some(found.clone()) }
+    found
+}
+
+/// The same for HTTP requests, which report every problem below HTTP as `client.request_failed`.
+priv fn known_gateway(gateway: Gateway, open: OpenConnections, actor: ActorRef, until: u64) -> Gateway needs { Web } fails { Error } {
+    open_gateway(gateway, open, actor, until) catch { LookupFailed { error, .. } => fail plain_failure(error) }
+}
+
+priv fn plain_failure(error: Error) -> Error { if error.code == "tls_failed" { request_failed(error.message) } else { error.clone() } }
+
+/// The same for connections, which keep trying while the endpoint is down. Fails with the last answer.
+priv fn patient_gateway(gateway: Gateway, open: OpenConnections, actor: ActorRef, until: u64) -> Gateway needs { Web } fails { Error } {
+    let failures: u64 = 0
+    let problem = connect_timed_out(actor.name)
+    loop {
+        let found = try open_gateway(gateway, open, actor, until)
+        match found {
+            .Ok(known) => return known.clone(),
+            .Err(LookupFailed { error, may_pass }) => {
+                if !may_pass { fail error.clone() }
+                // A try that was cut short here says less than the one before.
+                if !is_late(until) { problem = error.clone() }
+            },
+        }
+        failures += 1
+        if std.sys.Clock.now() + retry_delay(failures) >= until { fail problem }
+        std.time.sleep(std.time.nanos(retry_delay(failures)))
+        if std.tasks.scope_cancelled() { fail Error.new("client", "cancelled", "the call was not needed any more") }
+    }
+}
+
+// --- Actors ---
+
+/// How long `connect` waits. The Engine holds a connection until a server is there to take it, so
+/// without a limit a missing server would look like a hang.
+priv const CONNECT_SECONDS: u64 = 30
+
+priv fn connect_deadline() -> u64 needs { std.sys.Clock } { std.sys.Clock.now() + CONNECT_SECONDS * SECOND }
+
+/// Uses the connection if there is one, so the actor knows which client is calling.
+priv fn send_to(gateway: Gateway, open: OpenConnections, actor: ActorRef, action: str, args: Vec<str>) -> str needs { Web } fails { Error } {
+    check_arguments(action, args)?
+    if actor.connection == 0 {
+        let until = http_deadline(actor)
+        return call_over_http(known_gateway(gateway, open, actor, until)?, actor, action, args, until)?
+    }
+    let connection = open.get(actor.connection)?
+    defer done_with(open, actor.connection, move connection)
+    call_over_connection(connection, actor, action, args)?
+}
+
+priv fn create_actor(gateway: Gateway, open: OpenConnections, actor: ActorRef) -> ActorRef needs { Web } fails { Error } {
+    let until = http_deadline(actor)
+    let id = create_over_http(known_gateway(gateway, open, actor, until)?, actor, until)?
+    ActorRef { id, connection: 0, ..actor.clone() }
+}
+
+priv fn resolve_actor(gateway: Gateway, open: OpenConnections, actor: ActorRef) -> str needs { Web } fails { Error } {
+    let until = http_deadline(actor)
+    resolve_over_http(known_gateway(gateway, open, actor, until)?, actor, until)?
+}
+
+priv fn fetch_from(gateway: Gateway, open: OpenConnections, actor: ActorRef, request: Request) -> Response needs { Web } fails { Error } {
+    let until = http_deadline(actor)
+    fetch_over_http(known_gateway(gateway, open, actor, until)?, actor, request, until)?
+}
+
+/// At the gateway that the endpoint names, because the endpoint itself may not serve actors.
+priv fn url_of(gateway: Gateway, open: OpenConnections, actor: ActorRef, path: str, websocket: bool) -> str needs { Web } fails { Error } {
+    shared_url(known_gateway(gateway, open, actor, http_deadline(actor))?, actor, path, websocket)?
+}
+
+priv fn shared_url(gateway: Gateway, actor: ActorRef, path: str, websocket: bool) -> str fails { Error } {
+    if websocket { socket_url(gateway, actor, path)? } else { with_token(gateway, gateway_url(gateway, actor, request_path(path))?) }
+}
+
+// --- Connections ---
+
+/// Opens a connection and waits until the actor accepts it. A refusal keeps the actor's own error.
+priv fn connect_to(gateway: Gateway, open: OpenConnections, actor: ActorRef) -> ActorRef needs { Web } fails { Error } {
+    let until = connect_deadline()
+    open.open_now(actor, new_connection(patient_gateway(gateway, open, actor, until)?, actor)?, until)?
+}
+
+/// The same for a WebSocket that the actor handles itself.
+priv fn open_socket_to(gateway: Gateway, open: OpenConnections, actor: ActorRef, path: str) -> ActorRef needs { Web } fails { Error } {
+    let until = connect_deadline()
+    let known = open_gateway(gateway, open, actor, until) catch {
+        LookupFailed { error, .. } => fail if is_late(until) { connect_timed_out(actor.name) } else { error },
+    }
+    open.open_now(actor, new_raw_connection(known, actor, path)?, until)?
+}
+
+priv fn OpenConnections.open_now(open: OpenConnections, actor: ActorRef, move connection: Connection, until: u64) -> ActorRef needs { Web } fails { Error } {
+    let opened = try wait_until_open(connection, until)
+    if opened is .Err(error) {
+        close_connection(connection)
+        release_connection(move connection)
+        fail error.clone()
+    }
+    ActorRef { connection: add_open(open, .Connection { connection: move connection }), ..actor.clone() }
+}
+
+priv fn subscribe_to(open: OpenConnections, actor: ActorRef, topic: Topic) -> u64 needs { Web } fails { Error } {
+    if actor.connection == 0 {
+        fail Error.new("client", "not_connected", "call `connect` first")
+    }
+    let connection = open.get(actor.connection)?
+    defer done_with(open, actor.connection, move connection)
+    subscribe_over_connection(connection, topic)?
+}
+
+priv fn event_from(open: OpenConnections, actor: ActorRef, stream: u64) -> Option<str> needs { Web } {
+    let .Some(args) = event_args_from(open, actor, stream) else { return .None }
+    .Some(if args.is_empty() { "null" } else { args[0].clone() })
+}
+
+priv fn event_args_from(open: OpenConnections, actor: ActorRef, stream: u64) -> Option<Vec<str>> needs { Web } {
+    if next_from(open, actor, stream) is .Some(.Event(args)) { .Some(args) } else { .None }
+}
+
+priv fn message_from(open: OpenConnections, actor: ActorRef) -> Option<SocketData> needs { Web } {
+    if next_from(open, actor, MESSAGES) is .Some(.Message(data)) { .Some(data) } else { .None }
+}
+
+priv fn change_from(open: OpenConnections, actor: ActorRef, stream: u64) -> Option<ConnectionState> needs { Web } {
+    if next_from(open, actor, stream) is .Some(.Change(state)) { .Some(state) } else { .None }
+}
+
+priv fn next_from(open: OpenConnections, actor: ActorRef, stream: u64) -> Option<Item> needs { Web } {
+    let connection = open.get(actor.connection) catch { _ => return .None }
+    defer done_with(open, actor.connection, move connection)
+    next_connection_event(connection, stream)
+}
+
+priv fn unsubscribe_from(open: OpenConnections, actor: ActorRef, stream: u64) needs { Web } {
+    let connection = open.get(actor.connection) catch { _ => return }
+    defer done_with(open, actor.connection, move connection)
+    unsubscribe_over_connection(connection, stream)
+}
+
+priv fn dropped_from(open: OpenConnections, actor: ActorRef, stream: u64) -> u64 needs { Web } {
+    let connection = open.get(actor.connection) catch {
+        _ => {
+            if open.ended_of(actor.connection) is .Some(ended) {
+                for (one, count) in ended.dropped { if one == stream { return count } }
+            }
+            return 0
+        },
+    }
+    defer done_with(open, actor.connection, move connection)
+    dropped_from_connection(connection, stream)
+}
+
+priv fn count_dropped_of(open: OpenConnections, actor: ActorRef, stream: u64) needs { Web } {
+    let connection = open.get(actor.connection) catch { _ => return }
+    defer done_with(open, actor.connection, move connection)
+    count_dropped_event(connection, stream)
+}
+
+priv fn state_of(open: OpenConnections, actor: ActorRef) -> ConnectionState needs { Web } {
+    let connection = open.get(actor.connection) catch { _ => return .Closed }
+    defer done_with(open, actor.connection, move connection)
+    state_of_connection(connection)
+}
+
+priv fn reason_of(open: OpenConnections, actor: ActorRef) -> Option<Error> needs { Web } {
+    let connection = open.get(actor.connection) catch {
+        _ => return if open.ended_of(actor.connection) is .Some(ended) { .Some(ended.error.clone()) } else { .None },
+    }
+    defer done_with(open, actor.connection, move connection)
+    connection.state.with_mutex() { mut state: State => state.end.clone() }
+}
+
+/// Returns once the connection is over, or right away if there is none.
+priv fn drive_from(open: OpenConnections, actor: ActorRef) needs { Web } {
+    let connection = open.get(actor.connection) catch { _ => return }
+    defer done_with(open, actor.connection, move connection)
+    drive_connection(connection)
+}
+
+priv fn actor_id_of(open: OpenConnections, actor: ActorRef) -> Option<str> needs { Web } {
+    let connection = open.get(actor.connection) catch {
+        _ => return if open.ended_of(actor.connection) is .Some(ended) { ended.actor_id.clone() } else { .None },
+    }
+    defer done_with(open, actor.connection, move connection)
+    connection.state.with_mutex() { mut state: State => state.actor_id.clone() }
+}
+
+priv fn send_message_to(open: OpenConnections, actor: ActorRef, data: SocketData) needs { Web } fails { Error } {
+    let connection = open.get(actor.connection)?
+    defer done_with(open, actor.connection, move connection)
+    send_over_connection(connection, actor, data)?
+}
+
+priv fn close_socket_of(open: OpenConnections, actor: ActorRef, code: u16, reason: str) needs { Web } fails { Error } {
+    let _ = http.WsClose.try_new(code, reason) catch {
+        _ => fail Error.new("client", "invalid_close", "use 1000 or 3000 to 4999, and a reason of up to 123 bytes"),
+    }
+    let connection = open.get(actor.connection) catch { _ => return }
+    defer release_connection(move connection)
+    connection.state.with_mutex() { mut state: State => state.goodbye = SocketClose { code, reason: reason.clone() } }
+    close_open(open, actor.connection)
+}
+
+priv fn close_of(open: OpenConnections, actor: ActorRef) -> Option<SocketClose> needs { Web } {
+    let connection = open.get(actor.connection) catch {
+        _ => return if open.ended_of(actor.connection) is .Some(ended) { ended.close.clone() } else { .None },
+    }
+    defer done_with(open, actor.connection, move connection)
+    connection.state.with_mutex() { mut state: State => state.closed.clone() }
+}
+
+priv fn subprotocol_of(open: OpenConnections, actor: ActorRef) -> Option<str> needs { Web } {
+    let connection = open.get(actor.connection) catch { _ => return .None }
+    defer done_with(open, actor.connection, move connection)
+    connection.state.with_mutex() { mut state: State => state.subprotocol.clone() }
+}
+
+priv fn disconnected() -> Error { Error.new("client", "disconnected", "the connection was closed") }
+
+// --- Streamed responses ---
+
+priv fn open_response_to(gateway: Gateway, open: OpenConnections, actor: ActorRef, request: Request) -> (Response, u64) needs { Web } fails { Error } {
+    let until = http_deadline(actor)
+    let (head, body) = open_body(known_gateway(gateway, open, actor, until)?, actor, request, until)?
+    (head, add_open(open, .Body { body: move body }))
+}
+
+/// A response leaves the table at its end. One that broke off keeps failing with the same error.
+priv fn next_piece_from(open: OpenConnections, id: u64) -> Option<Vec<u8>> needs { Web } fails { Error } {
+    match move open.get_body(id) {
+        .None => {
+            if open.ended_of(id) is .Some(ended) { fail ended.error.clone() }
+            .None
+        },
+        .Some(body) => {
+            let piece = try read_body(body)
+            release_body(move body)
+            match piece {
+                .Ok(.None) => close_open(open, id),
+                .Err(error) => if error.code == "connection_lost" {
+                    remember_end(open, id, Ended { error: error.clone() })
+                    close_open(open, id)
+                },
+                _ => {},
+            }
+            piece?
+        },
+    }
+}

@@ -1,0 +1,23 @@
+/// The moderator: reviews messages for every chat room.
+namespace moderator
+
+// --- Types ---
+
+@derive(std.Json)
+pub struct Review { pub text: str }
+
+@derive(std.Json)
+pub struct Verdict { pub reviewed: u64 }
+
+// The chat room passes this error on to its own client as `user.banned_word`.
+@derive(rivet.Failure)
+@rivet.Failure(message: "the message contains the banned word \"{word}\"")
+pub struct BannedWord { pub word: str }
+
+// --- Actor Definition ---
+
+// One moderator actor, with the key "main", reviews the messages of every room.
+@derive(rivet.Actor)
+pub shareable service Moderator {
+    fn review(input: Review) -> Verdict fails { BannedWord, rivet.Error };
+}

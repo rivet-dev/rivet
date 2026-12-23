@@ -1,0 +1,211 @@
+/// How values cross the boundary to `host.c`, and how Rivet encodes the ones users see.
+namespace rivet
+
+// --- Flat lists, as `host.c` reads and writes them ---
+
+priv enum Field {
+    Num(u64)
+    Text(str)
+    Bytes(Vec<u8>)
+}
+
+priv fn encode_fields(fields: Vec<Field>) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    for one in fields {
+        match one {
+            .Num(value) => out.push_u64_le(value),
+            .Text(text) => {
+                out.push_u64_le(text.len())
+                out.push_str(text)
+            },
+            .Bytes(bytes) => {
+                out.push_u64_le(bytes.len())
+                out.push_bytes(bytes)
+            },
+        }
+    }
+    out.into_vec()
+}
+
+/// A list that is read from front to back. `host.c` always writes what is read here.
+struct Fields { bytes: Vec<u8>, at: u64 }
+
+fn Fields.num(mut fields: Fields) -> u64 {
+    let value = std.bytes.load_u64_le(fields.bytes.view_of(), fields.at)
+    fields.at += 8
+    value
+}
+
+fn Fields.bytes(mut fields: Fields) -> Vec<u8> {
+    let len = fields.num()
+    let from = fields.at
+    fields.at += len
+    fields.bytes.view_of()[from..from + len].to_vec()
+}
+
+fn Fields.text(mut fields: Fields) -> str { text_of(fields.bytes()) }
+
+/// The value of a result that has one.
+priv fn first_num(move fields: Fields) -> u64 { fields.num() }
+
+priv fn first_text(move fields: Fields) -> str { fields.text() }
+
+priv fn error_of(mut fields: Fields) -> Error {
+    let group = fields.text()
+    let code = fields.text()
+    let message = fields.text()
+    Error { group, code, message, metadata: fields.text() }
+}
+
+/// The request behind a connection. A connection can come without one.
+priv fn read_optional_request(mut fields: Fields) -> Option<Request> {
+    if fields.num() == 0 { return .None }
+    .Some(read_request(mut fields))
+}
+
+priv fn read_request(mut fields: Fields) -> Request {
+    let method = fields.text()
+    let uri = fields.text()
+    let headers: Vec<(str, str)> = []
+    for _ in 0..fields.num() {
+        let name = fields.text()
+        headers.push((name, fields.text()))
+    }
+    Request { method, uri, headers, body: fields.bytes() }
+}
+
+// --- CBOR on the wire, JSON text at the typed edge: user types only derive `std.Json` ---
+
+priv fn field(key: str, move value: cbor.Value) -> cbor.MapEntry {
+    cbor.MapEntry { key: .Text(key.clone()), value: move value }
+}
+
+priv fn encode_cbor(value: cbor.Value) -> Vec<u8> { cbor.encode(value) ?? [] }
+
+priv fn decode_cbor(bytes: [u8]) -> cbor.Value {
+    if bytes.len() == 0 { return .Null }
+    cbor.decode(bytes) ?? cbor.Value.Null
+}
+
+priv fn push_json(mut out: std.bytes.Bytes, value: cbor.Value) {
+    match value {
+        .Unsigned(n) => out.push_u64(n),
+        .Negative(n) => {
+            if value.as_i64() is .Some(i) { out.push_i64(i) } else { push_float(mut out, -1.0 - n.to_f64()) }
+        },
+        .Text(s) => std.json.push_str(mut out, s),
+        .Bool(b) => out.push_str(if b { "true" } else { "false" }),
+        .Float(x) => push_float(mut out, x),
+        .Tag { value: inner, .. } => push_json(mut out, inner.view()),
+        .Array(items) => {
+            out.push_str("[")
+            for i in 0..items.len() {
+                if i > 0 { out.push_str(",") }
+                push_json(mut out, items[i])
+            }
+            out.push_str("]")
+        },
+        .Map(entries) => {
+            out.push_str("{")
+            for i in 0..entries.len() {
+                if i > 0 { out.push_str(",") }
+                let key = if entries[i].key is .Text(k) { k.clone() } else { "" }
+                std.json.push_str(mut out, key)
+                out.push_str(":")
+                push_json(mut out, entries[i].value)
+            }
+            out.push_str("}")
+        },
+        // JSON has no bytes. A list of numbers is what `Vec<u8>` reads.
+        .Bytes(bytes) => {
+            out.push_str("[")
+            for i in 0..bytes.len() {
+                if i > 0 { out.push_str(",") }
+                out.push_u64(bytes[i].to_u64())
+            }
+            out.push_str("]")
+        },
+        .Null | .Undefined | .Simple(_) => out.push_str("null"),
+    }
+}
+
+/// JavaScript sends large whole numbers as floats; write those without a fraction.
+priv fn push_float(mut out: std.bytes.Bytes, x: f64) {
+    if x > -9007199254740992.0 && x < 9007199254740992.0 {
+        let whole = x.to_i64()
+        if whole.to_f64() == x {
+            out.push_i64(whole)
+            return
+        }
+    }
+    let scratch: [u8; 32] = [0; 32]
+    let at: u64 = 0
+    std.json.put_f64(mut scratch, mut at, x)
+    out.push_bytes(scratch[0..at])
+}
+
+priv fn to_json(value: cbor.Value) -> str {
+    let out = std.bytes.Bytes.new()
+    push_json(mut out, value)
+    out.to_str() ?? "null"
+}
+
+priv fn from_json(json: str) -> cbor.Value {
+    let value = std.json.decode<std.json.Value>(json) ?? std.json.Value.Null
+    json_to_cbor(value)
+}
+
+priv fn json_to_cbor(value: std.json.Value) -> cbor.Value {
+    match value {
+        .Null => .Null,
+        .Bool(b) => .Bool(b),
+        .Str(s) => .Text(s.clone()),
+        .Number(n) => {
+            if (try std.num.parse_i64(n.text)).ok() is .Some(i) { return cbor.Value.from_i64(i) }
+            if (try std.num.parse_u64(n.text)).ok() is .Some(u) { return .Unsigned(u) }
+            .Float(std.num.parse_f64(n.text) ?? 0.0)
+        },
+        .List(items) => {
+            let out: Vec<cbor.Value> = []
+            for i in 0..items.len() { out.push(json_to_cbor(items[i])) }
+            .Array(move out)
+        },
+        .Object { keys, values } => {
+            let out: Vec<cbor.MapEntry> = []
+            for i in 0..keys.len() { out.push(field(keys[i], json_to_cbor(values[i]))) }
+            .Map(move out)
+        },
+    }
+}
+
+/// The argument list of an action or an event: one payload, or none.
+priv fn encode_args(name: str, json: str) -> Vec<u8> fails { Error } {
+    let payload = argument_of(name, json, 1)?
+    if payload is .Null { return encode_cbor(.Array([])) }
+    encode_cbor(.Array([move payload]))
+}
+
+/// The same with any number of them. `name` is the action or the event, for the error.
+priv fn encode_all_args(name: str, args: Vec<str>) -> Vec<u8> fails { Error } {
+    let list: Vec<cbor.Value> = []
+    for i in 0..args.len() { list.push(argument_of(name, args[i], i + 1)?) }
+    encode_cbor(.Array(move list))
+}
+
+priv fn argument_of(name: str, json: str, number: u64) -> cbor.Value fails { Error } {
+    let value = std.json.decode<std.json.Value>(json) catch {
+        std.json.Bad { .. } => fail bad_arguments("$name: argument $number is not valid JSON"),
+    }
+    json_to_cbor(value)
+}
+
+/// The arguments of an action, each as JSON.
+priv fn read_args(body: [u8]) -> Vec<str> {
+    if decode_cbor(body) is .Array(items) { [to_json(item) for item in items] } else { [] }
+}
+
+/// The arguments of a scheduled call. The library writes the list as CBOR in base64.
+priv fn planned_args(encoded: str) -> Vec<str> {
+    let body = std.enc.base64_decode_vec(encoded, .Standard) catch { std.Malformed { .. } => return [] }
+    read_args(body)
+}

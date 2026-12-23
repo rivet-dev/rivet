@@ -1,0 +1,251 @@
+/// The model behind the agent, as a service with two providers.
+namespace llm
+
+// --- Service ---
+
+pub shareable service Llm {
+    fn ask(system: str, tools: [Tool], messages: [Turn]) -> Answer fails { LlmUnavailable };
+}
+
+/// `status` is 0 when there was no response. Never holds the key, a header or a body.
+@derive(rivet.Failure)
+@rivet.Failure(message: "the model did not answer (status {status}, {reason})")
+pub struct LlmUnavailable {
+    pub status: u16
+    pub reason: str
+}
+
+// --- Types ---
+
+/// `content` is kept as raw text because the API rejects a history that was changed.
+@derive(std.Json)
+pub struct Answer {
+    pub stop_reason: str
+    @std.Json(raw: true) pub content: str
+}
+
+@derive(std.Json)
+pub struct Turn {
+    pub role: str
+    @std.Json(raw: true) pub content: str
+}
+
+@derive(std.Json)
+pub struct Tool {
+    pub name: str
+    pub description: str
+    @std.Json(raw: true) pub input_schema: str
+}
+
+/// One piece of a turn. Fields it does not have are empty.
+@derive(std.Json)
+pub struct Block {
+    @std.Json(rename: "type") pub kind: str
+    @std.Json(omit_empty: true) pub text: str = ""
+    @std.Json(omit_empty: true) pub id: str = ""
+    @std.Json(omit_empty: true) pub name: str = ""
+    @std.Json(omit_empty: true, raw: true) pub input: str = ""
+    @std.Json(omit_empty: true) pub tool_use_id: str = ""
+    @std.Json(omit_empty: true, raw: true) pub content: str = ""
+    @std.Json(omit_empty: true) pub is_error: Option<bool> = .None
+}
+
+@derive(std.Json)
+pub struct ToolResult {
+    @std.Json(rename: "type") pub kind: str = "tool_result"
+    pub tool_use_id: str
+    pub content: str
+    pub is_error: bool
+}
+
+@derive(std.Json)
+priv struct TextBlock {
+    @std.Json(rename: "type") kind: str = "text"
+    text: str
+}
+
+// --- Reading and writing turns ---
+
+pub fn text_content(text: str) -> str {
+    let blocks: Vec<TextBlock> = [TextBlock { text: text.clone() }]
+    std.json.encode(blocks)
+}
+
+/// The blocks a person should see. Thinking stays out.
+pub fn visible(content: str) -> Vec<Block> fails { rivet.Error } {
+    let blocks: Vec<Block> = std.json.decode<Vec<Block>>(content) catch {
+        std.json.Bad { .. } => fail rivet.Error.new("llm", "bad_content", "cannot read a turn"),
+    }
+
+    let shown: Vec<Block> = []
+    for block in move blocks {
+        match block.kind {
+            "text" | "tool_use" | "tool_result" => shown.push(move block),
+            _ => (),
+        }
+    }
+    shown
+}
+
+pub fn text_of(content: str) -> str fails { rivet.Error } {
+    let text = ""
+    for block in visible(content)? { text.push(block.text) }
+    text
+}
+
+pub fn tool_calls(content: str) -> Vec<Block> fails { rivet.Error } {
+    let calls: Vec<Block> = []
+    let blocks = visible(content)?
+    for block in move blocks {
+        if block.kind == "tool_use" { calls.push(move block) }
+    }
+    calls
+}
+
+pub fn Block.input<T: std.Json>(call: Block) -> T fails { rivet.Error } {
+    std.json.decode<T>(call.input) catch {
+        std.json.Bad { .. } => fail rivet.Error.user(
+            "invalid_input",
+            "${call.name}: the input does not match its schema",
+        ),
+    }
+}
+
+pub fn ToolResult.ok(call: Block, content: str) -> ToolResult {
+    ToolResult { tool_use_id: call.id.clone(), content: content.clone(), is_error: false }
+}
+
+pub fn ToolResult.error(call: Block, content: str) -> ToolResult {
+    ToolResult { tool_use_id: call.id.clone(), content: content.clone(), is_error: true }
+}
+
+// --- Claude provider ---
+
+const API_URL: str = "https://api.anthropic.com/v1/messages"
+
+@derive(std.Json)
+priv struct Request {
+    model: str = "claude-opus-5-6"
+    max_tokens: u64 = 16_000
+    output_config: OutputConfig = OutputConfig {}
+    fallbacks: str = "default"
+    system: str
+    tools: Vec<Tool>
+    messages: Vec<Turn>
+}
+
+@derive(std.Json)
+priv struct OutputConfig { effort: str = "low" }
+
+/// HTTPS here is Blood's own client and Blood's own TLS.
+pub layer Claude(key: str): Llm needs { Network } {
+    fn ask(system: str, tools: [Tool], messages: [Turn]) -> Answer fails { LlmUnavailable } {
+        if key.is_empty() { fail LlmUnavailable { status: 0, reason: "no_api_key" } }
+
+        let body = encode_request(system, tools, messages)
+        let request = build(key, body)?
+        let response = send(request)?
+
+        if response.status != 200 {
+            fail LlmUnavailable { status: response.status, reason: error_type(response) }
+        }
+        response.json<Answer>() catch {
+            _ => fail LlmUnavailable { status: 200, reason: "unreadable_response" },
+        }
+    }
+}
+
+pub bundle Network = {
+    std.sys.Net,
+    std.sys.Clock,
+    std.sys.Poll,
+    std.sys.Random,
+    std.sys.TlsRoots,
+    http.HostLookup,
+}
+
+priv fn encode_request(system: str, tools: [Tool], messages: [Turn]) -> str {
+    std.json.encode(Request {
+        system: system.clone()
+        tools: [tool.clone() for tool in tools]
+        messages: [turn.clone() for turn in messages]
+    })
+}
+
+priv fn build(key: str, body: str) -> http.ClientRequest fails { LlmUnavailable } {
+    let two_minutes = http.ClientTimeout {
+        connect_ms: 10_000
+        headers_ms: 120_000
+        total_ms: 120_000
+        idle_ms: 120_000
+    }
+
+    try {
+        http.ClientRequest.post(API_URL)
+            .with_header("content-type", "application/json")?
+            .with_header("x-api-key", key)?
+            .with_header("anthropic-version", "2026-10-21")?
+            .with_header("anthropic-beta", "server-side-fallback-2026-07-01")?
+            .with_json_body(body)
+            .with_timeout(two_minutes)
+    } catch {
+        _ => fail LlmUnavailable { status: 0, reason: "bad_header" },
+    }
+}
+
+// The client's own errors carry the request, so only a fixed word leaves this function.
+priv fn send(request: http.ClientRequest) -> http.ClientResponse
+    needs { Network }
+    fails { LlmUnavailable }
+{
+    provide { http.ClientFetch(http.ClientFetchConfig.default()) } {
+        http.Client.execute(request) catch {
+            http.ClientError.Request { kind, .. } => fail LlmUnavailable {
+                status: 0,
+                reason: network_reason(kind),
+            },
+            http.ClientError.Response { status, .. } => fail LlmUnavailable {
+                status,
+                reason: "unreadable_response",
+            },
+        }
+    }
+}
+
+priv fn network_reason(kind: http.RequestError) -> str {
+    match kind {
+        .Connect { .. } => "connect_failed",
+        .Dns { .. } => "dns_failed",
+        .Tls { .. } => "tls_failed",
+        .Timeout { .. } => "timeout",
+        _ => "network_error",
+    }
+}
+
+@derive(std.Json)
+priv struct ApiFailure { error: ApiError }
+
+@derive(std.Json)
+priv struct ApiError {
+    @std.Json(rename: "type") kind: str
+}
+
+priv fn error_type(response: http.ClientResponse) -> str {
+    let failure = (try response.json<ApiFailure>()).ok()
+    if failure is .Some(f) { f.error.kind.clone() } else { "unknown" }
+}
+
+// --- Scripted provider ---
+
+/// For tests: gives the answers in order, one per assistant turn already in the conversation.
+pub layer Scripted(answers: Vec<Answer>): Llm {
+    fn ask(system: str, tools: [Tool], messages: [Turn]) -> Answer fails { LlmUnavailable } {
+        let next: u64 = 0
+        for turn in messages {
+            if turn.role == "assistant" { next += 1 }
+        }
+
+        if next >= answers.len() { fail LlmUnavailable { status: 0, reason: "script_ended" } }
+        answers[next].clone()
+    }
+}

@@ -1,0 +1,8 @@
+Workspace {
+    toolchain: "0.0.19"
+    members: [
+        "rivet", "pkg/*", "pkg/tls/io",
+        "examples/counter/*", "examples/chat-room/*", "examples/order-machine/*", "examples/multiplayer-agent/*",
+        "examples/reminders/*", "e2e/*",
+    ]
+}

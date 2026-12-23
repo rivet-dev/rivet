@@ -1,0 +1,664 @@
+/// `@derive(rivet.Actor)`: turns a service into an actor.
+namespace rivet
+
+/// For `service ChatRoom` this writes:
+/// - `ChatRoom.dispatch(call)`: decodes, runs the op, encodes, and maps failures;
+/// - `layer ChatRoom.Host(config)`: answers calls for `chatRoom`, passes others to the `App` below;
+/// - `ChatRoom.at(key)`: a typed client for the actor with that key. `at_key` takes a key of several
+///   parts, and `with_id` the actor's id. `connect` turns the client into one with a live connection,
+///   `existing` into one that never creates the actor, `with_header`, `with_pool`, `with_region` and
+///   `with_time_limit` into one with that setting, and
+///   `create_new` creates the actor and returns a client for it;
+/// - `ChatRoom.after(delay_ms)`, `at_time(ms)`, `every(name, ms)` and `cron(name, expression,
+///   timezone)`: the same methods, as durable calls to the actor itself. `keep_runs(count)` after
+///   `every` or `cron` says how many past runs can be looked up;
+/// - `ChatRoom.background()`: the same methods once more, each started at once beside the current call.
+///   The actor stays awake until it returns. It is not saved, so it is lost if the program stops.
+///
+/// An op can take any number of inputs. They travel as the action's argument list, in order.
+@deriver(
+    derive_actor,
+    attrs: ActorAttrs,
+    outputs: [
+        "fn {T}.dispatch", "layer {T}.Host",
+        "struct {T}.Client", "fn {T}.at", "fn {T}.at_key", "fn {T}.with_id", "fn {T}.Client.connect",
+        "fn {T}.Client.existing", "fn {T}.Client.create_new", "fn {T}.Client.with_header",
+        "fn {T}.Client.with_pool", "fn {T}.Client.with_region", "fn {T}.Client.with_time_limit",
+        "struct {T}.Later", "fn {T}.background", "fn {T}.after", "fn {T}.at_time", "fn {T}.every", "fn {T}.cron",
+        "fn {T}.Later.keep_runs",
+        "fn {T}.Client.{op}", "fn {T}.Later.{op}",
+    ],
+    uses: [
+        Call, Reply, Error, Config, Hosted, App, Actors, Schedule, ActorRef, When,
+        Request, Response, SocketEvent,
+        on_create, on_wake, on_sleep, on_destroy, on_before_connect, on_connect, on_disconnect,
+        on_subscribe, on_request, on_websocket, internal,
+        Call.input, Call.argument, Call.takes, Call.unknown_action, Reply.json, Reply.none, Error.from_failure, Hosted.add,
+        ActorRef.new, ActorRef.from_parts, ActorRef.with_params, ActorRef.with_input,
+        ActorRef.with_id, ActorRef.existing, ActorRef.create_new, ActorRef.with_header,
+        ActorRef.with_pool, ActorRef.with_region, ActorRef.with_time_limit,
+        ClientSocket, ClientSocket.open,
+        When.now, When.after, When.at, When.every, When.cron, When.keep_runs,
+        Actors.output, not_callable, std.json.encode, std.Vec,
+    ],
+)
+pub trait Actor {}
+
+/// `@rivet.Actor(name: "order")` overrides the wire name, which is the service's name in camelCase.
+pub struct ActorAttrs { pub name: str = "" }
+
+// --- Marks ---
+//
+// An op with one of these is run by Rivet. Callers cannot call it.
+
+/// Runs once, when the actor is created: `@rivet.on_create()`. It can take one input, which the
+/// first caller gives with the op's client method: `Game.at(key).setup(rules).join()`.
+pub trait on_create {}
+
+/// Runs each time the actor starts, after `on_create`.
+pub trait on_wake {}
+
+/// Runs before the actor sleeps.
+pub trait on_sleep {}
+
+/// Runs before the actor and its data are deleted.
+pub trait on_destroy {}
+
+/// Decides who may connect or call: a failure turns the client away. It can take one input, which
+/// clients give with the op's client method: `ChatRoom.at(key).authorize(visitor).connect()`.
+pub trait on_before_connect {}
+
+/// Runs after a client connects. It can take the same input as `on_before_connect`.
+pub trait on_connect {}
+
+/// Runs after a client disconnects.
+pub trait on_disconnect {}
+
+/// Decides who may receive an event: a failure refuses the subscription. It takes the event's name:
+/// `fn may_listen(event: str) fails { NotAllowed }`.
+pub trait on_subscribe {}
+
+/// Answers plain HTTP requests: `fn serve(request: rivet.Request) -> rivet.Response`.
+pub trait on_request {}
+
+/// Handles plain WebSockets: `fn socket(event: rivet.SocketEvent)`.
+pub trait on_websocket {}
+
+/// Marks an op that only the actor's own schedule runs: `@rivet.internal()`. Any other caller is
+/// told there is no such action.
+pub trait internal {}
+
+/// The names of the functions and client methods that every actor gets.
+priv const TAKEN: [str; 17] = [
+    "at", "at_key", "with_id", "after", "at_time", "every", "cron", "background", "dispatch",
+    "connect", "existing", "create_new", "with_header", "with_pool", "with_region", "with_time_limit",
+    "keep_runs",
+]
+
+priv const DISPATCH: u64 = 0
+priv const CLIENT: u64 = 2
+priv const LATER: u64 = 5
+
+priv fn param(name: str, ty: std.meta.Ty) -> std.meta.ParamSig {
+    std.meta.ParamSig { name: name.clone(), ty, convention: .Read, attrs: [], refined: .None }
+}
+
+/// `name`, or with a `_` more if the generated methods use it for their first parameter.
+priv fn free_name(name: str, params: Vec<std.meta.ParamSig>) -> str {
+    if name != "client" && name != "later" { return name.clone() }
+    let taken = [one.name.clone() for one in params]
+    let free = "${name}_"
+    while taken.contains(free) { free.push("_") }
+    free
+}
+
+priv fn refuse(op: str, move reason: str) -> std.meta.Refused {
+    std.meta.Refused { field: op.clone(), reason }
+}
+
+priv fn is_upper(c: u8) -> bool { c >= 'A' && c <= 'Z' }
+
+/// `NotAMember` to `not_a_member`.
+priv fn snake(name: str) -> str {
+    let out: str = ""
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        if is_upper(c) {
+            if i > 0 { out.push("_") }
+            out.push_byte(c + 32)
+        } else { out.push_byte(c) }
+    }
+    out
+}
+
+/// `send_message` and `SendMessage` to `sendMessage`.
+priv fn camel(name: str) -> str {
+    let out: str = ""
+    let up = false
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        if c == '_' { up = true; continue }
+        if i == 0 && is_upper(c) { out.push_byte(c + 32) }
+        else if up && c >= 'a' && c <= 'z' { out.push_byte(c - 32) }
+        else { out.push_byte(c) }
+        up = false
+    }
+    out
+}
+
+/// A pattern that takes every field of `def` (or its variant) apart, and the value put together
+/// again. A catch over several failure types can only name a value that way.
+priv fn failure_case(
+    mut b: std.meta.Builder,
+    def: std.meta.Def,
+    variant: Option<str>,
+    fields: Vec<std.meta.Field>,
+) -> (std.meta.Pat, std.meta.Expr) {
+    let pats: Vec<std.meta.PatField> = []
+    let inits: Vec<std.meta.FieldInit> = []
+    for f in fields {
+        let name = "failure_".concat(f.name)
+        let pat = std.meta.bind_pat(mut b, name)
+        pats.push(std.meta.PatField { name: f.name.clone(), pat })
+        inits.push(std.meta.FieldInit { name: f.name.clone(), value: std.meta.local(mut b, name) })
+    }
+    match variant {
+        .Some(v) => (
+            std.meta.push_pat(mut b, std.meta.PatNode.Variant { ty: def, variant: v.clone(), fields: pats }),
+            std.meta.push_expr(mut b, std.meta.ExprNode.EnumInit { ty: def, type_args: [], variant: v.clone(), fields: inits }),
+        ),
+        .None => (
+            std.meta.push_pat(mut b, std.meta.PatNode.Struct { ty: def, fields: pats }),
+            std.meta.push_expr(mut b, std.meta.ExprNode.StructInit { ty: def, type_args: [], fields: inits }),
+        ),
+    }
+}
+
+/// The error's metadata: each field of the failure that is a text, a number or a bool.
+priv fn failure_fields(
+    s: std.meta.Schema, mut b: std.meta.Builder, fields: Vec<std.meta.Field>,
+) -> std.meta.Expr fails { std.meta.Refused } {
+    let encode = std.meta.declared_use(s, "std.json.encode")?
+    let pairs: Vec<std.meta.Expr> = []
+    for f in fields {
+        let plain = match std.meta.ty_node(s, f.ty) { .Str | .Bool | .Scalar(_) => true, _ => false }
+        if !plain { continue }
+        let name = f.name.clone()
+        let value = std.meta.local(mut b, "failure_".concat(f.name))
+        pairs.push(quote { ($name.clone(), $encode::<$(f.ty)>($value)) })
+    }
+    quote { [..$pairs] }
+}
+
+/// `body` with every declared failure turned into an `Error`. `Error` itself passes through.
+priv fn map_failures(
+    s: std.meta.Schema, mut b: std.meta.Builder, op: std.meta.OpSig, body: std.meta.Expr, error: std.meta.Def,
+) -> std.meta.Expr fails { std.meta.Refused } {
+    let from = std.meta.declared_use(s, "rivet.Error.from_failure")?
+    let arms: Vec<std.meta.MatchArm> = []
+    let pass_on = false
+    for def in op.sig.fails {
+        if def.id == error.id { pass_on = true; continue }
+        let info = std.meta.def_info(s, def)
+        let ty = std.meta.named_ty(mut b, def)
+        let cases: Vec<(str, Option<str>, Vec<std.meta.Field>)> = match info.shape {
+            .Struct { fields, .. } => [(info.name.clone(), Option<str>.None, fields)],
+            .Enum { variants, .. } => [(v.name.clone(), Option<str>.Some(v.name.clone()), v.fields.clone()) for v in variants],
+            _ => fail refuse(op.sig.name, "failure `${info.name}` must be a struct or an enum"),
+        }
+        for c in cases {
+            let code = snake(c.0)
+            let (pat, value) = failure_case(mut b, def, c.1.clone(), c.2)
+            let details = failure_fields(s, mut b, c.2)?
+            let mapped = quote { fail $from::<$(ty)>($code, $details, $value) }
+            arms.push(std.meta.arm(mut b, pat, mapped))
+        }
+    }
+    if arms.len() == 0 { return body }
+    std.meta.push_expr(mut b, std.meta.ExprNode.Try { body, arms, pass_on })
+}
+
+priv fn is_marked(op: std.meta.OpSig, mark: std.meta.Def) -> bool {
+    for a in op.attrs { if a.by.id == mark.id { return true } }
+    false
+}
+
+/// The op's input as JSON.
+priv fn encoded(
+    s: std.meta.Schema, mut b: std.meta.Builder, op: std.meta.OpSig, input: std.meta.Expr,
+) -> std.meta.Expr fails { std.meta.Refused } {
+    if op.sig.params.len() == 0 { return quote { "null" } }
+    let encode = std.meta.declared_use(s, "std.json.encode")?
+    let ty = op.sig.params[0].ty
+    quote { $encode::<$(ty)>($input) }
+}
+
+/// The inputs of an op with several, as a list of JSON texts. They follow the client in the parameters.
+priv fn encoded_list(
+    s: std.meta.Schema, mut b: std.meta.Builder, op: std.meta.OpSig,
+) -> std.meta.Expr fails { std.meta.Refused } {
+    let encode = std.meta.declared_use(s, "std.json.encode")?
+    let all: Vec<std.meta.Expr> = []
+    for i in 0..op.sig.params.len() {
+        let ty = op.sig.params[i].ty
+        let given = std.meta.param(mut b, (i + 1).to_u32())
+        all.push(quote { $encode::<$(ty)>($given) })
+    }
+    quote { [..$all] }
+}
+
+/// Sends `op` to the actor and decodes the answer.
+priv fn forward(
+    s: std.meta.Schema, mut b: std.meta.Builder, op: std.meta.OpSig,
+    actor: std.meta.Expr, args: std.meta.Expr,
+) -> std.meta.Expr fails { std.meta.Refused } {
+    let actors = std.meta.declared_use(s, "rivet.Actors")?
+    let output = std.meta.declared_use(s, "rivet.Actors.output")?
+    let action = camel(op.sig.name)
+    let sent = if op.sig.params.len() > 1 {
+        quote { $actors.send_args($actor, $action, $args)? }
+    } else {
+        quote { $actors.send($actor, $action, $args)? }
+    }
+    let ret = op.sig.return_type
+    if std.meta.ty_node(s, ret) is .Unit { return quote { $sent; () } }
+    quote { $output::<$(ret)>($sent, $action)? }
+}
+
+// --- Client and Later ---
+
+/// `Name { field: value }`, for a struct this plan writes.
+priv fn wrapped(mut b: std.meta.Builder, made: u64, field: str, value: std.meta.Expr) -> std.meta.Expr {
+    std.meta.push_expr(mut b, std.meta.ExprNode.StructInit {
+        ty: std.meta.emitted_def(made), type_args: [],
+        fields: [std.meta.FieldInit { name: field.clone(), value }],
+    })
+}
+
+priv fn free_fn(
+    name: str, params: Vec<std.meta.ParamSig>, return_type: std.meta.Ty, needs: Vec<std.meta.Ty>,
+    body: std.meta.Expr,
+) -> std.meta.Item {
+    std.meta.Item.Fn {
+        name: name.clone(), params: params.clone(), return_type, needs: needs.clone(),
+        overflow: .Default, body,
+    }
+}
+
+// --- Hooks ---
+
+/// What Rivet calls each hook, and the mark that asks for it.
+priv const HOOKS: [(str, str); 8] = [
+    ("rivet.on_create", "onCreate"),
+    ("rivet.on_wake", "onWake"),
+    ("rivet.on_sleep", "onSleep"),
+    ("rivet.on_destroy", "onDestroy"),
+    ("rivet.on_before_connect", "onBeforeConnect"),
+    ("rivet.on_connect", "onConnect"),
+    ("rivet.on_disconnect", "onDisconnect"),
+    ("rivet.on_subscribe", "onSubscribe"),
+]
+
+/// The hooks that receive something from the caller.
+priv fn takes_input(hook: str) -> bool {
+    hook == "onCreate" || hook == "onBeforeConnect" || hook == "onConnect" || hook == "onSubscribe"
+}
+
+priv fn is_type(s: std.meta.Schema, ty: std.meta.Ty, def: std.meta.Def) -> bool {
+    std.meta.ty_node(s, ty) is .Named { def: found, .. } && found.id == def.id
+}
+
+/// Checks the signature of a raw handler.
+priv fn check_handler(
+    s: std.meta.Schema, op: std.meta.OpSig, input: std.meta.Def, reason: str,
+) fails { std.meta.Refused } {
+    let good = op.sig.params.len() == 1 && is_type(s, op.sig.params[0].ty, input)
+    if !good { fail refuse(op.sig.name, reason.clone()) }
+}
+
+priv fn build(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refused } {
+    let info = std.meta.def_info(s, s.target)
+    let std.meta.DefShape.Service { ops, attrs, .. } = info.shape else {
+        fail refuse("", "only a service derives `rivet.Actor`")
+    }
+    let b = std.meta.builder(s)
+    let target = s.target
+    let actor_name = camel(info.name)
+    for a in attrs {
+        if a.by.id != s.trait_def.id { continue }
+        actor_name = std.meta.attr_str(a.args, "name", actor_name)?
+    }
+    let error = std.meta.declared_use(s, "rivet.Error")?
+    let app = std.meta.declared_use(s, "rivet.App")?
+    let calls = std.meta.declared_use(s, "rivet.Actors")?
+    let schedule = std.meta.declared_use(s, "rivet.Schedule")?
+    let request_mark = std.meta.declared_use(s, "rivet.on_request")?
+    let socket_mark = std.meta.declared_use(s, "rivet.on_websocket")?
+    let internal_mark = std.meta.declared_use(s, "rivet.internal")?
+    let input_fn = std.meta.declared_use(s, "rivet.Call.input")?
+    let argument_fn = std.meta.declared_use(s, "rivet.Call.argument")?
+    let takes_fn = std.meta.declared_use(s, "rivet.Call.takes")?
+    let unknown_fn = std.meta.declared_use(s, "rivet.Call.unknown_action")?
+    let of_fn = std.meta.declared_use(s, "rivet.Reply.json")?
+    let none_fn = std.meta.declared_use(s, "rivet.Reply.none")?
+    let not_callable_fn = std.meta.declared_use(s, "rivet.not_callable")?
+    let with_params_fn = std.meta.declared_use(s, "rivet.ActorRef.with_params")?
+    let with_input_fn = std.meta.declared_use(s, "rivet.ActorRef.with_input")?
+    let request_def = std.meta.declared_use(s, "rivet.Request")?
+    let response_def = std.meta.declared_use(s, "rivet.Response")?
+    let socket_def = std.meta.declared_use(s, "rivet.SocketEvent")?
+    let open_socket_fn = std.meta.declared_use(s, "rivet.ClientSocket.open")?
+    let add_fn = std.meta.declared_use(s, "rivet.Hosted.add")?
+    let str_ty = std.meta.push_ty(mut b, std.meta.TyNode.Str)
+    let client_socket_ty = std.meta.named_ty(mut b, std.meta.declared_use(s, "rivet.ClientSocket")?)
+    let call_ty = std.meta.named_ty(mut b, std.meta.declared_use(s, "rivet.Call")?)
+    let reply_ty = std.meta.named_ty(mut b, std.meta.declared_use(s, "rivet.Reply")?)
+    let config_ty = std.meta.named_ty(mut b, std.meta.declared_use(s, "rivet.Config")?)
+    let target_ty = std.meta.named_ty(mut b, target)
+    let app_ty = std.meta.named_ty(mut b, app)
+    let calls_ty = std.meta.named_ty(mut b, calls)
+    let schedule_ty = std.meta.named_ty(mut b, schedule)
+    let actor_ty = std.meta.named_ty(mut b, std.meta.declared_use(s, "rivet.ActorRef")?)
+    let when_ty = std.meta.named_ty(mut b, std.meta.declared_use(s, "rivet.When")?)
+    let u64_ty = std.meta.push_ty(mut b, std.meta.TyNode.Scalar(.U64))
+    let i64_ty = std.meta.push_ty(mut b, std.meta.TyNode.Scalar(.I64))
+    let vec = std.meta.declared_use(s, "std.Vec")?
+    let key_ty = std.meta.push_ty(mut b, std.meta.TyNode.Named { def: vec, args: [str_ty] })
+    let later_ty = std.meta.push_ty(mut b, std.meta.TyNode.Emitted { item: LATER })
+    let client_ty = std.meta.push_ty(mut b, std.meta.TyNode.Emitted { item: CLIENT })
+
+    let call = std.meta.param(mut b, 0)
+    let arms: Vec<std.meta.MatchArm> = []
+    let client_fns: Vec<std.meta.Item> = []
+    let later_fns: Vec<std.meta.Item> = []
+    let hook_arms: Vec<std.meta.MatchArm> = []
+    let hook_names: Vec<str> = []
+    let on_request: Option<std.meta.Expr> = .None
+    let on_socket = std.meta.unit(mut b)
+    let host_name = std.meta.local(mut b, "name")
+    for op in ops {
+        let name = op.sig.name
+        let action = camel(name)
+        let ret = op.sig.return_type
+        for taken in TAKEN {
+            if name == taken { fail refuse(name, "every actor already has a function named `$name`: give this op another name") }
+        }
+        let count = op.sig.params.len()
+        let input_ty: Option<std.meta.Ty> = if op.sig.params.len() == 1 { .Some(op.sig.params[0].ty) } else { .None }
+
+        // Client method: `ChatRoom.at("lobby").join(input)?`.
+        let me = std.meta.param(mut b, 0)
+        let given = std.meta.param(mut b, 1)
+        let my_actor = quote { $me.actor }
+        let client_params: Vec<std.meta.ParamSig> = [param("client", client_ty)]
+        let later_params: Vec<std.meta.ParamSig> = [param("later", later_ty)]
+        if input_ty is .Some(ty) {
+            client_params.push(param("input", ty))
+            later_params.push(param("input", ty))
+        }
+        if count > 1 {
+            for one in op.sig.params {
+                let own = free_name(one.name, op.sig.params)
+                client_params.push(param(own, one.ty))
+                later_params.push(param(own, one.ty))
+            }
+        }
+        let client_name = "${info.name}.Client.$name"
+        let later_name = "${info.name}.Later.$name"
+        let uncallable = quote { fail $(not_callable_fn)($name) }
+
+        // Raw handlers get the request or the event itself, not JSON.
+        if is_marked(op, request_mark) {
+            check_handler(s, op, request_def, "write `fn $name(request: rivet.Request) -> rivet.Response`")?
+            if !is_type(s, ret, response_def) { fail refuse(name, "this op must return a `rivet.Response`") }
+            let sent = std.meta.local(mut b, "request")
+            let run = quote { $target.$(name)($sent) }
+            if op.sig.fails.len() > 0 { run = quote { $run? } }
+            on_request = .Some(map_failures(s, mut b, op, run, error)?)
+            hook_names.push("onRequest")
+            let fetching = quote { $calls.fetch($my_actor, $given)? }
+            client_fns.push(free_fn(client_name, client_params, ret, [calls_ty], fetching))
+            later_fns.push(free_fn(later_name, later_params, str_ty, [schedule_ty], uncallable))
+            continue
+        }
+        if is_marked(op, socket_mark) {
+            check_handler(s, op, socket_def, "write `fn $name(event: rivet.SocketEvent)`")?
+            let event = std.meta.local(mut b, "event")
+            let run = quote { $target.$(name)($event) }
+            if op.sig.fails.len() > 0 { run = quote { $run? } }
+            on_socket = map_failures(s, mut b, op, run, error)?
+            hook_names.push("onWebsocket")
+            // The client gets a path to open, not the event that the actor sees.
+            let path_params: Vec<std.meta.ParamSig> = [param("client", client_ty), param("path", str_ty)]
+            let opening = quote { $(open_socket_fn)($my_actor, $given)? }
+            client_fns.push(free_fn(client_name, path_params, client_socket_ty, [calls_ty], opening))
+            later_fns.push(free_fn(later_name, later_params, str_ty, [schedule_ty], uncallable))
+            continue
+        }
+
+        // Dispatch: decode outside the `try`, so a bad argument is never taken for a failure.
+        let args: Vec<std.meta.CallArg> = []
+        if input_ty is .Some {
+            let input = std.meta.local(mut b, "action_input")
+            args.push(std.meta.CallArg { convention: op.sig.params[0].convention, value: input })
+        }
+        if count > 1 {
+            for i in 0..count {
+                let input = std.meta.local(mut b, "action_input_$i")
+                args.push(std.meta.CallArg { convention: op.sig.params[i].convention, value: input })
+            }
+        }
+        let run = quote { $target.$(name)(..$args) }
+        if op.sig.fails.len() > 0 { run = quote { $run? } }
+        run = map_failures(s, mut b, op, run, error)?
+        let is_unit = std.meta.ty_node(s, ret) is .Unit
+        let decoded: Option<std.meta.Expr> = .None
+        if input_ty is .Some(ty) { decoded = .Some(quote { $(input_fn)::<$(ty)>($call)? }) }
+
+        // Hooks. An op can be several of them.
+        let is_hook = false
+        let gives_params = false
+        let gives_input = false
+        for hook in HOOKS {
+            if !is_marked(op, std.meta.declared_use(s, hook.0)?) { continue }
+            is_hook = true
+            if count > 1 { fail refuse(name, "a hook takes no input or one input") }
+            if !is_unit { fail refuse(name, "a hook returns nothing") }
+            if input_ty is .Some {
+                if !takes_input(hook.1) { fail refuse(name, "this hook takes no input") }
+                if hook.1 == "onCreate" { gives_input = true }
+                else if hook.1 != "onSubscribe" { gives_params = true }
+            }
+            if hook.1 == "onSubscribe" && !(input_ty is .Some(ty) && std.meta.ty_node(s, ty) is .Str) {
+                fail refuse(name, "write `fn $name(event: str)`: this hook gets the name of an event")
+            }
+            let hook_body = run
+            if input_ty is .Some(ty) && decoded is .Some(value) {
+                hook_body = std.meta.let_expr(mut b, "action_input", ty, value, hook_body)
+            }
+            let hook_pat = std.meta.str_pat(mut b, hook.1)
+            hook_arms.push(std.meta.arm(mut b, hook_pat, hook_body))
+            hook_names.push(hook.1.clone())
+        }
+        if is_hook {
+            // The client method of a hook is how a caller says what the hook receives.
+            let json = encoded(s, mut b, op, given)?
+            let telling = if gives_input {
+                let told = quote { $(with_input_fn)($my_actor, $json) }
+                wrapped(mut b, CLIENT, "actor", told)
+            } else if gives_params {
+                let told = quote { $(with_params_fn)($my_actor, $json) }
+                wrapped(mut b, CLIENT, "actor", told)
+            } else { uncallable }
+            let told_ty = if gives_input || gives_params { client_ty } else { ret }
+            client_fns.push(free_fn(client_name, client_params, told_ty, [], telling))
+            later_fns.push(free_fn(later_name, later_params, str_ty, [schedule_ty], uncallable))
+            continue
+        }
+
+        let body = if is_unit { quote { $run; $(none_fn)() } } else { quote { $(of_fn)::<$(ret)>($run) } }
+        if input_ty is .Some(ty) && decoded is .Some(value) {
+            body = std.meta.let_expr(mut b, "action_input", ty, value, body)
+        }
+        if count > 1 {
+            // From the last to the first, so the first is decoded first.
+            for back in 0..count {
+                let i = count - 1 - back
+                let ty = op.sig.params[i].ty
+                let value = quote { $(argument_fn)::<$(ty)>($call, $i)? }
+                body = std.meta.let_expr(mut b, "action_input_$i", ty, value, body)
+            }
+        }
+        body = quote { $(takes_fn)($call, $count)?; $body }
+        if is_marked(op, internal_mark) {
+            body = quote { if !$call.scheduled { fail $(unknown_fn)($call) }; $body }
+        }
+        let pat = std.meta.str_pat(mut b, action)
+        arms.push(std.meta.arm(mut b, pat, body))
+
+        let json = if count > 1 { encoded_list(s, mut b, op)? } else { encoded(s, mut b, op, given)? }
+        let sending = forward(s, mut b, op, my_actor, json)?
+        client_fns.push(free_fn(client_name, client_params, ret, [calls_ty], sending))
+
+        // Durable call to itself: `ChatRoom.after(5_000).welcome(input)?`.
+        let scheduling = if count > 1 {
+            quote { $schedule.add_args($me.when, $action, $json)? }
+        } else {
+            quote { $schedule.add($me.when, $action, $json)? }
+        }
+        later_fns.push(free_fn(later_name, later_params, str_ty, [schedule_ty], scheduling))
+    }
+    let wild = std.meta.wild_pat(mut b)
+    let unknown = quote { fail $(unknown_fn)($call) }
+    arms.push(std.meta.arm(mut b, wild, unknown))
+    let dispatch_body = quote { match $call.action { ..$arms } }
+
+    let dispatch = std.meta.emitted_def(DISPATCH)
+    let host_call = std.meta.local(mut b, "call")
+    let config = std.meta.local(mut b, "config")
+    let handle_body = quote { if $(host_call).actor == $(actor_name) { $dispatch($(host_call))? } else { $app.handle($(host_call))? } }
+
+    let no_hook = std.meta.wild_pat(mut b)
+    let nothing = std.meta.unit(mut b)
+    hook_arms.push(std.meta.arm(mut b, no_hook, nothing))
+    // The bodies above read the call from the first parameter. Here it has a name.
+    let hook_body = quote { if $(host_call).actor == $(actor_name) { match $(host_call).action { ..$hook_arms } } else { $app.hook($(host_call))? } }
+
+    let sent = std.meta.local(mut b, "request")
+    let below = quote { $app.request($(host_name), $sent)? }
+    let request_body = if on_request is .Some(run) {
+        quote { if $(host_name) == $(actor_name) { $run } else { $below } }
+    } else { below }
+
+    let event = std.meta.local(mut b, "event")
+    let socket_body = quote { if $(host_name) == $(actor_name) { $on_socket } else { $app.socket($(host_name), $event)? } }
+    let hooks: Vec<std.meta.Expr> = []
+    for hook in hook_names { hooks.push(quote { $hook.clone() }) }
+    let names = quote { [..$hooks] }
+    let actors_body = quote { $(add_fn)(move $app.actors(), $(actor_name), $config, $names) }
+
+    // `at`, `at_key`, `with_id`, `connect` and so on: a client. `after`, `at_time`, `every`, `cron`: a later call.
+    let first = std.meta.param(mut b, 0)
+    let second = std.meta.param(mut b, 1)
+    let third = std.meta.param(mut b, 2)
+    let new_fn = std.meta.declared_use(s, "rivet.ActorRef.new")?
+    let parts_fn = std.meta.declared_use(s, "rivet.ActorRef.from_parts")?
+    let now_fn = std.meta.declared_use(s, "rivet.When.now")?
+    let after_fn = std.meta.declared_use(s, "rivet.When.after")?
+    let at_fn = std.meta.declared_use(s, "rivet.When.at")?
+    let every_fn = std.meta.declared_use(s, "rivet.When.every")?
+    let cron_fn = std.meta.declared_use(s, "rivet.When.cron")?
+    let one = quote { $(new_fn)($(actor_name), $first) }
+    let parts = quote { $(parts_fn)($(actor_name), $first) }
+    let id_fn = std.meta.declared_use(s, "rivet.ActorRef.with_id")?
+    let existing_fn = std.meta.declared_use(s, "rivet.ActorRef.existing")?
+    let create_fn = std.meta.declared_use(s, "rivet.ActorRef.create_new")?
+    let header_fn = std.meta.declared_use(s, "rivet.ActorRef.with_header")?
+    let connected = quote { $calls.connect($first.actor)? }
+    let by_id = quote { $(id_fn)($(actor_name), $first) }
+    let existing = quote { $(existing_fn)($first.actor) }
+    let created = quote { $(create_fn)($first.actor)? }
+    let with_header = quote { $(header_fn)($first.actor, $second, $third) }
+    let pool_fn = std.meta.declared_use(s, "rivet.ActorRef.with_pool")?
+    let region_fn = std.meta.declared_use(s, "rivet.ActorRef.with_region")?
+    let limit_fn = std.meta.declared_use(s, "rivet.ActorRef.with_time_limit")?
+    let with_pool = quote { $(pool_fn)($first.actor, $second) }
+    let with_region = quote { $(region_fn)($first.actor, $second) }
+    let with_limit = quote { $(limit_fn)($first.actor, $second) }
+    let now = quote { $(now_fn)() }
+    let after = quote { $(after_fn)($first) }
+    let at_time = quote { $(at_fn)($first) }
+    let every = quote { $(every_fn)($first, $second) }
+    let cron = quote { $(cron_fn)($first, $second, $third) }
+    one = wrapped(mut b, CLIENT, "actor", one)
+    parts = wrapped(mut b, CLIENT, "actor", parts)
+    connected = wrapped(mut b, CLIENT, "actor", connected)
+    by_id = wrapped(mut b, CLIENT, "actor", by_id)
+    existing = wrapped(mut b, CLIENT, "actor", existing)
+    created = wrapped(mut b, CLIENT, "actor", created)
+    with_header = wrapped(mut b, CLIENT, "actor", with_header)
+    with_pool = wrapped(mut b, CLIENT, "actor", with_pool)
+    with_region = wrapped(mut b, CLIENT, "actor", with_region)
+    with_limit = wrapped(mut b, CLIENT, "actor", with_limit)
+    let keep_fn = std.meta.declared_use(s, "rivet.When.keep_runs")?
+    let kept = quote { $(keep_fn)($first.when, $second) }
+    kept = wrapped(mut b, LATER, "when", kept)
+    now = wrapped(mut b, LATER, "when", now)
+    after = wrapped(mut b, LATER, "when", after)
+    at_time = wrapped(mut b, LATER, "when", at_time)
+    every = wrapped(mut b, LATER, "when", every)
+    cron = wrapped(mut b, LATER, "when", cron)
+    let service = info.name
+
+    let items: Vec<std.meta.Item> = [
+        std.meta.Item.Fn {
+            name: "${info.name}.dispatch", params: [param("call", call_ty)], return_type: reply_ty,
+            needs: [target_ty], overflow: .Default, body: dispatch_body,
+        },
+        std.meta.Item.Layer {
+            name: "${info.name}.Host", params: [param("config", config_ty)], needs: [app_ty, target_ty],
+            ops: [
+                std.meta.ImplFn { name: "actors", overflow: .Default, body: actors_body },
+                std.meta.ImplFn { name: "handle", overflow: .Default, body: handle_body },
+                std.meta.ImplFn { name: "hook", overflow: .Default, body: hook_body },
+                std.meta.ImplFn { name: "request", overflow: .Default, body: request_body },
+                std.meta.ImplFn { name: "socket", overflow: .Default, body: socket_body },
+            ],
+            target: .Some(app),
+        },
+        std.meta.Item.Struct { name: "$service.Client", fields: [std.meta.StructField { name: "actor", ty: actor_ty }] },
+        free_fn("$service.at", [param("key", str_ty)], client_ty, [], one),
+        free_fn("$service.at_key", [param("parts", key_ty)], client_ty, [], parts),
+        std.meta.Item.Struct { name: "$service.Later", fields: [std.meta.StructField { name: "when", ty: when_ty }] },
+        free_fn("$service.Client.connect", [param("client", client_ty)], client_ty, [calls_ty], connected),
+        free_fn("$service.with_id", [param("id", str_ty)], client_ty, [], by_id),
+        free_fn("$service.Client.existing", [param("client", client_ty)], client_ty, [], existing),
+        free_fn("$service.Client.create_new", [param("client", client_ty)], client_ty, [calls_ty], created),
+        free_fn(
+            "$service.Client.with_header", [param("client", client_ty), param("name", str_ty), param("value", str_ty)],
+            client_ty, [], with_header,
+        ),
+        free_fn("$service.Client.with_pool", [param("client", client_ty), param("pool", str_ty)], client_ty, [], with_pool),
+        free_fn("$service.Client.with_region", [param("client", client_ty), param("name", str_ty)], client_ty, [], with_region),
+        free_fn("$service.Client.with_time_limit", [param("client", client_ty), param("ms", u64_ty)], client_ty, [], with_limit),
+        free_fn("$service.Later.keep_runs", [param("later", later_ty), param("count", u64_ty)], later_ty, [], kept),
+        free_fn("$service.background", [], later_ty, [], now),
+        free_fn("$service.after", [param("delay_ms", u64_ty)], later_ty, [], after),
+        free_fn("$service.at_time", [param("ms", i64_ty)], later_ty, [], at_time),
+        free_fn("$service.every", [param("name", str_ty), param("ms", u64_ty)], later_ty, [], every),
+        free_fn(
+            "$service.cron", [param("name", str_ty), param("expression", str_ty), param("timezone", str_ty)],
+            later_ty, [], cron,
+        ),
+    ]
+    items.append_move(move client_fns)
+    items.append_move(move later_fns)
+    std.meta.items(b, items)
+}
+
+@budget(max_steps: 4000000)
+pub fn derive_actor(s: std.meta.Schema) -> std.meta.DerivePlan {
+    try { build(s)? } catch {
+        std.meta.Refused { field, reason } => std.meta.DerivePlan.Refuse { field, reason },
+    }
+}

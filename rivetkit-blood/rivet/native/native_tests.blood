@@ -1,0 +1,198 @@
+/// The parts of the native layer that need no Engine.
+namespace rivet
+
+test "whole numbers keep every digit between JSON and CBOR" {
+    for text in ["0", "-1", "9223372036854775807", "-9223372036854775808", "9223372036854775808", "18446744073709551615"] {
+        assert to_json(decode_cbor(encode_cbor(from_json(text)))) == text
+    }
+}
+
+@derive(std.Json)
+priv struct Picture { name: str, data: Vec<u8>, size: u64 }
+
+/// As the create input and the connection parameters arrive.
+priv fn read_one(body: [u8]) -> str { to_json(decode_cbor(body)) }
+
+test "bytes arrive from every SDK" {
+    let wanted: Vec<u8> = [0, 127, 128, 255]
+    let pair = "{\"name\":\"a\",\"data\":[\"$$Uint8Array\",\"AH+A/w==\"],\"size\":[\"$$BigInt\",\"9007199254740993\"]}"
+    let list = "{\"name\":\"a\",\"data\":[0,127,128,255],\"size\":9007199254740993}"
+    // TypeScript sends a pair, Blood and Python a list, Go a byte string. cbor-x can also tag one.
+    let string = cbor.Value.Map([
+        field("name", .Text("a")), field("data", .Bytes(wanted.clone())), field("size", .Unsigned(9_007_199_254_740_993)),
+    ])
+    for sent in [from_json(pair), from_json(list), string] {
+        let body = encode_cbor(.Array([sent.clone()]))
+        for read in [
+            Call.with_args("album", "add", read_args(body)).input<Picture>()?,
+            Call.from_hook("album", "onCreate", read_one(encode_cbor(sent))).input<Picture>()?,
+            Conn.new("c1", read_one(encode_cbor(sent))).params<Picture>()?,
+        ] { assert read.data == wanted && read.size == 9_007_199_254_740_993 }
+    }
+    let call = Call.with_args("album", "add", read_args(encode_cbor(from_json("[[\"$$BigInt\",\"7\"],[\"$$Undefined\",0]]"))))
+    assert call.argument<i64>(0)? == 7 && call.argument<Option<str>>(1)? is .None
+    call.takes(1)?
+}
+
+test "a list that looks like one of TypeScript's pairs stays as it was" {
+    let lists: Vec<Vec<str>> = [["$$Undefined", "x"], ["$$$$a", "b"], ["$$BigInt", "7"], ["$$Uint8Array", "AH+A/w=="]]
+    for words in lists {
+        let json = std.json.encode(words)
+        let call = Call.with_args("album", "tag", read_args(encode_cbor(.Array([from_json(json)]))))
+        assert call.input<Vec<str>>()? == words
+        let one = read_one(encode_cbor(from_json(json)))
+        assert Call.from_hook("album", "onCreate", one).input<Vec<str>>()? == words
+        assert Conn.new("c1", one).params<Vec<str>>()? == words
+    }
+}
+
+test "input of the wrong shape is described as it was sent" {
+    let call = Call.with_args("album", "add", ["{\"data\":[\"$$Uint8Array\",\"AA==\"],\"name\":5,\"size\":1}"])
+    let problem = try {
+        let _ = call.input<Picture>()?
+        "ok"
+    } catch { Error { message, .. } => message }
+    // The first problem before anything was converted.
+    assert problem.starts_with("add: argument 1, field `data`")
+}
+
+test "an argument that is not JSON is refused by its number" {
+    let problem = try {
+        let _ = encode_all_args("mark", ["1", "{", "null"])?
+        "ok"
+    } catch { Error { group, code, message, .. } => "$group.$code: $message" }
+    assert problem == "user.invalid_input: mark: argument 2 is not valid JSON"
+    assert read_args(encode_all_args("mark", ["1", "null"])?) == ["1", "null"]
+    assert read_args(encode_args("mark", "null")?).is_empty()
+}
+
+test "an unsigned integer that SQLite cannot store is not bound as a negative one" {
+    let largest: u64 = 9_223_372_036_854_775_807
+    let above: u64 = largest + 1
+    assert rivet.sql"SELECT ${largest}".values() == [Param.Int(9_223_372_036_854_775_807)]
+    assert rivet.sql"SELECT ${above}".values() == [Param.TooLarge(above)]
+}
+
+test "a header is set once, and cookies are not lost silently" {
+    let page = Response.text(200, "<p>").with_header("Content-Type", "text/html")
+    assert page.headers == [("Content-Type", "text/html")]
+    check_headers(page.headers)?
+
+    let cookies = page.with_header("set-cookie", "a=1").with_header("Set-Cookie", "b=2")
+    let code = try {
+        check_headers(cookies.headers)?
+        "ok"
+    } catch { Error { code, .. } => code }
+    assert code == "repeated_header"
+}
+
+@derive(std.Json)
+priv struct Switch { on: bool, note: Option<bool>, count: u32 }
+
+layer SwitchRows(rows: str): Sql {
+    fn run(query: Query) -> str fails { Error } { rows.clone() }
+}
+
+test "the numbers 0 and 1 read as bools, and only where a bool is wanted" {
+    provide { SwitchRows("[{\"on\":1,\"note\":0,\"count\":1},{\"on\":0,\"note\":null,\"count\":0}]") } {
+        let rows: Vec<Switch> = rivet.sql"SELECT".all()?
+        assert rows.len() == 2 && rows[0].on && rows[0].note == .Some(false) && rows[0].count == 1
+        assert !rows[1].on && rows[1].note == .None
+    }
+    provide { SwitchRows("[{\"on\":10,\"note\":0,\"count\":1}]") } {
+        let read = try {
+            let _: Vec<Switch> = rivet.sql"SELECT".all()?
+            "ok"
+        } catch { Error { code, .. } => code }
+        assert read == "row_mismatch"
+    }
+}
+
+test "a script takes no values" {
+    provide { SwitchRows("[]") } {
+        rivet.sql"SELECT 1; SELECT 2".script()?
+        let refused = try {
+            rivet.sql"SELECT ${"a"}".script()?
+            "ok"
+        } catch { Error { code, .. } => code }
+        assert refused == "script_values"
+    }
+}
+
+test "a call with too many arguments is refused" {
+    let call = Call { args: ["1", "2", "null"], ..Call.new("probe", "add", "null") }
+    call.takes(2)?
+    assert call.argument<i64>(1)? == 2
+    let refused = try {
+        call.takes(1)?
+        "ok"
+    } catch { Error { group, code, .. } => "$group.$code" }
+    assert refused == "user.invalid_input"
+}
+
+test "details travel with an error" {
+    let error = Error.from_failure("sold_out", [("item", "\"tea\""), ("left", "0")], "nothing left")
+    assert error.metadata == "{\"item\":\"tea\",\"left\":0}" && error.message == "nothing left"
+    assert Error.from_failure("gone", [], "gone").metadata == ""
+}
+
+test "a setting that Rivet cannot hold is refused by name" {
+    check_config("room", Config { sleep_after_ms: 4_294_967_295 })?
+    let refused = try {
+        check_config("room", Config { sleep_grace_ms: 4_294_967_296 })?
+        "ok"
+    } catch { Error { group, code, message, .. } => "$group.$code: $message" }
+    assert refused == "rivet.invalid_config: room: `sleep_grace_ms` is 4294967296, but it can be at most 4294967295"
+}
+
+// --- Settings ---
+
+priv fn target_with(options: ServeOptions, variables: Vec<(str, str)>) -> Target fails { Error } {
+    target_of(options, |name: str| -> str {
+        for one in variables { if one.0 == name { return one.1.clone() } }
+        ""
+    })?
+}
+
+test "the program's settings win over the variables" {
+    let plain = target_with(ServeOptions {}, [])?
+    assert plain.endpoint == "http://127.0.0.1:6420" && plain.spawn && plain.token == "default"
+    assert plain.namespace_name == "default" && plain.pool == "default" && plain.version == 1 && !plain.engine_download
+
+    let variables: Vec<(str, str)> = [
+        ("RIVET_RUN_ENGINE_PORT", "7000"), ("RIVET_POOL", "blue"), ("RIVET_NODE_VERSION", "12"), ("RIVETKIT_ENGINE_AUTO_DOWNLOAD", "true"),
+    ]
+    let local = target_with(ServeOptions { pool: "green", engine_download: .Some(false) }, variables)?
+    assert local.endpoint == "http://127.0.0.1:7000" && local.pool == "green" && local.version == 12 && !local.engine_download
+
+    let remote = target_with(ServeOptions { endpoint: "https://ns:secret@api.example.com" }, variables)?
+    assert remote.endpoint == "https://api.example.com" && remote.namespace_name == "ns" && remote.token == "secret"
+    assert remote.pool == "blue" && !remote.spawn
+    assert target_with(ServeOptions { endpoint: "https://api.example.com" }, [])?.token == ""
+}
+
+test "settings that contradict each other are refused" {
+    let options = ServeOptions { endpoint: "https://ns:secret@api.example.com" }
+    let cases: Vec<(str, str)> = [("RIVET_TOKEN", "other"), ("RIVET_NAMESPACE", "other"), ("RIVETKIT_ENGINE_SPAWN", "always")]
+    for one in cases {
+        let code = try {
+            let _ = target_with(options, [(one.0.clone(), one.1.clone())])?
+            "ok"
+        } catch { Error { code, message, .. } => { assert !message.contains("secret"); code } }
+        assert code == "invalid_config"
+    }
+}
+
+test "an endpoint that cannot be read is refused without showing its token" {
+    for bad in ["https://ns:hun/ter2@api.example.com", "ns:hun/ter2@api.example.com", "https://ns:hun/ter2@"] {
+        // In code, and in the variable alone
+        for in_code in [true, false] {
+            let options = ServeOptions { endpoint: if in_code { bad.clone() } else { "" } }
+            let refused = try serve_fields(options, |name: str| -> str { if name == "RIVET_ENDPOINT" && !in_code { bad.clone() } else { "" } })
+            assert refused is .Err(error) && error.code == "invalid_config"
+                && !error.message.contains("ter2") && !error.metadata.contains("ter2")
+        }
+    }
+    let good = serve_fields(ServeOptions {}, |name: str| -> str { if name == "RIVET_ENDPOINT" { "https://ns:token@api.example.com" } else { "" } })?
+    assert good.len() == 1
+}

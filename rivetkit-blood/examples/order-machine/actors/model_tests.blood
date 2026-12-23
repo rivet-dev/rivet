@@ -1,0 +1,96 @@
+/// Tries every event in every state an order can reach, and checks five rules in each.
+namespace order
+
+// --- Rules ---
+
+/// An order and what happened to it on the way.
+@derive(std.Eq, std.Hash, verify.Statechart)
+struct Tracked {
+    order: Order
+    was_paid: bool = false
+    refunds: u64 = 0
+    left_final_phase: bool = false
+}
+
+fn broken_rules(t: Tracked) -> Vec<str> {
+    let phase = t.order.phase
+    let placed = !(phase is .NotPlaced)
+    let sent = phase is .InTransit { .. } | .Delivered
+    let cancelled = phase is .Cancelled { .. }
+
+    let rules = [
+        ("a placed order has an item", !placed || t.order.item is .Some),
+        ("nothing ships before it is paid", !sent || t.was_paid),
+        ("only a paid order is refunded, once", t.refunds == 0 || (t.was_paid && t.refunds == 1)),
+        ("a cancelled paid order is refunded", !(cancelled && t.was_paid) || t.refunds > 0),
+        ("delivered and cancelled are final", !t.left_final_phase),
+    ]
+    [name.clone() for (name, holds) in rules if !holds]
+}
+
+// --- Model ---
+
+struct Rules {}
+
+impl verify.Model<Tracked, Event> for Rules {
+    fn init(m: Self, mut out: Vec<Tracked>) {
+        out.push(Tracked { order: Order { item: .None, phase: .NotPlaced } })
+    }
+
+    fn actions(m: Self, t: Tracked, mut out: Vec<Event>) {
+        out.push(.Place { item: "lamp" })
+        out.push(.Pay)
+        out.push(.Ship { tracking: "T1" })
+        out.push(.Deliver)
+        out.push(.Cancel)
+        out.push(.PaymentTimer)
+    }
+
+    fn step(m: Self, t: Tracked, event: Event) -> Option<Tracked> {
+        let .Some(step) = (try transition(t.order, event, 1_000)).ok() else { return .None }
+
+        let was_final = t.order.phase is .Delivered | .Cancelled { .. }
+        let refunded: u64 = if step.effects.contains(.Refund) { 1 } else { 0 }
+        .Some(Tracked {
+            order: step.order.clone()
+            was_paid: t.was_paid || event is .Pay
+            refunds: t.refunds + refunded
+            left_final_phase: t.left_final_phase || (was_final && step.order != t.order)
+        })
+    }
+
+    fn check(m: Self, t: Tracked, mut out: Vec<verify.FailureId>) {
+        for rule in broken_rules(t) {
+            out.push(verify.FailureId.invariant("order", .Custom(rule.clone())))
+        }
+    }
+}
+
+impl verify.Named<Event> for Rules {
+    fn action_name(m: Self, event: Event) -> str { event.name() }
+}
+
+// --- Check ---
+
+test "no order can break a rule" {
+    let found = verify.spec<Rules, Tracked, Event>(Rules {}).try_explore(.{ name: "order" })
+
+    provide { std.sys.SystemStdio } {
+        std.sys.Stdio.eprintln(summary(found.verdict))
+        std.sys.Stdio.eprintln(verify.Spec.render_statechart(Rules {}, "order", found))
+    }
+    found.verdict.assert_proved()
+}
+
+priv fn summary(verdict: verify.Proof<Event>) -> str {
+    match verdict {
+        .Proved { stats: .Graph { states, edges, depth, .. } } =>
+            "order: proved, $states states, $edges edges, depth $depth",
+        .Violated { id, witness: .Trace { steps, .. }, .. } => {
+            let rule = if id.kind is .Custom(name) { name.clone() } else { id.text() }
+            let path = std.text.join([event.name() for event in steps], ", ")
+            "order: broken, \"$rule\" fails after: $path"
+        },
+        _ => "order: not decided",
+    }
+}

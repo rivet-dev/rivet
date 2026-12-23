@@ -1,0 +1,142 @@
+/// The room, with in-memory services instead of an Engine.
+namespace chat_room
+
+// --- Stand-ins ---
+
+/// A room with one member, Ada, whose next message gets id 1.
+layer OneMember: rivet.Sql {
+    fn run(query: rivet.Query) -> str fails { rivet.Error } {
+        if query.statement().contains("WHERE name = ?") {
+            let known = query.values()[0] is .Text(name) && name == "Ada"
+            return if known { "[{\"n\":1}]" } else { "[{\"n\":0}]" }
+        }
+        if query.statement().starts_with("INSERT INTO messages") {
+            let .Text(text) = query.values()[1] else { return "[]" }
+            return "[{\"id\":1,\"sender\":\"Ada\",\"text\":\"$text\",\"created_at\":0}]"
+        }
+        "[]"
+    }
+}
+
+layer Alone: rivet.Connections {
+    fn list() -> Vec<rivet.Conn> fails { rivet.Error } { [] }
+}
+
+layer NoSchedule: rivet.Schedule {
+    fn add(when: rivet.When, action: str, json: str) -> str fails { rivet.Error } { "" }
+}
+
+layer OnlyNewMessage: rivet.Events {
+    fn send(name: str, json: str) fails { rivet.Error } {
+        if name != "newMessage" { fail rivet.Error.new("test", "unexpected_event", name) }
+    }
+}
+
+layer StrictModerator: rivet.Actors {
+    fn send(actor: rivet.ActorRef, action: str, json: str) -> str fails { rivet.Error } {
+        if json.contains("spam") { fail rivet.Error.user("banned_word", "no") }
+        "{\"reviewed\":1}"
+    }
+}
+
+// --- Actions ---
+
+test "a member's message is stored and returned" {
+    provide {
+        OneMember, OnlyNewMessage, Alone, NoSchedule, StrictModerator, std.sys.Clock.Fixed,
+        ChatRoomLive,
+    } {
+        let message = ChatRoom.send_message(SendMessage { sender: "Ada", text: "hello" })?
+        assert message.id == 1 && message.text == "hello"
+    }
+}
+
+test "a stranger cannot post" {
+    provide {
+        OneMember, OnlyNewMessage, Alone, NoSchedule, StrictModerator, std.sys.Clock.Fixed,
+        ChatRoomLive,
+    } {
+        let refused = try {
+            let _ = ChatRoom.send_message(SendMessage { sender: "Mallory", text: "hello" })?
+            ""
+        } catch {
+            NotAMember { name } => name,
+            _ => ?,
+        }
+        assert refused == "Mallory"
+    }
+}
+
+test "the moderator's refusal reaches the sender" {
+    provide {
+        OneMember, OnlyNewMessage, Alone, NoSchedule, StrictModerator, std.sys.Clock.Fixed,
+        ChatRoomLive,
+    } {
+        let code = try {
+            let _ = ChatRoom.send_message(SendMessage { sender: "Ada", text: "spam" })?
+            ""
+        } catch {
+            rivet.Error { code, .. } => code,
+            _ => ?,
+        }
+        assert code == "banned_word"
+    }
+}
+
+test "nobody can pose as the room" {
+    provide {
+        OneMember, OnlyNewMessage, Alone, NoSchedule, StrictModerator, std.sys.Clock.Fixed,
+        ChatRoomLive,
+    } {
+        ChatRoom.authorize(.Some(Visitor { name: "Ada" }))?
+        let refused = try {
+            ChatRoom.authorize(.Some(Visitor { name: "Room" }))?
+            ""
+        } catch {
+            ReservedName { name } => name,
+            _ => ?,
+        }
+        assert refused == "Room"
+    }
+}
+
+// --- On the wire ---
+
+/// What a caller of `chatRoom` gets back: the reply's JSON, or the error.
+priv fn wire(action: str, json: str) -> str needs { rivet.App } {
+    try {
+        rivet.App.handle(rivet.Call.new("chatRoom", action, json))?.text()
+    } catch {
+        rivet.Error { group, code, message } => "$group.$code: $message",
+    }
+}
+
+test "the wire names and error codes the page uses" {
+    provide {
+        OneMember, OnlyNewMessage, Alone, NoSchedule, StrictModerator, std.sys.Clock.Fixed,
+        ChatRoomLive, rivet.App.Empty, ChatRoom.Host(config()),
+    } {
+        let sent = wire("sendMessage", "{\"sender\":\"Ada\",\"text\":\"hi\"}")
+        assert sent == "{\"id\":1,\"sender\":\"Ada\",\"text\":\"hi\",\"created_at\":0}"
+
+        let empty = wire("sendMessage", "{\"sender\":\"Ada\",\"text\":\" \"}")
+        assert empty == "user.empty_message: write something first"
+
+        let stranger = wire("leave", "{\"name\":\"Bo\"}")
+        assert stranger == "user.not_a_member: Bo is not a member of this room"
+
+        assert wire("leave", "{\"name\":1}").starts_with("user.invalid_input")
+        assert wire("presenceChanged", "null").starts_with("actor.action_not_found")
+        assert wire("welcome", "{\"name\":\"Ada\"}").starts_with("actor.action_not_found")
+    }
+}
+
+// --- SQL ---
+
+test "a value cannot change the statement" {
+    let name = "ada'; DROP TABLE members; --"
+    let query = rivet.sql"DELETE FROM members WHERE name = $name"
+
+    assert query.statement() == "DELETE FROM members WHERE name = ?"
+    assert query.values() == [.Text(name.clone())]
+}

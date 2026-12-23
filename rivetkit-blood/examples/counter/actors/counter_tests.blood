@@ -1,0 +1,43 @@
+/// The counter with a stand-in database and no Engine.
+namespace counter
+
+// --- Stand-ins ---
+
+layer AlwaysThree: rivet.Sql {
+    fn run(query: rivet.Query) -> str fails { rivet.Error } { "[{\"count\":3}]" }
+}
+
+layer OnlyCountChanged: rivet.Events {
+    fn send(name: str, json: str) fails { rivet.Error } {
+        if name != "countChanged" { fail rivet.Error.new("test", "unexpected_event", name) }
+    }
+}
+
+// --- Tests ---
+
+test "adding returns the new count" {
+    provide { AlwaysThree, OnlyCountChanged, CounterLive } {
+        assert Counter.increment(Increment { amount: 1 })?.count == 3
+    }
+}
+
+/// What a caller of `counter` gets back: the reply's JSON, or the error.
+priv fn wire(action: str, json: str) -> str needs { rivet.App } {
+    try {
+        rivet.App.handle(rivet.Call.new("counter", action, json))?.text()
+    } catch {
+        rivet.Error { group, code, message } => "$group.$code: $message",
+    }
+}
+
+test "the wire names and error codes callers use" {
+    provide {
+        AlwaysThree, OnlyCountChanged,
+        CounterLive, rivet.App.Empty, Counter.Host(config()),
+    } {
+        assert wire("increment", "{\"amount\":1}") == "{\"count\":3}"
+
+        let refused = wire("increment", "{\"amount\":-5}")
+        assert refused == "user.negative_amount: the amount must not be negative, got -5"
+    }
+}

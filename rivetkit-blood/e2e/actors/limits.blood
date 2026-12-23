@@ -1,0 +1,102 @@
+/// Two actors with settings of their own.
+namespace e2e.limits
+
+/// Every limit is small enough to run into.
+@derive(rivet.Actor)
+pub shareable service Tight {
+    @rivet.on_create()
+    fn setup(wait_ms: Option<i64>) fails { rivet.Error };
+    @rivet.on_before_connect()
+    fn authorize(wait_ms: Option<i64>) fails { rivet.Error };
+    @rivet.on_request()
+    fn serve(request: rivet.Request) -> rivet.Response fails { rivet.Error };
+
+    fn size(text: str) -> u64 fails { rivet.Error };
+    fn text_of(size: u64) -> str fails { rivet.Error };
+    fn plan() -> str fails { rivet.Error };
+    @rivet.internal()
+    fn later() fails { rivet.Error };
+}
+
+pub layer TightLive: Tight needs { rivet.Services } {
+    fn setup(wait_ms: Option<i64>) fails { rivet.Error } { std.time.sleep(std.time.millis(wait_ms ?? 0)) }
+    fn authorize(wait_ms: Option<i64>) fails { rivet.Error } { std.time.sleep(std.time.millis(wait_ms ?? 0)) }
+    fn serve(request: rivet.Request) -> rivet.Response fails { rivet.Error } {
+        std.time.sleep(std.time.millis(1_500))
+        rivet.Response.text(200, "late")
+    }
+
+    fn size(text: str) -> u64 fails { rivet.Error } { text.len() }
+    fn text_of(size: u64) -> str fails { rivet.Error } {
+        let text = ""
+        for _ in 0..size { text.push("x") }
+        text
+    }
+    fn plan() -> str fails { rivet.Error } {
+        let _ = Tight.after(3_600_000).later()?
+        let _ = Tight.after(3_600_000).later()?
+        try {
+            let _ = Tight.after(3_600_000).later()?
+            "planned"
+        } catch { rivet.Error { group, code, .. } => "$group.$code" }
+    }
+    fn later() fails { rivet.Error } {}
+}
+
+pub fn tight() -> rivet.Config {
+    rivet.Config {
+        icon: "gauge"
+        create_timeout_ms: 400, before_connect_timeout_ms: 400, request_timeout_ms: 400
+        max_incoming_bytes: 1_000, max_outgoing_bytes: 2_000, max_schedules: 2
+    }
+}
+
+/// Stays awake although nobody calls it.
+@derive(rivet.Actor)
+pub shareable service Awake {
+    fn first_start() -> bool fails { rivet.Error };
+}
+
+pub layer AwakeLive: Awake needs { rivet.Services } {
+    fn first_start() -> bool fails { rivet.Error } { rivet.Context.is_new() }
+}
+
+pub fn awake() -> rivet.Config { rivet.Config { no_sleep: true, sleep_after_ms: 500 } }
+
+/// Its handlers outlive the time that Rivet gives them when it goes to sleep.
+@derive(rivet.Actor)
+pub shareable service Late {
+    @rivet.on_sleep()
+    fn sleeping() fails { rivet.Error };
+
+    fn first_start() -> bool fails { rivet.Error };
+    /// Asks for sleep, then keeps running.
+    fn linger(ms: i64) fails { rivet.Error };
+    /// Makes the sleep hook take this long, once.
+    fn sleep_slowly(ms: i64) fails { rivet.Error };
+}
+
+pub layer LateLive: Late needs { rivet.Services } {
+    fn sleeping() fails { rivet.Error } {
+        let waits = rivet.sql"SELECT ms FROM waits".all<Wait>()?
+        rivet.sql"DELETE FROM waits".exec()?
+        for wait in waits { std.time.sleep(std.time.millis(wait.ms)) }
+    }
+
+    fn first_start() -> bool fails { rivet.Error } { rivet.Context.is_new() }
+    fn linger(ms: i64) fails { rivet.Error } {
+        rivet.Context.sleep()?
+        std.time.sleep(std.time.millis(ms))
+    }
+    fn sleep_slowly(ms: i64) fails { rivet.Error } {
+        rivet.sql"INSERT INTO waits (ms) VALUES (${ms})".exec()?
+        rivet.Context.sleep()?
+    }
+}
+
+@derive(std.Json)
+struct Wait { ms: i64 }
+
+pub fn late() -> rivet.Config {
+    rivet.Config { sleep_grace_ms: 300, one_at_a_time: true, migrations: [rivet.sql"CREATE TABLE IF NOT EXISTS waits (ms INTEGER NOT NULL)"] }
+}

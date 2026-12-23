@@ -1,0 +1,79 @@
+/// `@derive(rivet.Failure)`: gives a failure the sentence its caller reads.
+namespace rivet
+
+/// `@rivet.Failure(message: "{name} is not a member")` writes the type's `Show`. Its message must
+/// not be empty, and a hole must name a field.
+@deriver(
+    derive_failure,
+    attrs: FailureAttrs,
+    outputs: ["default", "impl std.Show for {T}"],
+    uses: [std.Show],
+)
+pub trait Failure {}
+
+pub struct FailureAttrs { pub message: str = "" }
+
+pub fn derive_failure(s: std.meta.Schema) -> std.meta.DerivePlan {
+    try { build_failure(s)? } catch {
+        std.meta.Refused { field, reason } => std.meta.DerivePlan.Refuse { field, reason },
+    }
+}
+
+priv fn build_failure(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refused } {
+    let message = std.meta.attr_str(std.meta.def_attrs(s, s.target), "message", "")?
+    if message == "" { fail refuse("", "add `@rivet.Failure(message: ...)`") }
+    let .Struct { fields, .. } = std.meta.def_info(s, s.target).shape else {
+        fail refuse("", "only a struct derives `rivet.Failure`; write `impl Show` instead")
+    }
+
+    let show = std.meta.declared_use(s, "std.Show")?
+    let b = std.meta.builder(s)
+    let failure = std.meta.param(mut b, 0)
+    let out = std.meta.param(mut b, 1)
+    let steps: Vec<std.meta.Expr> = []
+    for part in message_parts(message)? {
+        if part.is_field {
+            let name = part.text.clone()
+            let known = for f in fields { if f.name == name { break true } } else { false }
+            if !known { fail refuse(name, "the message names a field the failure does not have") }
+            steps.push(quote { $show.show($failure.$(name), mut $out) })
+        } else {
+            let words = part.text.clone()
+            steps.push(quote { $show.show($words, mut $out) })
+        }
+    }
+
+    let body = std.meta.unit(mut b)
+    for i in 0..steps.len() {
+        let step = steps[steps.len() - 1 - i]
+        body = quote { $step; $body }
+    }
+    let self_type = std.meta.named_ty(mut b, s.target)
+    std.meta.items(b, [
+        std.meta.Item.Impl { trait_def: s.trait_def, self_type, fns: [] },
+        std.meta.Item.Impl {
+            trait_def: show, self_type,
+            fns: [std.meta.ImplFn { name: "show", overflow: .Default, body }],
+        },
+    ])
+}
+
+priv struct MessagePart { is_field: bool, text: str }
+
+/// `"{name} left"` as the field `name` and the words ` left`.
+priv fn message_parts(message: str) -> Vec<MessagePart> fails { std.meta.Refused } {
+    let parts: Vec<MessagePart> = []
+    let text = ""
+    let inside = false
+    for i in 0..message.len() {
+        let c = message.byte(i)
+        if c != '{' && c != '}' { text.push_byte(c); continue }
+        if inside != (c == '}') { fail refuse("", "the braces in the message do not match") }
+        if text != "" { parts.push(MessagePart { is_field: inside, text: text.clone() }) }
+        text = ""
+        inside = !inside
+    }
+    if inside { fail refuse("", "the braces in the message do not match") }
+    if text != "" { parts.push(MessagePart { is_field: false, text }) }
+    parts
+}

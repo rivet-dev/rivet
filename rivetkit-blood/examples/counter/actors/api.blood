@@ -1,0 +1,26 @@
+/// A counter: one number, one action, one event.
+namespace counter
+
+// --- Types ---
+
+@derive(std.Json)
+pub struct Increment { pub amount: i64 }
+
+@derive(std.Json, rivet.Event)
+@rivet.Event(name: "countChanged")
+pub struct Count { pub count: i64 }
+
+// A typed error the client can match on by code: https://rivet.dev/docs/actors/errors
+@derive(rivet.Failure)
+@rivet.Failure(message: "the amount must not be negative, got {amount}")
+pub struct NegativeAmount { pub amount: i64 }
+
+// --- Actor Definition ---
+
+// A Rivet Actor is a small stateful server. Each key is its own instance with its own database,
+// created on first use: https://rivet.dev/docs/actors/keys
+@derive(rivet.Actor)
+pub shareable service Counter {
+    // Callable functions from clients: https://rivet.dev/docs/actors/actions
+    fn increment(input: Increment) -> Count fails { NegativeAmount, rivet.Error };
+}

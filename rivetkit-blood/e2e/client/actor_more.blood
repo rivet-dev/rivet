@@ -1,0 +1,263 @@
+/// More checks of the actor's side.
+namespace e2e.client
+
+/// The destroy hook runs once, and the data is gone.
+fn destruction(key: str) needs { rivet.Actors, std.sys.Clock, std.sys.Stdio } fails { rivet.Error } {
+    let name = "$key-end"
+    let probe = e2e.Probe.at(name)
+    let witness = e2e.Probe.at("$name-witness")
+    let record = "$name ended after 3 lines"
+    probe.remember(e2e.Text { text: "mine" })?
+    probe.destroy()?
+    expect("the destroy hook runs, and still has the actor's data", log_with(witness, record, 1)?.contains(record))?
+
+    let again = probe.log()?
+    expect("the next call creates an actor without the old data", again == ["create none", "wake"])?
+    std.time.sleep(std.time.seconds(2))
+    expect("and the hook ran only once", times(witness.log()?, record) == 1)?
+}
+
+/// Answers that Rivet cannot send reach the caller as an error, and at once.
+fn bad_answers(key: str) needs { rivet.Actors, std.sys.Clock, std.sys.Stdio } fails { rivet.Error } {
+    let probe = e2e.Probe.at("$key-bad")
+    for path in ["/no-status", "/bad-header", "/bad-stream", "/cookies"] {
+        let started = std.sys.Clock.now()
+        let answer = try {
+            let response = probe.serve(rivet.Request.get(path))?
+            "status ${response.status}"
+        } catch { rivet.Error { group, code, .. } => "$group.$code" }
+        let took = (std.sys.Clock.now() - started) / 1_000_000
+        expect("$path is an error for the caller ($answer after $took ms)", answer != "status 200" && took < 3_000)?
+    }
+    let half: u64 = 9_223_372_036_854_775_807
+    let code = code_of(try probe.store_number(e2e.Whole { start: half, add: 1 }))
+    expect("a number too large for SQLite is refused ($code)", code == "sql.integer_too_large")?
+}
+
+/// What statements change, scripts, and values that come back as they went in.
+fn more_sql(key: str) needs { rivet.Actors, std.sys.Stdio } fails { rivet.Error } {
+    let probe = e2e.Probe.at("$key-more-sql")
+    let changes = std.text.join(probe.write_and_count()?, ", ")
+    expect("a statement says what it changed ($changes)", changes == "1 1, 2 3, 2, 0")?
+    let script = std.text.join(probe.run_script()?, ", ")
+    expect("a script runs every statement, or none in a transaction ($script)", script == "create none, wake, one; not two, three, undone, script_values")?
+    let rows = probe.round_trip()?
+    expect("every kind of value survives the trip, bools too", rows == [e2e.sample_row(), e2e.sample_row()])?
+    let late = code_of(try probe.hurry(e2e.Pause { ms: 900 }))
+    expect("a transaction that takes too long fails ($late)", late != "ok")?
+    expect("and saves nothing", !std.text.join(probe.log()?, ", ").contains("too slow"))?
+    probe.remember(e2e.Text { text: "after" })?
+}
+
+/// What the actor can say with a failure, and what it refuses by itself.
+fn answers(key: str) needs { rivet.Actors, std.sys.Clock, std.sys.Stdio } fails { rivet.Error } {
+    let probe = e2e.Probe.at("$key-answers")
+    let plain = code_of(try probe.fail_with_details())
+    expect("an error with details keeps its code ($plain)", plain == "user.out_of_stock")?
+    // The caller can read what was wrong, over HTTP and over a connection.
+    let open = probe.connect()?
+    for client in [probe.actor.clone(), open.actor.clone()] {
+        let extra = reason_of(try rivet.Actors.send(client, "whoami", "{\"name\":\"ada\"}"))
+        expect("an argument too many is refused ($extra)", extra == "user.invalid_input: whoami: takes 0 arguments, but got 1")?
+        let wrong = reason_of(try rivet.Actors.send(client, "say", "{\"text\":1}"))
+        expect("a wrong argument too ($wrong)", wrong == "user.invalid_input: say: argument 1, field `text`: expected str")?
+    }
+    open.actor.disconnect()
+
+    // Hooks can look at the request a client connects with.
+    let evil = code_of(try probe.with_header("origin", "https://evil.example").connect())
+    expect("an actor can turn an origin away ($evil)", evil == "user.wrong_origin")?
+    let evil_call = code_of(try probe.with_header("origin", "https://evil.example").log())
+    expect("for calls too ($evil_call)", evil_call == "user.wrong_origin")?
+    let live = probe.with_header("cookie", "session=7").connect()?
+    let log = live.log()?
+    expect("the connect hook sees the cookie", log.contains("connect with session=7"))?
+    live.actor.disconnect()
+
+    // Every event of a WebSocket belongs to its connection.
+    let socket = probe.authorize(visitor("ada")).socket("/who")?
+    let _ = socket.next()
+    socket.send("who")?
+    expect("a message names its sender", socket.next() == .Some(.Text("you are ada")))?
+    socket.close(1_000, "")?
+    expect("and so does the end", log_with(probe, "socket of ada closed", 1)?.contains("socket of ada closed"))?
+}
+
+/// A handler that streams learns that its reader left, even while it writes nothing.
+fn left_readers(key: str) needs { rivet.Actors, std.sys.Clock, std.sys.Stdio } fails { rivet.Error } {
+    let probe = e2e.Probe.at("$key-left")
+    let before = probe.cancellations()?.len()
+    let body = probe.actor.fetch_stream(rivet.Request.get("/watched"))?
+    expect("a stream begins", body.next()? is .Some(_))?
+    let started = std.sys.Clock.now()
+    body.close()
+    let seen = seen_after(probe, before)?
+    let took = (std.sys.Clock.now() - started) / 1_000_000
+    expect("its handler learns that the reader left ($seen after $took ms)", seen == "/watched actor.aborted")?
+}
+
+/// Looking at what is planned, and at what ran.
+fn more_schedules(key: str) needs { rivet.Actors, std.sys.Clock, std.sys.Stdio } fails { rivet.Error } {
+    let probe = e2e.Probe.at("$key-plans")
+    let plans = std.text.join(probe.describe_plans()?, ", ")
+    expect("a planned call can be found, with its input ($plans)", plans == "remember later, remember new year Asia/Tokyo never ran, nobody")?
+
+    let live = probe.connect()?
+    let said = live.actor.events<e2e.Said>()?
+    let _ = live.whoami()?
+    let started = rivet.now_ms()
+    probe.tick_at_time(e2e.Pause { ms: 500 })?
+    let heard = said.next() is .Some(_)
+    let took = rivet.now_ms() - started
+    expect("a call at a time runs at that time (after $took ms)", heard && took >= 450 && took < 3_000)?
+
+    let _ = probe.plan()?
+    expect("a repeating call runs", said.next() is .Some(_))?
+    let past: Vec<str> = []
+    for _ in 0..30 {
+        past = probe.past_ticks()?
+        if past.len() > 1 { break }
+        std.time.sleep(std.time.millis(100))
+    }
+    expect("and its runs can be looked up (${std.text.join(past, ", ")})", past == ["tick ok", "ran before"])?
+    let _ = probe.unplan()?
+    live.actor.disconnect()
+}
+
+/// What an actor knows about its start and its program, and how it gives up.
+fn more_context(key: str) needs { rivet.Actors, std.sys.Clock, std.sys.Stdio } fails { rivet.Error } {
+    let probe = e2e.Probe.at("$key-context")
+    expect("an actor knows that it is new", probe.is_new()?)?
+    let engine = probe.engine()?
+    expect("and how to reach its Engine", engine.starts_with("default default"))?
+    probe.crash(e2e.Text { text: "gave up" })?
+    let again = log_with(probe, "wake", 2)?
+    expect("an actor that gives up starts again (${std.text.join(again, ", ")})", times(again, "wake") == 2)?
+    expect("and is not new then", !probe.is_new()?)?
+}
+
+/// Settings of an actor type.
+fn settings(key: str) needs { rivet.Actors, std.sys.Clock, std.sys.Stdio } fails { rivet.Error } {
+    let awake = e2e.limits.Awake.at("$key-awake")
+    expect("an actor starts", awake.first_start()?)?
+
+    let tight = e2e.limits.Tight.at("$key-tight")
+    let live = tight.connect()?
+    expect("a message that fits arrives", live.size("small")? == 5 && live.text_of(100)?.len() == 100)?
+    let long = ""
+    for _ in 0..200 { long.push("0123456789") }
+    let incoming = code_of(try tight.size(long))
+    expect("a larger one is refused ($incoming)", incoming == "message.incoming_too_long")?
+    let outgoing = code_of(try tight.text_of(4_000))
+    expect("an answer that is too large too ($outgoing)", outgoing == "message.outgoing_too_long")?
+    let planned = tight.plan()?
+    expect("only two calls can be planned ($planned)", planned.starts_with("schedule."))?
+    live.actor.disconnect()
+
+    let slow_client = code_of(try tight.authorize(.Some(900)).size("small"))
+    expect("a slow connection hook times out ($slow_client)", slow_client != "ok")?
+    let slow_request = code_of(try tight.serve(rivet.Request.get("/")))
+    let status = try { "${tight.serve(rivet.Request.get("/"))?.status}" } catch { rivet.Error { .. } => "error" }
+    expect("a slow request too ($slow_request, $status)", status != "200")?
+    let slow_start = code_of(try e2e.limits.Tight.at("$key-slow").setup(.Some(1_500)).size("small"))
+    expect("and a slow start ($slow_start)", slow_start != "ok")?
+    std.time.sleep(std.time.seconds(2))
+    expect("an actor without sleep stays awake", awake.first_start()?)?
+}
+
+/// Handlers that outlive the time an actor gets to go to sleep. The server's leak check covers what
+/// such an actor leaves behind.
+fn late_handlers(key: str) needs { rivet.Actors, std.sys.Clock, std.sys.Stdio } fails { rivet.Error } {
+    let late = e2e.limits.Late.at("$key-late")
+    for _ in 0..2 {
+        let stopped = code_of(try late.linger(1_200))
+        expect("an action that outlives its actor fails ($stopped)", stopped == "actor.shutdown_timeout")?
+    }
+    late.sleep_slowly(1_200)?
+    // Longer than the hook takes.
+    std.time.sleep(std.time.seconds(2))
+    expect("and the actor starts again", !late.first_start()?)?
+}
+
+/// Bytes in each form that another SDK sends: a TypeScript client writes a pair.
+fn bytes_from_others(key: str) needs { rivet.Actors, std.sys.Stdio } fails { rivet.Error } {
+    let probe = e2e.Probe.at("$key-bytes")
+    let open = probe.connect()?
+    for client in [probe.actor.clone(), open.actor.clone()] {
+        for data in ["[0,127,128,255]", "[\"$$Uint8Array\",\"AH+A/w==\"]"] {
+            let stored = reason_of(try rivet.Actors.send(client, "storeBytes", "{\"data\":$data}"))
+            expect("an actor reads bytes sent as $data ($stored)", stored == "ok")?
+            let back = rivet.Actors.output<e2e.Bytes>(rivet.Actors.send(client, "storeBytes", "{\"data\":$data}")?, "storeBytes")?
+            expect("and returns the same ones", back.data == [0, 127, 128, 255])?
+        }
+        // These are words, although TypeScript writes other things in the same form.
+        for words in ["$$Undefined x", "$$$$a b", "$$BigInt 7"] {
+            let json = std.json.encode(std.text.split(words, " "))
+            let read = rivet.Actors.output<str>(rivet.Actors.send(client, "spell", json)?, "spell")?
+            expect("an actor reads the words $words as they are ($read)", read == words)?
+        }
+    }
+    open.actor.disconnect()
+}
+
+/// Actions with several inputs, however they are called.
+fn several_inputs(key: str) needs { rivet.Actors, std.sys.Clock, std.sys.Stdio } fails { rivet.Error } {
+    let probe = e2e.Probe.at("$key-several")
+    let open = probe.connect()?
+    mixed_inputs("over HTTP", probe)?
+    mixed_inputs("over a connection", open)?
+    open.actor.disconnect()
+
+    let elsewhere = probe.mark_elsewhere("$key-several-2", 9)?
+    expect("an actor sends several inputs to another", elsewhere == e2e.Position { x: 9, y: 10 })?
+
+    let planned = probe.mark_soon()?
+    expect("a planned call shows each input ($planned)", planned == "much later -2 true, each year")?
+    for line in ["mark beside 1 -2 loudly", "mark after 1 -2 quietly", "mark at a time 1 -2 ", "mark again 1 -2 "] {
+        let seen = false
+        for _ in 0..80 {
+            if probe.log()?.contains(line) { seen = true; break }
+            std.time.sleep(std.time.millis(100))
+        }
+        expect("it runs with all of them: $line", seen)?
+    }
+    let kept: Vec<str> = []
+    for _ in 0..30 {
+        kept = probe.kept_runs()?
+        if kept.len() == 2 { break }
+        std.time.sleep(std.time.millis(100))
+    }
+    expect("a repeating call keeps as many runs as it says (${std.text.join(kept, ", ")})", kept == ["marks 1", "forgotten 0"])?
+    let many = code_of(try probe.keep_too_many())
+    expect("but not more than Rivet can keep ($many)", many == "schedule.invalid_max_history")?
+    let _ = probe.unplan()?
+}
+
+fn mixed_inputs(way: str, client: e2e.Probe.Client) needs { rivet.Actors, std.sys.Stdio } fails { rivet.Error } {
+    let at = e2e.Position { x: 7, y: -8 }
+    let moved = client.move_to(3, -4)?
+    expect("two inputs arrive in order $way (${moved.x} ${moved.y})", moved == e2e.Position { x: 3, y: -4 })?
+    client.mark("ada", at, .Some(true))?
+    client.mark("bob", at, .None)?
+    let log = client.log()?
+    expect("three of mixed types too $way", log.contains("mark ada 7 -8 loudly") && log.contains("mark bob 7 -8 "))?
+
+    let refused: Vec<(Vec<str>, str)> = [
+        (["3"], "moveTo: argument 2 is missing: expected i64"),
+        (["3", "4", "5"], "moveTo: takes 2 arguments, but got 3"),
+        (["3", "\"four\""], "moveTo: argument 2: expected i64"),
+        ([], "moveTo: argument 1: expected i64"),
+    ]
+    for one in refused {
+        let reason = reason_of(try rivet.Actors.send_args(client.actor, "moveTo", one.0))
+        expect("${one.0.len()} inputs $way are refused ($reason)", reason == "user.invalid_input: ${one.1}")?
+    }
+}
+
+/// The error as a caller reads it.
+fn reason_of<T>(result: Result<T, rivet.Error>) -> str {
+    match result {
+        .Ok(_) => "ok",
+        .Err(error) => "${error.group}.${error.code}: ${error.message}",
+    }
+}

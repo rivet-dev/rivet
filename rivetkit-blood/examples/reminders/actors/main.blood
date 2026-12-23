@@ -1,0 +1,7 @@
+/// The program: it hosts the reminders.
+namespace reminders
+
+pub fn main() -> u8 {
+    // Register the actors, then connect this process to Rivet and serve them.
+    provide { rivet.Live, RemindersLive, Reminders.Host(config()) } { rivet.serve() }
+}

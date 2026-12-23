@@ -1,0 +1,274 @@
+/// What an actor can do besides SQL: talk to its clients, plan later work and manage itself.
+///
+/// Every service here is an interface. `serve` provides the real one, and a test provides its own
+/// with only the ops it needs.
+namespace rivet
+
+// --- Events ---
+
+/// Live events to every client connected to the actor.
+pub shareable service Events {
+    fn send(name: str, json: str) fails { Error };
+
+    /// An event with several arguments, each as JSON, for clients that expect it: what a TypeScript
+    /// actor sends with `c.broadcast("moved", x, y)`.
+    fn send_args(name: str, args: Vec<str>) fails { Error } {}
+}
+
+/// Sends an event under the name its type has.
+pub fn Events.broadcast<T: std.Json + Event>(event: T) needs { Events } fails { Error } {
+    Events.send(Event.event_name<T>(), std.json.encode(event))?
+}
+
+// --- Connections ---
+
+/// The clients connected to the actor right now. A plain call counts as a client while it runs.
+pub shareable service Connections {
+    fn list() -> Vec<Conn> fails { Error };
+
+    /// The client whose call or connection is being handled. There is none in a scheduled call.
+    fn current() -> Option<Conn> fails { Error } { .None }
+
+    fn send(id: str, name: str, json: str) fails { Error } {}
+    fn disconnect(id: str, reason: str) fails { Error } {}
+}
+
+/// Closes every connection. Plain calls that are running keep theirs until they are answered.
+pub fn Connections.disconnect_all(reason: str) needs { Connections } fails { Error } {
+    for conn in Connections.list()? { conn.disconnect(reason)? }
+}
+
+/// Closes every connection except the one this call came from.
+pub fn Connections.disconnect_others(reason: str) needs { Connections } fails { Error } {
+    let mine = if Connections.current()? is .Some(conn) { conn.id.clone() } else { "" }
+    for conn in Connections.list()? {
+        if conn.id != mine { conn.disconnect(reason)? }
+    }
+}
+
+/// One connected client.
+pub struct Conn { pub id: str, priv params_json: str }
+
+pub fn Conn.new(id: str, params_json: str) -> Conn {
+    Conn { id: id.clone(), params_json: params_json.clone() }
+}
+
+/// What the client sent about itself when it connected.
+pub fn Conn.params<T: std.Json>(conn: Conn) -> T fails { Error } {
+    decode_from_any<T>(conn.params_json) catch {
+        std.json.Bad { .. } => fail Error.user("invalid_params", "the connection parameters do not match the expected shape"),
+    }
+}
+
+/// Sends an event to this client only.
+pub fn Conn.send<T: std.Json + Event>(conn: Conn, event: T) needs { Connections } fails { Error } {
+    Connections.send(conn.id, Event.event_name<T>(), std.json.encode(event))?
+}
+
+/// Closes the connection. The client sees `reason`.
+pub fn Conn.disconnect(conn: Conn, reason: str) needs { Connections } fails { Error } {
+    Connections.disconnect(conn.id, reason)?
+}
+
+/// The parameters of every client that connected with a `T`. Clients that sent something else, or
+/// nothing, are left out.
+pub fn Connections.params<T: std.Json>() -> Vec<T> needs { Connections } fails { Error } {
+    let found: Vec<T> = []
+    for conn in Connections.list()? {
+        if (try conn.params<T>()).ok() is .Some(params) { found.push(move params) }
+    }
+    found
+}
+
+// --- Schedule ---
+
+/// Later calls to the actor's own actions. They survive sleep and restarts. Plan one with the
+/// generated `ChatRoom.after(delay_ms).welcome(input)`, `at_time`, `every` or `cron`. `background`
+/// is the exception: it starts at once and is not saved.
+pub shareable service Schedule {
+    /// Returns the id of a one-time call, or the name of a repeating one. A background call has no id.
+    fn add(when: When, action: str, json: str) -> str fails { Error };
+
+    /// The same for an action with several inputs, each as JSON. A stand-in for a test only needs `add`
+    /// when no action it plans takes more than one.
+    fn add_args(when: When, action: str, args: Vec<str>) -> str fails { Error } {
+        if args.len() > 1 { fail Error.new("rivet", "unsupported", "this stand-in for `Schedule` has no `add_args`") }
+        Schedule.add(when, action, if args.is_empty() { "null" } else { args[0] })?
+    }
+
+    /// The one-time calls that have not run yet.
+    fn list() -> Vec<Scheduled> fails { Error } { [] }
+
+    /// The one-time call with this id, if it has not run yet.
+    fn find(id: str) -> Option<Scheduled> fails { Error } { .None }
+
+    /// Cancels a one-time call. False if it already ran.
+    fn cancel(id: str) -> bool fails { Error } { false }
+
+    /// The calls that repeat.
+    fn repeating() -> Vec<Repeating> fails { Error } { [] }
+
+    /// The repeating call with this name.
+    fn find_repeating(name: str) -> Option<Repeating> fails { Error } { .None }
+
+    /// The last runs of a repeating call, newest first. Rivet keeps the last
+    /// 100, or as many as `keep_runs` says, and a `limit` of 0
+    /// returns its default of 20.
+    fn history(name: str, limit: u64) -> Vec<PastRun> fails { Error } { [] }
+
+    /// Stops a repeating call. False if there is none with this name.
+    fn stop(name: str) -> bool fails { Error } { false }
+}
+
+/// When a planned call runs. Setting a repeating one again under the same name replaces it.
+@derive(std.Eq)
+pub enum When {
+    /// Beside the current call, and not saved.
+    Now
+    After { ms: u64 }
+    /// Milliseconds since the Unix epoch.
+    At { ms: i64 }
+    /// At least 5 seconds apart.
+    Every { name: str, ms: u64, keep: Option<u64> = .None }
+    Cron { name: str, expression: str, timezone: str, keep: Option<u64> = .None }
+}
+
+pub fn When.now() -> When { .Now }
+
+pub fn When.after(ms: u64) -> When { .After { ms } }
+
+pub fn When.at(ms: i64) -> When { .At { ms } }
+
+pub fn When.every(name: str, ms: u64) -> When { .Every { name: name.clone(), ms } }
+
+pub fn When.cron(name: str, expression: str, timezone: str) -> When {
+    .Cron { name: name.clone(), expression: expression.clone(), timezone: timezone.clone() }
+}
+
+/// How many past runs of a repeating call Rivet keeps for [[Schedule.history]]: 0 to 1,000, and usually
+/// 100. Other calls have none.
+pub fn When.keep_runs(when: When, count: u64) -> When {
+    match when {
+        .Every { name, ms, .. } => .Every { name: name.clone(), ms, keep: .Some(count) },
+        .Cron { name, expression, timezone, .. } => .Cron {
+            name: name.clone(), expression: expression.clone(), timezone: timezone.clone(), keep: .Some(count)
+        },
+        _ => when.clone(),
+    }
+}
+
+/// A one-time call that is waiting. `run_at` is in milliseconds since the Unix epoch.
+pub struct Scheduled {
+    pub id: str
+    pub action: str
+    pub run_at: i64
+    priv args: Vec<str> = []
+}
+
+/// What the action will get.
+pub fn Scheduled.input<T: std.Json>(call: Scheduled) -> T fails { Error } { call.argument(0)? }
+
+/// Input number `at` of an action with several. The first is number 0.
+pub fn Scheduled.argument<T: std.Json>(call: Scheduled, at: u64) -> T fails { Error } { planned_input(call.action, call.args, at)? }
+
+/// A call that repeats. `rule` is a cron expression, or `every <n> ms`. Only a cron expression has a
+/// timezone. The times are in milliseconds since the Unix epoch.
+pub struct Repeating {
+    pub name: str
+    pub action: str
+    pub rule: str
+    pub next_run_at: i64
+    pub timezone: str = ""
+    /// None before the first run.
+    pub last_run_at: Option<i64> = .None
+    priv args: Vec<str> = []
+}
+
+/// What the action gets each time.
+pub fn Repeating.input<T: std.Json>(call: Repeating) -> T fails { Error } { call.argument(0)? }
+
+/// Input number `at` of an action with several. The first is number 0.
+pub fn Repeating.argument<T: std.Json>(call: Repeating, at: u64) -> T fails { Error } { planned_input(call.action, call.args, at)? }
+
+priv fn planned_input<T: std.Json>(action: str, args: Vec<str>, at: u64) -> T fails { Error } {
+    decode_from_any<T>(if at < args.len() { args[at] } else { "null" }) catch {
+        std.json.Bad { .. } => fail Error.new("schedule", "input_mismatch", "the input planned for $action does not match the expected shape"),
+    }
+}
+
+/// One run of a repeating call. The times are in milliseconds since the Unix epoch.
+pub struct PastRun {
+    pub action: str
+    pub planned_at: i64
+    pub started_at: i64
+    /// None while it runs.
+    pub ended_at: Option<i64> = .None
+    /// `ok`, `error` or `running`.
+    pub result: str
+    pub error: Option<Error> = .None
+}
+
+// --- The actor itself ---
+
+/// The running actor.
+pub shareable service Context {
+    fn info() -> Info fails { Error };
+
+    /// True from the start that created the actor until it sleeps or stops.
+    fn is_new() -> bool { false }
+
+    /// The HTTP request a client connects with, in `@rivet.on_before_connect()` and `@rivet.on_connect()`:
+    /// its headers hold the cookie, the origin and the like. None in every other op.
+    fn request() -> Option<Request> { .None }
+
+    /// How this program reaches its Engine.
+    fn engine() -> EngineInfo fails { Error } {
+        fail Error.new("rivet", "unsupported", "this stand-in for `Context` has no `engine`")
+    }
+
+    /// Stops the actor as if it had crashed. The Engine records `message`, and the next call starts the
+    /// actor again.
+    fn stop_with_error(message: str) fails { Error } {}
+
+    /// Asks the actor to sleep once the current call is done. The next call wakes it.
+    fn sleep() fails { Error } {}
+
+    /// Deletes the actor and its data once the current call is done.
+    fn destroy() fails { Error } {}
+
+    /// Keeps an idle actor awake until `allow_sleep` gets the returned hold.
+    fn keep_awake() -> u64 fails { Error } { 0 }
+
+    fn allow_sleep(hold: u64) {}
+
+    /// True once nobody waits for this call: it ran into the action timeout, its HTTP client left, or
+    /// the actor has to stop. Check it in long work and return. From then on, SQL, broadcasts, calls to
+    /// other actors and schedules fail with `actor.aborted`. Actions, `@rivet.on_request()` and background
+    /// work can be cancelled; the other hooks cannot.
+    fn cancelled() -> bool { false }
+
+    /// Behind [[Response.stream]].
+    fn open_stream(status: u16, headers: Vec<(str, str)>) -> u64 fails { Error } {
+        fail Error.new("rivet", "unsupported", "this stand-in for `Context` has no `open_stream`")
+    }
+
+    /// Behind [[Body.write]].
+    fn write_stream(stream: u64, data: Vec<u8>) fails { Error } {}
+}
+
+/// What a client outside the program needs to reach the same Engine. Keep the token secret.
+pub struct EngineInfo {
+    pub endpoint: str
+    pub namespace_name: str
+    pub pool: str
+    pub token: str
+}
+
+/// Which actor this is.
+@derive(std.Json)
+pub struct Info {
+    pub id: str
+    pub name: str
+    pub key: Vec<str>
+    pub datacenter: str
+}

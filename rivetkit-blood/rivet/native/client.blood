@@ -1,0 +1,60 @@
+/// `Actors` inside an actor: the client in `client/`, with the gateway of the running actor.
+namespace rivet
+
+/// For actors that call other actors.
+pub layer Actors.Live: Actors needs { Abi, Web } {
+    let open: OpenConnections = no_connections()
+    defer close_all(move open)
+
+    fn send(actor: ActorRef, action: str, json: str) -> str fails { Error } { send_to(gateway_of_actor()?, open, actor, action, single_argument(json))? }
+    fn send_args(actor: ActorRef, action: str, args: Vec<str>) -> str fails { Error } { send_to(gateway_of_actor()?, open, actor, action, args)? }
+    fn create(actor: ActorRef) -> ActorRef fails { Error } { create_actor(gateway_of_actor()?, open, actor)? }
+    fn resolve(actor: ActorRef) -> str fails { Error } { resolve_actor(gateway_of_actor()?, open, actor)? }
+    fn url(actor: ActorRef, path: str, websocket: bool) -> str fails { Error } { url_of(gateway_of_actor()?, open, actor, path, websocket)? }
+    fn connect(actor: ActorRef) -> ActorRef fails { Error } { connect_to(gateway_of_actor()?, open, actor)? }
+    fn subscribe(actor: ActorRef, event: str) -> u64 fails { Error } { subscribe_to(open, actor, .Event(event.clone()))? }
+    fn next_event(actor: ActorRef, stream: u64) -> Option<str> { event_from(open, actor, stream) }
+    fn next_event_args(actor: ActorRef, stream: u64) -> Option<Vec<str>> { event_args_from(open, actor, stream) }
+    fn unsubscribe(actor: ActorRef, stream: u64) { unsubscribe_from(open, actor, stream) }
+    fn dropped_events(actor: ActorRef, stream: u64) -> u64 { dropped_from(open, actor, stream) }
+    fn count_dropped(actor: ActorRef, stream: u64) { count_dropped_of(open, actor, stream) }
+    fn connection_state(actor: ActorRef) -> ConnectionState { state_of(open, actor) }
+    fn watch_connection(actor: ActorRef) -> u64 fails { Error } { subscribe_to(open, actor, .Changes)? }
+    fn next_change(actor: ActorRef, stream: u64) -> Option<ConnectionState> { change_from(open, actor, stream) }
+    fn connected_actor(actor: ActorRef) -> Option<str> { actor_id_of(open, actor) }
+    fn drive(actor: ActorRef) { drive_from(open, actor) }
+    fn connection_error(actor: ActorRef) -> Option<Error> { reason_of(open, actor) }
+    fn disconnect(actor: ActorRef) { close_open(open, actor.connection) }
+    fn fetch(actor: ActorRef, request: Request) -> Response fails { Error } { fetch_from(gateway_of_actor()?, open, actor, request)? }
+    fn open_response(actor: ActorRef, request: Request) -> (Response, u64) fails { Error } { open_response_to(gateway_of_actor()?, open, actor, request)? }
+    fn next_piece(id: u64) -> Option<Vec<u8>> fails { Error } { next_piece_from(open, id)? }
+    fn close_response(id: u64) { close_open(open, id) }
+    fn open_socket(actor: ActorRef, path: str) -> ActorRef fails { Error } { open_socket_to(gateway_of_actor()?, open, actor, path)? }
+    fn send_message(actor: ActorRef, data: SocketData) fails { Error } { send_message_to(open, actor, data)? }
+    fn next_message(actor: ActorRef) -> Option<SocketData> { message_from(open, actor) }
+    fn close_socket(actor: ActorRef, code: u16, reason: str) fails { Error } { close_socket_of(open, actor, code, reason)? }
+    fn socket_close(actor: ActorRef) -> Option<SocketClose> { close_of(open, actor) }
+    fn socket_subprotocol(actor: ActorRef) -> Option<str> { subprotocol_of(open, actor) }
+}
+
+// --- The gateway of a running actor ---
+
+@derive(std.Json)
+priv struct ClientConfig {
+    endpoint: str
+    @std.Json(rename: "namespace") namespace_name: str
+    @std.Json(rename: "poolName") pool: str
+    token: Option<str>
+}
+
+priv fn gateway_of_actor() -> Gateway needs { Abi } fails { Error } {
+    let config: ClientConfig = decode_json(request(.ClientConfig, [])?)?
+    Gateway {
+        endpoint: config.endpoint.clone()
+        namespace_name: config.namespace_name.clone()
+        token: config.token ?? ""
+        pool: config.pool.clone()
+        // The actor's server already knows the gateway.
+        metadata_lookup: false
+    }
+}

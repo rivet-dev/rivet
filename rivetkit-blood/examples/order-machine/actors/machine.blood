@@ -1,0 +1,65 @@
+/// The rules of an order.
+namespace order
+
+pub const PAYMENT_WINDOW_MS: i64 = 30_000
+
+// --- Transition ---
+
+// No `needs` row: this function cannot touch the database, the clock or the network.
+pub fn transition(order: Order, event: Event, now_ms: i64) -> Step fails { NotAllowed } {
+    // A payment timer that fires after the order moved on changes nothing.
+    if event is .PaymentTimer && !(order.phase is .AwaitingPayment { .. }) {
+        return order.stay()
+    }
+
+    match order.phase {
+        .NotPlaced => match event {
+            .Place { item } => place(item, now_ms),
+            _ => fail order.refuse(event),
+        },
+
+        .AwaitingPayment { .. } => match event {
+            .Pay => order.enter(.Packing, []),
+            .Cancel => order.enter(.Cancelled { reason: .ByCustomer }, []),
+            .PaymentTimer => order.enter(.Cancelled { reason: .PaymentExpired }, []),
+            _ => fail order.refuse(event),
+        },
+
+        .Packing => match event {
+            .Ship { tracking } => order.enter(.InTransit { tracking: tracking.clone() }, []),
+            .Cancel => order.enter(.Cancelled { reason: .ByCustomer }, [.Refund]),
+            _ => fail order.refuse(event),
+        },
+
+        .InTransit { .. } => match event {
+            .Deliver => order.enter(.Delivered, []),
+            _ => fail order.refuse(event),
+        },
+
+        .Delivered | .Cancelled { .. } => fail order.refuse(event),
+    }
+}
+
+// --- Helpers ---
+
+priv fn place(item: str, now_ms: i64) -> Step {
+    Step {
+        order: Order {
+            item: .Some(item.clone())
+            phase: .AwaitingPayment { pay_by_unix_ms: now_ms + PAYMENT_WINDOW_MS }
+        }
+        effects: [.ArmPaymentTimer { delay_ms: PAYMENT_WINDOW_MS.to_u64() }]
+    }
+}
+
+priv fn Order.enter(order: Order, move phase: Phase, move effects: Vec<Effect>) -> Step {
+    Step { order: Order { item: order.item.clone(), phase }, effects }
+}
+
+priv fn Order.stay(order: Order) -> Step {
+    order.enter(order.phase.clone(), [])
+}
+
+priv fn Order.refuse(order: Order, event: Event) -> NotAllowed {
+    NotAllowed { phase: order.phase.clone(), event: event.clone() }
+}

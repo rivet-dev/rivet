@@ -1,0 +1,8 @@
+Package {
+    name: "multiplayer-agent-client"
+    entry: "multiplayer_agent.client.main"
+    deps: [
+        Dep { name: "rivet", allow_ffi: true, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "multiplayer-agent", allow_ffi: true, caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
+    ]
+}
