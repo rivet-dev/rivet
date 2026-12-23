@@ -20,7 +20,10 @@ use futures_util::StreamExt;
 use rivet_engine_context::EngineContext;
 use rivet_env::capabilities::websocket::{Message, WebSocket};
 use rivet_envoy_protocol as p;
+use rivet_metrics::{GaugeGuardExt, IntGaugeGuard};
 use vbare::Versioned;
+
+use crate::connection::CloseReason;
 
 /// The first envoy protocol version whose envoys expect a pre-connect.
 pub(crate) const PRE_CONNECT_PROTOCOL_VERSION: u16 = 10;
@@ -30,13 +33,48 @@ pub(crate) const PRE_CONNECT_PROTOCOL_VERSION: u16 = 10;
 #[derive(Default)]
 pub(crate) struct ConnectionCount(AtomicU32);
 
-/// Counts one connection in a [`ConnectionCount`] while it is held.
-pub(crate) struct CountedConnection(Arc<ConnectionCount>);
+/// One node connection from the node's first message until it ends. While held it is counted
+/// in its [`ConnectionCount`] and in `pegboard_node_connections`; when dropped it records its
+/// [`CloseReason`] in `pegboard_node_connections_closed_total`. The reason starts as
+/// [`CloseReason::Shutdown`] because the only way a connection ends without setting one is its
+/// ingress cancelling it during shutdown.
+pub(crate) struct ConnectionLifetime {
+	count: Arc<ConnectionCount>,
+	namespace: String,
+	pool_name: String,
+	pub(crate) reason: CloseReason,
+	_active: IntGaugeGuard,
+}
 
 impl ConnectionCount {
-	pub(crate) fn count(self: &Arc<Self>) -> CountedConnection {
+	/// Starts a connection's lifetime and counts it as opened.
+	pub(crate) fn count(
+		self: &Arc<Self>,
+		scope: &crate::routes::EnvoyScope,
+		protocol_version: u16,
+	) -> ConnectionLifetime {
 		self.0.fetch_add(1, Ordering::Relaxed);
-		CountedConnection(self.clone())
+
+		let protocol_version = protocol_version.to_string();
+		let labels = [
+			scope.namespace.as_str(),
+			scope.pool_name.as_str(),
+			protocol_version.as_str(),
+		];
+		crate::metrics::CONNECTIONS_OPENED_TOTAL
+			.with_label_values(&labels)
+			.inc();
+		let active = crate::metrics::CONNECTIONS
+			.with_label_values(&labels)
+			.inc_guard();
+
+		ConnectionLifetime {
+			count: self.clone(),
+			namespace: scope.namespace.clone(),
+			pool_name: scope.pool_name.clone(),
+			reason: CloseReason::Shutdown,
+			_active: active,
+		}
 	}
 
 	pub(crate) fn get(&self) -> u32 {
@@ -44,9 +82,16 @@ impl ConnectionCount {
 	}
 }
 
-impl Drop for CountedConnection {
+impl Drop for ConnectionLifetime {
 	fn drop(&mut self) {
-		self.0.0.fetch_sub(1, Ordering::Relaxed);
+		self.count.0.fetch_sub(1, Ordering::Relaxed);
+		crate::metrics::CONNECTIONS_CLOSED_TOTAL
+			.with_label_values(&[
+				self.namespace.as_str(),
+				self.pool_name.as_str(),
+				self.reason.as_str(),
+			])
+			.inc();
 	}
 }
 

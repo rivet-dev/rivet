@@ -72,8 +72,13 @@ impl State {
 			reject(command.request_id, Reject::InvalidCommand, effects);
 			return;
 		};
-		// Queueing cannot extend a discovery snapshot's monotonic lifetime.
-		if effects.now_boot_ms() >= topology.valid_until_boot_ms {
+		// A second poll can already be queued with the same unexpired snapshot
+		// when a peer restarts. Recheck discovery before consuming any cached reply.
+		let now = effects.now_boot_ms();
+		if now >= topology.valid_until_boot_ms
+			|| self.discovery.as_ref().is_some_and(|discovery| {
+				now >= discovery.valid_until_boot_ms || discovery.workers != topology.workers
+			}) {
 			reject(command.request_id, Reject::Overloaded, effects);
 			return;
 		}
@@ -139,6 +144,7 @@ impl State {
 				.iter()
 				.any(|entry| entry.worker_id == request.worker_id && entry.permitted_at.is_some());
 		let mut check = None;
+		let mut invalidated = false;
 		let response = if already_permitted {
 			Response::StopPermitted
 		} else {
@@ -212,7 +218,10 @@ impl State {
 			let waiting_handoff = !owned.is_empty() && !handoff_ready;
 			if waiting_handoff {
 				if !round.is_some_and(|round| round.results.is_none()) {
-					if self.stop_rounds.remove(&request.worker_id).is_some() {
+					if let Some(previous) = self.stop_rounds.remove(&request.worker_id) {
+						invalidated = matches!(previous.check.purpose,
+							StopCheckPurpose::Handoff { tablet_manifest_version }
+							if tablet_manifest_version != stored.manifest.tablet_manifest_version);
 						effects.execute(Effect::CancelStopReadinessRequest {
 							worker: request.worker_id,
 						});
@@ -388,6 +397,13 @@ impl State {
 					None if tablets.is_empty() => {}
 					None => {
 						if round.is_none() {
+							invalidated =
+								self.stop_rounds
+									.get(&request.worker_id)
+									.is_some_and(|previous| {
+										previous.check.purpose == StopCheckPurpose::Permit
+											&& previous.check.tablets != candidate.tablets
+									});
 							check = Some(candidate);
 						}
 						blockers.extend(
@@ -492,6 +508,11 @@ impl State {
 				},
 				effects,
 			);
+		} else if invalidated && let Some(check) = completion.check.take() {
+			// A fresh proof can expire on every poll during placement changes.
+			// Serialize only the raced retry, never the first, potentially slow round.
+			let refresh = matches!(check.purpose, StopCheckPurpose::Handoff { .. });
+			self.retry_stop(stored, command, check, refresh, effects);
 		} else {
 			self.stop_confirmed(command.request_id, completion, effects);
 		}
@@ -517,21 +538,83 @@ impl State {
 			{
 				return;
 			}
-			self.next_operation = self
-				.next_operation
-				.checked_add(1)
-				.expect("operation id exhausted");
-			let operation = self.next_operation;
-			self.stop_rounds.insert(
-				check.request.worker_id,
-				StopRound {
-					operation,
-					check: check.clone(),
-					results: None,
-				},
-			);
-			effects.execute(Effect::StopReadinessRequest { operation, check });
+			self.start_stop_check(check, effects);
 		}
+	}
+
+	fn start_stop_check(&mut self, check: StopCheck, effects: &mut Effects) -> u64 {
+		self.next_operation = self
+			.next_operation
+			.checked_add(1)
+			.expect("operation id exhausted");
+		let operation = self.next_operation;
+		self.stop_rounds.insert(
+			check.request.worker_id,
+			StopRound {
+				operation,
+				check: check.clone(),
+				results: None,
+			},
+		);
+		effects.execute(Effect::StopReadinessRequest { operation, check });
+		operation
+	}
+
+	fn retry_stop(
+		&mut self,
+		stored: StoredManifest,
+		command: Command,
+		check: StopCheck,
+		refresh: bool,
+		effects: &mut Effects,
+	) {
+		let operation = self.start_stop_check(check, effects);
+		effects.arm_timer_after(Timer::Operation(operation), self.retry_ms);
+		self.phase = Phase::CheckingStop {
+			stored,
+			command,
+			operation,
+			refresh,
+		};
+	}
+
+	/// Reuse normal stop validation on completion or timeout. An unfinished
+	/// round stays in flight, but can no longer hold up other commands.
+	pub(super) fn finish_stop_retry(&mut self, operation: u64, effects: &mut Effects) {
+		let Phase::CheckingStop {
+			operation: current, ..
+		} = &self.phase
+		else {
+			return;
+		};
+		if *current != operation {
+			return;
+		}
+		effects.cancel_timer(Timer::Operation(operation));
+		let Phase::CheckingStop {
+			stored,
+			command,
+			refresh,
+			..
+		} = std::mem::replace(&mut self.phase, Phase::Stopped)
+		else {
+			unreachable!()
+		};
+		// A negative handoff reply can mean the owner is still fetching this
+		// version. Its routing miss triggered a refresh. Retry once after backoff.
+		if refresh
+			&& let Request::RequestStop(request) = &command.request
+			&& let Some(round) = self.stop_rounds.get(&request.worker_id)
+			&& let Some(results) = &round.results
+			&& results
+				.values()
+				.any(|result| *result != StopReadinessResponse::Ready)
+		{
+			self.retry_stop(stored, command, round.check.clone(), false, effects);
+			return;
+		}
+		self.phase = Phase::Ready(stored);
+		self.request_stop(command, effects);
 	}
 
 	pub(in crate::tablet_coordinator_machine) fn stop_readiness(
@@ -539,12 +622,14 @@ impl State {
 		operation: u64,
 		worker: [u8; 16],
 		results: BTreeMap<[u8; 16], StopReadinessResponse>,
+		effects: &mut Effects,
 	) {
 		if let Some(round) = self.stop_rounds.get_mut(&worker)
 			&& round.operation == operation
 			&& !matches!(round.check.purpose, StopCheckPurpose::Handoff { .. })
 		{
 			round.results = Some(results);
+			self.finish_stop_retry(operation, effects);
 		}
 	}
 }

@@ -5,7 +5,7 @@
 //! remain V1, but a legacy Ready cannot certify the V2 create barrier. Unsupported V2
 //! checks fail closed; an abandoned ordinary check is released only by a manifest fence.
 
-use super::{Phase, State, alarms, reject};
+use super::{Phase, Request, State, alarms, next_recovery_epoch, reject};
 use crate::tablet_coordinator_machine::{Effects, effect::Effect, types::*};
 use rivet_data::{
 	generated::{
@@ -31,6 +31,9 @@ pub struct PendingGrant {
 	pub(crate) ready: BTreeSet<[u8; 16]>,
 	/// One absolute alarm bounds all readiness attempts. Retries never extend it.
 	pub(crate) generation: u64,
+	/// Only an optional placement move may yield to another tablet's recovery.
+	#[serde(default)]
+	pub(crate) discretionary: bool,
 }
 
 fn request_ids(write: &ManifestWrite) -> Vec<u64> {
@@ -51,6 +54,7 @@ impl State {
 		write: ManifestWrite,
 		rollback_alarms: alarms::AlarmManifestState,
 		missing_owner_grants: BTreeSet<[u8; 16]>,
+		discretionary: bool,
 		effects: &mut Effects,
 	) {
 		let changed: Vec<_> = stored
@@ -145,6 +149,7 @@ impl State {
 			checks,
 			ready: BTreeSet::new(),
 			generation,
+			discretionary,
 		};
 		self.check_handoff(pending, effects);
 	}
@@ -172,6 +177,58 @@ impl State {
 			});
 		}
 		self.phase = Phase::CheckingHandoff { operation, pending };
+	}
+
+	/// A spent grant cannot supply the live-owner proof this handoff needs.
+	/// Optional moves yield to any valid recovery, including during readiness
+	/// RPCs. A worker may have to recover another tablet before reporting this one.
+	pub(super) fn handoff_blocks_recovery(&self, now_boot_ms: u64) -> bool {
+		let pending = match &self.phase {
+			Phase::CheckingHandoff { pending, .. } | Phase::WaitingHandoff { pending } => pending,
+			_ => return false,
+		};
+		let manifest = &pending.stored.manifest;
+		// write_batch prunes replaced stops before applying the recovery.
+		let fresh = self
+			.discovery
+			.as_ref()
+			.filter(|topology| now_boot_ms < topology.valid_until_boot_ms);
+		self.queued.iter().any(|command| {
+			let Request::RecoverTablets(recovery) = &command.request else {
+				return false;
+			};
+			let owner = recovery.maintainer;
+			if manifest
+				.stopping
+				.iter()
+				.any(|stop| stop.worker_id == owner && super::balancing::stop_applies(stop, fresh))
+			{
+				return false;
+			}
+			let tablets = if pending.discretionary {
+				&manifest.tablets
+			} else {
+				let Some(check) = pending.checks.get(&owner) else {
+					return false;
+				};
+				if pending.ready.contains(&owner) {
+					return false;
+				}
+				&check.tablets
+			};
+			recovery.grants.iter().any(|grant| {
+				tablets.iter().any(|tablet| {
+					tablet.id == grant.tablet_id
+						&& next_recovery_epoch(
+							tablet,
+							owner,
+							grant.tablet_grant_epoch,
+							self.discovery.as_ref(),
+						)
+						.is_ok()
+				})
+			})
+		})
 	}
 
 	pub(super) fn abort_handoff(&mut self, effects: &mut Effects) {
@@ -218,6 +275,17 @@ impl State {
 	) {
 		self.queued.retain(|command| command.request_id != id);
 		self.alarms.commands.remove(&id);
+		if let Phase::CheckingStop {
+			stored,
+			command,
+			operation,
+			..
+		} = &self.phase
+			&& command.request_id == id
+		{
+			effects.cancel_timer(Timer::Operation(*operation));
+			self.phase = Phase::Ready(stored.clone());
+		}
 		if matches!(&self.phase, Phase::CheckingHandoff { pending, .. } | Phase::WaitingHandoff { pending } if request_ids(&pending.write).contains(&id))
 		{
 			self.abort_handoff(effects);
@@ -298,6 +366,9 @@ impl State {
 					})
 					.collect(),
 			);
+			if ready {
+				self.finish_stop_retry(operation, effects);
+			}
 		}
 	}
 }

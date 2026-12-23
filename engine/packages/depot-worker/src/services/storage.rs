@@ -147,7 +147,11 @@ async fn start_configured(
 	let result = completed
 		.context("storage service task failed")
 		.and_then(|result| result);
-	if result.is_err() {
+	if let Err(error) = &result {
+		tracing::error!(
+			?error,
+			"storage service task failed; fencing this worker's lease, which exits the process"
+		);
 		let _ = owner.topology.fence(FenceReason::DependentFailed).await;
 	}
 	result
@@ -173,6 +177,36 @@ impl Drop for ServiceTask {
 				}
 			}));
 		}
+	}
+}
+
+/// A storage service's name and the future that runs it until it stops.
+type StorageService = BoxFuture<'static, (&'static str, Result<()>)>;
+
+/// Runs `services` until `stopping` is set, and fails if one ends before that. While UPS drains,
+/// a request service may end cleanly on its own, but the manifest watcher runs until the stop.
+async fn run_until_stopped(
+	services: &mut FuturesUnordered<StorageService>,
+	stopping: &mut watch::Receiver<bool>,
+	is_draining: impl Fn() -> bool,
+) -> Result<()> {
+	loop {
+		if *stopping.borrow() {
+			return Ok(());
+		}
+		rivet_env::select_biased!("stop storage admission before handling another completion",
+			changed = stopping.changed() => { if changed.is_err() { return Ok(()); } },
+			finished = services.next() => {
+				let Some((name, result)) = finished else { return Err(anyhow!("storage services stopped unexpectedly")); };
+				if let Err(error) = result { return Err(error.context(name)); }
+				// The stop can be set after the branch above looked for it, and the services watch the
+				// same signal, so a clean end is checked against it again.
+				if *stopping.borrow() { return Ok(()); }
+				if !is_draining() || name == "manifest watcher" {
+					return Err(anyhow!("{name} stopped before storage shutdown"));
+				}
+			},
+		);
 	}
 }
 
@@ -509,8 +543,7 @@ async fn run(
 		vec![shard.manifest_refreshes(), manifest_refreshed],
 		Duration::from_millis(settings.manifest_refresh_ms()),
 	);
-	let mut services: FuturesUnordered<BoxFuture<'static, (&'static str, Result<()>)>> =
-		FuturesUnordered::new();
+	let mut services: FuturesUnordered<StorageService> = FuturesUnordered::new();
 	if let Some(readiness) = deps.readiness {
 		let ready = super::readiness::run(
 			readiness,
@@ -588,24 +621,16 @@ async fn run(
 
 	// Draining subscriptions may finish before the UPS request counter reaches zero.
 	// Keep the remaining handlers alive until the caller confirms the complete drain.
-	let result = loop {
-		if *stopping.borrow() {
-			break Ok(());
-		}
-		rivet_env::select_biased!("stop storage admission before handling another completion",
-			changed = stopping.changed() => { if changed.is_err() { break Ok(()); } },
-			finished = services.next() => {
-				let Some((name, result)) = finished else { break Err(anyhow!("storage services stopped unexpectedly")); };
-				if let Err(error) = result { break Err(error.context(name)); }
-				if !deps.pubsub.is_draining() || name == "manifest watcher" {
-					break Err(anyhow!("{name} stopped before storage shutdown"));
-				}
-			},
-		);
-	};
+	let result =
+		run_until_stopped(&mut services, &mut stopping, || deps.pubsub.is_draining()).await;
 
 	// Revoke on failure, join maintainers and handlers, release the singleton, then join disk I/O.
-	if result.is_err() {
+	if let Err(error) = &result {
+		tracing::error!(
+			?error,
+			draining = deps.pubsub.is_draining(),
+			"a storage service ended before storage shutdown; fencing this worker's lease, which exits the process"
+		);
 		let _ = deps.topology.fence(FenceReason::DependentFailed).await;
 	}
 	stop.send_replace(true);

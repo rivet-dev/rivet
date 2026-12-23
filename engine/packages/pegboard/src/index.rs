@@ -42,11 +42,11 @@ use crate::keys::{
 	kv::ActiveEnvoyStateKey, kv::ActiveEnvoyStatePrefix, kv::ActiveEnvoyVersionKey,
 	kv::ActorIndexKey, kv::ActorIndexPrefix, kv::DestroyedActorIndexKey,
 	kv::DestroyedActorIndexPrefix, kv::EnvoyIndexKey, kv::EnvoyIndexPrefix, kv::EnvoyPoolKey,
-	kv::EnvoyPoolPrefix, kv::LostActorIndexKey, kv::LostActorIndexPrefix, kv::PoolEnvoyVersionKey,
-	kv::at_write_version, partition::ActiveEnvoyIndexVolume, partition::ActorIndexVolume,
-	partition::EnvoyIndexVolume, partition::EnvoyPoolIndexVolume, partition::EnvoyVolume,
-	partition::LegacyActorIndexVolume, partition::LostActorIndexVolume,
-	partition::actor_index_bucket,
+	kv::EnvoyPoolPrefix, kv::LostActorIndexKey, kv::LostActorIndexPrefix, kv::PoolEnvoyStateKey,
+	kv::PoolEnvoyVersionKey, kv::PoolVersionKey, kv::at_write_version,
+	partition::ActiveEnvoyIndexVolume, partition::ActorIndexVolume, partition::EnvoyIndexVolume,
+	partition::EnvoyPoolIndexVolume, partition::EnvoyVolume, partition::LegacyActorIndexVolume,
+	partition::LostActorIndexVolume, partition::actor_index_bucket,
 };
 use crate::wire;
 use anyhow::{Context, Result, ensure};
@@ -916,24 +916,24 @@ async fn upsert_active_envoy_handler(
 	};
 
 	ensure_active_envoy_versions(&db, &request.names, DescendingU64(u64::from(version))).await?;
+	let mut snapshot = db.snapshot().await?;
 	// A ring pick reaches a legacy envoy only through its version's stamp. Until this host can
 	// write the pool family, allocation lists the legacy index instead and needs no stamp.
 	if db.write_version(VersionFamily::PEGBOARD_POOL).is_ok() {
 		let mut stamps = crate::envoy_ring::VersionStamps::default();
 		stamps.add(&request.names, version, request.heartbeat_unix_ms);
-		let mut snapshot = db.snapshot().await?;
 		let stale = stamps.stale(&mut snapshot).await?;
-		drop(snapshot);
 		if !stale.is_empty() {
-			let _lock = crate::envoy_ring::lock_pool(&db).await?;
+			let version_key = PoolVersionKey::new(DescendingU64(u64::from(version)));
+			let _lock = db.lock_partition(version_key.range()).await?;
 			crate::envoy_ring::refresh_version_stamps(&db, &stamps).await?;
 		}
 	}
-	let mut txn = db.begin().await?;
-	// The pool's newest live version is read before this envoy's rows change, skipping the
-	// envoy's own row so a redeploy to a lower version does not see itself as superseded.
+	// The pool's newest live version only goes in the reply, so it is read outside the
+	// transaction, which then reads no other envoy's rows. The read skips the envoy's own row so
+	// a redeploy to a lower version does not see itself as superseded.
 	let newest_live_version = newest_live_pool_version(
-		&mut txn,
+		&mut snapshot,
 		&envoy_key,
 		oldest_eligible_heartbeat(request.heartbeat_unix_ms),
 	)
@@ -941,6 +941,12 @@ async fn upsert_active_envoy_handler(
 	.map_or(version, |newest| {
 		u32::try_from(newest.0).unwrap_or(u32::MAX).max(version)
 	});
+	drop(snapshot);
+
+	let _lock = db
+		.lock_partition(PoolEnvoyStateKey::new(envoy_key.clone()).range())
+		.await?;
+	let mut txn = db.begin().await?;
 	// An envoy is in one index at a time; a newer connection on the ring supersedes this one.
 	if crate::envoy_ring::leave_ring(&mut txn, &envoy_key, request.connection_epoch).await?
 		== crate::envoy_ring::RingLeave::Superseded
@@ -1030,6 +1036,9 @@ async fn delete_active_envoy_handler(
 	let envoy_key = request.envoy_key.to_string();
 	let state_key = ActiveEnvoyStateKey::new(envoy_key.clone());
 
+	let _lock = db
+		.lock_partition(PoolEnvoyStateKey::new(envoy_key.clone()).range())
+		.await?;
 	let mut txn = db.begin().await?;
 	let ring =
 		crate::envoy_ring::leave_ring(&mut txn, &envoy_key, request.connection_epoch).await?;

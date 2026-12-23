@@ -66,7 +66,7 @@ pub enum Event {
 	///
 	/// **Effects**
 	///
-	/// None; the next retry rechecks the current manifest and fresh topology before CAS.
+	/// A waiting stop retry may persist a permit after revalidating placement and topology.
 	StopReadinessResponse {
 		operation: u64,
 		worker: [u8; 16],
@@ -86,7 +86,7 @@ pub enum Event {
 	///
 	/// **Effects**
 	///
-	/// Publishes the immutable prepared CAS, waits to check again, or fences abandonment.
+	/// Publishes the prepared CAS, resumes a waiting stop poll, waits or fences abandonment.
 	HandoffReadinessResponse {
 		operation: u64,
 		worker: [u8; 16],
@@ -113,7 +113,7 @@ pub enum Event {
 
 	/// **When**
 	///
-	/// The elected service admits an operator request under its current authority.
+	/// The elected service admits a worker or operator request under its current authority.
 	///
 	/// **State**
 	///
@@ -122,6 +122,7 @@ pub enum Event {
 	/// **Effects**
 	///
 	/// Writes the changed manifest, or replies immediately for an idempotent or invalid command.
+	/// A valid recovery can cancel pending readiness checks and fence the abandoned move.
 	Command {
 		request_id: u64,
 		request: TabletCoordinatorRequest,

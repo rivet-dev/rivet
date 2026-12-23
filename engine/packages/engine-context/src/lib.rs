@@ -14,7 +14,7 @@ pub use production::{object_storage, reqwest};
 pub use crate::{
 	context::{
 		CachedNamespace, EngineAdapters, EngineBackground, EngineContext, LegacyNameMark,
-		LegacyNameWrite, NamespaceRefresh, NamespaceRefreshBegin,
+		LegacyNameWrite, LegacyRecheck, NamespaceRefresh, NamespaceRefreshBegin,
 	},
 	db::ups::UpsPool,
 	error::Error,

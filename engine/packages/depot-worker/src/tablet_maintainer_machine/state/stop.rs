@@ -393,6 +393,7 @@ pub(crate) fn observe(
 /// Volumes admitted during the round must also have fresh observations or block it.
 pub(crate) fn completed(state: &mut MaintainerState, effects: &mut Effects) {
 	let mut tiering = BTreeSet::new();
+	let mut needs_delete_pass = false;
 	let mut reloads = BTreeMap::new();
 	let mut records = BTreeSet::new();
 	let done: Vec<_> = state
@@ -414,7 +415,9 @@ pub(crate) fn completed(state: &mut MaintainerState, effects: &mut Effects) {
 		let mut sample = Vec::new();
 		let mut released = Vec::new();
 		for (key, volume) in &state.loaded_volumes {
-			if super::unload::closed_through(state, key).is_some() {
+			if super::unload::closed_through(state, key).is_some()
+				|| super::deletion::ready_for_stop(state, key, volume, &mut needs_delete_pass)
+			{
 				continue;
 			}
 			// An incarnation whose stored record is lost serves nobody and is never unloaded
@@ -563,7 +566,10 @@ pub(crate) fn completed(state: &mut MaintainerState, effects: &mut Effects) {
 	for ((key, worker), source) in reloads {
 		super::member_repair::absent_at_cold(state, key, worker, source, effects);
 	}
-	super::startup::completed(state, effects);
+	super::startup::completed(state, effects, &mut needs_delete_pass);
+	if needs_delete_pass {
+		super::deletion::request_pass(state, effects);
+	}
 	state.stop_checks.observations.clear();
 	state.stop_checks.absent.clear();
 	state.stop_checks.startup.observations.clear();

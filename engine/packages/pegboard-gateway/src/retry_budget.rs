@@ -189,6 +189,20 @@ struct ServiceUnavailable {
 	retry_after_ms: u64,
 }
 
+/// The hint of a request refused because this Engine is shutting down. The client's next
+/// attempt reaches another Engine, which can serve it at once.
+const ENGINE_SHUTTING_DOWN_RETRY_AFTER_MS: u64 = 100;
+
+/// The client-facing refusal of a request that was still routing when this Engine started
+/// shutting down. Nothing reached the actor, so every client retries it, on another Engine.
+pub(crate) fn engine_shutting_down_error() -> anyhow::Error {
+	ServiceUnavailable {
+		reason: "engine_shutting_down",
+		retry_after_ms: ENGINE_SHUTTING_DOWN_RETRY_AFTER_MS,
+	}
+	.build()
+}
+
 /// The client-facing error for a refusal the gateway did not retry.
 pub(crate) fn refusal_error(refusal: Refusal) -> anyhow::Error {
 	ServiceUnavailable {

@@ -12,7 +12,7 @@ use rivet_data::generated::{
 	depot_tablet_coordinator_protocol_v1::{
 		CreateTablet, ReplaceReplica, SplitTablet, TabletCoordinatorRequest,
 	},
-	depot_tablet_manifest_v1::{TabletManifest, TabletSplit},
+	depot_tablet_manifest_v1::{TabletManifest, TabletSplit, WorkerStop},
 	shared_depot_types_v1::{StorageWorkerDisk, TabletPhase},
 };
 use rivet_state_machine::Entropy;
@@ -678,6 +678,13 @@ impl Balancing {
 	}
 }
 
+/// Only a freshly observed replacement process can supersede a durable stop intent.
+pub(super) fn stop_applies(entry: &WorkerStop, fresh: Option<&super::StopTopology>) -> bool {
+	fresh
+		.and_then(|topology| topology.workers.get(&entry.worker_id))
+		.is_none_or(|instance| instance == &entry.instance_id)
+}
+
 /// Drops stopping entries whose worker has already appeared under a different `instance_id`.
 /// Before discarding a permitted stop entry, promotes any active absence record for that worker to
 /// `planned_stop = true` so planned-stop grace survives when `cleanup_stops` or `request_stop`
@@ -689,12 +696,7 @@ pub(in crate::tablet_coordinator_machine) fn prune_replaced_stops(
 ) -> bool {
 	let before = manifest.stopping.len();
 	manifest.stopping.retain(|entry| {
-		// Discovery omissions are hints, not proof that this process stopped.
-		// Only an observed replacement can discard its durable intent.
-		let keep = topology
-			.workers
-			.get(&entry.worker_id)
-			.is_none_or(|instance| instance == &entry.instance_id);
+		let keep = stop_applies(entry, Some(topology));
 		if !keep
 			&& entry.permitted_at.is_some()
 			&& let Some(balance) = balancing.as_deref_mut()
@@ -821,21 +823,19 @@ impl State {
 		manifest: &mut TabletManifest,
 		effects: &mut Effects,
 		entropy: &Entropy,
-	) -> bool {
-		let (Some(balance), Some(topology)) = (self.balancing.as_mut(), &self.discovery) else {
-			return false;
-		};
+	) -> Option<placement::PlacementKind> {
+		let balance = self.balancing.as_mut()?;
+		let topology = self.discovery.as_ref()?;
 		if effects.now_boot_ms() >= topology.valid_until_boot_ms {
-			return false;
+			return None;
 		}
 		let action = balance
 			.search
 			.as_mut()
-			.and_then(|search| search.step(manifest, 1024));
+			.and_then(|search| search.step_with_kind(manifest, 1024));
 		balance.arm(effects.now_boot_ms(), effects);
-		let (Some(action), Some(search)) = (action, balance.search.as_ref()) else {
-			return false;
-		};
+		let (action, kind) = action?;
+		let search = balance.search.as_ref()?;
 
 		// Actions name workers and tablets from the search's observations. Check each
 		// reference against them and reject the action instead of trusting it.
@@ -997,18 +997,18 @@ impl State {
 				&& super::alarms::validate(&alarm_candidate.envelope(candidate.clone())).is_err())
 		{
 			balance.last_rejection = Some(BlockReason::NoDestinationOrQuorum);
-			return false;
+			return None;
 		}
 		if !crate::tablet_coordinator_machine::store::has_completion_headroom(
 			&candidate,
 			&alarm_candidate,
 		) {
 			balance.last_rejection = Some(BlockReason::ManifestHeadroom);
-			return false;
+			return None;
 		}
 		self.alarms = alarm_candidate;
 		*manifest = candidate;
-		true
+		Some(kind)
 	}
 	pub(in crate::tablet_coordinator_machine) fn publish_balancing(
 		&mut self,

@@ -23,11 +23,13 @@ mod api;
 mod approval;
 mod break_glass;
 mod bucket;
+mod ci;
 mod cluster;
 mod docker;
 mod doctor;
 mod endpoints;
 mod install_code;
+mod kube_error;
 mod nodes;
 mod secret;
 mod token;
@@ -92,6 +94,8 @@ enum Commands {
 	Endpoints(endpoints::EndpointsOpts),
 	/// Create an install code for manual Helm or Terraform deployments
 	InstallCode(install_code::InstallCodeOpts),
+	/// Deploy from CI: set up GitHub Actions in this git repository to deploy to your cluster
+	Ci(ci::CiOpts),
 }
 
 #[derive(Subcommand)]
@@ -293,6 +297,7 @@ impl Opts {
 			Commands::Token(opts) => opts.execute().await,
 			Commands::Endpoints(opts) => opts.execute().await,
 			Commands::InstallCode(opts) => opts.execute().await,
+			Commands::Ci(opts) => opts.execute().await,
 		}
 	}
 }
@@ -339,12 +344,26 @@ fn read_chart_targets(root: &Path) -> Result<ChartTargets> {
 	chart_targets(&tfvars)
 }
 
+/// Environment for `tar`. Archives made on macOS carry Apple extended headers (provenance
+/// and other xattrs) that GNU tar warns about once per file, and macOS tar adds them unless
+/// told not to. `TAR_OPTIONS` is read only by GNU tar; `COPYFILE_DISABLE` only by macOS tar.
+fn tar_env(program: &str) -> Vec<(&'static str, &'static str)> {
+	if program != "tar" {
+		return Vec::new();
+	}
+	vec![
+		("TAR_OPTIONS", "--warning=no-unknown-keyword"),
+		("COPYFILE_DISABLE", "1"),
+	]
+}
+
 /// Runs a tool the kit's docs use, failing with what to install when it is missing. Its output
 /// goes to stderr, as stdout is kept for results.
 async fn tool(program: &str, args: &[&str]) -> Result<()> {
 	let status = tools::command(program)
 		.await?
 		.args(args)
+		.envs(tar_env(program))
 		.env_remove(INSTALL_CODE)
 		.stdout(std::io::stderr())
 		.status()
@@ -4147,6 +4166,21 @@ pub fn forwarded_port(line: &str) -> Option<u16> {
 	port.parse().ok()
 }
 
+/// The local port of a `kubectl proxy` "Starting to serve on 127.0.0.1:<port>" line.
+pub fn proxied_port(line: &str) -> Option<u16> {
+	line.trim()
+		.strip_prefix("Starting to serve on 127.0.0.1:")?
+		.parse()
+		.ok()
+}
+
+/// The path under a `kubectl proxy` that reaches the control plane's API: the Kubernetes service
+/// proxy for port 6420 of `rivet-engine`. RBAC can grant exactly this (`services/proxy`, resource
+/// name `rivet-engine:6420`), unlike a port-forward, which reaches every port of every pod.
+pub fn engine_proxy_path(engine_namespace: &str) -> String {
+	format!("/api/v1/namespaces/{engine_namespace}/services/rivet-engine:6420/proxy")
+}
+
 /// Runs a tool and returns its stdout, which may hold a secret and is never printed.
 async fn tool_output(program: &str, args: &[&str], stdin: Option<&[u8]>) -> Result<String> {
 	use tokio::io::AsyncWriteExt;
@@ -4154,6 +4188,7 @@ async fn tool_output(program: &str, args: &[&str], stdin: Option<&[u8]>) -> Resu
 	let mut command = tools::command(program).await?;
 	command
 		.args(args)
+		.envs(tar_env(program))
 		.env_remove(INSTALL_CODE)
 		.stdin(if stdin.is_some() {
 			Stdio::piped()
@@ -4179,6 +4214,10 @@ async fn tool_output(program: &str, args: &[&str], stdin: Option<&[u8]>) -> Resu
 	}
 	let output = child.wait_with_output().await?;
 	if !output.status.success() {
+		let stderr = String::from_utf8_lossy(&output.stderr);
+		if let Some(error) = kube_error::explain(program, args, &stderr) {
+			return Err(error.into());
+		}
 		bail!(
 			"{program} {} failed ({}){}",
 			args.first().unwrap_or(&""),
@@ -4304,8 +4343,7 @@ pub fn image_build_tag(image: &str, digest: &str) -> String {
 	hex.get(..12).unwrap_or(hex).to_owned()
 }
 
-/// Writes the build ConfigMap for an image in the cluster's app registry, so the operator reports
-/// it to Rivet. `commit` is the checkout's for an image deploy built, none for `--image`. The image
+/// Writes the build ConfigMap for an image, so the operator reports it to Rivet. `commit` is the checkout's for an image deploy built, none for `--image`. The image
 /// is already pushed, so a failure only warns: the build is missing from the dashboard's list.
 async fn write_build_config_map(
 	kube: &Kube,
@@ -4326,12 +4364,24 @@ async fn write_build_config_map(
 			commit.as_deref(),
 			chrono::Utc::now(),
 		)?;
-		tool_output(
+		// Created, never changed: builds are named by digest, so one already there is this build,
+		// and CI may only create ConfigMaps in the operator's namespace, not patch its config.
+		match tool_output(
 			"kubectl",
-			&kube.kubectl(&["apply", "-f", "-", "-o", "name"]),
+			&kube.kubectl(&["create", "-f", "-", "-o", "name"]),
 			Some(config_map.to_string().as_bytes()),
 		)
 		.await
+		{
+			Err(error)
+				if ["AlreadyExists", "already exists"]
+					.iter()
+					.any(|sign| format!("{error:#}").contains(sign)) =>
+			{
+				Ok(String::new())
+			}
+			result => result,
+		}
 	}
 	.await;
 	if let Err(error) = written {
@@ -4450,6 +4500,7 @@ async fn check_cluster_access(kube: &Kube, found: &cluster::Cluster) -> Result<(
 	)
 	.await;
 	match probe {
+		Err(error) if error.is::<kube_error::ClusterAccessError>() => Err(error),
 		Err(error) if doctor::access_denied(&format!("{error:#}")) => {
 			bail!("{}", doctor::no_access_message(Some(found)))
 		}
@@ -4542,6 +4593,64 @@ impl EngineForward {
 		let _ = self.child.wait().await;
 	}
 }
+
+/// The control plane's API through a `kubectl proxy` and the Kubernetes service proxy, stopped when
+/// dropped. The API server replaces `Authorization` on the way, so requests carry the token as
+/// `x-rivet-token`.
+struct EngineApi {
+	_child: tokio::process::Child,
+	base: String,
+	_shielded: Option<Shielded>,
+}
+
+impl EngineApi {
+	async fn open(kube: &Kube, engine_namespace: &str) -> Result<Self> {
+		use std::process::Stdio;
+		use tokio::io::{AsyncBufReadExt, BufReader};
+
+		let mut command = tools::command("kubectl").await?;
+		command
+			.args(kube.kubectl(&["proxy", "--port=0", "--address=127.0.0.1"]))
+			.stdin(Stdio::null())
+			.stdout(Stdio::piped())
+			.stderr(Stdio::inherit())
+			.kill_on_drop(true);
+		shield_from_ctrl_c(&mut command);
+		let mut child = command.spawn().context("run kubectl proxy")?;
+		let shielded = Shielded::register(&child);
+		let stdout = child
+			.stdout
+			.take()
+			.context("kubectl proxy stdout unavailable")?;
+		let mut lines = BufReader::new(stdout).lines();
+		let port = tokio::time::timeout(std::time::Duration::from_secs(30), async {
+			while let Some(line) = lines.next_line().await? {
+				if let Some(port) = proxied_port(&line) {
+					return Ok(port);
+				}
+			}
+			bail!("kubectl proxy exited")
+		})
+		.await
+		.context("kubectl proxy did not start within 30 seconds")??;
+		tokio::spawn(async move { while let Ok(Some(_)) = lines.next_line().await {} });
+		Ok(Self {
+			_child: child,
+			base: format!(
+				"http://127.0.0.1:{port}{}",
+				engine_proxy_path(engine_namespace)
+			),
+			_shielded: shielded,
+		})
+	}
+
+	fn url(&self, path: &str) -> String {
+		format!("{}{path}", self.base)
+	}
+}
+
+/// The header the control plane reads its token from besides `Authorization`.
+const TOKEN_HEADER: &str = "x-rivet-token";
 
 /// How long deploy keeps retrying an Engine that says it is busy, such as while it rolls out.
 const ENGINE_RETRY_BUDGET: Duration = Duration::from_secs(120);
@@ -4673,16 +4782,16 @@ enum PoolState {
 
 /// Whether the Engine has the node pool, which also shows the Engine answers.
 async fn pool_exists(
-	forward: &EngineForward,
+	api: &EngineApi,
 	token: &str,
 	namespace: &str,
 	pool: &str,
 ) -> Result<PoolState> {
 	let client = engine_client()?;
-	let url = format!("http://127.0.0.1:{}/pools/{pool}", forward.port);
+	let url = api.url(&format!("/pools/{pool}"));
 	let query = [("namespace", namespace)];
 	let (status, body) = engine_request(
-		|| client.get(&url).query(&query).bearer_auth(token),
+		|| client.get(&url).query(&query).header(TOKEN_HEADER, token),
 		"ask the control plane for the node pool",
 	)
 	.await?;
@@ -4705,14 +4814,14 @@ async fn pool_exists(
 }
 
 /// Creates the Rivet namespace in the Engine. One created meanwhile by someone else is kept.
-async fn create_namespace(forward: &EngineForward, token: &str, namespace: &str) -> Result<()> {
+async fn create_namespace(api: &EngineApi, token: &str, namespace: &str) -> Result<()> {
 	let client = engine_client()?;
-	let url = format!("http://127.0.0.1:{}/namespaces", forward.port);
+	let url = api.url("/namespaces");
 	let (status, body) = engine_request(
 		|| {
 			client
 				.post(&url)
-				.bearer_auth(token)
+				.header(TOKEN_HEADER, token)
 				.json(&serde_json::json!({ "name": namespace }))
 		},
 		"create the namespace in the control plane",
@@ -4732,29 +4841,24 @@ async fn create_namespace(forward: &EngineForward, token: &str, namespace: &str)
 
 /// Creates the node pool in the Engine when it has none of that name, and its Rivet namespace
 /// first when that does not exist either. An existing pool is never changed.
-async fn ensure_pool(
-	forward: &EngineForward,
-	token: &str,
-	namespace: &str,
-	pool: &str,
-) -> Result<bool> {
-	match pool_exists(forward, token, namespace, pool).await? {
+async fn ensure_pool(api: &EngineApi, token: &str, namespace: &str, pool: &str) -> Result<bool> {
+	match pool_exists(api, token, namespace, pool).await? {
 		PoolState::Exists => return Ok(false),
 		PoolState::Missing => {}
 		PoolState::NoNamespace => {
-			create_namespace(forward, token, namespace).await?;
+			create_namespace(api, token, namespace).await?;
 			eprintln!("Created namespace {namespace}.");
 		}
 	}
 	let client = engine_client()?;
-	let url = format!("http://127.0.0.1:{}/pools/{pool}", forward.port);
+	let url = api.url(&format!("/pools/{pool}"));
 	let query = [("namespace", namespace)];
 	let (status, body) = engine_request(
 		|| {
 			client
 				.put(&url)
 				.query(&query)
-				.bearer_auth(token)
+				.header(TOKEN_HEADER, token)
 				.json(&serde_json::json!({}))
 		},
 		"create the node pool in the control plane",
@@ -4783,17 +4887,17 @@ fn unless_refused(error: anyhow::Error, context: String) -> anyhow::Error {
 }
 
 /// Removes a node pool from the Engine. The Engine refuses while nodes are connected.
-async fn delete_pool(
-	forward: &EngineForward,
-	token: &str,
-	namespace: &str,
-	pool: &str,
-) -> Result<()> {
+async fn delete_pool(api: &EngineApi, token: &str, namespace: &str, pool: &str) -> Result<()> {
 	let client = engine_client()?;
-	let url = format!("http://127.0.0.1:{}/pools/{pool}", forward.port);
+	let url = api.url(&format!("/pools/{pool}"));
 	let query = [("namespace", namespace)];
 	let (status, body) = engine_request(
-		|| client.delete(&url).query(&query).bearer_auth(token),
+		|| {
+			client
+				.delete(&url)
+				.query(&query)
+				.header(TOKEN_HEADER, token)
+		},
 		"remove the node pool from the control plane",
 	)
 	.await?;
@@ -5682,10 +5786,10 @@ impl DeployOpts {
 			"Reaching the control plane",
 			"Reached the control plane",
 			async {
-				let forward = EngineForward::open(&kube, engine_ns)
+				let api = EngineApi::open(&kube, engine_ns)
 					.await
 					.with_context(not_reachable)?;
-				pool_exists(&forward, &token, &namespace, &self.pool)
+				pool_exists(&api, &token, &namespace, &self.pool)
 					.await
 					.map_err(|error| unless_refused(error, not_answering()))
 			},
@@ -5709,19 +5813,18 @@ impl DeployOpts {
 				let pushed = self
 					.build_and_push(repository, tag, &info.architecture, !signed_in)
 					.await?;
-				// Only a build in the cluster's app registry: the operator can set it on a pool.
-				if *signed_in {
-					write_build_config_map(
-						&kube,
-						&info.operator_namespace,
-						release,
-						&pushed.0,
-						&pushed.1,
-						tag,
-						crate::util::git_short_sha(),
-					)
-					.await;
-				}
+				// Recorded for `--registry` too, as CI deploys pass it: the cluster pulled the image
+				// for this deploy, so the dashboard can deploy it again.
+				write_build_config_map(
+					&kube,
+					&info.operator_namespace,
+					release,
+					&pushed.0,
+					&pushed.1,
+					tag,
+					crate::util::git_short_sha(),
+				)
+				.await;
 				pushed
 			}
 			(None, Some(image)) => {
@@ -5765,16 +5868,16 @@ impl DeployOpts {
 
 		// From here until the actor nodes are installed, the first Ctrl+C lets the step finish.
 		DEPLOY_CHANGING.store(true, Ordering::SeqCst);
-		let forward = EngineForward::open(&kube, engine_ns)
+		let api = EngineApi::open(&kube, engine_ns)
 			.await
 			.with_context(not_reachable)?;
-		let created_pool = ensure_pool(&forward, &token, &namespace, &self.pool)
+		let created_pool = ensure_pool(&api, &token, &namespace, &self.pool)
 			.await
 			.map_err(|error| unless_refused(error, not_answering()))?;
 		if created_pool && !first {
 			eprintln!("Created node pool {} in namespace {namespace}.", self.pool);
 		}
-		drop(forward);
+		drop(api);
 
 		// A node version above the running one, so the Engine moves new actors to the new actor
 		// nodes and drains the old ones. Only a missing Deployment is a first deploy.
@@ -5841,8 +5944,8 @@ impl DeployOpts {
 			// A pool this deploy created has no nodes, so remove it rather than leave an empty
 			// pool behind. An existing pool keeps its nodes and settings.
 			if created_pool {
-				let removed = match EngineForward::open(&kube, engine_ns).await {
-					Ok(forward) => delete_pool(&forward, &token, &namespace, &self.pool).await,
+				let removed = match EngineApi::open(&kube, engine_ns).await {
+					Ok(api) => delete_pool(&api, &token, &namespace, &self.pool).await,
 					Err(error) => Err(error),
 				};
 				if removed.is_err() {

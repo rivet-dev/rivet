@@ -238,7 +238,11 @@ pub(crate) fn admit(
 	}
 }
 
-pub(super) fn completed(state: &mut MaintainerState, fx: &mut Effects) {
+pub(super) fn completed(
+	state: &mut MaintainerState,
+	fx: &mut Effects,
+	needs_delete_pass: &mut bool,
+) {
 	let done = state
 		.stop_checks
 		.startup
@@ -271,6 +275,7 @@ pub(super) fn completed(state: &mut MaintainerState, fx: &mut Effects) {
 				return false;
 			};
 			if unload::closed_through(state, key).is_some()
+				|| super::deletion::ready_for_stop(state, key, volume, needs_delete_pass)
 				|| filesystem::is_record_missing(state, key)
 			{
 				return false;

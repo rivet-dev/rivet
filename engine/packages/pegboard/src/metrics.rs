@@ -43,7 +43,7 @@ lazy_static::lazy_static! {
 	pub static ref ACTORS_LOST: IntCounterVec = register_int_counter_vec_with_registry!(
 		Opts::new("pegboard_actors_lost_total",
 		"Actors recorded in their namespace's lost actor index, after their wake retries ran out or their alarm went unacknowledged."),
-		&["namespace_id"],
+		&["namespace"],
 		*REGISTRY
 	).unwrap();
 	pub static ref ACTOR_FORK_RESETS: IntCounterVec = register_int_counter_vec_with_registry!(
@@ -55,7 +55,7 @@ lazy_static::lazy_static! {
 	pub static ref ACTOR_FORK_STEPS: IntCounterVec = register_int_counter_vec_with_registry!(
 		Opts::new("pegboard_actor_fork_steps_total",
 		"Reported steps of individual actor database forks, by namespace and result: prepared, forked, failed or refused."),
-		&["namespace_id", "result"],
+		&["namespace", "result"],
 		*REGISTRY
 	).unwrap();
 	pub static ref ACTOR_VALUES_SEALED: IntCounterVec = register_int_counter_vec_with_registry!(
@@ -73,13 +73,13 @@ lazy_static::lazy_static! {
 	pub static ref ACTOR_FORKS: IntCounterVec = register_int_counter_vec_with_registry!(
 		Opts::new("pegboard_actor_forks_total",
 		"Individual actor fork requests, by namespace and result: ok, duplicate_key, too_deep, failed, pending, unavailable, moving, not_found or error."),
-		&["namespace_id", "result"],
+		&["namespace", "result"],
 		*REGISTRY
 	).unwrap();
 	pub static ref ACTOR_FORK_SECONDS: HistogramVec = register_histogram_vec_with_registry!(
 		"pegboard_actor_fork_seconds",
 		"Time from a forked actor's create to its database fork finishing, by namespace, measured by the actor state machine's executor.",
-		&["namespace_id"],
+		&["namespace"],
 		BUCKETS.to_vec(),
 		*REGISTRY
 	).unwrap();
@@ -118,14 +118,14 @@ lazy_static::lazy_static! {
 	pub static ref BACKFILL_ACTORS_MOVED: IntCounterVec = register_int_counter_vec_with_registry!(
 		Opts::new("pegboard_backfill_actors_moved_total",
 		"Actors from before volume groups that a namespace's backfill moved into its group, by namespace."),
-		&["namespace_id"],
+		&["namespace"],
 		*REGISTRY
 	).unwrap();
 	/// Legacy: part of the volume group backfill.
 	pub static ref BACKFILL_PAGES: IntCounterVec = register_int_counter_vec_with_registry!(
 		Opts::new("pegboard_backfill_pages_total",
 		"Backfill pages run, by namespace and result: next (more pages follow), finished (the walk ended) or failed (nothing moved; the page is sent again)."),
-		&["namespace_id", "result"],
+		&["namespace", "result"],
 		*REGISTRY
 	).unwrap();
 	/// Legacy: counted by the namespace state machine's executor for each accepted transition, so
@@ -140,14 +140,14 @@ lazy_static::lazy_static! {
 	pub static ref BACKFILL_SKIPPED: IntCounterVec = register_int_counter_vec_with_registry!(
 		Opts::new("pegboard_backfill_skipped_total",
 		"Actors from before volume groups a namespace's backfill gave up on after its configured attempts and left in the legacy shape, by namespace. The namespace refuses forks and archives while any are left."),
-		&["namespace_id"],
+		&["namespace"],
 		*REGISTRY
 	).unwrap();
 	/// Legacy: set from each skip and each refused give-up.
 	pub static ref BACKFILL_SKIPPED_LISTED: IntGaugeVec = register_int_gauge_vec_with_registry!(
 		Opts::new("pegboard_backfill_skipped_listed",
 		"Actors a namespace's running backfill gave up on and carries in its state, by namespace."),
-		&["namespace_id"],
+		&["namespace"],
 		*REGISTRY
 	).unwrap();
 	/// Legacy: part of the volume group backfill.
@@ -160,7 +160,7 @@ lazy_static::lazy_static! {
 	pub static ref BACKFILL_GIVE_UPS_REFUSED: IntCounterVec = register_int_counter_vec_with_registry!(
 		Opts::new("pegboard_backfill_give_ups_refused_total",
 		"Page sends of a namespace's backfill that reached their attempts at an actor but did not give up on it, because the skipped actors were at their configured capacity, by namespace."),
-		&["namespace_id"],
+		&["namespace"],
 		*REGISTRY
 	).unwrap();
 	/// Legacy: part of the volume group backfill.
@@ -179,7 +179,7 @@ lazy_static::lazy_static! {
 	pub static ref BACKFILL_NAME_RECORDS_SKIPPED: IntCounterVec = register_int_counter_vec_with_registry!(
 		Opts::new("pegboard_backfill_name_records_skipped_total",
 		"Actor names a legacy fallback read did not record for the backfill, because this process's recorded names or name record writes in flight were at their configured capacity, by namespace. The backfill finds such a name only in the namespace's node records."),
-		&["namespace_id"],
+		&["namespace"],
 		*REGISTRY
 	).unwrap();
 	/// Legacy: held by each background name record write.
@@ -198,7 +198,7 @@ lazy_static::lazy_static! {
 	pub static ref BACKFILL_DUPLICATES: IntCounterVec = register_int_counter_vec_with_registry!(
 		Opts::new("pegboard_backfill_duplicates_total",
 		"Legacy keyed actors a backfill destroyed instead of moving, because a live grouped actor already held their new id, by namespace."),
-		&["namespace_id"],
+		&["namespace"],
 		*REGISTRY
 	).unwrap();
 	pub static ref LEGACY_NAMESPACE_LIST_REFUSALS: IntCounter = register_int_counter_with_registry!(
@@ -319,14 +319,14 @@ lazy_static::lazy_static! {
 			"pegboard_envoy_drain_evictions_total",
 			"Actors asked to move off a stopping envoy during its drain period, by namespace and pool.",
 		),
-		&["namespace_id", "pool_name"],
+		&["namespace", "pool_name"],
 		*REGISTRY
 	).unwrap();
 
 	pub static ref ENVOY_VERSION_EVICTIONS: IntCounterVec = register_int_counter_vec_with_registry!(
 		Opts::new("pegboard_envoy_version_evictions_total",
 		"Actors asked to move off an envoy superseded by a newer version in a pool that drains on version upgrade, by namespace and pool."),
-		&["namespace_id", "pool_name"],
+		&["namespace", "pool_name"],
 		*REGISTRY
 	).unwrap();
 
@@ -334,7 +334,7 @@ lazy_static::lazy_static! {
 	pub static ref ENVOY_INDEX_UPSERTS: IntCounterVec = register_int_counter_vec_with_registry!(
 		Opts::new("pegboard_envoy_index_upserts_total",
 		"Committed envoy index mutations by namespace and reason: connect, heartbeat or disconnect."),
-		&["namespace_id", "reason"],
+		&["namespace", "reason"],
 		*REGISTRY
 	).unwrap();
 
@@ -343,12 +343,12 @@ lazy_static::lazy_static! {
 			"pegboard_actor_scale_up_requests_total",
 			"Requests to node pools' scale-up endpoints by namespace and result: ok for a 2xx, status for any other status, refused when the outbound destination policy refused the URL, failed when no response came, or timeout.",
 		),
-		&["namespace_id", "result"],
+		&["namespace", "result"],
 		*REGISTRY
 	).unwrap();
 	pub static ref ACTOR_SCALE_UP_DURATION: HistogramVec = register_histogram_vec_with_registry!(
 		HistogramOpts::new("pegboard_actor_scale_up_duration_seconds", "Time from sending a request to a node pool's scale-up endpoint to its end, by namespace and result as in pegboard_actor_scale_up_requests_total.").buckets(BUCKETS.to_vec()),
-		&["namespace_id", "result"],
+		&["namespace", "result"],
 		*REGISTRY
 	).unwrap();
 	pub static ref ENVOY_ALLOCATIONS: IntCounterVec = register_int_counter_vec_with_registry!(
@@ -356,7 +356,7 @@ lazy_static::lazy_static! {
 			"pegboard_envoy_allocations_total",
 			"Actor allocations by namespace and source: ring for the power of two choices pick, listing for rendezvous hashing over the legacy index before the ring opens, none when no envoy serves the name.",
 		),
-		&["namespace_id", "source"],
+		&["namespace", "source"],
 		*REGISTRY
 	).unwrap();
 
@@ -370,7 +370,7 @@ lazy_static::lazy_static! {
 	pub static ref ENVOY_INDEX_STALE_ROWS: IntCounterVec = register_int_counter_vec_with_registry!(
 		Opts::new("pegboard_envoy_index_stale_rows_total",
 		"Stale envoy index entries skipped by readers, by namespace, reason (missing_record or heartbeat_expired) and result (skipped). Repeated reads count repeated observations."),
-		&["namespace_id", "reason", "result"],
+		&["namespace", "reason", "result"],
 		*REGISTRY
 	).unwrap();
 
@@ -488,7 +488,7 @@ lazy_static::lazy_static! {
 			"pegboard_envoy_picks_from_legacy_index_total",
 			"Ring picks that found no live ring envoy at the version served and took their candidates from the legacy index, by namespace.",
 		),
-		&["namespace_id"],
+		&["namespace"],
 		*REGISTRY
 	).unwrap();
 }

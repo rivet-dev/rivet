@@ -306,31 +306,19 @@ pub(crate) fn scope(namespace: Option<&str>, pool_name: Option<&str>) -> Result<
 	))
 }
 
-/// Legacy: the connection's scope for the namespace's cached `standing`. A standing without a
-/// group is read again uncached through `reread` first (see
-/// `pegboard::catalog::legacy_fresh_ungrouped_standing`), so a connect served by a process whose
-/// cache predates the namespace's move into its group is never fixed to a group-less scope for
-/// its whole life, where a grouped actor's replayed events would find no actor. The legacy
-/// behavior fixed the scope from the cached standing; the new behavior fixes it from the re-read
-/// whenever the cached one has no group.
-pub(crate) async fn legacy_connect_scope<F, Fut>(
+/// The connection's scope in the namespace of `standing`, which fixes the group its volumes are
+/// keyed in. The namespace lookup never answers a cached standing without a group, so a connect is
+/// not fixed outside a group another process already moved the namespace into.
+pub(crate) fn connect_scope(
 	scope: EnvoyScope,
-	standing: &Arc<pegboard::NamespaceStanding>,
-	volumes_open: Result<bool>,
-	reread: F,
-) -> Result<EnvoyScope>
-where
-	F: FnOnce() -> Fut,
-	Fut: std::future::Future<Output = Result<Option<pegboard::namespace_wire::NamespaceState>>>,
-{
-	let standing =
-		pegboard::catalog::legacy_fresh_ungrouped_standing(standing, volumes_open, reread).await?;
-	Ok(EnvoyScope::new(
+	standing: &pegboard::NamespaceStanding,
+) -> EnvoyScope {
+	EnvoyScope::new(
 		scope.namespace,
 		scope.pool_name,
 		standing.group_id(),
 		standing.legacy_fallback().clone(),
-	))
+	)
 }
 
 /// The close code for a connect refused while reading its namespace: a policy violation when the
@@ -484,32 +472,7 @@ pub async fn connect(
 		return Ok(reject(ws, protocols, TRY_AGAIN_LATER, reason));
 	}
 
-	// Legacy: a cached standing without a group is read again uncached, after admission since it
-	// is the one read a connect pays beyond the cache.
-	let namespace = scope.namespace.clone();
-	let scope = match legacy_connect_scope(
-		scope,
-		&standing,
-		pegboard::catalog::namespace_volumes_open(&ctx),
-		|| pegboard::catalog::lookup_namespace(&ctx, &namespace),
-	)
-	.await
-	{
-		Ok(scope) => scope,
-		Err(error) => {
-			// A retryable refusal such as `namespace.creating` carries its hint to the envoy.
-			let retry_after_ms = rivet_error::RivetError::extract(&error)
-				.metadata()
-				.and_then(|metadata| metadata.get("retry_after_ms")?.as_u64());
-			let reason = match retry_after_ms {
-				Some(retry_after_ms) => retry_close_reason(&error, retry_after_ms),
-				None => close_reason(&error),
-			};
-			tracing::debug!(?error, %reason, "rejecting envoy connect");
-			let code = namespace_rejection_code(&error);
-			return Ok(reject(ws, protocols, code, reason));
-		}
-	};
+	let scope = connect_scope(scope, &standing);
 
 	// Reserve ownership before on_upgrade can detach from the HTTP response.
 	let Some(connection_owner) = service.connections.enter() else {

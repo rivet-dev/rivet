@@ -34,17 +34,28 @@ pub struct CachedNamespace {
 	/// failed so a failing namespace volume is not read again by every stale request; see
 	/// [`NamespaceRefresh::hold_off_until`].
 	refresh_held_until_boot_ms: Arc<AtomicU64>,
+	/// Legacy: the recheck lock of a namespace without a group, and `None` for one in its group.
+	/// New behavior caches a namespace in its group for its status TTL; one without a group may
+	/// be moved by another process at any time, so every request reads it again, one read at a
+	/// time per process under this lock. Later fills without a group share the lock, see
+	/// [`EngineContext::remember_namespace`].
+	legacy_recheck: Option<Arc<tokio::sync::Mutex<LegacyRecheck>>>,
 }
 
 impl CachedNamespace {
 	/// A fill of `state` read at `read_at_boot_ms`, with nothing derived yet.
 	pub(crate) fn new(state: ns::NamespaceState, read_at_boot_ms: u64) -> Self {
+		let legacy_recheck = match state.group {
+			Some(_) => None,
+			None => Some(Default::default()),
+		};
 		Self {
 			state: Arc::new(state),
 			read_at_boot_ms,
 			derived: Default::default(),
 			refreshing: Default::default(),
 			refresh_held_until_boot_ms: Default::default(),
+			legacy_recheck,
 		}
 	}
 
@@ -56,6 +67,11 @@ impl CachedNamespace {
 	/// When the record was read, on the boot clock.
 	pub fn read_at_boot_ms(&self) -> u64 {
 		self.read_at_boot_ms
+	}
+
+	/// Legacy: the recheck lock of a namespace without a group, and `None` for one in its group.
+	pub fn legacy_recheck(&self) -> Option<&Arc<tokio::sync::Mutex<LegacyRecheck>>> {
+		self.legacy_recheck.as_ref()
 	}
 
 	/// The view of this fill's state that `init` derives, derived on first use and shared by
@@ -210,6 +226,19 @@ impl Drop for LegacyNameWrite {
 			.legacy_backfill_name_writes_warned
 			.released(before.saturating_sub(1), self.capacity);
 	}
+}
+
+/// Legacy: how the last recheck of a namespace without a group ended, kept under the namespace's
+/// recheck lock so the requests that waited for it share its outcome.
+#[derive(Clone, Copy, Debug, Default)]
+pub enum LegacyRecheck {
+	/// No recheck has ended.
+	#[default]
+	None,
+	/// The recheck that started at this boot time was answered, and the cache holds its state.
+	Answered { started_boot_ms: u64 },
+	/// The recheck that started at this boot time failed.
+	Failed { started_boot_ms: u64 },
 }
 
 /// What [`EngineContext::begin_namespace_refresh`] did.
@@ -725,14 +754,23 @@ impl EngineContext {
 		state: ns::NamespaceState,
 		read_at_boot_ms: u64,
 	) -> CachedNamespace {
-		let entry = CachedNamespace::new(state, read_at_boot_ms);
+		let mut entry = CachedNamespace::new(state, read_at_boot_ms);
 		let done = legacy_backfill_done(&entry.state);
 		let was_done = match self.0.namespaces.entry_async(name.to_owned()).await {
 			scc::hash_map::Entry::Occupied(mut occupied) => {
-				if occupied.get().read_at_boot_ms > read_at_boot_ms {
+				// A namespace never leaves its group, so a state without one was written before the
+				// move, even when it was read later: the legacy row outlives the move.
+				let predates_move =
+					occupied.get().state.group.is_some() && entry.state.group.is_none();
+				if predates_move || occupied.get().read_at_boot_ms > read_at_boot_ms {
 					return occupied.get().clone();
 				}
 				let was_done = legacy_backfill_done(&occupied.get().state);
+				// Legacy: requests may be waiting on the old fill's recheck lock, so a fill that
+				// still has no group keeps it.
+				if entry.legacy_recheck.is_some() {
+					entry.legacy_recheck = occupied.get().legacy_recheck.clone();
+				}
 				*occupied.get_mut() = entry.clone();
 				was_done
 			}

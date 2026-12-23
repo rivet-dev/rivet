@@ -5,7 +5,7 @@
 //! authority for its configuration, and an envoy's ring state row is its admission: the batched
 //! heartbeat that keeps an envoy allocatable also keeps it admitted, so a connected node costs one
 //! write per flush in its pool's volume and nothing in its namespace's catalog. Deleting a pool
-//! checks for admitted nodes and writes a deleted record under the same lock heartbeats take, so a
+//! checks for admitted nodes and writes a deleted record while it locks every envoy's state, so a
 //! delete and an admitting heartbeat cannot interleave; every heartbeat after it replies that
 //! admission was lost.
 //!
@@ -19,9 +19,11 @@
 //! only in the catalog for good, so the adoption path stays.
 //!
 //! [`PoolRecordKey`]: crate::keys::kv::PoolRecordKey
-use crate::envoy_ring::{lock_pool, put_record, read_record};
+use crate::envoy_ring::{put_record, read_record};
 use crate::index::{is_volume_not_found, oldest_eligible_heartbeat};
-use crate::keys::kv::{ActiveEnvoyStateKey, ActiveEnvoyStatePrefix, PoolEnvoyStatePrefix};
+use crate::keys::kv::{
+	ActiveEnvoyStateKey, ActiveEnvoyStatePrefix, PoolEnvoyStatePrefix, PoolRecordKey,
+};
 use crate::keys::partition::ActiveEnvoyIndexVolume;
 use crate::{pool_wire, wire};
 use anyhow::{Context, Result, bail};
@@ -153,7 +155,7 @@ async fn admin_handler(
 	request: pool_wire::PoolAdminRequest,
 ) -> Result<pool_wire::PoolAdminResponse> {
 	ActiveEnvoyIndexVolume::from_volume_key(db.volume_key())?;
-	let _lock = lock_pool(&db).await?;
+	let _record_lock = db.lock_partition(PoolRecordKey::new().range()).await?;
 	let mut txn = db.begin().await?;
 	let record = read_record(&mut txn).await?;
 
@@ -168,6 +170,11 @@ async fn admin_handler(
 			let Some(Some(config)) = record else {
 				return Ok(describe(record));
 			};
+			let _envoys_lock = db
+				.lock_partition(PoolEnvoyStatePrefix::new().range())
+				.await?;
+			// Begun under the lock, so it sees every heartbeat that landed before it.
+			let mut txn = db.begin().await?;
 			let oldest_eligible = oldest_eligible_heartbeat(clock.observe()?.unix_ms);
 			if any_admitted(&mut txn, oldest_eligible).await? {
 				return Ok(pool_wire::PoolAdminResponse {

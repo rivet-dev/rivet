@@ -15,6 +15,9 @@ pub struct ActionDispatchError {
 
 impl ActionDispatchError {
 	pub(crate) fn from_anyhow(error: anyhow::Error) -> Self {
+		// The client sees only the group, code and a public message, so the whole chain is
+		// logged here, where it is still known.
+		tracing::debug!(?error, "action dispatch failed");
 		let original_message = error.to_string();
 		let error = RivetError::extract(&error);
 		let message = if is_internal_error(error.group(), error.code()) {

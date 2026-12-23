@@ -338,6 +338,7 @@ impl VolumeRequests {
 			sent_boot_ms,
 			elapsed_ms = answered_boot_ms.saturating_sub(sent_boot_ms),
 			ok = response.is_ok(),
+			error = ?response.as_ref().err(),
 			"depot filesystem read answered"
 		);
 		response

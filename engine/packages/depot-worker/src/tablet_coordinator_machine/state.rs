@@ -9,7 +9,7 @@ pub(super) mod split;
 mod stop;
 pub(crate) mod versions;
 
-use super::{Effects, effect::Effect, types::*};
+use super::{Effects, effect::Effect, placement::PlacementKind, types::*};
 pub use reconfiguration::DEFAULT_LEARNING_DEADLINE_MS;
 use rivet_data::generated::{
 	depot_tablet_coordinator_protocol_v1::{
@@ -46,6 +46,15 @@ pub enum Phase {
 	Writing {
 		operation: u64,
 		write: ManifestWrite,
+	},
+	/// One stop poll lost its readiness evidence to a concurrent mutation.
+	/// Hold the confirmed manifest for one bounded recheck before resuming the queue.
+	CheckingStop {
+		stored: StoredManifest,
+		command: Command,
+		operation: u64,
+		/// A version miss wakes the owner's manifest watcher. Allow one follow-up.
+		refresh: bool,
 	},
 	/// Owner RPCs protect this exact prepared write; its single absolute alarm is unchanged.
 	CheckingHandoff {
@@ -163,6 +172,12 @@ impl State {
 		self.confirmed_manifest = None;
 		self.stop_rounds.clear();
 		match previous {
+			Phase::CheckingStop {
+				operation, command, ..
+			} => {
+				effects.cancel_timer(Timer::Operation(operation));
+				reject(command.request_id, Reject::NotCoordinator, effects);
+			}
 			Phase::Reading { operation, context } => {
 				effects.cancel_timer(Timer::Operation(operation));
 				if let ReadContext::Resolve(write) = context {
@@ -411,6 +426,7 @@ impl State {
 
 	pub(super) fn timeout(&mut self, operation: u64, effects: &mut Effects) {
 		match &self.phase {
+			Phase::CheckingStop { .. } => self.finish_stop_retry(operation, effects),
 			Phase::CheckingHandoff { pending, .. } | Phase::WaitingHandoff { pending }
 				if pending.generation == operation =>
 			{
@@ -455,8 +471,13 @@ impl State {
 			let stored = stored.clone();
 			let stop_next = self.write_batch(stored, effects, entropy);
 			if !stop_next && !(matches!(self.phase, Phase::Ready(_)) && !self.queued.is_empty()) {
-				return;
+				break;
 			}
+		}
+		// Check both a newly queued recovery and a handoff started in this pass
+		// with recovery already queued behind it.
+		if self.handoff_blocks_recovery(effects.now_boot_ms()) {
+			self.abort_handoff(effects);
 		}
 	}
 
@@ -560,8 +581,10 @@ impl State {
 		// merely because the same batch also runs automatic missing-owner repair.
 		missing_owner_grants.retain(|id| !voluntary_grants.contains(id));
 		changed |= regranted > 0;
+		let mut placement = None;
 		if !changed && !stop_next {
-			changed |= self.balance(&mut manifest, effects, entropy);
+			placement = self.balance(&mut manifest, effects, entropy);
+			changed = placement.is_some();
 			self.publish_balancing(&stored.manifest, effects);
 		}
 		let replaced_disk_grant = if !changed && !stop_next {
@@ -594,6 +617,7 @@ impl State {
 			},
 			rollback_alarms,
 			missing_owner_grants,
+			placement == Some(PlacementKind::Discretionary),
 			effects,
 		);
 		false
@@ -932,7 +956,20 @@ fn recover_one(
 		.iter_mut()
 		.find(|tablet| tablet.id == grant.tablet_id)
 		.ok_or(Reject::UnknownTablet)?;
-	if tablet.tablet_grant_epoch != grant.tablet_grant_epoch {
+	tablet.tablet_grant_epoch =
+		next_recovery_epoch(tablet, maintainer, grant.tablet_grant_epoch, discovery)?;
+	tablet.granted_at = requested_at;
+	Ok(())
+}
+
+/// Check the same grant before interrupting a handoff and when applying recovery.
+fn next_recovery_epoch(
+	tablet: &Tablet,
+	maintainer: [u8; 16],
+	spent_epoch: u64,
+	discovery: Option<&StopTopology>,
+) -> Result<u64, Reject> {
+	if tablet.tablet_grant_epoch != spent_epoch {
 		return Err(Reject::StaleTabletGrantEpoch(
 			rivet_data::generated::depot_tablet_coordinator_protocol_v1::StaleTabletGrantEpoch {
 				tablet_grant_epoch: tablet.tablet_grant_epoch,
@@ -948,13 +985,11 @@ fn recover_one(
 	if discovery.is_some_and(|discovery| discovery.versions.contains_key(&maintainer)) {
 		versions::check(tablet, &maintainer, discovery).map_err(Reject::VersionUnreadable)?;
 	}
-	tablet.tablet_grant_epoch = tablet
+	tablet
 		.tablet_grant_epoch
 		.checked_add(1)
 		.filter(|epoch| *epoch < u64::MAX && (tablet.split.is_none() || *epoch < u64::MAX - 1))
-		.ok_or(Reject::InvalidCommand)?;
-	tablet.granted_at = requested_at;
-	Ok(())
+		.ok_or(Reject::InvalidCommand)
 }
 
 /// Apply manual placement without consulting topology or performing storage I/O.

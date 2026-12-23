@@ -13,6 +13,7 @@ use hyper::{HeaderMap, header};
 use pegboard::errors::ActorMigratingFromV2;
 use rivet_config::config::Root;
 use rivet_engine_context::EngineContext;
+use rivet_env::Clock;
 use rivet_env::capabilities::websocket::{CloseFrame, Message, WebSocketUpgrade};
 use rivet_envoy_protocol as protocol;
 use rivet_guard_core::{RequestContext, ResponseSource, WebSocketRejected, auth, errors};
@@ -34,14 +35,21 @@ use crate::websocket_drain::{
 	SERVICE_RESTART_CLOSE_CODE, SERVICE_RESTART_CLOSE_REASON, WebSocketDrains,
 };
 use crate::{ActorNotFound, GatewayError, QueryInvalidParams};
-use futures_util::SinkExt;
 use pegboard::legacy_volumes::ResolvedRead;
 use std::sync::Arc;
+use std::time::Duration;
 
 /// Read chunk for each client WebSocket. Tungstenite allocates it per socket up front, and its
 /// 128 KiB default dominated gateway memory with many held, mostly idle actor sockets. Larger
 /// messages still arrive; the buffer grows while they are read.
 const ACTOR_WEBSOCKET_READ_BUFFER_BYTES: usize = 4 * 1024;
+
+/// Bound the entire closing handshake, including for unauthenticated peers that never reply.
+const WEBSOCKET_REJECTION_TIMEOUT: Duration = Duration::from_secs(1);
+
+/// Allow small in-flight messages before the peer's Close without buffering multi-megabyte
+/// frames or fragmented messages from a rejected client.
+const REJECTED_WEBSOCKET_MAX_MESSAGE_BYTES: usize = 64 * 1024;
 
 /// Query parameters with this prefix are reserved for routing and never reach the actor.
 const RESERVED_QUERY_PREFIX: &str = "rvt-";
@@ -167,15 +175,14 @@ pub async fn gateway(
 				detail: rejection.to_string(),
 			}
 			.build();
-			return reject(ws, error, ray_id);
+			return reject(ws, error, ray_id, ctx.env().clock());
 		}
 	};
 
 	if ws_drains.is_draining()
 		&& let Ok(ws) = ws
 	{
-		let protocols = forwarded_protocols(&ws);
-		return close_service_restart(ws, protocols);
+		return close_service_restart(ws, ctx.env().clock());
 	}
 
 	// While a V2 namespace migrates into this one, actors this cluster does not hold are
@@ -200,12 +207,39 @@ pub async fn gateway(
 		&headers,
 		ws.is_ok(),
 	);
+	// A request still routing has not reached its actor, so once this Engine starts shutting
+	// down it is refused with a retryable answer and the client retries it on another Engine.
+	// Left waiting, it would only end when the drain deadline drops its connection, which the
+	// client cannot tell from a request that ran. `None` is that refusal.
+	let mut shutdown = ctx.shutdown();
+	let preparing = async move {
+		rivet_env::select_biased!("a request that finishes routing as shutdown starts still proceeds",
+			prepared = preparing => Some(prepared),
+			_ = shutdown.recv() => {
+				tracing::debug!("gateway refused a request still routing because the Engine is shutting down");
+				None
+			},
+		)
+	};
 	let prepared = if ws.is_ok() {
 		let open_timeout = std::time::Duration::from_millis(
 			ctx.config().pegboard().gateway_websocket_open_timeout_ms(),
 		);
-		match rivet_env::timeout(ctx.env().clock().as_ref(), open_timeout, preparing).await {
-			Ok(result) => result,
+		let clock = ctx.env().clock();
+		match rivet_env::timeout(clock.as_ref(), open_timeout, preparing).await {
+			Ok(Some(result)) => result,
+			// Like an open that arrives while draining, the client reconnects to another Engine.
+			Ok(None) => {
+				return match ws {
+					Ok(ws) => close_service_restart(ws, clock),
+					Err(upgrade_error) => reject(
+						Err(upgrade_error),
+						crate::retry_budget::engine_shutting_down_error(),
+						ray_id,
+						clock,
+					),
+				};
+			}
 			Err(_) => {
 				tracing::warn!(
 					timeout_ms = open_timeout.as_millis() as u64,
@@ -215,7 +249,7 @@ pub async fn gateway(
 					Ok(ws) => WebSocketRejection::Retry {
 						retry_after_ms: WEBSOCKET_OPEN_RETRY_AFTER_MS,
 					}
-					.close(ws),
+					.close(ws, clock),
 					Err(upgrade_error) => reject(
 						Err(upgrade_error),
 						crate::QueryInvalidParams {
@@ -223,12 +257,16 @@ pub async fn gateway(
 						}
 						.build(),
 						ray_id,
+						clock,
 					),
 				};
 			}
 		}
 	} else {
-		preparing.await
+		match preparing.await {
+			Some(result) => result,
+			None => Err(crate::retry_budget::engine_shutting_down_error()),
+		}
 	};
 	let migration = resolved_namespace.as_deref().and_then(|namespace| {
 		migrate_from_v2::Active::for_namespace(dynamic.as_deref(), namespace)
@@ -238,7 +276,7 @@ pub async fn gateway(
 		Ok(Routed::V2(v2)) => {
 			let Some(migration) = &migration else {
 				let error = anyhow!("routed to V2 without a migration from V2");
-				return reject(ws, error, ray_id);
+				return reject(ws, error, ray_id, ctx.env().clock());
 			};
 			let request = V2Request {
 				original_uri,
@@ -266,7 +304,7 @@ pub async fn gateway(
 			{
 				migration.count_request(route);
 			}
-			return reject(ws, error, ray_id);
+			return reject(ws, error, ray_id, ctx.env().clock());
 		}
 	};
 	if let Some(migration) = &migration {
@@ -288,7 +326,6 @@ pub async fn gateway(
 
 	match ws {
 		Ok(ws) => {
-			let protocols = forwarded_protocols(&ws);
 			let open = websocket_open(actor_id, group, epoch, &path, &request_headers);
 			let clock = ctx.env().clock();
 			let keepalive_interval_ms = ctx.config().guard().websocket_keepalive_interval_ms();
@@ -361,9 +398,10 @@ pub async fn gateway(
 			};
 
 			let Some(drain) = ws_drains.enter() else {
-				return close_service_restart(ws, protocols);
+				return close_service_restart(ws, clock);
 			};
 
+			let protocols = forwarded_protocols(&ws);
 			ws.protocols(protocols)
 				.read_buffer_size(ACTOR_WEBSOCKET_READ_BUFFER_BYTES)
 				.on_upgrade(move |mut socket| async move {
@@ -637,7 +675,17 @@ async fn prepare(
 	// Legacy: while the namespace's backfill is not done this reads the actor's state volume,
 	// and for an actor not yet moved the unprefixed one too. The acquisition's first read reuses
 	// what it read, so a grouped actor costs no extra read and one not yet moved costs one.
-	let resolved = target.resolve(ctx, &standing).await?;
+	// A refused read, such as one whose storage host's endpoint is not resolvable yet while
+	// that host restarts, runs again on the request's retry budget and deadline, as the
+	// namespace lookup and the acquisition do.
+	let resolved = loop {
+		match target.resolve(ctx, &standing).await {
+			Ok(resolved) => break resolved,
+			Err(error) => {
+				retries.retry(ctx.env().as_ref(), error).await?;
+			}
+		}
+	};
 	let class = tunnel_class(websocket);
 
 	let force_actor_v3 = match migration {
@@ -892,6 +940,11 @@ async fn acquire_with_retries(
 		if held {
 			return Err(ActorMigratingFromV2::error());
 		}
+		tracing::debug!(
+			actor_id = %target.actor_id,
+			?error,
+			"gateway acquire attempt refused; retrying within the request deadline"
+		);
 		let refused = retries.retry(ctx.env().as_ref(), error).await?;
 		match refused.kind {
 			crate::retry_budget::RefusalKind::Overloaded
@@ -1032,15 +1085,15 @@ pub async fn direct(
 	if migrate_from_v2::snapshot(&ctx).is_none()
 		&& let Err(error) = auth::authenticate(&ctx, auth::transport_token(&headers)).await
 	{
-		return reject(ws, error, ray_id);
+		return reject(ws, error, ray_id, ctx.env().clock());
 	}
 	let actor_id = match direct_actor_id(&headers, ws.is_ok()) {
 		Ok(actor_id) => actor_id,
-		Err(error) => return reject(ws, error, ray_id),
+		Err(error) => return reject(ws, error, ray_id, ctx.env().clock()),
 	};
 	let query = match direct_query(&headers, ws.is_ok()) {
 		Ok(query) => query,
-		Err(error) => return reject(ws, error, ray_id),
+		Err(error) => return reject(ws, error, ray_id, ctx.env().clock()),
 	};
 	gateway(
 		State(ctx),
@@ -1231,6 +1284,7 @@ fn reject(
 	ws: Result<WebSocketUpgrade, WebSocketUpgradeRejection>,
 	error: anyhow::Error,
 	ray_id: Option<Id>,
+	clock: Arc<dyn Clock>,
 ) -> Response {
 	let ws = match ws {
 		Ok(ws) => ws,
@@ -1242,24 +1296,45 @@ fn reject(
 		return WebSocketRejection::Retry {
 			retry_after_ms: refusal.retry_after_ms,
 		}
-		.close(ws);
+		.close(ws, clock);
 	}
-	let error = match crate::retry_budget::refusal(&error) {
-		Some(refusal) => crate::retry_budget::refusal_error(refusal),
-		None => error,
-	};
 	let (code, reason) = errors::close_frame(&error, ray_id);
+	close_rejected_websocket(ws, clock, code, reason)
+}
+
+/// Dropping the upgraded socket right after sending Close can race a proxy forwarding the 101
+/// and the rejection. Keep the transport open until the peer replies (RFC 6455 §5.5.1).
+fn close_rejected_websocket(
+	ws: WebSocketUpgrade,
+	clock: Arc<dyn Clock>,
+	code: u16,
+	reason: String,
+) -> Response {
 	let protocols = forwarded_protocols(&ws);
 	let mut response = ws
 		.protocols(protocols)
+		.read_buffer_size(ACTOR_WEBSOCKET_READ_BUFFER_BYTES)
+		.max_frame_size(REJECTED_WEBSOCKET_MAX_MESSAGE_BYTES)
+		.max_message_size(REJECTED_WEBSOCKET_MAX_MESSAGE_BYTES)
 		.on_upgrade(move |mut socket| async move {
-			let close = Message::Close(Some(CloseFrame {
-				code,
-				reason: reason.into(),
-			}));
-			if let Err(error) = socket.send(close).await {
-				tracing::debug!(?error, "failed to send gateway rejection close");
-			}
+			let handshake = async {
+				let close = Message::Close(Some(CloseFrame {
+					code,
+					reason: reason.into(),
+				}));
+				if let Err(error) = socket.send(close).await {
+					tracing::debug!(?error, "failed to send gateway rejection close");
+					return;
+				}
+				// Ignore frames already in flight without restarting the deadline.
+				while let Some(Ok(message)) = socket.recv().await {
+					if matches!(message, Message::Close(_)) {
+						break;
+					}
+				}
+			};
+			let _ =
+				rivet_env::timeout(clock.as_ref(), WEBSOCKET_REJECTION_TIMEOUT, handshake).await;
 		});
 	response
 		.extensions_mut()
@@ -1503,8 +1578,7 @@ async fn proxy_to_v2(
 	};
 
 	let Some(mut drain) = ws_drains.enter() else {
-		let protocols = forwarded_protocols(&ws);
-		return Ok(close_service_restart(ws, protocols));
+		return Ok(close_service_restart(ws, ctx.env().clock()));
 	};
 
 	let connect_clock = ctx.env().clock();
@@ -1522,8 +1596,7 @@ async fn proxy_to_v2(
 	);
 	let Some(connect_result) = connected else {
 		drop(drain);
-		let protocols = forwarded_protocols(&ws);
-		return Ok(close_service_restart(ws, protocols));
+		return Ok(close_service_restart(ws, connect_clock));
 	};
 	let upstream = match connect_result {
 		Ok(upstream) => upstream,
@@ -1533,7 +1606,7 @@ async fn proxy_to_v2(
 				"V2 gateway refused the WebSocket; check migrate_from_v2.endpoint"
 			);
 			migration.count_request("v2_error");
-			return Ok(reject(Ok(ws), error, ray_id));
+			return Ok(reject(Ok(ws), error, ray_id, connect_clock));
 		}
 	};
 	migration.count_request(served_route);
@@ -1684,41 +1757,8 @@ impl Target {
 	/// names; see [`pegboard::actor_key::resolve_keyed_actor`]. Returns what the lookup learned
 	/// about the actor's state volume, for the acquisition's first read. Legacy: an actor from
 	/// before groups is routed through its unprefixed volumes, at its legacy id when keyed, until
-	/// the namespace's backfill is done. A cached standing with no group may predate the
-	/// namespace's move into its group, so a resolve that finds no actor through it reads the
-	/// namespace again uncached ([`pegboard::catalog::legacy_fresh_ungrouped_standing`]) and, when
-	/// the namespace has a group now, resolves once more there. The legacy behavior answered such
-	/// a miss as not found, so an actor created in the group after the move read as missing
-	/// through this gateway until the cached standing expired. Only a miss on an ungrouped
-	/// standing pays the read.
+	/// the namespace's backfill is done.
 	async fn resolve(
-		&mut self,
-		ctx: &EngineContext,
-		namespace: &Arc<pegboard::NamespaceStanding>,
-	) -> Result<ResolvedRead> {
-		let found = self.resolve_in(ctx, namespace).await?;
-		if namespace.group_id().is_some() || !matches!(found, ResolvedRead::Gone) {
-			return Ok(found);
-		}
-
-		let fresh = pegboard::catalog::legacy_fresh_ungrouped_standing(
-			namespace,
-			pegboard::catalog::namespace_volumes_open(ctx),
-			|| pegboard::catalog::lookup_namespace(ctx, &namespace.name),
-		)
-		.await?;
-		if fresh.group_id().is_none() {
-			return Ok(found);
-		}
-		tracing::debug!(
-			namespace = %namespace.name,
-			"an actor resolve missed through a cached standing without a group; the namespace moved into its group, resolving there"
-		);
-		self.resolve_in(ctx, &fresh).await
-	}
-
-	/// [`Self::resolve`] through `namespace` as given.
-	async fn resolve_in(
 		&mut self,
 		ctx: &EngineContext,
 		namespace: &pegboard::NamespaceStanding,
@@ -1858,23 +1898,13 @@ fn check_reserved_params(raw_query: Option<&str>) -> Result<()> {
 /// Accepts an incoming WebSocket upgrade during shutdown only to close it cleanly with RFC 6455
 /// 1012 (Service Restart) and reason `ws.going_away` so both raw WebSocket clients and RivetKit
 /// JS/TS clients reconnect cleanly to another instance.
-fn close_service_restart(ws: WebSocketUpgrade, protocols: Vec<String>) -> Response {
-	let mut response = ws
-		.protocols(protocols)
-		.on_upgrade(move |mut socket| async move {
-			let close = Message::Close(Some(CloseFrame {
-				code: SERVICE_RESTART_CLOSE_CODE,
-				reason: SERVICE_RESTART_CLOSE_REASON.into(),
-			}));
-			if let Err(error) = socket.send(close).await {
-				tracing::debug!(?error, "failed to send shutdown WebSocket close");
-			}
-			let _ = socket.close().await;
-		});
-	response.extensions_mut().insert(WebSocketRejected {
-		close_code: SERVICE_RESTART_CLOSE_CODE,
-	});
-	response
+fn close_service_restart(ws: WebSocketUpgrade, clock: Arc<dyn Clock>) -> Response {
+	close_rejected_websocket(
+		ws,
+		clock,
+		SERVICE_RESTART_CLOSE_CODE,
+		SERVICE_RESTART_CLOSE_REASON.into(),
+	)
 }
 
 /// The close code for an open the client should retry later.
@@ -1905,29 +1935,9 @@ impl WebSocketRejection {
 	}
 
 	/// Accepts the upgrade only to close it with this rejection's code and reason.
-	fn close(self, ws: WebSocketUpgrade) -> Response {
+	fn close(self, ws: WebSocketUpgrade, clock: Arc<dyn Clock>) -> Response {
 		let (code, reason) = self.close_frame();
-		let protocols = ws
-			.requested_protocols()
-			.filter_map(|p| p.to_str().ok())
-			.filter(|p| !auth::is_token_protocol(p))
-			.map(ToOwned::to_owned)
-			.collect::<Vec<String>>();
-		let mut response = ws
-			.protocols(protocols)
-			.on_upgrade(move |mut socket| async move {
-				let close = Message::Close(Some(CloseFrame {
-					code,
-					reason: reason.into(),
-				}));
-				if let Err(error) = socket.send(close).await {
-					tracing::debug!(?error, "failed to send actor WebSocket open rejection");
-				}
-			});
-		response
-			.extensions_mut()
-			.insert(WebSocketRejected { close_code: code });
-		response
+		close_rejected_websocket(ws, clock, code, reason)
 	}
 }
 

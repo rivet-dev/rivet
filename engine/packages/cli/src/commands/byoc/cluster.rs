@@ -327,7 +327,12 @@ pub fn kubeconfig(cluster: &Cluster, host: &str, ca: &str) -> serde_json::Value 
 		"apiVersion": "v1",
 		"kind": "Config",
 		"current-context": CONTEXT,
-		"clusters": [{ "name": CONTEXT, "cluster": { "server": host, "certificate-authority-data": ca } }],
+		// No CA for a GKE DNS endpoint, whose certificate is publicly trusted.
+		"clusters": [{ "name": CONTEXT, "cluster": if ca.is_empty() {
+			serde_json::json!({ "server": host })
+		} else {
+			serde_json::json!({ "server": host, "certificate-authority-data": ca })
+		} }],
 		"users": [{ "name": CONTEXT, "user": { "exec": exec } }],
 		"contexts": [{ "name": CONTEXT, "context": { "cluster": CONTEXT, "user": CONTEXT, "namespace": cluster.actor_node_namespace } }],
 	})
@@ -763,6 +768,13 @@ pub enum Kube {
 impl Kube {
 	/// Checks that the cloud login reaches `cluster`'s account and cluster, and writes its kubeconfig.
 	pub async fn open(cluster: &Cluster) -> Result<Self> {
+		Self::open_with(cluster, false).await
+	}
+
+	/// [`Self::open`]; with `dns_endpoint`, a GKE cluster whose DNS endpoint takes traffic from
+	/// outside Google Cloud is reached through it instead of its IP endpoint, which may only allow
+	/// listed networks.
+	pub async fn open_with(cluster: &Cluster, dns_endpoint: bool) -> Result<Self> {
 		check_cloud_cli(cluster.cloud).await?;
 		let (host, ca) = match cluster.cloud {
 			Cloud::Aws => {
@@ -826,13 +838,21 @@ impl Kube {
 						&cluster.account,
 						"--region",
 						&cluster.region,
-						"--format=json(endpoint,masterAuth.clusterCaCertificate)",
+						"--format=json(endpoint,masterAuth.clusterCaCertificate,controlPlaneEndpointsConfig.dnsEndpointConfig)",
 					],
 					None,
 				)
 				.await
 				.map_err(|error| anyhow::anyhow!(lookup_error(cluster, &error.to_string())))?;
 				let described: serde_json::Value = serde_json::from_str(&described)?;
+				let dns = described.pointer("/controlPlaneEndpointsConfig/dnsEndpointConfig");
+				let dns_host = dns
+					.filter(|dns| dns["allowExternalTraffic"].as_bool() == Some(true))
+					.and_then(|dns| dns["endpoint"].as_str())
+					.filter(|host| !host.is_empty());
+				if dns_endpoint && let Some(host) = dns_host {
+					return Self::write(cluster, &format!("https://{host}"), "");
+				}
 				let endpoint = described["endpoint"].as_str().unwrap_or_default();
 				(
 					if endpoint.is_empty() {
@@ -855,6 +875,11 @@ impl Kube {
 			);
 		}
 
+		Self::write(cluster, &host, &ca)
+	}
+
+	/// Writes the private kubeconfig reaching `host`; `ca` is empty for a publicly trusted one.
+	fn write(cluster: &Cluster, host: &str, ca: &str) -> Result<Self> {
 		let directory = tempfile::Builder::new().prefix("rivet-byoc-").tempdir()?;
 		let path = directory.path().join("kubeconfig.json");
 		let mut options = std::fs::OpenOptions::new();
@@ -867,8 +892,18 @@ impl Kube {
 		let mut file = options.open(&path)?;
 		std::io::Write::write_all(
 			&mut file,
-			kubeconfig(cluster, &host, &ca).to_string().as_bytes(),
+			kubeconfig(cluster, host, ca).to_string().as_bytes(),
 		)?;
+		super::kube_error::register(
+			&path.display().to_string(),
+			super::kube_error::ClusterInfo {
+				cloud: cluster.cloud,
+				name: cluster.kubernetes_cluster.clone(),
+				region: cluster.region.clone(),
+				account: cluster.account.clone(),
+				endpoint: host.to_owned(),
+			},
+		);
 		Ok(Self::Linked {
 			path: path.display().to_string(),
 			_directory: directory,

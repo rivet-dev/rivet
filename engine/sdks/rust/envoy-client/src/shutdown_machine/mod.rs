@@ -1,7 +1,8 @@
 //! Shutdown state machine owned and driven by the Envoy loop.
 //!
-//! Admission closes at `begin`. The loop registers accepted generations before processing
-//! their task messages and removes their unfinished marker only on local task completion.
+//! Actor starts close at `begin`. During a paced drain, serving generations may still
+//! accept requests until their own stop or the sweep. The loop registers generations before
+//! processing their task messages and removes their unfinished marker only on local task completion.
 //! The unfinished set survives routing retirement and includes failed startups.
 //! Pending events remain replayable until acknowledged. Reconnects and repeated shutdown
 //! requests preserve the original deadline; only the loop closes the transport.
@@ -15,7 +16,7 @@ pub enum State {
 	/// Actor starts may be admitted. No shutdown work is outstanding.
 	#[default]
 	Running,
-	/// Admission is closed; accepted generations must finish local teardown. The engine stops
+	/// Actor starts are closed; accepted generations must finish local teardown. The engine stops
 	/// them over its drain period. At `sweep_at`, if still set, the envoy asks every actor the
 	/// engine has not stopped to sleep, so an engine that stopped driving the drain still leaves
 	/// each actor time to stop before the deadline.
@@ -72,6 +73,13 @@ impl State {
 
 	pub fn is_draining(&self) -> bool {
 		!matches!(self, Self::Running)
+	}
+
+	/// A request can win the inbox race with a due sweep. Check the original times even
+	/// when the loop has not delivered the timer yet.
+	pub(crate) fn before_sweep(&self, now: Instant) -> bool {
+		matches!(self, Self::DrainingActors { deadline, sweep_at: Some(at) }
+			if now < *at && now < *deadline)
 	}
 
 	pub fn deadline(&self) -> Option<Instant> {

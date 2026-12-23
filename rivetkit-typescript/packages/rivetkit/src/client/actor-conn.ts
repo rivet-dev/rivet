@@ -1462,8 +1462,9 @@ export class ActorConnRaw {
 				});
 				queueMessage = true;
 			} else if (readyState === 1) {
+				let messageSerialized: Uint8Array | string;
 				try {
-					const messageSerialized = serializeWithEncoding(
+					messageSerialized = serializeWithEncoding(
 						this.#encoding,
 						message,
 						CLIENT_PROTOCOL_TO_SERVER,
@@ -1494,6 +1495,21 @@ export class ActorConnRaw {
 							}
 						},
 					);
+				} catch (error) {
+					// An encoding error repeats on every flush, so fail the action instead of queueing it.
+					if (message.body.tag === "ActionRequest") {
+						const actionId = Number(message.body.val.id);
+						const inFlight = this.#actionsInFlight.get(actionId);
+						this.#actionsInFlight.delete(actionId);
+						inFlight?.reject(error as Error);
+					}
+					logger().warn({
+						msg: "failed to encode message",
+						messageType: message.body.tag,
+					});
+					return;
+				}
+				try {
 					this.#websocket.send(messageSerialized);
 					const serializedLength = messageLength(messageSerialized);
 					logger().trace({

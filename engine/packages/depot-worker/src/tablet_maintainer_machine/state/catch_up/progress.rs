@@ -144,8 +144,8 @@ pub(super) fn copy_swept(state: &MaintainerState) -> bool {
 /// waits for one, at most once per `memtable_flush_throttle_ms`.
 ///
 /// This is the only cold write catch-up ever requests, and it exists for liveness, not
-/// durability. A report needs every unload in the uncovered set closed and no deletion in
-/// flight anywhere in the tablet. Both wait for an ordinary pass: a closed volume's unload
+/// durability. A report needs every unload in the uncovered set closed and each deletion
+/// covered on the incoming disks. Both wait for an ordinary pass: a closed volume's unload
 /// for the pass that carries its record, and a deletion for the pass that makes its staged
 /// row cold. Left alone, that pass comes only at `write_to_cold_after_ms`, and a volume
 /// closed during Learning holds the report for that long; under reopen or delete churn
@@ -200,10 +200,9 @@ pub(super) fn pass_for_lifecycle(state: &mut MaintainerState, fx: &mut Effects) 
 	let log_names_unload = unloads
 		.iter()
 		.any(|key| maintainer_log::names_volume(state, key));
-	if !state.deleting.is_empty() && !state.pending_rows.is_empty() {
-		super::super::store::queue_cold_pass(state);
-	}
-	if !state.deleting.is_empty() || log_names_unload {
+	if !state.deleting.is_empty() {
+		super::super::deletion::request_pass(state, fx);
+	} else if log_names_unload {
 		maintainer_log::request_pass(state, fx);
 	}
 }
@@ -402,6 +401,9 @@ fn next_covered(state: &MaintainerState, key: &VolumeLogKey, goal: &Goal) -> boo
 // reached is unknown, never covered: Learning waits for it, and the coordinator's
 // Learning deadline aborts a change whose learner never catches up.
 fn phase_covered(state: &MaintainerState, key: &VolumeLogKey, goal: &Goal) -> bool {
+	if let Some(delete) = state.deleting.get(key) {
+		return delete.covers_replacement(&state.tablet.replica_set);
+	}
 	if state.unloading.contains_key(key)
 		&& (super::super::unload::closed_through(state, key)
 			.is_some_and(|cold| cold.volume_seq >= goal.committed_floor)
@@ -427,7 +429,6 @@ pub(super) fn ready_to_report(state: &MaintainerState) -> bool {
 		&& state.pending.is_empty()
 		// Uncertified unloads remain in the per-key uncovered index. Certified
 		// closes retain their outstanding cleanup without blocking membership.
-		&& state.deleting.is_empty()
 		&& counts.recover_volume == 0
 		// An archive fence is a recovery that claims log replicas too; it is counted apart only
 		// for its own budget.
@@ -439,6 +440,8 @@ pub(super) fn ready_to_report(state: &MaintainerState) -> bool {
 		&& state.membership_checks.uncovered.is_empty()
 		&& state.membership_goals.len() == state.loaded_volumes.len()
 		&& maintainer_log::covers_destinations(state)
+		// A pending delete can still be looking up a row outside the loaded volume index.
+		&& state.deleting.values().all(|delete| delete.covers_replacement(&state.tablet.replica_set))
 }
 
 /// A membership operation selects existing bounded matching, without another recovery service.

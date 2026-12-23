@@ -15,7 +15,7 @@ use rivet_data::generated::{
 		StorageWorkerResponse as Response,
 	},
 	shared_depot_fs_v2::{FsVolumeRecord, FsVolumeStatus},
-	shared_depot_types_v1::{ClientIdentity, VolumeLogReplicaStatus as Status},
+	shared_depot_types_v1::{ClientIdentity, TabletReplicaSet, VolumeLogReplicaStatus as Status},
 };
 use rivet_state_machine::Entropy;
 use rivet_topology::worker::WorkerId;
@@ -28,9 +28,8 @@ pub(crate) struct Deletion {
 	pub step: DeleteStep,
 	/// When this maintainer admitted the delete or first resumed its tombstone.
 	pub observed_at_boot_ms: u64,
-	/// The store shows a newer incarnation of the name: a restore published over this one,
-	/// or the name's pointer names a newer incarnation. This delete then reserves only its
-	/// own incarnation, even when the newer one is not loaded.
+	/// The store or an acknowledged creation established a newer incarnation. This
+	/// delete then reserves only its own incarnation, even after the newer one unloads.
 	pub superseded: bool,
 }
 
@@ -89,8 +88,51 @@ pub(crate) struct DeleteProgress {
 	pub row: FsVolumeRecord,
 	/// The fencing identity the delete claims live replicas with.
 	pub client: ClientIdentity,
+	/// One entry per current destination, including a learner. Updated with the assignment.
 	pub members: BTreeMap<WorkerId, MemberProgress>,
 	pub cold: ColdProgress,
+}
+
+impl DeleteProgress {
+	/// Only tombstones vote. Once the removal itself is durable, retries and
+	/// recreates can proceed even as forget replaces those tombstones in this map.
+	fn acknowledged(&self, set: &TabletReplicaSet) -> bool {
+		self.cold == ColdProgress::Gone
+			|| super::membership::quorum(set, |worker| {
+				self.members.get(worker) == Some(&MemberProgress::Deleted)
+			})
+	}
+
+	fn no_live_replicas(&self) -> bool {
+		self.members.values().all(MemberProgress::deleted_or_absent)
+	}
+}
+
+impl Deletion {
+	/// Allow replacement of an unreachable outgoing disk once the delete is durable
+	/// and a quorum and every incoming disk are marked or empty. During final cleanup
+	/// only the outgoing disk's forget may still be outstanding.
+	pub(super) fn covers_replacement(&self, set: &TabletReplicaSet) -> bool {
+		let DeleteStep::Active(progress) = &self.step else {
+			return false;
+		};
+		match progress.cold {
+			ColdProgress::Ready | ColdProgress::Held => {
+				let covered = |worker: &WorkerId| {
+					progress
+						.members
+						.get(worker)
+						.is_some_and(MemberProgress::deleted_or_absent)
+				};
+				super::membership::quorum(set, covered)
+					&& super::membership::incoming(set).iter().all(covered)
+			}
+			ColdProgress::Gone => super::membership::incoming(set)
+				.iter()
+				.all(|worker| progress.members.get(worker) == Some(&MemberProgress::Forgotten)),
+			_ => false,
+		}
+	}
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -106,7 +148,7 @@ pub(crate) enum ColdProgress {
 		through_dispatch: u64,
 		row: Box<FsVolumeRecord>,
 	},
-	/// The row is in cold storage and the sweep step waits for its turn in the store queue.
+	/// The row is in cold storage. The sweep waits for every destination to be deleted or absent.
 	Ready,
 	/// A read session or a fork or checkpoint hold kept the data; the sweep step retries
 	/// after `retry_ms`.
@@ -232,7 +274,15 @@ pub(crate) enum MemberProgress {
 	Running,
 	Waiting(DeleteAction),
 	Deleted,
+	/// The listed disk omitted this key and refused to load its tombstone.
+	Absent,
 	Forgotten,
+}
+
+impl MemberProgress {
+	fn deleted_or_absent(&self) -> bool {
+		matches!(self, Self::Deleted | Self::Absent)
+	}
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -287,11 +337,7 @@ pub(crate) fn recreate(state: &MaintainerState, key: &depot_types::VolumeKey) ->
 			continue;
 		}
 		let acknowledged = match &delete.step {
-			DeleteStep::Active(progress) => {
-				super::membership::quorum(&state.tablet.replica_set, |w| {
-					matches!(progress.members.get(w), Some(MemberProgress::Deleted))
-				})
-			}
+			DeleteStep::Active(progress) => progress.acknowledged(&state.tablet.replica_set),
 			DeleteStep::ReadingRow { .. }
 			| DeleteStep::WaitingForReplay { .. }
 			| DeleteStep::WaitingForCover { .. }
@@ -432,10 +478,8 @@ pub(crate) fn admit(
 	}
 	if let Some(delete) = state.deleting.get_mut(&key) {
 		if let DeleteStep::Active(progress) = &delete.step
-			&& (matches!(progress.cold, ColdProgress::Gone)
-				|| super::membership::quorum(&state.tablet.replica_set, |w| {
-					matches!(progress.members.get(w), Some(MemberProgress::Deleted))
-				})) {
+			&& progress.acknowledged(&state.tablet.replica_set)
+		{
 			reply(id, fx);
 		} else if delete.caller.is_none() {
 			delete.caller = Some(id);
@@ -1553,6 +1597,98 @@ pub(crate) fn replica_delete_finished(state: &mut MaintainerState) {
 	state.deletion_drive.dirty.extend(waiting);
 }
 
+/// Follow the assigned disks through Learning and Joint. Retire a departing disk's
+/// attempts only once it leaves the assignment, so a later rejoin starts from scratch.
+pub(super) fn members_changed(state: &mut MaintainerState, members: &[WorkerId], fx: &mut Effects) {
+	let departed = state
+		.operations
+		.iter()
+		.filter_map(|(id, op)| match op {
+			Operation::DeleteReplica { worker, .. } if !members.contains(worker) => Some(*id),
+			Operation::DrainClaim { key, worker }
+				if state.deleting.contains_key(key) && !members.contains(worker) =>
+			{
+				Some(*id)
+			}
+			_ => None,
+		})
+		.collect::<Vec<_>>();
+	for id in departed {
+		state.finish(id, fx);
+		fx.execute(MaintainerEffect::CancelReplicaRequest { op_id: id });
+	}
+	for (key, delete) in &mut state.deleting {
+		let DeleteStep::Active(progress) = &mut delete.step else {
+			continue;
+		};
+		progress
+			.members
+			.retain(|worker, _| members.contains(worker));
+		for worker in members {
+			progress.members.entry(worker.clone()).or_insert_with(|| {
+				MemberProgress::Ready(if progress.cold == ColdProgress::Gone {
+					DeleteAction::Forget
+				} else {
+					DeleteAction::Load
+				})
+			});
+		}
+		if let Some(drain) = state.drains.get_mut(key) {
+			drain.members.retain(|worker, _| members.contains(worker));
+			for worker in members {
+				drain
+					.members
+					.entry(worker.clone())
+					.or_insert(super::drain::Member::Ready);
+			}
+		}
+	}
+	mark_all(state);
+}
+
+/// A durable Deleted row covers the final drain. Once every disk is marked or empty
+/// (or forgetting has begun), there is no live prefix for a readiness check to match.
+pub(super) fn ready_for_stop(
+	state: &MaintainerState,
+	key: &VolumeLogKey,
+	volume: &LoadedVolume,
+	needs_pass: &mut bool,
+) -> bool {
+	let Some(Deletion {
+		step: DeleteStep::Active(progress),
+		..
+	}) = state.deleting.get(key)
+	else {
+		return false;
+	};
+	if progress.cold == ColdProgress::Gone {
+		return true;
+	}
+	if !progress.no_live_replicas() {
+		return false;
+	}
+	if volume
+		.stored_row
+		.as_record()
+		.is_some_and(|row| row.status == FsVolumeStatus::Deleted)
+	{
+		return true;
+	}
+	// A handoff before the first cold write leaves the recovered tail in memory.
+	// Ask for the ordinary pass now and wait for its durable result on a later check.
+	*needs_pass |=
+		state.pending_rows.contains(key) || matches!(progress.cold, ColdProgress::Staged { .. });
+	false
+}
+
+/// Stage pending deletions ahead of the throttled pass that makes them durable.
+pub(super) fn request_pass(state: &mut MaintainerState, fx: &mut Effects) {
+	if !state.pending_rows.is_empty() {
+		super::store::queue_cold_pass(state);
+	}
+	super::maintainer_log::request_pass(state, fx);
+}
+
 pub(crate) fn drive(state: &mut MaintainerState, entropy: Entropy, fx: &mut Effects) {
 	if state.phase != MaintainerPhase::Serving {
 		return;
@@ -1764,22 +1900,25 @@ fn advance(state: &mut MaintainerState, key: &VolumeLogKey, fx: &mut Effects) {
 		}
 		super::cold_pass::row_stored(state, key.clone(), row);
 	}
+	// A create can finish and unload while a disk still owes the old delete a
+	// reply. Remember the replacement while its quorum evidence is still loaded.
+	let superseded = is_replaced(state, key);
 	let Some(delete) = state.deleting.get_mut(key) else {
 		return;
 	};
 	let DeleteStep::Active(progress) = &mut delete.step else {
 		return;
 	};
+	delete.superseded = superseded;
 	let deleted = progress
 		.members
 		.values()
 		.filter(|member| matches!(member, MemberProgress::Deleted))
 		.count();
-	let deleted_quorum = super::membership::quorum(&state.tablet.replica_set, |w| {
-		matches!(progress.members.get(w), Some(MemberProgress::Deleted))
-	});
 	// The client observes only the replica quorum, never object-store progress.
-	if deleted_quorum && let Some(id) = delete.caller.take() {
+	if progress.acknowledged(&state.tablet.replica_set)
+		&& let Some(id) = delete.caller.take()
+	{
 		fx.cancel_timer(MaintainerTimer::DeleteRequest(key.clone()));
 		reply(id, fx);
 	}
@@ -1803,10 +1942,11 @@ fn advance(state: &mut MaintainerState, key: &VolumeLogKey, fx: &mut Effects) {
 		);
 	}
 
-	// A bounded sweep releases metadata last; every replica must then acknowledge forget.
+	// A quorum can acknowledge deletion, but a handoff must still find the Deleted row
+	// and tombstones while any assigned disk could hold the old live incarnation.
 	// The sweep decides by the store's rows, which recovered maintainer log ops of this
 	// volume may still change, so it waits for that replay to end; the end marks it again.
-	if progress.cold == ColdProgress::Ready && deleted_quorum && !replaying_key {
+	if progress.cold == ColdProgress::Ready && progress.no_live_replicas() && !replaying_key {
 		let sweep = StoreWork::SweepDeleted { key: key.clone() };
 		if !state.store_queue.contains(&sweep) {
 			state.store_queue.push_back(sweep);
@@ -1814,10 +1954,16 @@ fn advance(state: &mut MaintainerState, key: &VolumeLogKey, fx: &mut Effects) {
 	}
 	if let ColdProgress::Removed { through_dispatch } = progress.cold
 		&& state.maintainer_log.passes_completed > through_dispatch
+		// A destination may have joined while the sweep was running.
+		&& progress.no_live_replicas()
 	{
 		gone(progress);
 	}
 	if matches!(progress.cold, ColdProgress::Gone)
+		// A page captured before forget can still list this incarnation. Keep its
+		// completed delete until discovery and promotion finish their in-flight reads.
+		&& state.operations.index().counts.list == 0
+		&& state.operations.index().counts.promotion_list == 0
 		&& progress
 			.members
 			.values()
@@ -1939,6 +2085,11 @@ pub(crate) fn replica(
 	else {
 		return;
 	};
+	if progress.members.get(&worker) != Some(&MemberProgress::Running)
+		|| (progress.cold == ColdProgress::Gone) != (action == DeleteAction::Forget)
+	{
+		return;
+	}
 	let observed = match &result {
 		Ok(Response::ReplicaStateResponse(response)) => Some(response.state.clone()),
 		Ok(Response::RejectResponse(RejectResponse::VolumeLogReplicaDeleted(response))) => {
@@ -1953,6 +2104,16 @@ pub(crate) fn replica(
 		_ => None,
 	};
 
+	// A disk that already forgot this tombstone refuses to reload it under the
+	// same grant. Require its current, disk-checked listing too: an excluded
+	// worker can refuse a load before checking the disk identity.
+	let listed_absent = || {
+		state.listed.contains(&worker)
+			&& state
+				.loaded_volumes
+				.get(&key)
+				.is_some_and(|volume| volume.is_deleted() && !volume.members.contains_key(&worker))
+	};
 	// Classify the outcome using the retained operation, not the response variant alone.
 	let next = if action == DeleteAction::Forget
 		&& matches!(
@@ -1972,7 +2133,13 @@ pub(crate) fn replica(
 		&result,
 		Ok(Response::RejectResponse(RejectResponse::VolumeNotLoaded))
 	) {
-		MemberProgress::Ready(DeleteAction::Load)
+		if action != DeleteAction::Load {
+			MemberProgress::Ready(DeleteAction::Load)
+		} else if listed_absent() {
+			MemberProgress::Absent
+		} else {
+			MemberProgress::Waiting(DeleteAction::Load)
+		}
 	} else if let Some(observed) = &observed {
 		match action {
 			DeleteAction::Claim
@@ -2067,7 +2234,8 @@ pub(crate) fn dispatch_sweep(state: &mut MaintainerState, key: VolumeLogKey, fx:
 	else {
 		return;
 	};
-	if progress.cold != ColdProgress::Ready {
+	// The assignment can change while this work waits in the store queue.
+	if progress.cold != ColdProgress::Ready || !progress.no_live_replicas() {
 		return;
 	}
 	progress.cold = ColdProgress::Sweeping;
@@ -2147,18 +2315,6 @@ pub(crate) fn swept(
 		};
 		if !state.store_queue.contains(&sweep) {
 			state.store_queue.push_back(sweep);
-		}
-		// Sent deletion requests may still finish remotely. A later listing checks
-		// the cold row before cleaning an obsolete tombstone, never overwriting its replacement.
-		let old = state
-			.operations
-			.index()
-			.delete_replicas
-			.get(&key)
-			.map_or_else(Vec::new, |ids| ids.iter().copied().collect());
-		for id in old {
-			state.finish(id, fx);
-			fx.execute(MaintainerEffect::CancelReplicaRequest { op_id: id });
 		}
 	}
 }

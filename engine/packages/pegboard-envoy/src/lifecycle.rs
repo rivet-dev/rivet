@@ -636,6 +636,6 @@ impl EventStore for DepotEventStore<'_> {
 	}
 
 	async fn legacy_namespace_group(&self) -> Result<Option<GroupId>> {
-		pegboard::catalog::legacy_current_namespace_group(self.ctx, &self.scope.namespace).await
+		pegboard::catalog::legacy_read_namespace_group(self.ctx, &self.scope.namespace).await
 	}
 }

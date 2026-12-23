@@ -158,7 +158,7 @@ impl EphemeralStateMachine for TabletCoordinatorMachine {
 				operation,
 				worker,
 				results,
-			}) => state.stop_readiness(operation, worker, results),
+			}) => state.stop_readiness(operation, worker, results, effects),
 			RuntimeEvent::Input(Event::Command {
 				request_id,
 				request,
@@ -300,6 +300,7 @@ impl EphemeralStateMachine for TabletCoordinatorMachine {
 				Phase::Reading { .. }
 				| Phase::Waiting { .. }
 				| Phase::WaitingToWrite { .. }
+				| Phase::CheckingStop { .. }
 				| Phase::CheckingHandoff { .. }
 				| Phase::WaitingHandoff { .. }
 				| Phase::Writing { .. }

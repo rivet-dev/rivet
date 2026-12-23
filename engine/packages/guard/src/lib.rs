@@ -28,7 +28,7 @@ mod in_flight;
 mod metrics;
 mod upload_drain;
 
-use connection::{ConnectionLifecycle, TrackedConnection};
+use connection::{ConnectionDrain, ConnectionLifecycle, TrackedConnection};
 use upload_drain::{DrainLimits, UploadDrains};
 
 pub const X_FORWARDED_FOR: HeaderName = HeaderName::from_static("x-forwarded-for");
@@ -147,7 +147,7 @@ async fn serve(
 	// HTTP/2 streams need the same cancellation and join as their HTTP connections.
 	let executor = HttpExecutor(http_tasks);
 	let server = hyper_util::server::conn::auto::Builder::new(executor.clone());
-	let graceful = Arc::new(hyper_util::server::graceful::GracefulShutdown::new());
+	let drain = Arc::new(ConnectionDrain::new());
 	let mut shutdown = ctx.shutdown();
 
 	tracing::info!("HTTP server listening on {}", http_addr);
@@ -155,7 +155,7 @@ async fn serve(
 	// Accept connections until we receive a shutdown signal
 	let accept: rivet_env::capabilities::http::AcceptConnection = {
 		let ctx = ctx.clone();
-		let graceful = graceful.clone();
+		let drain = drain.clone();
 		Box::new(move |connection, remote_addr| {
 			process_connection(
 				&ctx,
@@ -163,7 +163,7 @@ async fn serve(
 				&router,
 				&upload_drains,
 				&server,
-				&graceful,
+				&drain,
 				(connection, remote_addr),
 				&executor,
 			);
@@ -180,15 +180,14 @@ async fn serve(
 		"guard stopped accepting; draining connections"
 	);
 
-	// The listener dropped its handle to the connection watcher when it stopped. Drain
-	// non-upgraded HTTP connections and staggered gateway WebSockets concurrently so both share
+	// Drain non-upgraded HTTP connections and staggered gateway WebSockets concurrently so both share
 	// the shutdown window instead of stacking sequentially.
 	let clock = ctx.env().clock();
 	let guard_budget_ms = u64::try_from(ctx.config().runtime.guard_shutdown_duration().as_millis())
 		.unwrap_or(u64::MAX);
 	tokio::join!(
 		drain_http_connections(
-			graceful,
+			&drain,
 			clock.as_ref(),
 			guard_config.http_drain_timeout_ms().min(guard_budget_ms),
 		),
@@ -203,38 +202,31 @@ async fn serve(
 /// `timeout_ms` so a single stalled or idle client connection cannot hang shutdown until the
 /// process termination grace expires.
 async fn drain_http_connections(
-	graceful: Arc<hyper_util::server::graceful::GracefulShutdown>,
+	drain: &ConnectionDrain,
 	clock: &dyn rivet_env::Clock,
 	timeout_ms: u64,
 ) {
-	match Arc::try_unwrap(graceful) {
-		Ok(graceful) => {
-			let timeout = std::time::Duration::from_millis(timeout_ms);
-			match rivet_env::timeout(clock, timeout, graceful.shutdown()).await {
-				Ok(()) => {
-					tracing::info!(
-						open_connections = metrics::OPEN_CONNECTIONS.get(),
-						"guard drained its HTTP connections"
-					);
-				}
-				Err(rivet_env::TimeoutError::Elapsed) => {
-					tracing::warn!(
-						open_connections = metrics::OPEN_CONNECTIONS.get(),
-						timeout_ms,
-						"guard HTTP graceful shutdown timed out; continuing shutdown"
-					);
-				}
-				Err(rivet_env::TimeoutError::Clock(error)) => {
-					tracing::warn!(
-						?error,
-						open_connections = metrics::OPEN_CONNECTIONS.get(),
-						"guard HTTP graceful shutdown clock failed; continuing shutdown"
-					);
-				}
-			}
+	let timeout = std::time::Duration::from_millis(timeout_ms);
+	match rivet_env::timeout(clock, timeout, drain.drain()).await {
+		Ok(()) => {
+			tracing::info!(
+				open_connections = metrics::OPEN_CONNECTIONS.get(),
+				"guard drained its HTTP connections"
+			);
 		}
-		Err(_) => {
-			tracing::warn!("guard connections still referenced at shutdown; not draining them")
+		Err(rivet_env::TimeoutError::Elapsed) => {
+			tracing::warn!(
+				open_connections = metrics::OPEN_CONNECTIONS.get(),
+				timeout_ms,
+				"guard HTTP graceful shutdown timed out; continuing shutdown"
+			);
+		}
+		Err(rivet_env::TimeoutError::Clock(error)) => {
+			tracing::warn!(
+				?error,
+				open_connections = metrics::OPEN_CONNECTIONS.get(),
+				"guard HTTP graceful shutdown clock failed; continuing shutdown"
+			);
 		}
 	}
 }
@@ -278,7 +270,7 @@ fn process_connection(
 	router: &Router,
 	upload_drains: &Arc<UploadDrains>,
 	server: &hyper_util::server::conn::auto::Builder<HttpExecutor>,
-	graceful: &hyper_util::server::graceful::GracefulShutdown,
+	drain: &ConnectionDrain,
 	(connection, remote_addr): (rivet_env::capabilities::http::Connection, SocketAddr),
 	executor: &HttpExecutor,
 ) {
@@ -290,6 +282,7 @@ fn process_connection(
 
 	let lifecycle = Arc::new(ConnectionLifecycle::default());
 	let io = hyper_util::rt::TokioIo::new(TrackedConnection::new(connection, lifecycle.clone()));
+	let connection_lifecycle = lifecycle.clone();
 	let client_disconnect_token = CancellationToken::new();
 
 	// Using service_fn to convert our function into a hyper service
@@ -324,15 +317,18 @@ fn process_connection(
 		})
 	};
 
-	// Serve the connection with graceful shutdown support
-	let conn = server.serve_connection_with_upgrades(io, service);
-	let conn = graceful.watch(conn.into_owned());
+	let conn = server
+		.serve_connection_with_upgrades(io, service)
+		.into_owned();
+	let watcher = drain.watcher();
 
 	let disconnected = client_disconnect_token.drop_guard();
 	executor.execute(
 		async move {
 			let _disconnected = disconnected;
-			if let Err(err) = conn.await {
+			let served =
+				connection::serve_until_drained(conn, watcher, &connection_lifecycle).await;
+			if let Err(err) = served {
 				metrics::CONNECTION_ERRORS_TOTAL
 					.with_label_values(&[connection::error_label(err.as_ref())])
 					.inc();
@@ -377,6 +373,13 @@ async fn serve_request(
 		"http"
 	};
 	let awaiting_response = in_flight::AwaitingResponse::start(kind);
+	// The connection's graceful shutdown waits for this handshake, so a drain cannot add
+	// `close` to the `Connection` header of its `101`.
+	let handshake = if is_websocket {
+		Some(lifecycle.begin_upgrade_handshake())
+	} else {
+		None
+	};
 
 	let req_ctx = RequestContext::new(
 		proxy_state,
@@ -433,6 +436,13 @@ async fn serve_request(
 	}
 	if status == hyper::StatusCode::SWITCHING_PROTOCOLS {
 		lifecycle.mark_upgraded(req_ctx.service());
+	}
+	// A `101` keeps the handshake in flight until hyper has written it; any other answer
+	// settles it now, because a `Connection: close` on a refusal is harmless.
+	if let Some(handshake) = handshake
+		&& status == hyper::StatusCode::SWITCHING_PROTOCOLS
+	{
+		handshake.switched();
 	}
 
 	Ok(res.map(|body| {

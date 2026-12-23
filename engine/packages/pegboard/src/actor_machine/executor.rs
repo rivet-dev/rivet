@@ -1916,6 +1916,8 @@ impl rivet_state_machine_durable::Executor<ActorStateMachine> for Executor {
 						);
 					} else {
 						tracing::warn!(
+							actor_id = %self2.actor_id,
+							epoch,
 							?err,
 							"start command send failed; reporting the start failed"
 						);

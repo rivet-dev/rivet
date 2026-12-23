@@ -309,32 +309,67 @@ impl Filesystem {
 /// Counts one volume visited by flush selection or completion. Test builds only.
 fn count_flush_visit() {}
 
-/// Whether two filesystem states are equal apart from which volumes are marked for the
-/// next `drive` and which are offered for registration.
+/// The fields in which two filesystem states differ, apart from which volumes are marked for
+/// the next `drive` and which are offered for registration. Each entry names the field and
+/// shows where its two values first diverge, so the drive oracle can name what a missed mark
+/// left behind.
 #[cfg(debug_assertions)]
-pub(crate) fn same_ignoring_marks(a: &Filesystem, b: &Filesystem) -> bool {
-	a.volumes == b.volumes
-		&& a.pages == b.pages
-		&& a.carried == b.carried
-		&& a.carried_order == b.carried_order
-		&& a.carried_next == b.carried_next
-		&& a.carried_bytes == b.carried_bytes
-		&& a.flush_scheduled == b.flush_scheduled
-		&& a.throttled_flush_wanted == b.throttled_flush_wanted
-		&& a.release_flush_wanted == b.release_flush_wanted
-		&& a.prompt_flush_wanted == b.prompt_flush_wanted
-		&& a.read_after == b.read_after
-		&& a.retention == b.retention
-		&& a.retention_armed_at == b.retention_armed_at
-		&& a.owed == b.owed
-		&& a.flush_candidates == b.flush_candidates
-		&& a.unflushed == b.unflushed
-		&& a.unflushed_total == b.unflushed_total
-		&& a.memtable_bytes == b.memtable_bytes
-		&& a.committed_floors == b.committed_floors
-		&& a.waiting_opens == b.waiting_opens
-		&& a.applies_held == b.applies_held
-		&& a.inexpressible_deadline_armed == b.inexpressible_deadline_armed
+pub(crate) fn differences_ignoring_marks(a: &Filesystem, b: &Filesystem) -> Vec<String> {
+	let mut differences = Vec::new();
+	macro_rules! compare {
+		($($field:ident),* $(,)?) => {
+			$(
+				if a.$field != b.$field {
+					differences.push(describe_difference(stringify!($field), &a.$field, &b.$field));
+				}
+			)*
+		};
+	}
+	compare!(
+		volumes,
+		pages,
+		carried,
+		carried_order,
+		carried_next,
+		carried_bytes,
+		flush_scheduled,
+		throttled_flush_wanted,
+		release_flush_wanted,
+		prompt_flush_wanted,
+		read_after,
+		retention,
+		retention_armed_at,
+		owed,
+		flush_candidates,
+		unflushed,
+		unflushed_total,
+		memtable_bytes,
+		committed_floors,
+		waiting_opens,
+		applies_held,
+		inexpressible_deadline_armed,
+	);
+	differences
+}
+
+/// Names `field` and shows a window of the `a` and `b` values' debug forms around their first
+/// differing character. The window keeps the message bounded for a large map.
+#[cfg(debug_assertions)]
+fn describe_difference<T: std::fmt::Debug>(field: &str, a: &T, b: &T) -> String {
+	const CONTEXT_CHARS: usize = 400;
+	let a: Vec<char> = format!("{a:?}").chars().collect();
+	let b: Vec<char> = format!("{b:?}").chars().collect();
+	let first_difference = a.iter().zip(&b).take_while(|(x, y)| x == y).count();
+	let start = first_difference.saturating_sub(CONTEXT_CHARS);
+	let window = |text: &[char]| -> String {
+		let end = text.len().min(first_difference + CONTEXT_CHARS);
+		text[start.min(end)..end].iter().collect()
+	};
+	format!(
+		"{field} differs at char {first_difference}: first [{}] second [{}]",
+		window(&a),
+		window(&b)
+	)
 }
 
 /// Asks the next `drive` to register a loaded volume if it has become eligible.

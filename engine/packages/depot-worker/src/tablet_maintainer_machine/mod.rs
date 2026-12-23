@@ -1189,6 +1189,8 @@ pub(crate) fn check_incremental_drives(
 	entropy: Entropy,
 	effects: &mut Effects,
 ) -> anyhow::Result<()> {
+	let before = state.clone();
+	let effects_before = effects.clone();
 	let mut full = state.clone();
 	let mut full_effects = effects.clone();
 	drives(
@@ -1197,9 +1199,11 @@ pub(crate) fn check_incremental_drives(
 		&mut full_effects,
 		DriveScope::Full,
 	);
-	drives(state, entropy, effects, DriveScope::Incremental);
+	drives(state, entropy.clone(), effects, DriveScope::Incremental);
+	let missed = || missed_marks(&before, &entropy, &effects_before, state, effects);
 
 	if *effects != full_effects {
+		let missed = missed();
 		let incremental = effects.clone().drain();
 		let full_only = full_effects
 			.drain()
@@ -1207,11 +1211,16 @@ pub(crate) fn check_incremental_drives(
 			.filter(|effect| !incremental.contains(effect))
 			.collect::<Vec<_>>();
 		anyhow::bail!(
-			"incremental maintainer drives emitted {} effects where a full pass emits more or others; full pass only: {full_only:?}",
+			"incremental maintainer drives emitted {} effects where a full pass emits more or others; missed marks: {missed:?}; full pass only: {full_only:?}",
 			incremental.len()
 		);
 	}
 	let differing = state::differing_fields(state, &full);
+	let missed = if differing.is_empty() {
+		Vec::new()
+	} else {
+		missed()
+	};
 	// Name the store work only one side queued, since a missed mark usually shows there.
 	let full_only_work = full
 		.store_queue
@@ -1223,11 +1232,69 @@ pub(crate) fn check_incremental_drives(
 		.iter()
 		.filter(|work| !full.store_queue.contains(work))
 		.collect::<Vec<_>>();
+	// Name the filesystem fields that differ, since `differing` reports only the subsystem.
+	let filesystem_differences =
+		state::filesystem::differences_ignoring_marks(&state.filesystem, &full.filesystem);
 	anyhow::ensure!(
 		differing.is_empty(),
-		"incremental maintainer drives left state that differs from a full pass in {differing:?}; store work only the full pass queued: {full_only_work:?}; only the incremental drives queued: {incremental_only_work:?}"
+		"incremental maintainer drives left state that differs from a full pass in {differing:?}; missed marks: {missed:?}; store work only the full pass queued: {full_only_work:?}; only the incremental drives queued: {incremental_only_work:?}; filesystem differences (first is incremental, second is the full pass): {filesystem_differences:?}"
 	);
 	Ok(())
+}
+
+/// Names each unmarked volume that changes the outcome of the incremental drives once it alone is
+/// marked, with its record before and after, so a failed oracle shows which change forgot to mark
+/// what. Runs the drives once per unmarked volume, so only a failure calls it.
+#[cfg(debug_assertions)]
+fn missed_marks(
+	before: &MaintainerState,
+	entropy: &Entropy,
+	effects_before: &Effects,
+	incremental: &MaintainerState,
+	incremental_effects: &Effects,
+) -> Vec<String> {
+	let changes = |mark: &dyn Fn(&mut MaintainerState)| {
+		let mut marked = before.clone();
+		let mut marked_effects = effects_before.clone();
+		mark(&mut marked);
+		drives(
+			&mut marked,
+			entropy.clone(),
+			&mut marked_effects,
+			DriveScope::Incremental,
+		);
+		let differs = marked_effects != *incremental_effects
+			|| !state::differing_fields(&marked, incremental).is_empty();
+		differs.then_some(marked)
+	};
+
+	let mut missed = Vec::new();
+	for (key, record) in &before.unloading {
+		if before.unload_drive.dirty.contains(key) {
+			continue;
+		}
+		if let Some(marked) = changes(&|state| state::unload::mark(state, key)) {
+			let after = marked.unloading.get(key);
+			missed.push(format!("unload of {key:?}: {record:?} became {after:?}"));
+		}
+	}
+	for (key, record) in &before.deleting {
+		if before.deletion_drive.dirty.contains(key) {
+			continue;
+		}
+		if let Some(marked) = changes(&|state| {
+			state.deletion_drive.dirty.insert(key.clone());
+		}) {
+			let after = marked.deleting.get(key);
+			missed.push(format!("deletion of {key:?}: {record:?} became {after:?}"));
+		}
+	}
+	for key in before.loaded_volumes.keys() {
+		if changes(&|state| state::filesystem::mark_candidate(state, key)).is_some() {
+			missed.push(format!("filesystem work of {key:?}"));
+		}
+	}
+	missed
 }
 
 /// Completion routing uses the retained operation, never a remote worker's claimed identity.

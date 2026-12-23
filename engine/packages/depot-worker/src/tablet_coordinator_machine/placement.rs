@@ -191,6 +191,16 @@ impl PartialOrd for Delta {
 	}
 }
 
+/// Load balancing can yield to recovery even if the recovered tablet is unrelated.
+/// A replacement for a missing disk, a drain or a zone repair must keep its priority.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum PlacementKind {
+	Repair,
+	Discretionary,
+}
+
+const REBALANCE_PRIORITY: u8 = 3;
+
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 struct Candidate {
 	priority: u8,
@@ -514,7 +524,7 @@ impl Search {
 			let delta = self.delta(owner, *worker, &size, true);
 			if delta < Delta::zero() {
 				self.offer(Candidate {
-					priority: 3,
+					priority: REBALANCE_PRIORITY,
 					zone_gain: (0, 0),
 					replicas: Delta::zero(),
 					maintainers: delta,
@@ -773,7 +783,7 @@ impl Search {
 			} else if zone_repair {
 				1
 			} else {
-				3
+				REBALANCE_PRIORITY
 			},
 			zone_gain,
 			replicas,
@@ -789,7 +799,16 @@ impl Search {
 	}
 
 	/// Each replacement candidate costs one unit; no turn evaluates an unbounded cross product.
-	pub fn step(&mut self, manifest: &TabletManifest, mut budget: usize) -> Option<Action> {
+	pub fn step(&mut self, manifest: &TabletManifest, budget: usize) -> Option<Action> {
+		self.step_with_kind(manifest, budget)
+			.map(|(action, _)| action)
+	}
+
+	pub(super) fn step_with_kind(
+		&mut self,
+		manifest: &TabletManifest,
+		mut budget: usize,
+	) -> Option<(Action, PlacementKind)> {
 		if self.complete {
 			return None;
 		}
@@ -800,7 +819,7 @@ impl Search {
 			&& self.input.discretionary
 		{
 			self.complete = true;
-			return Some(Action::Bootstrap {
+			let action = Action::Bootstrap {
 				members: choose_members(self.destinations.iter().map(|id| {
 					(
 						*id,
@@ -808,7 +827,8 @@ impl Search {
 					)
 				})),
 				tablets: self.desired_tablets.max(1),
-			});
+			};
+			return Some((action, PlacementKind::Discretionary));
 		}
 		while self.tablet < manifest.tablets.len() && budget > 0 {
 			let tablet = &manifest.tablets[self.tablet];
@@ -830,7 +850,15 @@ impl Search {
 		}
 		if self.tablet == manifest.tablets.len() {
 			self.complete = true;
-			self.best.take().map(|candidate| candidate.action)
+			let best = self.best.take()?;
+			let kind = if best.priority == REBALANCE_PRIORITY
+				|| matches!(best.action, Action::Split { .. })
+			{
+				PlacementKind::Discretionary
+			} else {
+				PlacementKind::Repair
+			};
+			Some((best.action, kind))
 		} else {
 			None
 		}

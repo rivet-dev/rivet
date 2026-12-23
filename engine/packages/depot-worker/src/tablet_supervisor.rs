@@ -354,6 +354,9 @@ pub struct TabletSupervisor {
 	recovery_requested: BTreeMap<([u8; 16], u64), u64>,
 	/// Spent grants whose maintainer reported a terminal recovery failure.
 	terminal_recovery: BTreeSet<([u8; 16], u64)>,
+	/// The one grant being returned for a higher write version. A recovery reply
+	/// alone cannot release it, since only the manifest authorizes a replacement.
+	version_return: Option<([u8; 16], u64)>,
 	/// Revoked maintainers still joining their shutdown. Each future owns its maintainer, so
 	/// dropping the supervisor hands the remaining cleanup to `Maintainer::drop`.
 	closing: FuturesUnordered<BoxFuture<'static, ClosedTablet>>,
@@ -646,6 +649,7 @@ impl TabletSupervisor {
 			reconciled_version: 0,
 			recovery_requested: BTreeMap::new(),
 			terminal_recovery: BTreeSet::new(),
+			version_return: None,
 			closing: FuturesUnordered::new(),
 			closing_tablets: BTreeSet::new(),
 			recovery: None,
@@ -983,12 +987,15 @@ impl TabletSupervisor {
 		self.spent.retain(current);
 		self.recovery_requested.retain(|grant, _| current(grant));
 		self.terminal_recovery.retain(current);
+		self.version_return = self.version_return.filter(|grant| {
+			self.closing_tablets.contains(&grant.0)
+				|| (self.spent.contains(grant) && !self.terminal_recovery.contains(grant))
+		});
 
 		// Revoke all obsolete instances before any one tablet's cleanup begins. A grant whose
 		// versions the fleet's read floor has since raised is handed back too, so its next grant
-		// writes rows and log ops at the raised versions, which group forks need. At most one
-		// per reconcile, so a worker that saw a roll finish does not hand all its grants back at
-		// once.
+		// writes rows and log ops at the raised versions, which group forks need. Wait for
+		// the previous return to close and its grant to advance before starting another.
 		let selectable = match self.deps.versions.floor_listed() {
 			true => crate::tablet_maintainer_machine::types::TabletWriteVersions::select(
 				self.deps.versions.as_ref(),
@@ -996,7 +1003,12 @@ impl TabletSupervisor {
 			.ok(),
 			false => None,
 		};
-		let mut version_returns = 1;
+		// A stopping worker needs its live owner for handoff, and the coordinator
+		// refuses fresh grants while its stop intent is in the manifest.
+		let stopping = manifest
+			.stopping
+			.iter()
+			.any(|stop| stop.worker_id == *self.worker.as_bytes());
 		let mut revoked = vec![];
 		for (id, running) in &self.running {
 			let fenced = matches!(
@@ -1013,8 +1025,12 @@ impl TabletSupervisor {
 				selectable.fs_rows > running.write_versions.fs_rows
 					|| selectable.maintainer_log > running.write_versions.maintainer_log
 			});
-			if keep && raised && version_returns > 0 {
-				version_returns -= 1;
+			if keep
+				&& raised && !stopping
+				&& self.version_return.is_none()
+				&& self.deps.lease.admits_new_ownership(self.worker.clone())
+			{
+				self.version_return = Some((*id, running.tablet.tablet_grant_epoch));
 				keep = false;
 				tracing::info!(
 					tablet_id = ?id,
@@ -1710,6 +1726,7 @@ impl TabletSupervisor {
 	/// Joins maintainers revoked by an earlier reconcile as well, so none outlives the supervisor.
 	pub async fn close(&mut self) -> Result<()> {
 		self.recovery = None;
+		self.version_return = None;
 		self.inbox_slots.clear();
 		*self.manifest.write() = None;
 		for running in self.running.values() {

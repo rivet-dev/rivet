@@ -265,46 +265,25 @@ pub fn keyed_create_actor(
 }
 
 /// The namespace standing a keyed create of `namespace` acts on. A grouped standing is used as
-/// it is. Legacy: a standing without a group is read again uncached first, since a process whose
-/// cached standing is older than the namespace's move into its group would otherwise create the
-/// key at its legacy id while processes that already see the group create it at the new id,
-/// leaving two live actors for one key until the cache entry expires. The legacy behavior trusted
-/// the cached standing; the new behavior creates at the new id in the group whenever the re-read
-/// shows one. Taken only for a keyed create in a namespace whose cached standing has no group,
-/// which exists only while older binaries run, at the cost of one namespace read per such
-/// create; see [`crate::catalog::legacy_fresh_ungrouped_standing`] for when the read is skipped.
+/// it is. Legacy: a standing without a group is looked up again, since the create may be sent long
+/// after the request read it, and another process may have moved the namespace into its group
+/// meanwhile. Creating the key at its legacy id then would leave two live actors for one key. The
+/// legacy behavior trusted the request's standing; the new behavior creates at the new id in the
+/// group whenever the lookup shows one. Taken only for a keyed create in a namespace without a
+/// group.
 ///
-/// Two windows still make a legacy duplicate of a grouped keyed actor. A legacy create already
-/// in flight when the move lands makes the legacy actor (milliseconds). And this process's view
-/// of the fleet can still list an upgraded worker as old for up to its discovery validity window
-/// after another process, whose view is newer, moved the namespace: this process then skips the
-/// re-read and creates at the legacy id. The namespace's backfill resolves either pair by keeping
-/// the grouped actor and destroying the legacy duplicate.
+/// One window still makes a legacy duplicate of a grouped keyed actor: a legacy create already in
+/// flight when the move lands, which takes milliseconds. The namespace's backfill resolves the pair
+/// by keeping the grouped actor and destroying the legacy duplicate.
 pub async fn keyed_create_standing(
 	ctx: &EngineContext,
 	namespace: &Arc<crate::NamespaceStanding>,
 ) -> Result<Arc<crate::NamespaceStanding>> {
-	crate::catalog::legacy_fresh_ungrouped_standing(
-		namespace,
-		crate::catalog::namespace_volumes_open(ctx),
-		|| crate::catalog::lookup_namespace(ctx, &namespace.name),
-	)
-	.await
-}
-
-/// Legacy: the standing a keyed create acts on after [`keyed_create_standing`]'s uncached
-/// re-read of the ungrouped `cached` standing answered `reread`. The re-read is admitted again,
-/// since the namespace may have moved on since it was cached.
-pub(crate) fn legacy_reread_standing(
-	cached: &crate::NamespaceStanding,
-	reread: Option<crate::namespace_wire::NamespaceState>,
-) -> Result<crate::NamespaceStanding> {
-	let Some(state) = reread else {
-		return Err(crate::validation::NamespaceNotFound.build());
-	};
-	let standing = crate::NamespaceStanding::from_state(&cached.name, &state);
-	standing.admit()?;
-	Ok(standing)
+	if namespace.group_id().is_some() {
+		return Ok(namespace.clone());
+	}
+	// Boxed so this rare path adds nothing to the future of every keyed create.
+	Box::pin(crate::catalog::ensure_namespace(ctx, &namespace.name)).await
 }
 
 /// Legacy: the keyed actor a create makes in a namespace without a group, as binaries from before

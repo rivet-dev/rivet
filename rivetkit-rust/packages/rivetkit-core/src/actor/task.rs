@@ -35,6 +35,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow};
 use futures::FutureExt;
+use rivet_error::RivetError;
 use tokio::sync::{broadcast, mpsc, oneshot, watch};
 use tokio::task::{JoinError, JoinHandle};
 use tokio_util::sync::CancellationToken;
@@ -1059,8 +1060,9 @@ impl ActorTask {
 						self.ctx.spawn_work(ActorWorkKind::Action, async move {
 							let result = match tracked_reply_rx.await {
 								Ok(result) => {
-									let result =
-										result.map_err(|error| ctx.attach_actor_to_error(error));
+									let result = result.map_err(|error| {
+										ctx.attach_actor_to_error(started_action_error(error))
+									});
 									tracing::info!(
 										actor_id = %actor_id,
 										action_name = %action_name_for_log,
@@ -3138,6 +3140,20 @@ impl ActorTask {
 			LifecycleState::Started | LifecycleState::SleepGrace
 		));
 	}
+}
+
+/// The error the caller of an action the runtime already took sees for `error`.
+///
+/// Clients send an action again after `actor.stopping`, which promises that it never ran. A
+/// runtime that gives up on a started action, or an action whose late state write teardown
+/// refused, fails with the same error after the action may have had effects, so it becomes
+/// `actor.shutdown_timeout`, which clients do not retry.
+fn started_action_error(error: anyhow::Error) -> anyhow::Error {
+	let structured = RivetError::extract(&error);
+	if structured.group() == "actor" && structured.code() == "stopping" {
+		return ActorLifecycleError::ShutdownTimeout.build();
+	}
+	error
 }
 
 fn shutdown_reason_label(reason: ShutdownKind) -> &'static str {

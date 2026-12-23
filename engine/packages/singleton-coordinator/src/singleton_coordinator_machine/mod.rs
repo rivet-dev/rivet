@@ -96,6 +96,11 @@ impl EphemeralStateMachine for SingletonCoordinator {
 		if matches!(event.body, RuntimeEvent::Timer(_))
 			&& state.lease.on_timer(out) == LeaseChange::Fenced
 		{
+			tracing::warn!(
+				deadline_boot_ms = ?state.lease.deadline_boot_ms(),
+				now_boot_ms = state.now_boot_ms,
+				"worker lease deadline passed without a renewed topology view; fencing the coordinator"
+			);
 			fence(state, out);
 		}
 		let body = match event.body {
@@ -114,6 +119,12 @@ impl EphemeralStateMachine for SingletonCoordinator {
 					view.deadline_boot_ms
 				};
 				if state.lease.observe(deadline, out) == LeaseChange::Fenced {
+					tracing::warn!(
+						view_fenced = view.fenced,
+						?deadline,
+						now_boot_ms = state.now_boot_ms,
+						"topology view revoked this worker's lease; fencing the coordinator"
+					);
 					fence(state, out);
 				}
 				if state.lease.live() {

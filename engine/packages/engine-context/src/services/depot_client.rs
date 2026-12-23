@@ -196,6 +196,10 @@ async fn run_services(
 	);
 	if let Some(result) = finished {
 		// An unexpected watcher exit cannot leave cached routing serving indefinitely.
+		tracing::error!(
+			?result,
+			"depot client manifest watcher ended before shutdown; fencing this worker's lease, which exits the process"
+		);
 		let _ = topology.fence(FenceReason::DependentFailed).await;
 		let closed = volumes.shutdown().await;
 		return result.and(closed);

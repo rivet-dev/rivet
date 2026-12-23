@@ -37,6 +37,19 @@
 //! reads that version's legacy entries in the same snapshot, and an envoy indexed there is still
 //! found. Legacy entries carry no actor count, so they are candidates only when the ring has none
 //! at that version.
+//!
+//! Writes that decide on what they read lock the keys they decide on, from the first read through
+//! the commit, so none is refused because another changed those keys:
+//!
+//! - An envoy's [`PoolEnvoyStateKey`] stands for all of its rows, in both indexes. A write that
+//!   decides on one envoy locks that key, so writes for different envoys run side by side. A write
+//!   that scans envoys locks [`PoolEnvoyStatePrefix`], which overlaps every one of them.
+//! - A version's [`PoolVersionKey`] stands for all of its stamps. Heartbeats scan the stamps and
+//!   lock [`PoolVersionPrefix`].
+//! - The [`PoolRecordKey`] is locked by the pool admin operations that replace it.
+//!
+//! A write that needs several takes them in the order record, versions, envoys, and envoys in key
+//! order.
 use crate::envoy_lb::{EnvoyLoadBalancer, PickRetirement, PoolEnvoyLoads};
 use crate::index::{
 	active_envoy_window_start, bound_slice, delete_active_envoy_entries,
@@ -55,7 +68,7 @@ use crate::pool_wire;
 use anyhow::{Context, Result, ensure};
 use bytes::Bytes;
 use depot_protocol::command::{Command, CommandTag};
-use depot_worker::command::{CommandRegistry, KvHandle, RangeLockGuard, Transaction};
+use depot_worker::command::{CommandRegistry, KvHandle, Transaction};
 use rivet_data::families::VersionFamily;
 use rivet_engine_context::EngineContext;
 use rivet_env::{Clock, Clocks};
@@ -168,14 +181,6 @@ pub fn ring_position(envoy_key: &str, index: u32) -> [u8; 16] {
 	xxhash_rust::xxh3::xxh3_128_with_seed(envoy_key.as_bytes(), u64::from(index)).to_be_bytes()
 }
 
-/// Serializes the writes of one pool volume that decide admission: heartbeats and the pool admin
-/// operations. Each holds this lock from its read of the pool record through its commit, so a
-/// delete's check for admitted nodes and its tombstone cannot interleave with a heartbeat that
-/// admits one.
-pub(crate) async fn lock_pool(db: &KvHandle) -> Result<RangeLockGuard> {
-	db.lock_partition(PoolRecordKey::new().range()).await
-}
-
 /// The newest heartbeat per name and version, and per version across the pool, that a set of
 /// heartbeats reports.
 #[derive(Default)]
@@ -268,10 +273,10 @@ where
 	Ok(stored < heartbeat_unix_ms.saturating_sub(VERSION_STAMP_REFRESH_MS))
 }
 
-/// Rewrites the stale stamps of `stamps`. The caller holds [`lock_pool`], so stamp writers never
-/// interleave and a stamp only moves forward. Runs before the entries it stamps are written, so
-/// a live envoy's version always carries stamps no more than [`VERSION_STAMP_REFRESH_MS`] older
-/// than its heartbeat.
+/// Rewrites the stale stamps of `stamps`. The caller holds the lock on the [`PoolVersionKey`] of
+/// every version in `stamps`, so stamp writers never interleave and a stamp only moves forward.
+/// Runs before the entries it stamps are written, so a live envoy's version always carries stamps
+/// no more than [`VERSION_STAMP_REFRESH_MS`] older than its heartbeat.
 pub(crate) async fn refresh_version_stamps(db: &KvHandle, stamps: &VersionStamps) -> Result<()> {
 	let mut snapshot = db.snapshot().await?;
 	let stale = stamps.stale(&mut snapshot).await?;
@@ -655,7 +660,10 @@ pub(crate) async fn heartbeats_handler(
 		request.heartbeats.len() <= HEARTBEATS_PER_COMMAND,
 		"too many heartbeats in one command"
 	);
-	let _lock = lock_pool(&db).await?;
+	let _versions_lock = db.lock_partition(PoolVersionPrefix::new().range()).await?;
+	let _envoys_lock = db
+		.lock_partition(PoolEnvoyStatePrefix::new().range())
+		.await?;
 
 	// A heartbeat is the envoy's admission, so it lands only in a pool that exists here. A pool
 	// whose configuration is still in the namespace catalog is moved by the caller first.
@@ -1052,6 +1060,13 @@ pub(crate) async fn pick_handler(
 
 	// Envoys past the lost threshold leave the ring, unless they heartbeated since the read.
 	if !lost.is_empty() {
+		let lost_keys: BTreeSet<&str> = lost.iter().map(|state| &*state.envoy_key).collect();
+		let mut locks = Vec::with_capacity(lost_keys.len());
+		for envoy_key in lost_keys {
+			let key = PoolEnvoyStateKey::new(envoy_key.to_owned());
+			locks.push(db.lock_partition(key.range()).await?);
+		}
+
 		let mut txn = db.begin().await?;
 		let mut removed = 0u64;
 		for state in &lost {

@@ -3,7 +3,7 @@
 //! operation id before a fork and re-drives the same call after a crash; every step dedupes
 //! on it, so the retry completes the same fork.
 
-use crate::{Client, Overloaded, overload_reason_label};
+use crate::{Client, Overloaded, overload_reason_to_str};
 use anyhow::{Context, Result};
 use depot_protocol::command::{
 	EventPost, GroupArchive, GroupChildArchived, GroupChildCreate, GroupCreate, GroupForkDraw,
@@ -83,7 +83,7 @@ impl Client {
 		match response {
 			Ok(response) if response.record.is_none() && response.commit_lag > 0 => {
 				Err(Overloaded {
-					reason: overload_reason_label(OverloadReason::VolumeTransition).to_owned(),
+					reason: overload_reason_to_str(OverloadReason::VolumeTransition).to_owned(),
 					retry_after_ms: LAGGING_GROUP_READ_RETRY_AFTER_MS,
 				}
 				.build())

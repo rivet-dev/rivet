@@ -2418,10 +2418,10 @@ fn open_result_label(result: &Result<OpenVolume, KvCommandResponse>) -> &'static
 pub(crate) fn refusal_label(response: &KvCommandResponse) -> &'static str {
 	match response {
 		KvCommandResponse::Overloaded(overloaded) => {
-			depot_client::overload_reason_label(overloaded.reason)
+			depot_client::overload_reason_to_str(overloaded.reason)
 		}
 		KvCommandResponse::Unavailable(unavailable) => {
-			depot_client::unavailable_reason_label(unavailable.reason)
+			depot_client::unavailable_reason_to_str(unavailable.reason)
 		}
 		KvCommandResponse::AuthorityMoved(_) => "authority_moved",
 		KvCommandResponse::Fenced => "fenced",
@@ -2585,7 +2585,7 @@ fn nested_refusal(error: &anyhow::Error) -> Option<KvCommandResponse> {
 	let label = metadata.get("reason")?.as_str()?;
 	let reason = match label {
 		super::VERSION_UNAVAILABLE_REASON => OverloadReason::FilesystemOverloaded,
-		label => depot_client::overload_reason_of_label(label)?,
+		label => depot_client::overload_reason_from_str(label)?,
 	};
 	Some(overloaded_after(reason, retry_after_ms))
 }

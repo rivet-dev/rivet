@@ -102,24 +102,26 @@ pub(super) async fn execute(
 						.all(|(&start, old)| last < start || req.data.first_pgno > old.last_pgno),
 					"overlapping SQLite segments"
 				);
-				for page in &req.data.dirty_pages {
-					pages
-						.prefetcher
-						.add_dirty(&mut stage.prefetch, page.pgno, &page.bytes);
-				}
 				let edits = req
 					.data
 					.dirty_pages
-					.into_iter()
+					.iter()
 					.map(|p| {
 						FileEdit::Write(FileWrite {
 							offset: u64::from(p.pgno - 1) * PAGE as u64,
-							bytes: p.bytes,
+							bytes: p.bytes.clone(),
 						})
 					})
 					.collect::<Vec<_>>();
 				// Admission is sufficient: the final commit ticket covers every segment.
 				stage.transaction.edit_file(pages.ino, &edits).await?;
+
+				// A refused segment must leave both the receipts and prefetch metadata unchanged.
+				for page in &req.data.dirty_pages {
+					pages
+						.prefetcher
+						.add_dirty(&mut stage.prefetch, page.pgno, &page.bytes);
+				}
 				stage.bytes += bytes;
 				stage.segments.insert(
 					req.data.first_pgno,
@@ -165,22 +167,18 @@ pub(super) async fn execute(
 						ops,
 					)
 					.await;
-				// A commit refused before it was admitted keeps the stage, so the identical
-				// finalize commits it. After any other outcome the stage is done; dropping a
-				// transaction that did not commit aborts it once its outcome is known.
-				if !committed
-					.as_ref()
-					.is_err_and(|error| *error == depot_client::filesystem::Error::ColdReadRefused)
-				{
-					stage.take();
-				}
+				// Only a refusal before admission leaves the transaction open for another
+				// finalize. An admitted write with an unknown outcome must never be resubmitted.
 				let seq = match committed {
 					Ok(seq) => seq,
+					Err(error) if error.retry_after_ms().is_some() => return Err(error.into()),
 					Err(error) => {
+						stage.take();
 						pages.prefetcher.commit_failed();
 						return Err(error.into());
 					}
 				};
+				stage.take();
 				pages.prefetch_committed(plan);
 				pages.committed(seq, req.data.new_db_size_pages);
 			} else {
@@ -216,7 +214,7 @@ pub(super) async fn execute(
 	}
 }
 
-pub(super) async fn abort(stage: &mut Option<Stage>) -> Result<()> {
+pub(super) async fn abort(stage: &mut Option<Stage>) -> depot_client::filesystem::Result<()> {
 	if let Some(stage) = stage.take() {
 		stage.transaction.abort().await?;
 	}

@@ -1646,9 +1646,8 @@ pub(super) async fn execute_pages(
 }
 
 /// The hint of a page request that depot refused without running it, or `None` for every other
-/// error. Cold read refusals qualify for any page request. Write refusals qualify for an inline
-/// commit or for opening a stage, which checks the apply backlog before accepting any pages.
-/// A refused write after the stage opens can discard it, so it returns to the runtime.
+/// error. Cold read refusals qualify for any page request. For segment and finalize,
+/// the page protocol keeps the stage exactly when the filesystem supplies a retry hint.
 fn refused_page_request_hint_ms(message: &p::ToRivet, error: &anyhow::Error) -> Option<u64> {
 	if let Some(hint_ms) = refused_cold_read_hint_ms(error) {
 		return Some(hint_ms);
@@ -1656,6 +1655,10 @@ fn refused_page_request_hint_ms(message: &p::ToRivet, error: &anyhow::Error) -> 
 	match message {
 		p::ToRivet::ToRivetSqliteCommitRequest(_)
 		| p::ToRivet::ToRivetSqliteCommitStageBeginRequest(_) => refused_write_hint_ms(error),
+		p::ToRivet::ToRivetSqliteCommitStageSegmentRequest(_)
+		| p::ToRivet::ToRivetSqliteCommitFinalizeRequest(_) => error
+			.downcast_ref::<depot_client::filesystem::Error>()?
+			.retry_after_ms(),
 		_ => None,
 	}
 }

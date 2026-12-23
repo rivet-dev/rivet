@@ -23,27 +23,23 @@ pub async fn handle_send_events(ctx: &mut EnvoyContext, events: Vec<protocol::Ev
 			))
 			.or_default();
 		pending.events.push(event.clone());
-		if matches!(
-			&event.inner,
-			protocol::Event::EventActorStateUpdate(protocol::EventActorStateUpdate {
-				state: protocol::ActorState::ActorStateStopped(_),
-			})
-		) {
-			retire(ctx, &event.checkpoint.actor_id, event.checkpoint.generation);
-		}
-		if matches!(
-			&event.inner,
-			protocol::Event::EventActorStateUpdate(protocol::EventActorStateUpdate {
-				state: protocol::ActorState::ActorStateStopped(_),
-			})
-		) {
-			// A failed start stops without a stop command from the engine, so a stopped report
-			// alone ends hosting. `remove_actor` keeps a floor that drops a resent start.
-			if ctx
-				.get_actor_entry_mut(&event.checkpoint.actor_id, event.checkpoint.generation)
-				.is_some()
-			{
-				ctx.remove_actor(&event.checkpoint.actor_id, event.checkpoint.generation);
+		if let protocol::Event::EventActorStateUpdate(update) = &event.inner {
+			let actor_id = &event.checkpoint.actor_id;
+			let generation = event.checkpoint.generation;
+			match &update.state {
+				protocol::ActorState::ActorStateRunning => {
+					if let Some(actor) = ctx.get_actor_entry_mut(actor_id, generation) {
+						actor.mark_running();
+					}
+				}
+				protocol::ActorState::ActorStateStopped(_) => {
+					retire(ctx, actor_id, generation);
+					// A failed start stops without a stop command from the engine. Removing
+					// the hosted generation also keeps a floor that drops a resent start.
+					if ctx.get_actor_entry_mut(actor_id, generation).is_some() {
+						ctx.remove_actor(actor_id, generation);
+					}
+				}
 			}
 		}
 	}

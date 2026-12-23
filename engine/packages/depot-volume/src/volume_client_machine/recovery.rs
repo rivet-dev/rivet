@@ -837,7 +837,7 @@ fn probe(
 		return;
 	}
 	if at <= s.cold.volume_seq {
-		cut(s, worker, observed, s.cold.clone(), fx);
+		narrow_from_cold(s, worker, observed, &search, fx);
 		return;
 	}
 
@@ -1319,14 +1319,10 @@ fn probe_result(
 	equal: bool,
 	fx: &mut Effects,
 ) {
-	// Cold can advance while this probe is in flight. Its old bracket no longer
-	// proves a retained position, so restart matching at the current cold floor.
-	if at <= s.cold.volume_seq
-		|| matches!(
-			&search,
-			ProbeSearch::Binary { low, .. } if *low < s.cold.volume_seq
-		) {
-		cut(s, worker, observed, s.cold.clone(), fx);
+	// Cold can advance while this probe is in flight, past the position it read. The reply
+	// then says nothing about the entries above the new cold, so they are searched from there.
+	if at <= s.cold.volume_seq {
+		narrow_from_cold(s, worker, observed, &search, fx);
 		return;
 	}
 
@@ -1356,6 +1352,46 @@ fn probe_result(
 		}
 	};
 
+	narrow(s, worker, observed, low, high, fx);
+}
+
+/// Continues a search whose next or last position is at or below cold. The backward steps double,
+/// so the positions between cold and the lowest one known to differ were skipped, not read. The
+/// replica may share committed entries there, so they are searched before anything is cut.
+///
+/// Cutting straight to cold instead would leave the replica looking like one that never held
+/// those entries, and a cold proof could then count it toward a quorum without them. Marking such
+/// a replica so cold proofs skip it was rejected: the committed entry would still be on one disk
+/// fewer than its writer was told.
+fn narrow_from_cold(
+	s: &mut VolumeClientState,
+	worker: &WorkerId,
+	observed: VolumeLogReplicaState,
+	search: &ProbeSearch,
+	fx: &mut Effects,
+) {
+	let high = match search {
+		ProbeSearch::Backward { upper, .. } => *upper,
+		ProbeSearch::Binary { high, .. } => *high,
+	};
+	narrow(s, worker, observed, s.cold.volume_seq, high, fx);
+}
+
+/// Bisects between a shared position `low` and `high`, the lowest position read as different, then
+/// cuts the replica above the last shared one. A caller that has read nothing as different passes
+/// a `high` at or below `low`, which closes the bracket without a read. Cold stands in for a lower
+/// `low`: this client's history starts there. A replica whose own entry at cold differs matches
+/// nothing above it either, so its bracket closes on cold and `cut` empties it or waits for its
+/// trim.
+fn narrow(
+	s: &mut VolumeClientState,
+	worker: &WorkerId,
+	observed: VolumeLogReplicaState,
+	low: u64,
+	high: u64,
+	fx: &mut Effects,
+) {
+	let low = low.max(s.cold.volume_seq);
 	// Only a fully narrowed bracket authorizes cutting the divergent suffix.
 	if high.saturating_sub(low) <= 1 {
 		let Some(keep) = s.position(low) else {

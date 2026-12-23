@@ -1483,7 +1483,7 @@ pub(crate) fn differing_fields(a: &MaintainerState, b: &MaintainerState) -> Vec<
 		poll_targets,
 		next_op_id,
 	);
-	if !filesystem::same_ignoring_marks(&a.filesystem, &b.filesystem) {
+	if !filesystem::differences_ignoring_marks(&a.filesystem, &b.filesystem).is_empty() {
 		differing.push("filesystem");
 	}
 	differing

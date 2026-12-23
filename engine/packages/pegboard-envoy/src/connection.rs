@@ -17,6 +17,7 @@ use rivet_engine_context::{EngineContext, ingress::IngressDrain};
 use rivet_env::{
 	TaskScope,
 	capabilities::websocket::{CloseFrame, Message, WebSocket},
+	tokio::task::JoinError,
 };
 use rivet_envoy_protocol as p;
 use rivet_metrics::GaugeGuardExt;
@@ -179,7 +180,7 @@ pub async fn run(
 	else {
 		return Ok(());
 	};
-	let _counted = service.envoy_connections.count();
+	let mut lifetime = service.envoy_connections.count(&scope, version);
 
 	let stored = match ctx
 		.depot()
@@ -196,6 +197,7 @@ pub async fn run(
 				ctx.config().pegboard().node_connect_retry_after_ms(),
 			);
 			log_connect_rejection(ctx, &service.missing_pools, &scope, &rejection).await;
+			lifetime.reason = CloseReason::Rejected;
 			if let Err(error) = socket.send(Message::Close(Some(rejection.frame))).await {
 				tracing::debug!(?error, "failed to send envoy connect rejection");
 			}
@@ -467,7 +469,7 @@ pub async fn run(
 		let clock = ctx2.env().clock();
 		let period_ms = ctx2.config().pegboard().node_update_ping_interval();
 		run_ping_loop(
-			clock, period_ms, &conn2.ping,
+			&conn2, clock, period_ms,
 			|| async {
 				// Once the fleet reads the pool volume, the ring heartbeat renews admission.
 				if pegboard::envoy_ring::ring_open(&ctx2) {
@@ -550,6 +552,11 @@ pub async fn run(
 		res = background => res,
 		res = socket_writer_task => res?.context("task cancelled")?,
 		res = socket_reader_task => res?.context("task cancelled")?,
+	);
+	lifetime.reason = CloseReason::classify(
+		&res,
+		conn.rejected.load(Ordering::Acquire),
+		*service.stopping.borrow(),
 	);
 
 	// Every gateway stream gets its final answer while its task still runs.
@@ -1868,8 +1875,25 @@ fn allocation_load(protocol_version: u16, reported: u32, handles: usize) -> u32 
 	}
 }
 
+/// The round trip of a ping whose pong echoed `ping_unix_ms`, read at `now_unix_ms`. A
+/// wall-clock step between the two can make the difference negative, which is no round trip.
+fn ping_rtt_seconds(ping_unix_ms: i64, now_unix_ms: i64) -> Option<f64> {
+	let rtt_ms = now_unix_ms.saturating_sub(ping_unix_ms);
+	if rtt_ms < 0 {
+		return None;
+	}
+	Some(rtt_ms as f64 / 1000.0)
+}
+
 fn record_pong(ctx: &EngineContext, conn: &Connection, pong: &p::ToRivetPong) -> Result<()> {
 	let now = ctx.env().clock().observe()?;
+
+	if let Some(rtt_seconds) = ping_rtt_seconds(pong.ts, now.unix_ms) {
+		crate::metrics::PING_RTT_SECONDS
+			.with_label_values(&[conn.scope.namespace.as_str(), conn.scope.pool_name.as_str()])
+			.observe(rtt_seconds);
+	}
+
 	conn.reported_actor_count
 		.store(pong.actor_count, Ordering::Release);
 	conn.last_pong_unix_ms.store(now.unix_ms, Ordering::Release);
@@ -2321,9 +2345,9 @@ async fn renew_pool_admission(ctx: &EngineContext, conn: &Connection) -> Result<
 /// revoke actors on a connected node. Epoch teardown still requires a stopped report or
 /// proof of disconnection (`pegboard::actor_machine::executor::envoy_gone`).
 async fn run_ping_loop<R, Renew, F, Fut>(
+	conn: &Connection,
 	clock: Arc<dyn rivet_env::Clock>,
 	period_ms: u64,
-	ping: &tokio::sync::watch::Sender<i64>,
 	mut renew: R,
 	mut refresh: F,
 ) -> Result<()>
@@ -2333,11 +2357,18 @@ where
 	F: FnMut() -> Fut,
 	Fut: std::future::Future<Output = Result<()>>,
 {
+	let pong_age = crate::metrics::PONG_AGE_SECONDS
+		.with_label_values(&[conn.scope.namespace.as_str(), conn.scope.pool_name.as_str()]);
 	let publish = async {
 		let mut interval = rivet_env::interval(clock.clone(), period_ms);
 		loop {
 			interval.tick().await?;
-			ping.send_replace(clock.observe()?.unix_ms);
+			let now = clock.observe()?;
+			let pong_age_ms = now
+				.boot_ms
+				.saturating_sub(conn.last_pong_boot_ms.load(Ordering::Acquire));
+			pong_age.observe(pong_age_ms as f64 / 1000.0);
+			conn.ping.send_replace(now.unix_ms);
 		}
 		#[allow(unreachable_code)]
 		anyhow::Ok(())
@@ -2397,13 +2428,92 @@ async fn pong_watchdog(
 				ping_timeout_ms,
 				"closing envoy connection with no pong within the ping timeout; the envoy or the network to it is unresponsive"
 			);
-			bail!("envoy ping timeout");
+			return Err(PingTimedOut.into());
 		}
 
 		// The first instant this pong counts as timed out.
 		let expires_at = last_pong.saturating_add(ping_timeout_ms).saturating_add(1);
 		clock.sleep_until(expires_at).await?;
 	}
+}
+
+/// The node sent no pong within the ping timeout, so the connection ends.
+#[derive(Debug)]
+pub(crate) struct PingTimedOut;
+
+impl std::fmt::Display for PingTimedOut {
+	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+		f.write_str("envoy ping timeout")
+	}
+}
+
+impl std::error::Error for PingTimedOut {}
+
+/// Why a node connection ended, as recorded in `pegboard_node_connections_closed_total`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CloseReason {
+	/// The node closed the socket or its stream ended.
+	NodeClosed,
+	/// This process is shutting down, including a connection its ingress cancelled.
+	Shutdown,
+	/// The node sent no pong within the ping timeout.
+	PingTimeout,
+	/// A newer connection of the same node owns its record.
+	Superseded,
+	/// The pool refused to renew this connection's admission or was deleted.
+	AdmissionLost,
+	/// The connect failed or the node sent a message that could not be decoded.
+	Rejected,
+	/// Any other failure, such as a socket error or a failed event lane.
+	Error,
+}
+
+impl CloseReason {
+	pub(crate) fn as_str(self) -> &'static str {
+		match self {
+			Self::NodeClosed => "node_closed",
+			Self::Shutdown => "shutdown",
+			Self::PingTimeout => "ping_timeout",
+			Self::Superseded => "superseded",
+			Self::AdmissionLost => "admission_lost",
+			Self::Rejected => "rejected",
+			Self::Error => "error",
+		}
+	}
+
+	/// Classifies how a connection's tasks ended. A rejection is checked before shutdown because
+	/// the connection rejected the node before the shutdown reached it; any other error during
+	/// shutdown is the shutdown cancelling its tasks.
+	fn classify(result: &Result<()>, rejected: bool, stopping: bool) -> Self {
+		let Err(error) = result else {
+			if stopping {
+				return Self::Shutdown;
+			}
+			return Self::NodeClosed;
+		};
+
+		if error.is::<PingTimedOut>() {
+			Self::PingTimeout
+		} else if error.is::<crate::envoy_record::Superseded>() {
+			Self::Superseded
+		} else if error.is::<crate::envoy_record::PoolAdmissionLost>() {
+			Self::AdmissionLost
+		} else if rejected {
+			Self::Rejected
+		} else if stopping || cancelled(error) {
+			Self::Shutdown
+		} else {
+			Self::Error
+		}
+	}
+}
+
+/// Whether `error` comes from a task this process cancelled.
+fn cancelled(error: &anyhow::Error) -> bool {
+	error
+		.chain()
+		.filter_map(|cause| cause.downcast_ref::<JoinError>())
+		.any(|join_error| join_error.is_cancelled())
 }
 
 /// Fairly drains the bounded data and control lanes until both close or a close frame

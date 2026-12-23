@@ -5,6 +5,7 @@ mod prefetch;
 mod scan_windows;
 mod stage;
 use anyhow::{Result, ensure};
+use depot_client::filesystem::Error as FilesystemError;
 use rivet_envoy_protocol as p;
 pub use stage::Stage;
 
@@ -17,42 +18,51 @@ pub async fn execute(
 	pages: &mut database::Database,
 	message: p::ToRivet,
 ) -> Result<p::ToEnvoy> {
+	let staged_write = matches!(
+		message,
+		p::ToRivet::ToRivetSqliteCommitStageSegmentRequest(_)
+			| p::ToRivet::ToRivetSqliteCommitFinalizeRequest(_)
+	);
 	let result = async {
 		pages.refresh().await?;
 		execute_inner(stage, pages, message).await
 	}
 	.await;
-	// A request refused without running, such as one whose cold read was refused while the
-	// tablet's maintainer moves, changed neither the stage nor its transaction, so the stage
-	// stays for the identical request to be sent again. Every other failure aborts it.
-	let refused = result.as_ref().is_err_and(refused_without_running);
-	if result.is_err() && !refused && stage::abort(stage).await.is_err() {
-		pages
-			.fs
-			.fence_with(depot_client::fences::FenceReason::StagedWriteAbortFailed);
+	// Keep earlier segments while the caller resends the identical refused request.
+	if let Err(error) = &result {
+		let refused = if staged_write {
+			error
+				.downcast_ref::<FilesystemError>()
+				.is_some_and(|e| e.retry_after_ms().is_some())
+		} else {
+			refused_without_running(error)
+		};
+		if !refused {
+			abandon_stage(stage, pages).await;
+		}
 	}
 	result
 }
 
-/// Aborts the staged commit a refused request left open, as when its sender stops resending
-/// it, so the next staged commit starts afresh instead of meeting the stale stage. A failed
-/// abort fences the filesystem, as after any other failed request.
+/// Discard the stage when the request fails or the caller stops retrying. If Depot refuses
+/// the abort before admission, the unfinished transaction's drop schedules cleanup. Depot
+/// keeps conflicting writers waiting until the abort settles or the owner is fenced.
 pub async fn abandon_stage(stage: &mut Option<Stage>, pages: &mut database::Database) {
-	if stage::abort(stage).await.is_err() {
+	if let Err(error) = stage::abort(stage).await
+		&& error.retry_after_ms().is_none()
+	{
 		pages
 			.fs
 			.fence_with(depot_client::fences::FenceReason::StagedWriteAbortFailed);
 	}
 }
 
-/// Whether `error` refused a request before it ran: a cold read the tablet's maintainer
-/// refused. Every cold read of a request, a commit's included, happens before its write is
-/// admitted, and a refusal after admission is reported as an undecided write instead, so the
-/// identical request may be sent again, against the same stage.
+/// A refused cold read is retryable for every page request because all cold reads precede
+/// write admission. Staged writes can also be refused at admission itself.
 pub fn refused_without_running(error: &anyhow::Error) -> bool {
 	matches!(
-		error.downcast_ref::<depot_client::filesystem::Error>(),
-		Some(depot_client::filesystem::Error::ColdReadRefused)
+		error.downcast_ref::<FilesystemError>(),
+		Some(FilesystemError::ColdReadRefused)
 	)
 }
 

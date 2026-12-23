@@ -22,7 +22,7 @@ use depot_worker::command::{CommandRegistry, KvHandle, RangeLockGuard};
 use futures_util::StreamExt;
 use rivet_data::families::VersionFamily;
 use rivet_data::generated::pegboard_namespace_v1 as ns;
-use rivet_engine_context::{CachedNamespace, EngineContext, NamespaceRefreshBegin};
+use rivet_engine_context::{CachedNamespace, EngineContext, LegacyRecheck, NamespaceRefreshBegin};
 use rivet_env::Clock;
 use rivet_keys::keys::{
 	KeyAddress, SubspaceRange,
@@ -565,8 +565,7 @@ pub(crate) fn register(registry: &mut CommandRegistry, ctx: &EngineContext) -> R
 /// Legacy: whether a binary from before namespace volumes is known to run. The legacy behavior
 /// seeded `default`'s catalog row for every binary; the new behavior seeds it only while this
 /// is true, since only an old binary finds `default` there. Taken by the legacy create and
-/// legacy list handlers, where an unknown view of the fleet seeds nothing, and by an envoy
-/// event's namespace re-read at delivery, where an unknown view still reads.
+/// legacy list handlers, where an unknown view of the fleet seeds nothing.
 pub(crate) fn legacy_old_binaries_run(ctx: &EngineContext) -> bool {
 	matches!(namespace_volumes_open(ctx), Ok(false))
 }
@@ -1508,6 +1507,26 @@ pub async fn legacy_move_namespace(
 	Ok(moved.state)
 }
 
+/// Legacy: the state a move answered, or `None` when it was refused before it ran, so the caller
+/// serves the legacy row it was moving. A refused move changed nothing, and the next lookup tries
+/// it again, so an overloaded namespace volume does not refuse every request in a namespace its
+/// row still serves. A move of unknown outcome stays an error: the namespace may be in its group
+/// by now, where its row must not be served. New behavior has no row to move. Taken only for a
+/// request that finds a legacy row once the fleet reads namespace volumes.
+fn legacy_unless_refused(moved: Result<ns::NamespaceState>) -> Result<Option<ns::NamespaceState>> {
+	match moved {
+		Ok(state) => Ok(Some(state)),
+		Err(error) if depot_client::refused_before_running(&error) => {
+			tracing::debug!(
+				?error,
+				"the namespace's move was refused; its legacy row serves until a later request moves it"
+			);
+			Ok(None)
+		}
+		Err(error) => Err(error),
+	}
+}
+
 /// Legacy: one page of the catalog's legacy record rows after `after`, through the legacy list
 /// command, for the legacy namespace row pass. The legacy behavior listed these rows for binaries
 /// from before namespace volumes; the pass lists them to move every one. Taken only by the pass,
@@ -1594,23 +1613,26 @@ where
 /// Reads the namespace `name` wherever it lives: its volume, else its legacy row, moved on the
 /// way when the fleet allows. `default` is created on first use: on its volume once the fleet
 /// reads namespace volumes, and as its legacy row while old binaries run, since only that is
-/// where they find it. While old binaries run no namespace volume holds a state, so the volume
-/// read is skipped. Only the `default` seed writes; every other resolution reads.
+/// where they find it. The volume is read first whatever this process's view of the fleet is: that
+/// view is local and can lag a process that already moved the namespace, and the legacy row
+/// outlives the move until the index write lands, so the row alone never proves the namespace has
+/// not moved. Only the `default` seed writes; every other resolution reads.
 ///
 /// The process cache keeps the catalog off the hot path: a miss costs one volume read plus, for
 /// a name whose volume holds no state, one snapshot read of the catalog.
 async fn resolve(ctx: &EngineContext, name: &str) -> Result<Option<ns::NamespaceState>> {
 	let volumes_open = namespace_volumes_open(ctx);
-	if !matches!(volumes_open, Ok(false))
-		&& let Some(state) = read_state(ctx, name, matches!(volumes_open, Ok(true))).await?
-	{
+	if let Some(state) = read_state(ctx, name, matches!(volumes_open, Ok(true))).await? {
 		return Ok(Some(state));
 	}
 	if let Some(record) = legacy_read_namespace(ctx, name).await? {
 		// With old binaries running, or the fleet's view unknown, the row stays and serves.
 		if matches!(volumes_open, Ok(true)) {
-			let moved = legacy_move_namespace(ctx, name, &record).await?;
-			return settle_group_create(ctx, name, moved).await.map(Some);
+			let moved = legacy_move_namespace(ctx, name, &record).await;
+			return match legacy_unless_refused(moved)? {
+				Some(moved) => settle_group_create(ctx, name, moved).await.map(Some),
+				None => Ok(Some(legacy_state(&record))),
+			};
 		}
 		return Ok(Some(legacy_state(&record)));
 	}
@@ -1763,11 +1785,168 @@ pub async fn namespace_state(ctx: &EngineContext, name: &str) -> Result<Arc<ns::
 }
 
 /// The process cache's entry for the namespace, read again as [`namespace_state`] describes.
+/// Legacy: an entry without a group is never answered from the cache; see
+/// [`legacy_recheck_ungrouped`].
 async fn cached_namespace(ctx: &EngineContext, name: &str) -> Result<CachedNamespace> {
+	let cached = ctx.cached_namespace(name).await;
+	if cached.is_some_and(|cached| cached.state().group.is_none()) {
+		// Boxed so this rare path adds nothing to the future of every request's lookup.
+		return Box::pin(legacy_recheck_ungrouped(ctx, name, |known| {
+			legacy_read_ungrouped(ctx, name, known)
+		}))
+		.await;
+	}
 	cached_namespace_with(ctx, name, |ctx: EngineContext, name: String| async move {
 		resolve(&ctx, &name).await
 	})
 	.await
+}
+
+/// The `depot.overloaded` reason of a request that waited for a recheck of its namespace that
+/// failed.
+const NAMESPACE_RECHECK_FAILED_REASON: &str = "namespace_recheck_failed";
+
+/// Legacy: the entry of `name`, cached without a group, after `read` read it again from the state
+/// the cache holds. The legacy behavior answered the cached entry for the status TTL, so a process
+/// kept routing and creating outside the group after another process moved the namespace into it;
+/// the new behavior reads on every request until the namespace has its group, and caches it from
+/// then on. Taken only for a namespace without a group, which exists only until the first request
+/// after the fleet reads namespace volumes.
+///
+/// One read runs at a time per namespace and process, so the load on its volume does not grow with
+/// the request rate. A request shares the outcome only of a read that started after the request
+/// arrived, so whatever its caller saw another process do is visible to it, and so waits for at
+/// most the read in flight and the next one. A read that fails refuses every request that waited
+/// for it as retryable instead of starting one read for each.
+async fn legacy_recheck_ungrouped<R, Fut>(
+	ctx: &EngineContext,
+	name: &str,
+	read: R,
+) -> Result<CachedNamespace>
+where
+	R: FnOnce(Arc<ns::NamespaceState>) -> Fut,
+	Fut: std::future::Future<Output = Result<ns::NamespaceState>>,
+{
+	let arrived_boot_ms = ctx.env().clock().observe()?.boot_ms;
+	let uncached = "a namespace leaves the process cache only with the process";
+	let cached = ctx.cached_namespace(name).await.context(uncached)?;
+	let Some(recheck) = cached.legacy_recheck() else {
+		return Ok(cached);
+	};
+	let mut last = recheck.lock().await;
+
+	// Another request may have read the namespace while this one waited.
+	let cached = ctx.cached_namespace(name).await.context(uncached)?;
+	if cached.state().group.is_some() {
+		return Ok(cached);
+	}
+	match *last {
+		LegacyRecheck::Answered { started_boot_ms } if started_boot_ms > arrived_boot_ms => {
+			return Ok(cached);
+		}
+		LegacyRecheck::Failed { started_boot_ms } if started_boot_ms > arrived_boot_ms => {
+			return Err(depot_client::Overloaded {
+				reason: NAMESPACE_RECHECK_FAILED_REASON.to_owned(),
+				retry_after_ms: NAMESPACE_CREATING_RETRY_AFTER_MS,
+			}
+			.build());
+		}
+		LegacyRecheck::None | LegacyRecheck::Answered { .. } | LegacyRecheck::Failed { .. } => {}
+	}
+
+	let started_boot_ms = ctx.env().clock().observe()?.boot_ms;
+	let state = match read(cached.state().clone()).await {
+		Ok(state) => state,
+		Err(error) => {
+			*last = LegacyRecheck::Failed { started_boot_ms };
+			return Err(error);
+		}
+	};
+	let entry = ctx.remember_namespace(name, state, started_boot_ms).await;
+	*last = LegacyRecheck::Answered { started_boot_ms };
+	Ok(entry)
+}
+
+/// Legacy: reads `name`, known without a group as `known`, again. Its volume answers once any
+/// process moved it. While this process does not see the whole fleet reading namespace volumes, a
+/// volume without a state leaves `known` standing, since a legacy row never changes, which spares
+/// the catalog volume every namespace shares a read per request. Once it does, [`resolve`] moves
+/// the row.
+async fn legacy_read_ungrouped(
+	ctx: &EngineContext,
+	name: &str,
+	known: Arc<ns::NamespaceState>,
+) -> Result<ns::NamespaceState> {
+	legacy_read_past_refusals(ctx.env().clock().as_ref(), || {
+		let known = known.clone();
+		// Boxed so the retry loop does not carry the whole resolution on the caller's stack.
+		Box::pin(async move {
+			if matches!(namespace_volumes_open(ctx), Ok(true)) {
+				return resolve(ctx, name)
+					.await?
+					.ok_or_else(|| crate::validation::NamespaceNotFound.build());
+			}
+			legacy_volume_or_known(known, read_state(ctx, name, false)).await
+		})
+	})
+	.await
+}
+
+/// How long a recheck of a namespace without a group keeps reading while its volume refuses it.
+const LEGACY_REFUSED_READ_BUDGET_MS: u64 = 1_000;
+
+/// Legacy: `read`, sent again after the refusal's hint while it is refused before it runs, for at
+/// most [`LEGACY_REFUSED_READ_BUDGET_MS`]. A namespace volume without a state closes whenever it
+/// goes quiet and refuses a read that arrives meanwhile, so without this wait a request in a
+/// namespace its legacy row still serves would fail on nothing but that close. The legacy row is
+/// not served instead, because another process may have moved the namespace. The new behavior reads
+/// the volume only when the cache is stale. Taken only by the recheck, which runs one read at a
+/// time per namespace, so the waits do not multiply with the requests. Any other error, and a
+/// refusal that outlasts the budget, is answered as it is.
+async fn legacy_read_past_refusals<R, Fut>(
+	clock: &dyn Clock,
+	mut read: R,
+) -> Result<ns::NamespaceState>
+where
+	R: FnMut() -> Fut,
+	Fut: std::future::Future<Output = Result<ns::NamespaceState>>,
+{
+	let deadline_boot_ms = clock
+		.observe()?
+		.boot_ms
+		.saturating_add(LEGACY_REFUSED_READ_BUDGET_MS);
+	loop {
+		let error = match read().await {
+			Ok(state) => return Ok(state),
+			Err(error) => error,
+		};
+		let Some(retry_after_ms) = depot_client::retry_after_ms(&error) else {
+			return Err(error);
+		};
+		let read_again_at = clock
+			.observe()?
+			.boot_ms
+			.saturating_add(retry_after_ms.max(1));
+		if read_again_at > deadline_boot_ms {
+			return Err(error);
+		}
+		tracing::debug!(
+			?error,
+			retry_after_ms,
+			"the namespace's volume refused the read; reading it again after its hint"
+		);
+		clock.sleep_until(read_again_at).await?;
+	}
+}
+
+/// Legacy: the state `read_volume` finds on the namespace's volume, else `known`. Split from
+/// [`legacy_read_ungrouped`] so the read is the only input.
+async fn legacy_volume_or_known(
+	known: Arc<ns::NamespaceState>,
+	read_volume: impl std::future::Future<Output = Result<Option<ns::NamespaceState>>>,
+) -> Result<ns::NamespaceState> {
+	let moved = read_volume.await?;
+	Ok(moved.unwrap_or_else(|| (*known).clone()))
 }
 
 /// [`cached_namespace`] with `read`, which reads the namespace's state uncached.
@@ -2051,57 +2230,11 @@ pub async fn legacy_clear_skipped(
 	Ok(())
 }
 
-/// Legacy: the standing to act on for `standing`, a possibly stale cached standing of a namespace
-/// that had no group, given whether the fleet reads namespace volumes (`volumes_open`) and
-/// `reread`, which reads the namespace uncached. A grouped standing is answered as it is, since a
-/// namespace never leaves its group. An ungrouped one is read again, then admitted, unless older
-/// binaries are known to run (`Ok(false)`): no namespace moves into its group then, so the read
-/// is skipped. An unknown view of the fleet (`Err`) reads, since a namespace may have moved. The
-/// legacy behavior trusted the cached standing; the new behavior acts on the group the moment
-/// any process moved the namespace into it. Taken by keyed creates, envoy connects and gateway
-/// actor resolves that found no actor, which would otherwise act on a group-less scope for up to
-/// the status TTL after a move.
-pub async fn legacy_fresh_ungrouped_standing<F, Fut>(
-	standing: &Arc<NamespaceStanding>,
-	volumes_open: Result<bool>,
-	reread: F,
-) -> Result<Arc<NamespaceStanding>>
-where
-	F: FnOnce() -> Fut,
-	Fut: std::future::Future<Output = Result<Option<ns::NamespaceState>>>,
-{
-	if standing.group_id().is_some() || matches!(volumes_open, Ok(false)) {
-		return Ok(standing.clone());
-	}
-	let state = reread().await?;
-	let fresh = crate::actor_key::legacy_reread_standing(standing, state)?;
-	Ok(Arc::new(fresh))
-}
-
-/// Legacy: the group of the namespace `name` now, read uncached, for a caller whose view of the
-/// namespace had no group. `None` without a read while older binaries are known to run, since
-/// no namespace moves into its group then, and `None` for a namespace whose volume holds no state.
-/// The legacy behavior trusted the group seen at connect; the new behavior closes a connection
-/// whose namespace gained a group since. Taken only on an envoy connection without a group, when
-/// an actor's event finds no unprefixed actor at delivery. A process whose view of the fleet
-/// lags skips the read, which is safe there: an actor that never existed unprefixed reads as
-/// missing, and delivery retries a missing actor until the connection closes unacknowledged.
-pub async fn legacy_current_namespace_group(
-	ctx: &EngineContext,
-	name: &str,
-) -> Result<Option<GroupId>> {
-	if legacy_old_binaries_run(ctx) {
-		return Ok(None);
-	}
-	legacy_read_namespace_group(ctx, name).await
-}
-
 /// Legacy: the group of the namespace `name` now, read uncached from its namespace volume, and
-/// `None` for a namespace whose volume holds no state. The legacy behavior trusted the group
-/// seen at connect; the new behavior reads it again. Taken by
-/// [`legacy_current_namespace_group`], and on an envoy connection without a group before a
-/// replayed event for an actor the connection does not own is acknowledged, where acknowledging
-/// would drop the event for good.
+/// `None` for a namespace whose volume holds no state. The legacy behavior trusted the group seen
+/// at connect; the new behavior reads it again. Taken on an envoy connection without a group when
+/// an actor's event finds no unprefixed actor at delivery, and before a replayed event for an actor
+/// the connection does not own is acknowledged, where acknowledging would drop the event for good.
 ///
 /// The read never consults the view of the fleet, the legacy catalog row or the `default` seed,
 /// and never fills the process cache: a namespace gains its group only on its volume, and the

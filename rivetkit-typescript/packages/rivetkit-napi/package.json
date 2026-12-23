@@ -3,12 +3,12 @@
 	"version": "3.1.4",
 	"description": "Native N-API addon for RivetKit providing envoy client and SQLite access",
 	"license": "Apache-2.0",
-	"main": "index.js",
+	"main": "loader.cjs",
 	"types": "index.d.ts",
 	"exports": {
 		".": {
 			"types": "./index.d.ts",
-			"default": "./index.js"
+			"default": "./loader.cjs"
 		}
 	},
 	"engines": {
@@ -30,6 +30,7 @@
 		}
 	},
 	"files": [
+		"loader.cjs",
 		"index.js",
 		"index.d.ts",
 		"package.json",

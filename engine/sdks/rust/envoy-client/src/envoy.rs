@@ -105,6 +105,7 @@ pub struct WebSocketRoute {
 
 pub struct ActorEntry {
 	pub(crate) startup_stop: Option<tokio::sync::watch::Sender<Option<protocol::StopActorReason>>>,
+	drain_admission: DrainAdmission,
 	pub handle: mpsc::UnboundedSender<ToActor>,
 	pub active_http_request_count: Arc<AsyncCounter>,
 	pub name: String,
@@ -114,7 +115,26 @@ pub struct ActorEntry {
 	pub queued_requests: Arc<crate::actor::QueuedRequests>,
 }
 
+/// Eligibility for fresh requests during node shutdown. A local sleep, destroy or
+/// runtime loss can precede the engine's stop command (`received_stop`).
+#[derive(PartialEq, Eq)]
+enum DrainAdmission {
+	/// The generation has an inbox but has not reported running.
+	Starting,
+	/// The generation reported running and has not requested retirement.
+	Serving,
+	/// Local retirement or an unpaced shutdown closed admission permanently.
+	Closed,
+}
+
 impl ActorEntry {
+	pub(crate) fn mark_running(&mut self) {
+		// Startup may finish after a local retirement request. Never reopen that generation.
+		if self.drain_admission == DrainAdmission::Starting {
+			self.drain_admission = DrainAdmission::Serving;
+		}
+	}
+
 	pub(crate) fn signal_startup_stop(&self, reason: protocol::StopActorReason) {
 		if let Some(stop) = &self.startup_stop {
 			stop.send_if_modified(|previous| {
@@ -227,6 +247,17 @@ pub enum ToEnvoyMessage {
 	SendOrBufferTunnelMsg {
 		msg: protocol::ToRivetTunnelMessage,
 	},
+	/// **When**
+	///
+	/// The host requests sleep or destruction of an actor.
+	///
+	/// **State**
+	///
+	/// The selected generation cannot serve new requests during a drain.
+	///
+	/// **Effects**
+	///
+	/// Forwards the intent to the actor. The engine still owns the stop command.
 	ActorIntent {
 		actor_id: String,
 		generation: Option<u32>,
@@ -239,7 +270,7 @@ pub enum ToEnvoyMessage {
 	///
 	/// **State**
 	///
-	/// None here; the generation leaves routing when its stopped report passes through.
+	/// Closes the generation to new requests during drain. Its stopped report removes routing.
 	///
 	/// **Effects**
 	///
@@ -329,12 +360,12 @@ pub enum ToEnvoyMessage {
 	///
 	/// **State**
 	///
-	/// Closes admission and latches the protocol stop deadline once. Callers observe the
+	/// Closes actor starts and latches the protocol stop deadline once. Callers observe the
 	/// shared termination outcome after transport cleanup.
 	///
 	/// **Effects**
 	///
-	/// Announces stopping and requests sleep for every accepted generation. The loop
+	/// Announces stopping so the engine can pace stops, then sweeps any stragglers. The loop
 	/// keeps processing storage, stop reports and ACKs until completion or the deadline.
 	Shutdown,
 	Stop,
@@ -404,6 +435,7 @@ impl EnvoyContext {
 				generation,
 				ActorEntry {
 					startup_stop: None,
+					drain_admission: DrainAdmission::Starting,
 					handle: handle.clone(),
 					active_http_request_count: active_http_request_count.clone(),
 					name,
@@ -489,27 +521,29 @@ impl EnvoyContext {
 			.get(&[&message_id.gateway_id, &message_id.request_id])
 	}
 
+	fn highest_live_generation(gens: &HashMap<u32, ActorEntry>) -> Option<u32> {
+		gens.iter()
+			.filter(|(_, entry)| !entry.handle.is_closed())
+			.map(|(&generation, _)| generation)
+			.max()
+	}
+
 	pub fn get_actor(&self, actor_id: &str, generation: Option<u32>) -> Option<&ActorEntry> {
 		let gens = self.actors.get(actor_id)?;
-		if gens.is_empty() {
-			return None;
-		}
+		let generation = generation.or_else(|| Self::highest_live_generation(gens))?;
+		gens.get(&generation)
+			.filter(|entry| !entry.handle.is_closed())
+	}
 
-		if let Some(g) = generation {
-			return gens.get(&g).filter(|entry| !entry.handle.is_closed());
-		}
-
-		// Return highest generation non-closed entry
-		// HashMap doesn't guarantee order, so find max key
-		let mut best: Option<&ActorEntry> = None;
-		let mut best_gen: u32 = 0;
-		for (&g, entry) in gens {
-			if !entry.handle.is_closed() && (best.is_none() || g > best_gen) {
-				best = Some(entry);
-				best_gen = g;
-			}
-		}
-		best
+	/// Latch the local decision before forwarding it to the actor's asynchronous inbox.
+	fn retiring_actor(&mut self, actor_id: &str, generation: Option<u32>) -> Option<&ActorEntry> {
+		let gens = self.actors.get_mut(actor_id)?;
+		let generation = generation.or_else(|| Self::highest_live_generation(gens))?;
+		let actor = gens
+			.get_mut(&generation)
+			.filter(|entry| !entry.handle.is_closed())?;
+		actor.drain_admission = DrainAdmission::Closed;
+		Some(actor)
 	}
 
 	/// Selects an actor for a new request. Exact-generation continuations use
@@ -519,15 +553,19 @@ impl EnvoyContext {
 		actor_id: &str,
 		generation: Option<u32>,
 	) -> Option<&ActorEntry> {
-		if self.shutdown.is_draining() {
-			return None;
-		}
 		let actor = self.get_actor(actor_id, generation)?;
 		if generation.is_some() && actor.received_stop {
-			None
-		} else {
-			Some(actor)
+			return None;
 		}
+		// Only the specific generation the gateway routed to can serve during a drain.
+		if self.shutdown.is_draining()
+			&& (generation.is_none()
+				|| actor.drain_admission != DrainAdmission::Serving
+				|| !self.shutdown.before_sweep(Instant::now()))
+		{
+			return None;
+		}
+		Some(actor)
 	}
 
 	pub fn get_actor_entry_mut(
@@ -777,12 +815,12 @@ async fn envoy_loop(
 						crate::tunnel::send_or_buffer_tunnel_message(&mut ctx, msg).await;
 					}
 					ToEnvoyMessage::ActorIntent { actor_id, generation, intent, error } => {
-						if let Some(entry) = ctx.get_actor(&actor_id, generation) {
+						if let Some(entry) = ctx.retiring_actor(&actor_id, generation) {
 							let _ = entry.handle.send(ToActor::Intent { intent, error });
 						}
 					}
 					ToEnvoyMessage::ActorLost { actor_id, generation, error } => {
-						if let Some(entry) = ctx.get_actor(&actor_id, generation) {
+						if let Some(entry) = ctx.retiring_actor(&actor_id, generation) {
 							let _ = entry.handle.send(ToActor::Lost { error });
 						}
 					}
@@ -844,12 +882,7 @@ async fn envoy_loop(
 							let actor_gen = generation.unwrap_or_else(|| {
 								ctx.actors
 									.get(&actor_id)
-									.and_then(|gens| {
-										gens.iter()
-											.filter(|(_, e)| !e.handle.is_closed())
-											.map(|(&g, _)| g)
-											.max()
-									})
+									.and_then(EnvoyContext::highest_live_generation)
 									.unwrap_or(0)
 							});
 							ActorInfo {
@@ -1265,6 +1298,13 @@ async fn handle_shutdown(ctx: &mut EnvoyContext) {
 		std::time::Duration::from_millis(budget_ms),
 	) {
 		return;
+	}
+	// With no eviction window, even the first batch is due immediately. The sweep
+	// grace only gives stop commands time to arrive. A reconnect cannot reopen admission.
+	if drain_period_ms == 0 {
+		for actor in ctx.actors.values_mut().flat_map(|gens| gens.values_mut()) {
+			actor.drain_admission = DrainAdmission::Closed;
+		}
 	}
 	ws_send(&ctx.shared, protocol::ToRivet::ToRivetStopping).await;
 	sweep_due_actors(ctx);

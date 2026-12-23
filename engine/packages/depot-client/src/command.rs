@@ -341,7 +341,7 @@ impl Client {
 								.with_label_values(&[command, "transport_window"])
 								.inc();
 							return Err(refused::<C>(
-								overload_reason_label(OverloadReason::TransportWindow),
+								overload_reason_to_str(OverloadReason::TransportWindow),
 								TRANSPORT_RETRY_AFTER_MS,
 								outcome_uncertain,
 							));
@@ -358,7 +358,7 @@ impl Client {
 							.build());
 						}
 						return Err(Unavailable {
-							reason: unavailable_reason_label(UnavailableReason::Transport)
+							reason: unavailable_reason_to_str(UnavailableReason::Transport)
 								.to_owned(),
 						}
 						.build());
@@ -393,7 +393,7 @@ impl Client {
 						rivet_env::sleep(clock.as_ref(), Duration::from_millis(wait_ms)).await?;
 					}
 					KvCommandResponse::Overloaded(overloaded) => {
-						let reason = overload_reason_label(overloaded.reason);
+						let reason = overload_reason_to_str(overloaded.reason);
 						metrics::COMMAND_REJECTIONS
 							.with_label_values(&[command, reason])
 							.inc();
@@ -404,7 +404,7 @@ impl Client {
 						));
 					}
 					KvCommandResponse::Unavailable(unavailable) => {
-						let reason = unavailable_reason_label(unavailable.reason);
+						let reason = unavailable_reason_to_str(unavailable.reason);
 						metrics::COMMAND_REJECTIONS
 							.with_label_values(&[command, reason])
 							.inc();
@@ -414,7 +414,13 @@ impl Client {
 						.build());
 					}
 					KvCommandResponse::Corrupt => return Err(Corrupt.build()),
-					KvCommandResponse::Conflict => return Err(Conflict.build()),
+					KvCommandResponse::Conflict => {
+						tracing::debug!(
+							command,
+							"depot command conflicted with a concurrent change to its volume"
+						);
+						return Err(Conflict.build());
+					}
 					KvCommandResponse::UnknownCommand => return Err(UnknownCommand.build()),
 					KvCommandResponse::CommandTooLarge => return Err(CommandTooLarge.build()),
 					KvCommandResponse::VolumeNotFound => return Err(VolumeNotFound.build()),
@@ -923,7 +929,7 @@ fn command_overload_reason(error: &anyhow::Error) -> Option<String> {
 }
 
 /// The bounded reason label of an [`OverloadReason`], also the `reason` of [`Overloaded`].
-pub fn overload_reason_label(reason: OverloadReason) -> &'static str {
+pub fn overload_reason_to_str(reason: OverloadReason) -> &'static str {
 	match reason {
 		OverloadReason::CommandCapacity => "command_capacity",
 		OverloadReason::CommandBytes => "command_bytes",
@@ -935,9 +941,16 @@ pub fn overload_reason_label(reason: OverloadReason) -> &'static str {
 	}
 }
 
-/// The [`OverloadReason`] whose label is `label`, the `reason` of an [`Overloaded`] built from a
-/// host's refusal, or `None` for a reason no host refusal carries.
-pub fn overload_reason_of_label(label: &str) -> Option<OverloadReason> {
+/// The [`OverloadReason`] for `label`, the `reason` of an [`Overloaded`] refusal, or `None` for a
+/// label no refusal carries. A storage host answers it when a command it runs committed nothing
+/// and met that refusal from a nested command; without a wire reason the refusal would reach the
+/// caller as a final application error.
+///
+/// A host's refusal keeps its reason. A refusal this process raised before sending a command has
+/// no wire reason of its own, so it becomes the closest one, and [`overload_reason_to_str`] does
+/// not answer its label again: a route that is missing or cannot be resolved is
+/// `TransportWindow`, and a version the fleet cannot read yet is `FilesystemOverloaded`.
+pub fn overload_reason_from_str(label: &str) -> Option<OverloadReason> {
 	let reason = match label {
 		"command_capacity" => OverloadReason::CommandCapacity,
 		"command_bytes" => OverloadReason::CommandBytes,
@@ -946,13 +959,17 @@ pub fn overload_reason_of_label(label: &str) -> Option<OverloadReason> {
 		"filesystem_overloaded" => OverloadReason::FilesystemOverloaded,
 		"maintainer_inbox" => OverloadReason::MaintainerInbox,
 		"transport_window" => OverloadReason::TransportWindow,
+		ROUTE_UNRESOLVED_REASON | ROUTING_UNAVAILABLE_REASON => OverloadReason::TransportWindow,
+		VERSION_PENDING_REASON | RESPONSE_VERSION_PENDING_REASON => {
+			OverloadReason::FilesystemOverloaded
+		}
 		_ => return None,
 	};
 	Some(reason)
 }
 
 /// The bounded reason label of an [`UnavailableReason`], also the `reason` of [`Unavailable`].
-pub fn unavailable_reason_label(reason: UnavailableReason) -> &'static str {
+pub fn unavailable_reason_to_str(reason: UnavailableReason) -> &'static str {
 	match reason {
 		UnavailableReason::TimedOut => "timed_out",
 		UnavailableReason::OpenFailed => "open_failed",

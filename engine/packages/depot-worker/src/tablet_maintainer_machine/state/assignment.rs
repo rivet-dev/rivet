@@ -95,6 +95,7 @@ pub(crate) fn update(state: &mut MaintainerState, tablet: Tablet, effects: &mut 
 		let members = state.members();
 		if state.phase == MaintainerPhase::Serving {
 			super::unload::members_changed(state, &previous, effects);
+			super::deletion::members_changed(state, &members, effects);
 		}
 		let pruned: Vec<depot_types::VolumeLogKey> = state
 			.loaded_volumes
