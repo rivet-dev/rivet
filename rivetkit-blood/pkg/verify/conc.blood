@@ -1,0 +1,838 @@
+/// Stateless concurrency checking in pure Blood: a harness replays one schedule at a time and the
+/// explorers here decide which schedules are worth replaying.
+///
+/// - [[explore_dfs]] replays every schedule. It is the reference the reduction is checked against.
+/// - [[explore_dpor]] replays at least one schedule per class of equivalent schedules, using dynamic
+///   partial-order reduction with sleep sets.
+/// - [[RelayDetector]] finds waiters that keep waking each other without making progress.
+/// - [[WeakMem]] is an explicit view-based memory for models of code that relies on fences.
+/// - [[shrink_choices]] and [[format_conc_failure]] turn a failing schedule into a short report.
+///
+/// Nothing here starts a thread, reads a clock or touches the runtime: a harness is an ordinary
+/// function over ordinary values, so a failure replays from its `choices` alone.
+namespace verify
+
+/// Object id for sequentially consistent fences that a harness wants ordered against each other.
+/// A `Fence` event on object `0` commutes with everything; one on `SC_OBJ` conflicts with every
+/// other actor's `SC_OBJ` event.
+pub const SC_OBJ: u64 = 0x7FFF_FFFF_FFFF_FFFFu64
+
+/// Failure tag of a harness that broke the [[ConcRunResult]] contract.
+priv const HARNESS_TAG: str = "harness"
+
+/// Most replays one [[shrink_choices]] call may spend.
+priv const SHRINK_REPLAYS: u64 = 512u64
+
+/// How a step used the object it names.
+@derive(Copy, Eq, Show)
+pub enum ConcAccess { Read, Write, Rmw, Park, Wake, Fence, Fork, Join }
+
+/// One step of one actor. `obj` is the shared object it touched, or `0` for a step no other actor
+/// can observe. `site`, `value` and `progress` only label the step in reports.
+@derive(Copy, Eq, Show)
+pub struct ConcEvent {
+    pub actor: u16,
+    pub obj: u64,
+    pub access: ConcAccess,
+    pub site: u32,
+    pub value: u64,
+    pub progress: u64,
+}
+
+/// Whether swapping two adjacent steps could change what either one does: different actors, the
+/// same non-zero object, and at least one access that is not a `Read`.
+///
+/// A `Fence` with `obj == 0` conflicts with nothing. Give fences the shared [[SC_OBJ]] to order
+/// them against each other, or model their effect on visibility with [[WeakMem]].
+pub fn ConcEvent.conflicts(a: ConcEvent, b: ConcEvent) -> bool {
+    a.actor != b.actor && a.obj != 0 && a.obj == b.obj && (!(a.access is .Read) || !(b.access is .Read))
+}
+
+/// Search bounds. Reaching any of the last three turns a clean search into `Bounded`; an actor id
+/// of `max_actors` or more is a harness error. A run that fails only after it went past
+/// `max_steps` or `max_preemptions` counts as cut, not as a failure.
+@derive(Copy, Eq, Show)
+pub struct ConcConfig {
+    pub max_actors: u16 = 8u16,
+    pub max_preemptions: u32 = 2u32,
+    pub max_schedules: u64 = 10_000u64,
+    pub max_steps: u64 = 256u64,
+}
+
+/// How one replayed schedule ended. A run whose remaining actors are all blocked is a deadlock, and
+/// the harness must say so with `Failed`: `Ok` claims that every actor finished or, like one that
+/// another actor cancelled, has nothing left to do in this run.
+@derive(Eq, Show)
+pub enum ConcRunEnd {
+    Ok,
+    Failed { tag: str, message: str },
+    StepLimit,
+}
+
+/// One replayed schedule, step by step: `choices[i]` ran at step `i`, chosen from the ascending
+/// `enabled_at[i]`, and did `events[i]`. `pending` holds the next steps that shared state had kept
+/// from running when the run ended.
+///
+/// The harness contract, on which `Proved` rests:
+/// - The run follows its prefix, then finishes on a default schedule. Prefer the actor that just ran,
+///   so the default adds no preemption.
+/// - Equal prefixes give equal runs.
+/// - A step that can change what another actor's next step does, or whether that actor is enabled at
+///   all, conflicts with that next step ([[ConcEvent.conflicts]]). Forking an actor therefore uses
+///   the same object as the child's first step, and so does cancelling one or ending the run without
+///   it.
+/// - An actor that drops out of `enabled_at` after a step of its own and does not come back, or is
+///   missing from it when the run ends, counts as finished for good. When it is not, because shared
+///   state blocks, guards or cancels its next step, the harness must either keep it enabled until it
+///   takes a step that checks the guard and exits, which conflicts with whatever closed the guard,
+///   or put the step it never took in `pending`.
+/// - An event names one object, so a step can wait on one guard object only: closing a second one would
+///   not conflict with the step. Keep several guards behind one object, or check each in a step of its
+///   own that names it. A check-and-exit step stands in for `pending` only when one guard object is
+///   left to pass.
+/// - An actor blocked with several guard objects left to pass needs one conflicting event in `pending`
+///   for each of them, so that the search tries to reverse each. A `Read` of the guard is enough.
+/// - An actor that was enabled at step `j`, did not run there and is gone at `j + 1`, or when the run
+///   ends at `j`, needs no pending event as long as it has one guard object left to pass and does not
+///   run again later in the run: `enabled_at` alone shows that step `j` disabled it. If it comes back,
+///   takes a step of its own after `j` and is blocked after that one, its next step belongs in
+///   `pending` as above.
+/// - A prefix choice that is not enabled is replaced by the default one. Only [[shrink_choices]]
+///   sends such prefixes; the explorers report the mismatch as a harness failure.
+@derive(Eq, Show)
+pub struct ConcRunResult {
+    pub events: Vec<ConcEvent>,
+    pub choices: Vec<u16>,
+    pub enabled_at: Vec<Vec<u16>>,
+    pub end: ConcRunEnd,
+    pub pending: Vec<ConcEvent> = [],
+}
+
+/// A failing schedule. Replaying `choices` reproduces it; `preemptions` counts the switches away
+/// from an actor that could have continued.
+@derive(Eq, Show)
+pub struct ConcFailure {
+    pub tag: str,
+    pub message: str,
+    pub choices: Vec<u16>,
+    pub events: Vec<ConcEvent>,
+    pub preemptions: u32,
+}
+
+/// What a search decided. `Proved` means the whole schedule tree was covered and no bound cut any
+/// part of it. A search that skipped or cut even one branch says `Bounded`, however many schedules
+/// passed.
+@derive(Eq, Show)
+pub enum ConcVerdict {
+    Proved { schedules: u64, steps: u64 },
+    Bounded { schedules: u64, steps: u64 },
+    Failed { failure: ConcFailure },
+}
+
+/// `1` when running `actor` at step `at` would preempt the actor of the step before, else `0`.
+priv fn preemption_at(choices: Vec<u16>, enabled_at: Vec<Vec<u16>>, at: u64, actor: u16) -> u32 {
+    if at > 0 && actor != choices[at - 1] && enabled_at[at].contains(choices[at - 1]) { 1 } else { 0 }
+}
+
+/// Counts the preemptions of a schedule: steps that switch actor while the previous actor is still
+/// enabled. A switch away from a blocked or finished actor is free.
+pub fn count_preemptions(choices: Vec<u16>, enabled_at: Vec<Vec<u16>>) -> u32 {
+    let total: u32 = 0
+    for i in 0..std.num.min<u64>(choices.len(), enabled_at.len()) {
+        total += preemption_at(choices, enabled_at, i, choices[i])
+    }
+    total
+}
+
+/// Appends `choices[start..stop]` to `out`.
+priv fn push_span(mut out: Vec<u16>, choices: Vec<u16>, start: u64, stop: u64) {
+    for i in start..stop { out.push(choices[i]) }
+}
+
+/// The first `at` choices followed by `actor`.
+priv fn branch(choices: Vec<u16>, at: u64, actor: u16) -> Vec<u16> {
+    let out: Vec<u16> = []
+    push_span(mut out, choices, 0, at)
+    out.push(actor)
+    out
+}
+
+/// A failure that owns the schedule of `res`.
+priv fn failure_of(tag: str, message: str, res: ConcRunResult) -> ConcFailure {
+    ConcFailure {
+        tag: tag.clone(),
+        message: message.clone(),
+        choices: res.choices.clone(),
+        events: res.events.clone(),
+        preemptions: count_preemptions(res.choices, res.enabled_at),
+    }
+}
+
+/// The failure `res` ended with, if it failed.
+priv fn failure_in(res: ConcRunResult) -> Option<ConcFailure> {
+    match res.end {
+        .Failed { tag, message } => .Some(failure_of(tag, message, res)),
+        .Ok | .StepLimit => .None,
+    }
+}
+
+/// Whether `res.events` and `res.enabled_at` match `res.choices.len()`.
+priv fn run_lengths_match(res: ConcRunResult) -> bool {
+    let n = res.choices.len()
+    res.events.len() == n && res.enabled_at.len() == n
+}
+
+/// How `res` breaks the [[ConcRunResult]] contract, if it does.
+priv fn contract_breach(cfg: ConcConfig, prefix: Vec<u16>, res: ConcRunResult) -> Option<str> {
+    let n = res.choices.len()
+    if !run_lengths_match(res) {
+        return .Some("${n} choices came with ${res.events.len()} events and ${res.enabled_at.len()} enabled sets")
+    }
+    if n < prefix.len() { return .Some("the run stopped after ${n} of ${prefix.len()} prefix steps") }
+    for i in 0..n {
+        let c = res.choices[i]
+        if i < prefix.len() && c != prefix[i] { return .Some("step ${i} ran actor ${c}, but the prefix asked for ${prefix[i]}") }
+        if c >= cfg.max_actors { return .Some("step ${i} ran actor ${c}, but max_actors is ${cfg.max_actors}") }
+        if res.events[i].actor != c { return .Some("step ${i} ran actor ${c}, but its event names ${res.events[i].actor}") }
+        if !res.enabled_at[i].contains(c) { return .Some("step ${i} ran actor ${c}, which was not enabled") }
+        for actor in res.enabled_at[i] {
+            if actor >= cfg.max_actors { return .Some("step ${i} could run actor ${actor}, but max_actors is ${cfg.max_actors}") }
+        }
+    }
+    for ev in res.pending {
+        if ev.actor >= cfg.max_actors { return .Some("pending event names actor ${ev.actor}, but max_actors is ${cfg.max_actors}") }
+    }
+    .None
+}
+
+/// Running totals of a search, and whether any bound has cut it.
+priv struct Tally { priv schedules: u64 = 0, priv steps: u64 = 0, priv truncated: bool = false }
+
+/// How many leading steps of `res` stay within the step and preemption bounds of `cfg`.
+priv fn steps_within(cfg: ConcConfig, res: ConcRunResult) -> u64 {
+    let used: u32 = 0
+    for i in 0..res.choices.len() {
+        used += preemption_at(res.choices, res.enabled_at, i, res.choices[i])
+        if i >= cfg.max_steps || used > cfg.max_preemptions { return i }
+    }
+    res.choices.len()
+}
+
+/// Counts one replayed schedule and returns the failure it ended with, if any. A run that left the
+/// bounds, which its default schedule can do on its own, only cuts the search.
+priv fn Tally.admit(mut t: Tally, cfg: ConcConfig, prefix: Vec<u16>, res: ConcRunResult) -> Option<ConcFailure> {
+    t.schedules += 1
+    t.steps += res.choices.len()
+    if contract_breach(cfg, prefix, res) is .Some(why) { return .Some(failure_of(HARNESS_TAG, why, res)) }
+    if res.end is .StepLimit || steps_within(cfg, res) < res.choices.len() {
+        t.truncated = true
+        return .None
+    }
+    failure_in(res)
+}
+
+/// The verdict of a search that ran out of branches: a proof only when nothing was cut.
+priv fn Tally.finished(t: Tally) -> ConcVerdict {
+    if t.truncated { t.stopped() } else { .Proved { schedules: t.schedules, steps: t.steps } }
+}
+
+/// The verdict of a search that stopped with branches left.
+priv fn Tally.stopped(t: Tally) -> ConcVerdict { .Bounded { schedules: t.schedules, steps: t.steps } }
+
+/// Queues every sibling of the steps `res` took after its prefix of `fresh` choices.
+priv fn queue_siblings(mut pending: Vec<Vec<u16>>, mut tally: Tally, cfg: ConcConfig, res: ConcRunResult, fresh: u64) {
+    let used: u32 = 0
+    for i in 0..std.num.min<u64>(res.choices.len(), cfg.max_steps) {
+        for actor in res.enabled_at[i] {
+            if i >= fresh && actor != res.choices[i] {
+                if used + preemption_at(res.choices, res.enabled_at, i, actor) > cfg.max_preemptions {
+                    tally.truncated = true
+                } else {
+                    pending.push(branch(res.choices, i, actor))
+                }
+            }
+        }
+        used += preemption_at(res.choices, res.enabled_at, i, res.choices[i])
+    }
+}
+
+/// Replays every schedule of `run` within `config`, depth first, stopping at the first failure.
+///
+/// This is the brute-force reference: it uses no independence between steps, so it is exact but
+/// grows with the number of interleavings. Prefer [[explore_dpor]] outside small cross-checks.
+pub fn explore_dfs(config: ConcConfig, run: Vec<u16> -> ConcRunResult from {}) -> ConcVerdict {
+    let tally = Tally {}
+    let pending: Vec<Vec<u16>> = [[]]
+    while tally.schedules < config.max_schedules {
+        let .Some(prefix) = pending.try_pop() else { return tally.finished() }
+        let res = run(prefix)
+        if tally.admit(config, prefix, res) is .Some(failure) { return .Failed { failure } }
+        queue_siblings(mut pending, mut tally, config, res, prefix.len())
+    }
+    if pending.len() == 0 { tally.finished() } else { tally.stopped() }
+}
+
+/// One step of the schedule being explored, with the choices its state still owes.
+///
+/// `prefix` leads to the state and `enabled` is what could run there. `backtrack` holds every actor
+/// some race asked to run from here. `sleep` holds the next step of each actor that needs no (more)
+/// exploring from here, either because its subtree is finished or because an ancestor covered it.
+/// `open` is the step whose subtree is being explored now.
+priv struct DporFrame {
+    priv prefix: Vec<u16>,
+    priv enabled: Vec<u16>,
+    priv backtrack: Vec<u16>,
+    priv sleep: Vec<ConcEvent>,
+    priv open: Option<ConcEvent>,
+    priv preemptions_used: u32,
+    priv prev_actor: u16,
+    priv has_prev: bool,
+}
+
+/// The frame of the initial state.
+priv fn DporFrame.root(enabled: Vec<u16>) -> DporFrame {
+    DporFrame {
+        prefix: [], enabled: enabled.clone(), backtrack: [], sleep: [], open: .None,
+        preemptions_used: 0, prev_actor: 0, has_prev: false,
+    }
+}
+
+/// The frame after `step` ran from `up`. A sleeping step stays asleep only while the steps taken
+/// commute with it: after one that conflicts with it or disables its actor, running it leads
+/// somewhere new.
+priv fn DporFrame.child(up: DporFrame, step: ConcEvent, enabled: Vec<u16>) -> DporFrame {
+    let sleep: Vec<ConcEvent> = []
+    for e in up.sleep {
+        if e.actor != step.actor && enabled.contains(e.actor) && !step.conflicts(e) { sleep.push(e) }
+    }
+    DporFrame {
+        prefix: branch(up.prefix, up.prefix.len(), step.actor), enabled: enabled.clone(), backtrack: [], sleep, open: .None,
+        preemptions_used: up.preemptions_with(step.actor), prev_actor: step.actor, has_prev: true,
+    }
+}
+
+/// The preemptions spent once `actor` runs from `f`.
+priv fn DporFrame.preemptions_with(f: DporFrame, actor: u16) -> u32 {
+    let preempts = f.has_prev && actor != f.prev_actor && f.enabled.contains(f.prev_actor)
+    f.preemptions_used + if preempts { 1 } else { 0 }
+}
+
+/// Whether `actor`'s next step needs no exploring from `f`.
+priv fn DporFrame.asleep(f: DporFrame, actor: u16) -> bool {
+    for e in f.sleep { if e.actor == actor { return true } }
+    false
+}
+
+/// The actors that could run from `f` and are not asleep.
+priv fn DporFrame.awake(f: DporFrame) -> Vec<u16> {
+    let out: Vec<u16> = []
+    for actor in f.enabled { if !f.asleep(actor) { out.push(actor) } }
+    out
+}
+
+/// Asks for a schedule that starts with one of `starts` to run from `f`. One is enough, so nothing
+/// is added when `backtrack` already holds one of them: it ran or will run from `f` itself.
+///
+/// A start that is asleep without being in `backtrack` was put to sleep by an ancestor, which says
+/// nothing about the other starts. The first awake one that fits the preemption bound is added, and
+/// when all of them are asleep there is nothing to add. Without a known start every awake actor is
+/// asked for. A request that only fits past the preemption bound cuts the search.
+priv fn DporFrame.request(mut f: DporFrame, mut tally: Tally, max_preemptions: u32, starts: Vec<u16>) {
+    for actor in starts { if f.backtrack.contains(actor) { return } }
+    let over = false
+    for actor in starts {
+        if f.asleep(actor) { continue }
+        if f.preemptions_with(actor) <= max_preemptions { f.backtrack.push(actor); return }
+        over = true
+    }
+    if over { tally.truncated = true }
+    if starts.len() > 0 { return }
+    let awake = f.awake()
+    for actor in awake {
+        if f.backtrack.contains(actor) { continue }
+        if f.preemptions_with(actor) <= max_preemptions { f.backtrack.push(actor) } else { tally.truncated = true }
+    }
+}
+
+/// Finishes the subtree `f` was exploring and returns the prefix of the next one, if any is owed.
+priv fn DporFrame.advance(mut f: DporFrame) -> Option<Vec<u16>> {
+    if f.open is .Some(step) { f.sleep.push(step) }
+    f.open = .None
+    for actor in f.backtrack {
+        if !f.asleep(actor) { return .Some(branch(f.prefix, f.prefix.len(), actor)) }
+    }
+    .None
+}
+
+/// Extends `stack` along `res` and returns how many of its steps are explored from their frame. Where
+/// the default schedule picks a sleeping actor, the rest of the run repeats an explored schedule, and
+/// where it preempts past the bound, the rest is out of reach. Either way an awake actor is asked for
+/// instead. With every actor asleep there is nothing left to run.
+priv fn descend(mut stack: Vec<DporFrame>, mut tally: Tally, cfg: ConcConfig, res: ConcRunResult) -> u64 {
+    let fresh = stack.len()
+    if fresh > 0 { stack[fresh - 1].open = .Some(res.events[fresh - 1]) }
+    let last = std.num.min<u64>(res.choices.len(), cfg.max_steps)
+    for i in fresh..last {
+        let frame = if i == 0 { DporFrame.root(res.enabled_at[0]) } else { stack[i - 1].child(res.events[i - 1], res.enabled_at[i]) }
+        if frame.asleep(res.choices[i]) || frame.preemptions_with(res.choices[i]) > cfg.max_preemptions {
+            let awake = frame.awake()
+            frame.request(mut tally, cfg.max_preemptions, awake)
+            stack.push(frame)
+            return i
+        }
+        frame.backtrack.push(res.choices[i])
+        frame.open = .Some(res.events[i])
+        stack.push(frame)
+    }
+    last
+}
+
+/// Raises each entry of `into` to at least the matching entry of `other`.
+priv fn join_max(mut into: Vec<u32>, other: Vec<u32>) {
+    for i in 0..other.len() { if other[i] > into[i] { into[i] = other[i] } }
+}
+
+/// The last step `actor` took before step `i`, if it took one.
+priv fn last_step(choices: Vec<u16>, actor: u16, i: u64) -> Option<u64> {
+    for back in 0..i { if choices[i - 1 - back] == actor { return .Some(i - 1 - back) } }
+    .None
+}
+
+/// The clock `actor` holds just before step `i`: that of its last step, or all zeros.
+priv fn clock_before(clocks: Vec<Vec<u32>>, choices: Vec<u16>, width: u64, actor: u16, i: u64) -> Vec<u32> {
+    match last_step(choices, actor, i) { .Some(j) => clocks[j].clone(), .None => Vec.filled<u32>(width, 0u32) }
+}
+
+/// The clock of step `i`: for each actor, how many of its steps happen before `i` or are `i`.
+priv fn clock_of(clocks: Vec<Vec<u32>>, res: ConcRunResult, width: u64, i: u64) -> Vec<u32> {
+    let clock = clock_before(clocks, res.choices, width, res.choices[i], i)
+    for j in 0..i { if res.events[j].conflicts(res.events[i]) { join_max(mut clock, clocks[j]) } }
+    clock[res.choices[i].to_u64()] += 1
+    clock
+}
+
+/// The actors that can start the reversal of the race between steps `j` and `i`.
+///
+/// Take the steps after `j` that `j` does not lead to, then `i`: that sequence can run in place of
+/// `j`, and any of its steps with no predecessor inside it can go first. Picking `i`'s own actor
+/// whenever it is enabled at `j` is not enough: when that actor first waits for a third one, the
+/// order that starts with the third is lost and a search could claim a proof it does not have.
+priv fn reversal_starts(enabled: Vec<u16>, choices: Vec<u16>, clocks: Vec<Vec<u32>>, j: u64, i: u64) -> Vec<u16> {
+    let kept: Vec<u64> = []
+    let starts: Vec<u16> = []
+    for m in j + 1..i + 1 {
+        if m < i && leads_to(choices, clocks, j, m) { continue }
+        let first: bool = for k in kept { if leads_to(choices, clocks, k, m) { break false } } else { true }
+        if first && enabled.contains(choices[m]) { starts.push(choices[m]) }
+        kept.push(m)
+    }
+    starts
+}
+
+/// Whether step `a` happens before the later step `b`.
+priv fn leads_to(choices: Vec<u16>, clocks: Vec<Vec<u32>>, a: u64, b: u64) -> bool {
+    let who = choices[a].to_u64()
+    clocks[a][who] <= clocks[b][who]
+}
+
+/// Requests the reversal of every race that ends in step `i`: each earlier conflicting step that no
+/// step in between already orders before `i`, nearest first. Only the first `upto` steps have an
+/// explored frame to ask; a later one can still hide the older ones behind it.
+///
+/// A step hides the older ones behind it only when `i` itself could have run in its place. A step
+/// that may have unblocked `i` cannot trade places with it, so the scan goes on to what that step
+/// hides, such as the acquire behind the release that let a blocked actor in.
+priv fn request_reversals(mut stack: Vec<DporFrame>, mut tally: Tally, cfg: ConcConfig, res: ConcRunResult, clocks: Vec<Vec<u32>>, upto: u64, i: u64) {
+    let seen = clock_before(clocks, res.choices, clocks[i].len(), res.choices[i], i)
+    // Whether `i` is already its actor's next step at `j`, so `enabled_at` there speaks for `i`.
+    let is_next = true
+    for back in 0..i {
+        let j = i - 1 - back
+        let rival = res.choices[j].to_u64()
+        if res.choices[j] == res.choices[i] { is_next = false }
+        if clocks[j][rival] <= seen[rival] || !res.events[j].conflicts(res.events[i]) { continue }
+        if j < upto {
+            let starts = reversal_starts(stack[j].enabled, res.choices, clocks, j, i)
+            stack[j].request(mut tally, cfg.max_preemptions, starts)
+        }
+        let could_run = res.enabled_at[j].contains(res.choices[i])
+        if is_next && could_run { join_max(mut seen, clocks[j]) }
+    }
+}
+
+/// Requests every actor that a step of `res` in `fresh..upto` disabled, to run in place of that step.
+///
+/// Such an actor could run before the step and cannot after it, or the run ended there without it.
+/// It may never run again, and then no event of its own shows the race to [[request_reversals]].
+priv fn request_disabled(mut stack: Vec<DporFrame>, mut tally: Tally, cfg: ConcConfig, res: ConcRunResult, fresh: u64, upto: u64) {
+    for j in fresh..upto {
+        for actor in res.enabled_at[j] {
+            let survives = j + 1 < res.enabled_at.len() && res.enabled_at[j + 1].contains(actor)
+            if actor != res.choices[j] && !survives { stack[j].request(mut tally, cfg.max_preemptions, [actor]) }
+        }
+    }
+}
+
+/// Requests the reversal of every race between a step of `res` and `ev`, a step the run ended without
+/// ([[ConcRunResult]]'s `pending`). All `clock_len` steps of `res` are clocked, and the first `upto`
+/// of them have an explored frame to ask.
+///
+/// This is [[request_reversals]] for an event after the last step, with one difference in where a
+/// reversal starts. Before the last step of `ev`'s own actor, whatever leads to that step has to run
+/// first, so the starts are those of a race with it. After that step `ev` is the actor's next one and
+/// starts the reversal itself; if it was not enabled there, every awake actor is asked for.
+priv fn request_pending_reversal(
+    mut stack: Vec<DporFrame>, mut tally: Tally, cfg: ConcConfig, res: ConcRunResult, clocks: Vec<Vec<u32>>, upto: u64, clock_len: u64, ev: ConcEvent,
+) {
+    if upto == 0 || clock_len == 0 { return }
+    let last_own = last_step(res.choices, ev.actor, clock_len)
+    let seen = clock_before(clocks, res.choices, clocks[0].len(), ev.actor, clock_len)
+    // Whether `ev` is already its actor's next step at `j`, so `enabled_at` there speaks for `ev`.
+    let is_next = true
+    for back in 0..clock_len {
+        let j = clock_len - 1 - back
+        if res.choices[j] == ev.actor { is_next = false; continue }
+        let rival = res.choices[j].to_u64()
+        if clocks[j][rival] <= seen[rival] || !res.events[j].conflicts(ev) { continue }
+        let could_run = res.enabled_at[j].contains(ev.actor)
+        if j < upto {
+            let starts: Vec<u16> = if last_own is .Some(own) && j < own {
+                reversal_starts(stack[j].enabled, res.choices, clocks, j, own)
+            } else if could_run { [ev.actor] } else { [] }
+            stack[j].request(mut tally, cfg.max_preemptions, starts)
+        }
+        if is_next && could_run { join_max(mut seen, clocks[j]) }
+    }
+}
+
+/// Clocks every step of `res` within the bounds of `cfg` and requests reversals for the races that end
+/// in a step at or after `fresh`; earlier ones were requested when their step was first explored. A run
+/// that stays within the bounds to its end also races with the steps it left pending. Those are scanned
+/// against the whole run, since they belong to its end and asking twice changes nothing.
+///
+/// Only the first `upto` steps have an explored frame, but the scan does not stop there. Where a
+/// sleeping actor cut the run short, the rest repeats an explored schedule only up to swaps of steps
+/// that commute, and it may be the one place where a step races with an explored one: an actor that
+/// was blocked at the cut can run after it, or still be pending at the end.
+priv fn plan_reversals(mut stack: Vec<DporFrame>, mut tally: Tally, cfg: ConcConfig, res: ConcRunResult, fresh: u64, upto: u64) {
+    let width: u64 = 0
+    for c in res.choices { width = std.num.max<u64>(width, c.to_u64() + 1) }
+    let clock_len = steps_within(cfg, res)
+    let clocks: Vec<Vec<u32>> = []
+    for i in 0..clock_len {
+        let clock = clock_of(clocks, res, width, i)
+        clocks.push(clock)
+        if i >= fresh { request_reversals(mut stack, mut tally, cfg, res, clocks, upto, i) }
+    }
+    if clock_len < res.choices.len() || res.end is .StepLimit { return }
+    for ev in res.pending { request_pending_reversal(mut stack, mut tally, cfg, res, clocks, upto, clock_len, ev) }
+}
+
+/// Backs out of finished frames and returns the prefix of the next schedule to replay, if any.
+priv fn next_prefix(mut stack: Vec<DporFrame>) -> Option<Vec<u16>> {
+    while stack.len() > 0 {
+        let top = stack.len() - 1
+        if stack[top].advance() is .Some(prefix) { return .Some(prefix) }
+        stack.truncate(top)
+    }
+    .None
+}
+
+/// Replays at least one schedule from every class of equivalent schedules of `run` within `config`,
+/// stopping at the first failure. Two schedules are equivalent when one turns into the other by
+/// swapping adjacent steps that do not conflict, so they end the same way.
+///
+/// Each run is clocked by happens-before (same actor, or [[ConcEvent.conflicts]]). Every race found
+/// asks for the opposite order at the state before its first step, and sleep sets skip the orders a
+/// finished sibling already covered. A step that disables another actor, or ends the run while that
+/// actor could still go, races with it too, even though the other actor's step never ran.
+///
+/// Only an actor that was enabled just before that step shows this in `enabled_at`. One that drops
+/// out after a step of its own looks finished, whether it is or its next step is blocked, guarded or
+/// cancelled by shared state. In the second case the harness must keep the actor enabled until it
+/// takes a conflicting check-and-exit step, or record the step it never took in `pending`, once per
+/// guard object ([[ConcRunResult]]). A harness that does neither can get a `Proved` that skips a
+/// failing schedule.
+///
+/// The reduction relies on a deterministic harness that declares its conflicts ([[ConcRunResult]]):
+/// while only steps that do not conflict with it run, an enabled actor stays enabled and its next
+/// step stays the same event. That is what lets the event a sleeping actor did once stand for its
+/// next step in every later state it sleeps through.
+///
+/// `max_preemptions` is a real cut: a request past it is dropped, the search is marked truncated and
+/// the verdict is `Bounded`, never `Proved`. Reduction and a preemption bound also interact: the
+/// schedule kept from a class may need more preemptions than the one dropped, so a bounded search
+/// can miss a failure that [[explore_dfs]] finds at the same bound. Raise the bound until the
+/// verdict is `Proved` when the harness is small enough.
+pub fn explore_dpor(config: ConcConfig, run: Vec<u16> -> ConcRunResult from {}) -> ConcVerdict {
+    let tally = Tally {}
+    let stack: Vec<DporFrame> = []
+    let prefix: Vec<u16> = []
+    while tally.schedules < config.max_schedules {
+        let res = run(prefix)
+        if tally.admit(config, prefix, res) is .Some(failure) { return .Failed { failure } }
+        let fresh = stack.len().saturating_sub(1)
+        let upto = descend(mut stack, mut tally, config, res)
+        request_disabled(mut stack, mut tally, config, res, fresh, upto)
+        plan_reversals(mut stack, mut tally, config, res, fresh, upto)
+        let .Some(next) = next_prefix(mut stack) else { return tally.finished() }
+        prefix = next
+    }
+    tally.stopped()
+}
+
+/// What [[RelayDetector.record_wake]] made of one wake.
+@derive(Copy, Eq, Show)
+pub enum RelayStatus {
+    Ok,
+    Cycle { a: u16, b: u16, steps_without_progress: u64 },
+    WakeStorm { wakes: u64 },
+}
+
+/// One waiter waking another.
+@derive(Copy, Eq, Show)
+priv struct RelayEdge { priv waker: u16, priv wakee: u16 }
+
+/// Finds livelocks made of wakes: actors that keep passing a wake around while the caller's progress
+/// hash stays the same. A plain step count cannot tell that loop from slow work.
+///
+/// The caller picks the hash. It must change whenever useful work happens (a job taken, a slot
+/// freed) and must not depend on who is awake.
+@derive(Eq, Show)
+pub struct RelayDetector { priv max_wakes: u64, priv wakes: u64, priv progress: u64, priv edges: Vec<RelayEdge> }
+
+/// A detector that calls more than `max_wakes_without_progress` wakes in a row a storm.
+pub fn RelayDetector.new(max_wakes_without_progress: u64) -> RelayDetector {
+    RelayDetector { max_wakes: max_wakes_without_progress, wakes: 0, progress: 0, edges: [] }
+}
+
+/// Notes the current progress hash, forgetting every recorded wake when it changed.
+pub fn RelayDetector.record_progress(mut d: RelayDetector, progress_hash: u64) {
+    if progress_hash == d.progress { return }
+    d.progress = progress_hash
+    d.wakes = 0
+    d.edges.clear()
+}
+
+/// Records that `waker` woke `wakee` while the progress hash read `progress_hash`. Returns
+/// `WakeStorm` past the wake limit, or `Cycle` when the wakes since the last progress already lead
+/// from `wakee` back to `waker`: an actor waking itself, two waking each other, or a longer ring.
+pub fn RelayDetector.record_wake(mut d: RelayDetector, waker: u16, wakee: u16, progress_hash: u64) -> RelayStatus {
+    d.record_progress(progress_hash)
+    d.wakes += 1
+    if d.wakes > d.max_wakes { return .WakeStorm { wakes: d.wakes } }
+    let edge = RelayEdge { waker, wakee }
+    if !d.edges.contains(edge) { d.edges.push(edge) }
+    if relay_reaches(d.edges, wakee, waker) { .Cycle { a: waker, b: wakee, steps_without_progress: d.wakes } } else { .Ok }
+}
+
+/// Whether following `edges` from `start` arrives at `goal`; every actor reaches itself.
+priv fn relay_reaches(edges: Vec<RelayEdge>, start: u16, goal: u16) -> bool {
+    let reached: Vec<u16> = [start]
+    let at: u64 = 0
+    while at < reached.len() {
+        if reached[at] == goal { return true }
+        for e in edges {
+            if e.waker == reached[at] && !reached.contains(e.wakee) { reached.push(e.wakee) }
+        }
+        at += 1
+    }
+    false
+}
+
+priv fn ordering_acquires(ord: std.sync.Ordering) -> bool { ord is .Acquire | .AcqRel | .SeqCst }
+priv fn ordering_releases(ord: std.sync.Ordering) -> bool { ord is .Release | .AcqRel | .SeqCst }
+
+/// One write in an address's history. `rel_view` is what its writer had seen, for a releasing write,
+/// and empty for a relaxed one.
+@derive(Eq, Hash, Show)
+priv struct WeakWrite { priv value: u64, priv rel_view: Vec<u32> }
+
+/// An explicit view-based memory: every address keeps its whole write history, and every actor keeps
+/// the oldest version of each address it may still read. A load may return any version from there
+/// on, so a model branches on [[WeakMem.read_versions]] and applies its pick with
+/// [[WeakMem.apply_read]].
+///
+/// It is an operational model, sound for data-race-free programs with `SeqCst` accesses, for
+/// store buffering and for release/acquire message passing. Loads only see writes that already ran,
+/// so load buffering and out-of-thin-air results are outside it.
+///
+/// It is not the C++11 or LLVM model. All `SeqCst` operations meet in one global view, which orders
+/// accesses to different addresses more strongly than C++11 does, and a fence does not turn later
+/// relaxed stores into releases, so some outcomes C++11 forbids can still show up.
+///
+/// The value is plain data: clone it to branch, or keep it in a [[Model]] state. Histories never
+/// shrink, so models should write a bounded number of times. New addresses hold `0`, version `0`.
+@derive(Eq, Hash, Show)
+pub struct WeakMem { priv hist: Vec<Vec<WeakWrite>>, priv view: Vec<Vec<u32>>, priv sc_view: Vec<u32> }
+
+/// A memory of `num_addrs` zeroed addresses shared by `num_actors` actors, at most 8 of each.
+pub fn WeakMem.new(num_actors: u16, num_addrs: u16) -> WeakMem requires num_actors <= 8 && num_addrs <= 8 {
+    let addrs = num_addrs.to_u64()
+    let hist: Vec<Vec<WeakWrite>> = []
+    for _ in 0..addrs { hist.push([WeakWrite { value: 0, rel_view: [] }]) }
+    let view: Vec<Vec<u32>> = []
+    for _ in 0..num_actors { view.push(Vec.filled<u32>(addrs, 0u32)) }
+    WeakMem { hist, view, sc_view: Vec.filled<u32>(addrs, 0u32) }
+}
+
+/// Appends `val` to `addr`'s history as `actor`. A releasing write carries the writer's view for
+/// acquiring readers. A `SeqCst` write also publishes that view to `SeqCst` readers, but learns
+/// nothing itself: only [[WeakMem.fence_sc]] orders it before the writer's later relaxed loads.
+pub fn WeakMem.write(mut m: WeakMem, actor: u16, addr: u16, val: u64, ord: std.sync.Ordering) {
+    let who = actor.to_u64()
+    let at = addr.to_u64()
+    m.view[who][at] = m.hist[at].len().to_u32()
+    let rel_view: Vec<u32> = if ordering_releases(ord) { m.view[who].clone() } else { [] }
+    m.hist[at].push(WeakWrite { value: val, rel_view })
+    if ord is .SeqCst { join_max(mut m.sc_view, m.view[who]) }
+}
+
+/// A `SeqCst` fence: `actor` learns what every earlier fence and `SeqCst` write published, then
+/// publishes what it has seen.
+pub fn WeakMem.fence_sc(mut m: WeakMem, actor: u16) {
+    let who = actor.to_u64()
+    join_max(mut m.view[who], m.sc_view)
+    join_max(mut m.sc_view, m.view[who])
+}
+
+/// The versions of `addr` that `actor` may read with `ord`, oldest first and never empty.
+pub fn WeakMem.read_versions(m: WeakMem, actor: u16, addr: u16, ord: std.sync.Ordering) -> Vec<u32> {
+    let at = addr.to_u64()
+    let own = m.view[actor.to_u64()][at]
+    let oldest = if ord is .SeqCst { std.num.max<u32>(own, m.sc_view[at]) } else { own }
+    let out: Vec<u32> = []
+    for v in oldest..m.hist[at].len().to_u32() { out.push(v) }
+    out
+}
+
+/// Reads version `ver` of `addr`, one of [[WeakMem.read_versions]], and returns its value. `actor`
+/// can no longer read anything older; an acquiring read also learns what a releasing writer had
+/// seen, and a `SeqCst` read what `SeqCst` writes and fences published.
+pub fn WeakMem.apply_read(mut m: WeakMem, actor: u16, addr: u16, ver: u32, ord: std.sync.Ordering) -> u64 {
+    let who = actor.to_u64()
+    let at = addr.to_u64()
+    let slot = ver.to_u64()
+    if ord is .SeqCst { join_max(mut m.view[who], m.sc_view) }
+    if ordering_acquires(ord) { join_max(mut m.view[who], m.hist[at][slot].rel_view) }
+    m.view[who][at] = std.num.max<u32>(m.view[who][at], ver)
+    m.hist[at][slot].value
+}
+
+/// A `SeqCst` read-modify-write: reads the latest value, writes `new_val` right after it, and
+/// synchronizes with every other `SeqCst` access in both directions. Returns the value it replaced.
+///
+/// Because it both joins and publishes the global `SeqCst` view, it acts like a full
+/// [[WeakMem.fence_sc]]. That is slightly stronger than C++20 (RC11) and LLVM, where store buffering
+/// with `exchange(SeqCst)` followed by `load(Relaxed)` on each side may still read `[0, 0]`. A proof
+/// that rests on it does not justify a relaxed load after a real exchange.
+pub fn WeakMem.rmw_sc(mut m: WeakMem, actor: u16, addr: u16, new_val: u64) -> u64 {
+    let latest = m.hist[addr.to_u64()].len().to_u32() - 1
+    let old = m.apply_read(actor, addr, latest, .SeqCst)
+    m.write(actor, addr, new_val, .SeqCst)
+    old
+}
+
+/// The best failing schedule a shrink has found, with the enabled sets needed to vary it.
+priv struct Shrinking { priv best: ConcFailure, priv enabled_at: Vec<Vec<u16>>, priv replays: u64 }
+
+/// Replays `candidate` and keeps it when it fails with the same tag and is simpler: fewer
+/// preemptions, or as many and fewer steps.
+priv fn Shrinking.attempt(mut s: Shrinking, candidate: Vec<u16>, run: Vec<u16> -> ConcRunResult from {}) -> bool {
+    if s.replays >= SHRINK_REPLAYS { return false }
+    s.replays += 1
+    let res = run(candidate)
+    if !run_lengths_match(res) { return false }
+    let .Some(found) = failure_in(res) else { return false }
+    if found.tag != s.best.tag { return false }
+    let simpler = found.preemptions < s.best.preemptions
+        || (found.preemptions == s.best.preemptions && found.choices.len() < s.best.choices.len())
+    if simpler {
+        s.best = found
+        s.enabled_at = res.enabled_at
+    }
+    simpler
+}
+
+/// `choices` with the preempted actor's next stretch moved up to step `at`, where it was cut off.
+priv fn rejoin(choices: Vec<u16>, at: u64) -> Vec<u16> {
+    let stay = choices[at - 1]
+    let start = at
+    while start < choices.len() && choices[start] != stay { start += 1 }
+    let stop = start
+    while stop < choices.len() && choices[stop] == stay { stop += 1 }
+    let out: Vec<u16> = []
+    push_span(mut out, choices, 0, at)
+    push_span(mut out, choices, start, stop)
+    push_span(mut out, choices, at, start)
+    push_span(mut out, choices, stop, choices.len())
+    out
+}
+
+/// Tries to undo one preemption: give the step to the preempted actor and keep the rest of the
+/// schedule, leave the rest to the default schedule, or pull the actor's next stretch forward.
+priv fn Shrinking.drop_preemption(mut s: Shrinking, run: Vec<u16> -> ConcRunResult from {}) -> bool {
+    for i in 1..s.best.choices.len() {
+        if preemption_at(s.best.choices, s.enabled_at, i, s.best.choices[i]) == 0 { continue }
+        let trimmed = branch(s.best.choices, i, s.best.choices[i - 1])
+        let replaced = branch(s.best.choices, i, s.best.choices[i - 1])
+        push_span(mut replaced, s.best.choices, i + 1, s.best.choices.len())
+        let joined = rejoin(s.best.choices, i)
+        if s.attempt(replaced, run) || s.attempt(trimmed, run) || s.attempt(joined, run) { return true }
+    }
+    false
+}
+
+/// Tries to shorten the schedule: the shortest prefix that still fails by itself, starting with the
+/// empty one, which is the default run.
+priv fn Shrinking.trim_suffix(mut s: Shrinking, run: Vec<u16> -> ConcRunResult from {}) -> bool {
+    for keep in 0..s.best.choices.len() {
+        let kept: Vec<u16> = []
+        push_span(mut kept, s.best.choices, 0, keep)
+        if s.attempt(kept, run) { return true }
+    }
+    false
+}
+
+/// Simplifies a failing schedule: first as few preemptions as possible, then as few steps. Only a
+/// schedule that fails with exactly `failure.tag` is ever kept, so shrinking cannot drift to another
+/// bug. Replays whose `events` or `enabled_at` lengths do not match `choices.len()` are rejected too:
+/// the initial replay returns `failure` unchanged, and malformed shrink candidates are ignored.
+/// `run` must be the harness that produced `failure`; if replaying it does not give the same
+/// tag, `failure` comes back unchanged. The search is greedy and spends a bounded number of replays.
+pub fn shrink_choices(failure: ConcFailure, run: Vec<u16> -> ConcRunResult from {}) -> ConcFailure {
+    let first = run(failure.choices)
+    if !run_lengths_match(first) { return failure.clone() }
+    // A replay ends at its first failure, so this already drops any suffix past that step.
+    let .Some(best) = failure_in(first) else { return failure.clone() }
+    if best.tag != failure.tag { return failure.clone() }
+    let s = Shrinking { best, enabled_at: first.enabled_at, replays: 1 }
+    let improved = true
+    while improved { improved = s.drop_preemption(run) || s.trim_suffix(run) }
+    s.best
+}
+
+/// One line of the step table, right-aligned.
+priv fn table_row(step: str, actor: str, obj: str, access: str, site: str, value: str) -> str {
+    let blank = std.text.Char(32)
+    let row: str = ""
+    row.push_pad_start(step, 5, blank)
+    row.push_pad_start(actor, 7, blank)
+    row.push_pad_start(obj, 21, blank)
+    row.push_pad_start(access, 8, blank)
+    row.push_pad_start(site, 11, blank)
+    row.push_pad_start(value, 21, blank)
+    row.push("\n")
+    row
+}
+
+/// Formats a failure as one header line and a table with one row per step.
+pub fn format_conc_failure(f: ConcFailure) -> str {
+    let out: str = "FAIL ${f.tag}: ${f.message} (preemptions=${f.preemptions}, steps=${f.events.len()})\n"
+    out.push(table_row("step", "actor", "obj", "access", "site", "value"))
+    for i in 0..f.events.len() {
+        let e = f.events[i]
+        out.push(table_row("${i}", "${e.actor}", "${e.obj}", "${e.access}", "${e.site}", "${e.value}"))
+    }
+    out
+}

@@ -1,0 +1,654 @@
+/// The socket of a [[Connection]]: dialing, sending, reading, and connecting again. Only the task that
+/// holds the [[Driver]] may call these functions; `wait_for` in `connection.blood` decides which one
+/// that is. It calls `take_turn` over and over. A turn does what can be done now, and then waits once,
+/// for the socket or for another task that has something to send.
+namespace rivet
+
+// --- Settings ---
+
+priv const SECOND: u64 = 1_000_000_000
+priv const MAX_RETRY_DELAY: u64 = 30 * SECOND
+/// For reaching the Engine at all.
+priv const DIAL_LIMIT: u64 = 10 * SECOND
+/// How long the actor may take to accept: it may have to start first. The Engine holds the handshake
+/// for up to 45 seconds until a server is there, and giving up earlier only starts that over.
+priv const ACCEPT_LIMIT: u64 = 60 * SECOND
+/// A connection this quiet gets a ping, and is given up after the same time again.
+priv const QUIET_LIMIT: u64 = 20 * SECOND
+/// How long a closing connection waits for the other side.
+priv const CLOSE_LIMIT: u64 = SECOND
+/// Actors choose how large their messages may be, so do not get in the way.
+priv const MAX_MESSAGE: u64 = 64 * 1024 * 1024
+priv const READ_SIZE: u64 = 64 * 1024
+/// Reads in one turn, so that a flood of events cannot hold back calls.
+priv const READS_PER_TURN: u64 = 16
+
+priv const SOCKET: std.sys.Token = std.sys.Token { raw: 1 }
+priv const CALLER: std.sys.Token = std.sys.Token { raw: 2 }
+
+/// How long to wait before the next attempt, after this many failed ones in a row.
+priv fn retry_delay(failures: u64) -> u64 {
+    if failures == 0 { return 0 }
+    if failures > 5 { return MAX_RETRY_DELAY }
+    SECOND << (failures - 1)
+}
+
+// --- State ---
+
+priv struct Driver {
+    poll: std.sys.Poller
+    /// The current socket, if there is one.
+    links: Vec<Link>
+    /// Addresses of the host that were not tried yet.
+    addresses: Vec<std.sys.SocketAddr> = []
+    failures: u64 = 0
+    dial_at: u64 = 0
+    /// How to check the server's certificate. `None` for `http://` endpoints.
+    tls: Option<tls.ClientConfig>
+}
+
+/// A socket and the WebSocket protocol state on it.
+priv struct Link {
+    transport: Transport
+    /// Whether TCP is connected.
+    connected: bool
+    /// Whether data can flow: the same, and after the TLS handshake if there is one.
+    ready: bool = false
+    protocol: http.WsClient
+    nonce: [u8; 16]
+    /// What arrived and is not handled yet, from `next_event` on. Only the messages of a
+    /// [[ClientSocket]] ever stay here, when nobody reads them.
+    events: Vec<http.WsEvent> = []
+    next_event: u64 = 0
+    /// When the actor accepted the connection.
+    opened_at: Option<u64> = .None
+    /// What arrived before the handshake was done, to read the error of a refused one.
+    head: std.bytes.Bytes = std.bytes.Bytes.new()
+    heard_at: u64
+    pinged: bool = false
+    /// Set when the actor was asked for an event, to the id of the next call. The answer to that call
+    /// or a later one means that the actor did not refuse.
+    asked_before: Option<u64> = .None
+    /// Why nothing can be written any more, for a raw WebSocket that still has messages to read.
+    write_problem: Option<str> = .None
+}
+
+/// The socket cannot be used any more.
+@derive(std.Show)
+priv struct Broken { problem: str }
+
+priv fn broken(problem: str) -> Broken { Broken { problem: problem.clone() } }
+
+priv fn new_driver(move tls: Option<tls.ClientConfig>) -> (Driver, std.sys.Waker) needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    let poll = std.sys.Poll.open() catch { error => fail Error.new("client", "no_poller", "$error") }
+    let driver = Driver { poll: move poll, links: Vec.new_linear<Link>(), tls }
+    let waker = try driver.poll.waker(CALLER)
+    match move waker {
+        .Ok(waker) => (move driver, move waker),
+        .Err(error) => {
+            drop_driver(move driver)
+            fail Error.new("client", "no_poller", "$error")
+        },
+    }
+}
+
+priv fn drop_driver(move driver: Driver) needs { std.sys.Net, std.sys.Poll } {
+    driver.hang_up()
+    let Driver { poll, links, .. } = move driver
+    links.drain_with() { move link => close_link(move link) }
+    std.sys.Poll.close(mut poll) ?? ()
+}
+
+priv fn Driver.hang_up(mut driver: Driver) needs { std.sys.Net, std.sys.Poll } {
+    while (try driver.links.pop_linear()) is .Ok(link) {
+        unwatch_transport(mut driver.poll, link.transport)
+        close_link(move link)
+    }
+}
+
+priv fn close_link(move link: Link) needs { std.sys.Net } {
+    let Link { transport, .. } = move link
+    close_transport(move transport)
+}
+
+// --- Turns ---
+
+/// Moves the connection forward, and waits until `until` at most.
+priv fn take_turn(connection: Connection, mut driver: Driver, until: u64) needs { Web } {
+    if is_closing(connection) {
+        if !driver.links.is_empty() { say_goodbye(connection, mut driver.poll, mut driver.links[0]) }
+        finish_connection(connection, mut driver, Error.new("client", "disconnected", "the connection was closed"))
+        return
+    }
+    if driver.links.is_empty() && std.sys.Clock.now() < driver.dial_at {
+        let _ = wait_for_socket(mut driver.poll, std.num.min(until, driver.dial_at))
+        return
+    }
+    try {
+        if driver.links.is_empty() { start_dial(connection, mut driver)? }
+        if serve_link(connection, driver.tls, mut driver.poll, mut driver.links[0], until)? is .Some(error) { finish_connection(connection, mut driver, error) }
+    } catch {
+        Broken { problem } => {
+            // A raw WebSocket does not connect again, but it does try every address of the host.
+            let dialing = driver.links.is_empty() || !driver.links[0].ready
+            if connection.raw && !(dialing && !driver.addresses.is_empty()) {
+                finish_connection(connection, mut driver, Error.new("client", "connection_lost", problem))
+            } else {
+                lose_socket(connection, mut driver, problem)
+            }
+        },
+    }
+}
+
+/// Ends the connection for good, and with it every wait. Events that already arrived can still be
+/// read.
+priv fn finish_connection(connection: Connection, mut driver: Driver, error: Error) needs { std.sys.Net, std.sys.Poll } {
+    driver.hang_up()
+    connection.state.with_mutex() { mut state: State =>
+        state.open = false
+        if state.end is .None {
+            state.end = .Some(error.clone())
+            deliver(mut state, .Changes, .Change(.Closed))
+        }
+        state.over.close()
+        while (try state.calls.pop_linear()) is .Ok(call) { answer(move call, .Err(error.clone())) }
+        for i in 0..state.streams.len() { state.streams[i].queue.close() }
+    }
+}
+
+/// Prepares for the next socket. Nobody knows whether the actor ran the calls that were sent, so
+/// those fail. The others wait.
+priv fn lose_socket(connection: Connection, mut driver: Driver, problem: str) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    let dialing = driver.links.is_empty() || !driver.links[0].ready
+    if !driver.links.is_empty() && driver.links[0].opened_at is .Some(at) && now - at > SECOND { driver.failures = 0 } else { driver.failures += 1 }
+    driver.hang_up()
+    driver.dial_at = if dialing && !driver.addresses.is_empty() { now } else { now + retry_delay(driver.failures) }
+
+    connection.state.with_mutex() { mut state: State =>
+        if state.open { deliver(mut state, .Changes, .Change(.Connecting)) }
+        state.open = false
+        state.unwanted.clear()
+        state.asked.clear()
+        let at: u64 = 0
+        while at < state.calls.len() {
+            if !state.calls[at].sent { at += 1 }
+            else if (try state.calls.swap_remove(at)) is .Ok(call) { answer(move call, .Err(Error.new("client", "connection_lost", problem))) }
+        }
+    }
+}
+
+// --- One socket ---
+
+/// Handles what arrived, sends what callers want, and waits if nothing had arrived. Returns the error
+/// that ends the connection for good, if any.
+///
+/// It reads first: after a rest the socket may be closed already, and a call must not go to it.
+priv fn serve_link(connection: Connection, tls: Option<tls.ClientConfig>, mut poll: std.sys.Poller, mut link: Link, until: u64) -> Option<Error>
+    needs { Web }
+    fails { Broken }
+{
+    if !link.connected {
+        if !wait_for_step(mut poll, link, until)? { return .None }
+        finish_connect(link.transport)?
+        link.connected = true
+        link.heard_at = std.sys.Clock.now()
+    }
+    if !link.ready {
+        if tls is .Some(settings) && link.transport is .Plain { .. } { add_tls(mut link.transport, settings, random_seed()?) }
+        link.ready = agree(mut link.transport) catch {
+            error => {
+                let failure = Error.new("client", "tls_failed", "no secure connection to ${connection.url.host}: $error")
+                // Another attempt would get the same certificate.
+                if error is .Cert { .. } && refusal_is_final(connection, failure) { return .Some(failure) }
+                fail broken(failure.message)
+            },
+        }
+        if !link.ready {
+            if std.sys.Clock.now() >= link.heard_at + DIAL_LIMIT { fail broken("no answer in time") }
+            let interest = if is_writing(link.transport) { std.sys.Interest.of(.Writable) } else { std.sys.Interest.of(.Readable) }
+            watch_transport(mut poll, link.transport, interest)?
+            let _ = wait_for_step(mut poll, link, until)?
+            return .None
+        }
+        link.heard_at = std.sys.Clock.now()
+    }
+    let arrived = false
+    if read_arrived(connection, mut link, mut arrived)? is .Some(error) { return .Some(error) }
+    while link.protocol.has_pending_reply() { let _ = link.protocol.encode_next_reply(random_mask()?) }
+    if link.write_problem is .Some(problem) {
+        fail_sent(connection, problem)
+        if arrived { return .None }
+        if !has_unread(link) { fail broken(problem) }
+        // The rest waits until somebody takes the messages before it.
+        let _ = wait_for_socket(mut poll, until)
+        return .None
+    }
+    if link.opened_at is .Some(_) { queue_messages(connection, mut link)? }
+    if (try flush(mut link)) is .Err(Broken { problem }) {
+        if !connection.raw { fail broken(problem) }
+        // What arrived before must still be read, so the next turns only do that.
+        unwatch_transport(mut poll, link.transport)
+        link.write_problem = .Some(problem.clone())
+        return .None
+    }
+    let answered = connection.raw && !has_unsent(link) && answer_sent(connection)
+    if !arrived && !answered { wait_for_link(mut poll, mut link, until)? }
+    .None
+}
+
+/// Waits for the next step of dialing. Returns whether the socket is ready for it.
+priv fn wait_for_step(mut poll: std.sys.Poller, link: Link, until: u64) -> bool needs { std.sys.Poll, std.sys.Clock } fails { Broken } {
+    let limit = link.heard_at + DIAL_LIMIT
+    if wait_for_socket(mut poll, std.num.min(until, limit)) { return true }
+    if std.sys.Clock.now() >= limit { fail broken("no answer in time") }
+    false
+}
+
+/// Encodes the subscriptions and calls that are not sent yet. Subscriptions go first, so that an
+/// answer to a later call means they are in place.
+priv fn queue_messages(connection: Connection, mut link: Link) needs { std.sys.Random } fails { Broken } {
+    let messages = connection.state.with_mutex() { mut state: State =>
+        let messages: Vec<SocketData> = []
+        for event in state.unwanted { messages.push(.Text(subscribe_message(event, false))) }
+        state.unwanted.clear()
+        for i in 0..state.streams.len() {
+            if state.streams[i].topic is .Event(event) && !state.asked.contains(event) {
+                state.asked.push(event.clone())
+                link.asked_before = .Some(state.next_id)
+                messages.push(.Text(subscribe_message(event, true)))
+            }
+        }
+        for i in 0..state.calls.len() {
+            if !state.calls[i].sent && state.calls[i].message is .Some(message) {
+                messages.push(message.clone())
+                state.calls[i].sent = true
+            }
+            if state.calls[i].sent { state.calls[i].message = .None }
+        }
+        messages
+    }
+    for message in messages {
+        let mask = random_mask()?
+        let queued = match message {
+            .Text(text) => try link.protocol.send_text(text, mask),
+            .Binary(bytes) => try link.protocol.send_binary(bytes, mask),
+        }
+        if queued is .Err(error) { fail broken("$error") }
+    }
+}
+
+/// Writes as much as the socket takes now.
+priv fn flush(mut link: Link) needs { std.sys.Net } fails { Broken } {
+    while link.protocol.has_tx() {
+        let sent = write_transport(mut link.transport, link.protocol.tx_view())?
+        if sent == 0 { return }
+        link.protocol.consume_tx(sent)
+    }
+    flush_transport(mut link.transport)?
+}
+
+priv fn has_unsent(link: Link) -> bool { link.protocol.has_tx() || is_writing(link.transport) }
+
+/// The calls that were sent and those that wait to be, on a raw WebSocket that takes nothing any more.
+priv fn fail_sent(connection: Connection, problem: str) {
+    connection.state.with_mutex() { mut state: State =>
+        while (try state.calls.pop_linear()) is .Ok(call) { answer(move call, .Err(Error.new("client", "connection_lost", problem))) }
+    }
+}
+
+/// A raw WebSocket has no answers. Its messages count as done once the socket took them, which slows
+/// down a sender that is faster than the network. Returns whether there were any.
+priv fn answer_sent(connection: Connection) -> bool {
+    connection.state.with_mutex() { mut state: State =>
+        let any = false
+        let at: u64 = 0
+        while at < state.calls.len() {
+            if !state.calls[at].sent { at += 1 }
+            else if (try state.calls.swap_remove(at)) is .Ok(call) {
+                answer(move call, .Ok("null"))
+                any = true
+            }
+        }
+        any
+    }
+}
+
+/// Waits until the socket or a caller needs attention. Pings a quiet connection, and gives up on a
+/// dead one.
+priv fn wait_for_link(mut poll: std.sys.Poller, mut link: Link, until: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Broken } {
+    let readable = std.sys.Interest.of(.Readable)
+    if has_unread(link) && has_unsent(link) {
+        // Nobody takes the messages that are here already, so do not wake up for more of them. And
+        // since the answer to a ping would wait behind them, do not expect one.
+        watch_transport(mut poll, link.transport, std.sys.Interest.of(.Writable))?
+        let _ = wait_for_socket(mut poll, until)
+        return
+    }
+    watch_transport(mut poll, link.transport, if has_unsent(link) { readable.with(.Writable) } else { readable })?
+
+    let limit = if link.opened_at is .Some(_) { QUIET_LIMIT } else { ACCEPT_LIMIT }
+    if wait_for_socket(mut poll, std.num.min(until, link.heard_at + limit)) || std.sys.Clock.now() < link.heard_at + limit { return }
+    if link.opened_at is .None || link.pinged { fail broken("no answer in time") }
+    link.pinged = true
+    link.heard_at = std.sys.Clock.now()
+    let mask = random_mask()?
+    link.protocol.send_ping(b"", mask) catch { error => fail broken("$error") }
+    flush(mut link)?
+}
+
+/// Handles what the socket has. The next turn goes on if there is more. Returns the error that ends
+/// the connection for good, if any.
+priv fn read_arrived(connection: Connection, mut link: Link, mut arrived: bool) -> Option<Error>
+    needs { std.sys.Net, std.sys.Clock, std.sys.Random }
+    fails { Broken }
+{
+    let bytes = std.bytes.Bytes.with_capacity(READ_SIZE)
+    for _ in 0..READS_PER_TURN {
+        if handle_events(connection, mut link, mut arrived)? is .Some(error) { return .Some(error) }
+        if has_unread(link) { return .None }
+
+        bytes.clear()
+        let arrival = read_transport(mut link.transport, mut bytes)?
+        if arrival is .Nothing { return .None }
+        arrived = true
+        link.pinged = false
+        if link.protocol.phase() is .Handshaking {
+            if link.head.len() + bytes.len() > MAX_HEAD { fail broken("the head of the answer is too long") }
+            link.head.push_bytes(bytes)
+            if arrival is .Bytes && !connection.actor.subprotocols.is_empty() {
+                if !has_head(link.head) {
+                    check_handshake(link)?
+                    continue
+                }
+                accept_subprotocol(connection, mut link)?
+                bytes.clear()
+                bytes.push_bytes(link.head)
+            }
+        }
+
+        if arrival is .End { link.protocol.on_eof(mut link.events) }
+        else if (try link.protocol.receive(bytes, mut link.events)) is .Err(error) {
+            let refusal = refused_upgrade(link.head)
+            if refusal is .Some(refusal) && (connection.raw || is_final(refusal)) { return .Some(refusal.clone()) }
+            fail if refusal is .Some(refusal) { broken("${refusal.group}.${refusal.code}: ${refusal.message}") } else { broken("$error") }
+        }
+        if link.protocol.phase() is .Handshaking { check_handshake(link)? } else { link.heard_at = std.sys.Clock.now() }
+    }
+    handle_events(connection, mut link, mut arrived)?
+}
+
+/// The whole handshake has one limit, however many pieces it comes in. So `heard_at` stays where it began.
+priv fn check_handshake(link: Link) needs { std.sys.Clock } fails { Broken } {
+    if std.sys.Clock.now() >= link.heard_at + ACCEPT_LIMIT { fail broken("no answer in time") }
+}
+
+/// The Engine agrees to one of the subprotocols that were offered, but the library only knows the one it
+/// offered itself. So it gets the agreed one, as if that had been the only offer.
+priv fn accept_subprotocol(connection: Connection, mut link: Link) fails { Broken } {
+    let reply = http.parse_reply_head(link.head, false) catch { _ => return }
+    let agreed = find_header(header_lines(reply.headers), "sec-websocket-protocol") ?? return
+    if !connection.actor.subprotocols.contains(agreed) { return }
+    link.protocol = upgrade_request(connection.url, ActorRef { subprotocols: [], ..connection.actor.clone() }, agreed, link.nonce)?
+    link.protocol.consume_tx(link.protocol.tx_view().len())
+    connection.state.with_mutex() { mut state: State => state.subprotocol = .Some(agreed.clone()) }
+}
+
+/// Handles the decoded events in order. Messages of a raw WebSocket wait for their reader, because
+/// unlike events they must not be dropped.
+priv fn handle_events(connection: Connection, mut link: Link, mut arrived: bool) -> Option<Error>
+    needs { std.sys.Net, std.sys.Clock, std.sys.Random }
+    fails { Broken }
+{
+    while has_unread(link) {
+        if connection.raw && queue_is_full(connection) { return .None }
+        let event = std.mem.replace<http.WsEvent>(mut link.events[link.next_event], .Pong([]))
+        link.next_event += 1
+        arrived = true
+        match event {
+            .Opened { .. } => if connection.raw { mark_open(connection, mut link, .None) },
+            .Message(message) => {
+                if connection.raw { keep_message(connection, message) }
+                else if message is .Text(text) && receive_message(connection, mut link, text)? is .Some(error) { return .Some(error) }
+            },
+            .Closed(closed) => {
+                let error = close_error(closed)
+                let refused = refuses_event(link, closed, error)
+                connection.state.with_mutex() { mut state: State => state.closed = .Some(socket_close(closed)) }
+                acknowledge_close(mut link)
+                if connection.raw || refused || is_final(error) || is_missing(connection.actor, error) { return .Some(error) }
+                fail broken(error.message)
+            },
+            _ => {},
+        }
+    }
+    link.events.clear()
+    link.next_event = 0
+    .None
+}
+
+priv fn has_unread(link: Link) -> bool { link.next_event < link.events.len() }
+
+priv fn queue_is_full(connection: Connection) -> bool {
+    connection.state.with_mutex() { mut state: State => !state.streams.is_empty() && state.streams[0].queue.len() >= MAX_UNREAD }
+}
+
+priv fn keep_message(connection: Connection, message: http.WsMessage) {
+    let data: SocketData = match message {
+        .Text(text) => .Text(text.clone()),
+        .Binary(bytes) => .Binary(bytes.clone()),
+    }
+    connection.state.with_mutex() { mut state: State =>
+        if !state.streams.is_empty() { let _ = state.streams[0].queue.try_send(.Message(data)) }
+    }
+}
+
+/// The other side waits for this before it hangs up. It does not matter if it gets lost.
+priv fn acknowledge_close(mut link: Link) needs { std.sys.Net, std.sys.Random } {
+    try {
+        while link.protocol.has_pending_reply() { let _ = link.protocol.encode_next_reply(random_mask()?) }
+        flush(mut link)?
+    } catch { _ => {} }
+}
+
+/// The actor accepted the connection, so whoever waited for that is done.
+priv fn mark_open(connection: Connection, mut link: Link, actor_id: Option<str>) needs { std.sys.Clock } {
+    link.opened_at = .Some(std.sys.Clock.now())
+    link.head.clear()
+    connection.state.with_mutex() { mut state: State =>
+        state.open = true
+        state.actor_id = actor_id.clone()
+        deliver(mut state, .Changes, .Change(.Open))
+        state.times_opened += 1
+        let at: u64 = 0
+        while at < state.calls.len() {
+            if state.calls[at].sent || state.calls[at].message is .Some(_) { at += 1 }
+            else if (try state.calls.swap_remove(at)) is .Ok(call) { answer(move call, .Ok("null")) }
+        }
+    }
+}
+
+priv fn receive_message(connection: Connection, mut link: Link, text: str) -> Option<Error> needs { std.sys.Clock } fails { Broken } {
+    match read_message(text) catch { std.json.Bad { .. } => fail broken("a message is not JSON") } {
+        .Init { actor_id } => mark_open(connection, mut link, if actor_id == "" { .None } else { .Some(actor_id.clone()) }),
+        .Reply { id, result } => {
+            if link.asked_before is .Some(before) && id >= before { link.asked_before = .None }
+            connection.state.with_mutex() { mut state: State =>
+                if find_call(state, id) is .Some(at) && (try state.calls.swap_remove(at)) is .Ok(call) { answer(move call, result) }
+            }
+        },
+        .Event { name, args } => connection.state.with_mutex() { mut state: State =>
+            deliver(mut state, .Event(name.clone()), .Event(args))
+        },
+        .Refused(error) => {
+            if link.opened_at is .None && refusal_is_final(connection, error) { return .Some(error) }
+            if link.opened_at is .None { fail broken("${error.group}.${error.code}: ${error.message}") }
+        },
+        .Unknown => {},
+    }
+    .None
+}
+
+/// The first refusal is the caller's to see. Later ones from the Engine or the runtime can pass, for
+/// example while the actor moves; the actor's own cannot.
+priv fn refusal_is_final(connection: Connection, error: Error) -> bool {
+    connection.state.with_mutex({ mut state: State => state.times_opened }) == 0 || is_final(error) || error.group == "user"
+}
+
+/// Errors that a retry would only repeat.
+priv fn is_final(error: Error) -> bool {
+    error.group == "auth" || (error.group == "actor" && error.code == "destroyed")
+}
+
+/// Whether the actor closed the connection because it refuses an event that was asked for. Asking again
+/// would only repeat that. Its own errors have the group `user`, or one that Rivet does not use.
+priv fn refuses_event(link: Link, closed: http.WsClosed, error: Error) -> bool {
+    if link.asked_before is .None || !(closed is .Clean(.Status { code: 1011, .. })) { return false }
+    for group in RIVET_GROUPS { if error.group == group { return false } }
+    true
+}
+
+/// Problems of the Engine or the runtime, which can pass.
+priv const RIVET_GROUPS: [str; 20] = [
+    "actor", "client", "core", "engine", "envoy", "gateway", "guard", "kv", "message", "pegboard", "protocol", "queue", "registry",
+    "request", "rivetkit", "schedule", "services", "sqlite", "ups", "ws",
+]
+
+/// Whether there is no such actor, and no other attempt would create it.
+priv fn is_missing(actor: ActorRef, error: Error) -> bool {
+    error.group == "actor" && error.code == "not_found" && (actor.id != "" || !actor.may_create)
+}
+
+/// The reason in a close frame is `group.code`, sometimes with details after a `#`.
+priv fn close_error(closed: http.WsClosed) -> Error {
+    let .Clean(.Status { code, reason }) = closed else { return Error.new("client", "closed", "the socket ended without a reason") }
+    let dot = reason.find(".") ?? return Error.new("client", "closed", "the socket closed with $code $reason")
+    let end = reason.find("#") ?? reason.len()
+    Error.new(reason[0..dot].clone(), reason[dot + 1..end].clone(), "the socket closed with $code $reason")
+}
+
+priv fn socket_close(closed: http.WsClosed) -> SocketClose {
+    match closed {
+        .Clean(.Status { code, reason }) => SocketClose { code, reason: reason.clone() },
+        .Clean(.NoStatus) => SocketClose { code: 1005, reason: "" },
+        _ => SocketClose { code: 1006, reason: "" },
+    }
+}
+
+/// The Engine answers a refused upgrade with an error in the body.
+priv fn refused_upgrade(head: [u8]) -> Option<Error> {
+    let reply = (try http.parse_reply(head, false)).ok()
+    if reply is .Some(reply) { reported_error(reply.body) } else { .None }
+}
+
+/// Tells the other side, and gives it a moment to answer. The actor's disconnect hook runs either way.
+priv fn say_goodbye(connection: Connection, mut poll: std.sys.Poller, mut link: Link) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    let until = std.sys.Clock.now() + CLOSE_LIMIT
+    let goodbye = connection.state.with_mutex() { mut state: State => state.goodbye.clone() }
+    try {
+        link.protocol.close(.Status { code: goodbye.code, reason: goodbye.reason }, random_mask()?)?
+        while !(link.protocol.phase() is .Closed) && std.sys.Clock.now() < until && !std.tasks.scope_cancelled() {
+            flush(mut link)?
+            let bytes = std.bytes.Bytes.new()
+            let events: Vec<http.WsEvent> = []
+            match read_transport(mut link.transport, mut bytes)? {
+                .Bytes => link.protocol.receive(bytes, mut events)?,
+                .End => return,
+                .Nothing => {
+                    let readable = std.sys.Interest.of(.Readable)
+                    watch_transport(mut poll, link.transport, if has_unsent(link) { readable.with(.Writable) } else { readable })?
+                    let _ = wait_for_socket(mut poll, until)
+                },
+            }
+        }
+    } catch {
+        _ => {},
+    }
+}
+
+// --- Dialing ---
+
+/// Starts to connect to the next address of the host. The upgrade request waits in the link.
+priv fn start_dial(connection: Connection, mut driver: Driver) needs { Web } fails { Broken } {
+    let url = connection.url
+    if driver.addresses.is_empty() { driver.addresses = addresses_of(url)? }
+    let address = driver.addresses.remove(0) catch { _ => fail broken("no address for ${url.host}") }
+
+    let nonce = random_nonce()?
+    let protocol = upgrade_request(url, connection.actor, subprotocol(connection.actor), nonce)?
+    let started = std.sys.Net.connect_start(address) catch { error => fail broken("$error") }
+    let (socket, connected) = match move started {
+        .Connected(fd) => (fd, true),
+        .InProgress(fd) => (fd, false),
+    }
+    let registered = try std.sys.Poll.register_fd(mut driver.poll, socket.borrow(), SOCKET, std.sys.Interest.of(.Writable))
+    driver.links.push_linear(Link { transport: .Plain { socket: move socket }, connected, protocol, nonce, heard_at: std.sys.Clock.now() })
+    if registered is .Err(error) { fail broken("$error") }
+}
+
+priv fn addresses_of(url: http.Url) -> Vec<std.sys.SocketAddr> needs { http.HostLookup } fails { Broken } {
+    let addresses: Vec<std.sys.SocketAddr> = []
+    let hosts = http.HostLookup.resolve(url.host) catch { _ => fail broken("no address for ${url.host}") }
+    for host in hosts {
+        if (try std.sys.SocketAddr.parse_ip(host, url.port)).ok() is .Some(address) { addresses.push(address) }
+    }
+    if addresses.is_empty() { fail broken("no address for ${url.host}") }
+    addresses
+}
+
+/// The WebSocket with its handshake ready to send.
+priv fn upgrade_request(url: http.Url, actor: ActorRef, ours: str, nonce: [u8; 16]) -> http.WsClient fails { Broken } {
+    let settings = http.WsClientConfig { max_frame_bytes: MAX_MESSAGE, max_message_bytes: MAX_MESSAGE }
+    // The library's own message can have the URL in it, and with that the token.
+    let protocol = http.WsClient.connect("${url.host}:${url.port}", url.target, nonce, actor.headers, .Some(ours.clone()), settings) catch {
+        _ => fail broken("the URL or a header cannot be sent"),
+    }
+    if actor.subprotocols.is_empty() { return protocol }
+    // The library offers a single subprotocol, so the others are added to its line.
+    let request = text_of(protocol.tx_view().to_vec())
+    let line = "Sec-WebSocket-Protocol: $ours"
+    protocol.consume_tx(protocol.tx_view().len())
+    protocol.push_unsent_tx(bytes_of(request.replace("$line\r\n", "$line, ${std.text.join(actor.subprotocols, ", ")}\r\n")))
+    protocol
+}
+
+// --- Helpers ---
+
+/// Waits for the socket or a caller until `until`. Returns whether the socket is ready. Ends early
+/// when the task is cancelled.
+priv fn wait_for_socket(mut poll: std.sys.Poller, until: u64) -> bool needs { std.sys.Poll, std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    let limit = if until == NEVER { Option<u64>.None } else { Option.Some(if until > now { until - now } else { 0 }) }
+    let events: Vec<std.sys.PollEvent> = []
+    let _ = try std.sys.Poll.wait(mut poll, mut events, limit)
+    for event in events { if event.token == SOCKET { return true } }
+    false
+}
+
+priv fn try_again(error: std.sys.IoError) -> bool {
+    match error.kind {
+        .WouldBlock => true,
+        .Other { code } => code == std.os.EINTR,
+        _ => false,
+    }
+}
+
+/// Every frame a client sends is masked with fresh random bytes.
+priv fn random_mask() -> [u8; 4] needs { std.sys.Random } fails { Broken } {
+    let bytes = std.sys.Random.bytes(4) catch { error => fail broken("$error") }
+    [bytes[0], bytes[1], bytes[2], bytes[3]]
+}
+
+priv fn random_nonce() -> [u8; 16] needs { std.sys.Random } fails { Broken } {
+    let bytes = std.sys.Random.bytes(16) catch { error => fail broken("$error") }
+    let nonce = [0u8; 16]
+    for i in 0..16 { nonce[i] = bytes[i] }
+    nonce
+}
+
+priv fn random_seed() -> [u8; 32] needs { std.sys.Random } fails { Broken } {
+    let bytes = std.sys.Random.bytes(32) catch { error => fail broken("$error") }
+    let seed = [0u8; 32]
+    for i in 0..32 { seed[i] = bytes[i] }
+    seed
+}

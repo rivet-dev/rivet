@@ -1,0 +1,184 @@
+/// Requests that are answered at once: an action call, a request to the actor's own HTTP handler, and
+/// the Engine's list of actors. Each has its own HTTP connection and no state, so any task may call
+/// these functions. A response that is read piece by piece is in `body.blood`.
+namespace rivet
+
+/// How long an HTTP request may take unless the caller says otherwise. An action can run for minutes, and
+/// the actor enforces its own limit. This one is for a network that is gone: the library does not
+/// use TCP keepalive, so nothing else would end the wait.
+priv const HTTP_LIMIT_MS: u64 = 300_000
+
+/// 0 is no limit.
+priv fn http_limit_ms(actor: ActorRef) -> u64 { actor.time_limit_ms ?? HTTP_LIMIT_MS }
+
+/// When the limit of a call that starts now is over. Everything the call does counts: asking for the
+/// gateway, connecting, and every request.
+priv fn http_deadline(actor: ActorRef) -> u64 needs { std.sys.Clock } { deadline_after(http_limit_ms(actor)) }
+
+/// About 30 years. A longer limit is none, because the largest ones do not fit into the clock.
+priv const LONGEST_LIMIT_MS: u64 = 1_000_000_000_000
+
+/// 0 is no limit.
+priv fn deadline_after(ms: u64) -> u64 needs { std.sys.Clock } {
+    if ms == 0 || ms > LONGEST_LIMIT_MS { NEVER } else { std.sys.Clock.now() + ms * 1_000_000 }
+}
+
+/// The time until then for `http.ClientTimeout`, where 0 is no limit. Rounded up, so `is_late` is true
+/// once it is over.
+priv fn ms_until(until: u64) -> u64 needs { std.sys.Clock } {
+    if until == NEVER { return 0 }
+    let now = std.sys.Clock.now()
+    if until > now { (until - now + 999_999) / 1_000_000 } else { 1 }
+}
+
+priv fn is_late(until: u64) -> bool needs { std.sys.Clock } { until != NEVER && std.sys.Clock.now() >= until }
+
+/// Calls an action and returns its result. The arguments and the result are JSON.
+priv fn call_over_http(gateway: Gateway, actor: ActorRef, action: str, args: Vec<str>, until: u64) -> str needs { Web } fails { Error } {
+    let request = http.ClientRequest.post(gateway_url(gateway, actor, "/action/${url_escape(action)}")?).with_json_body(action_body(args))
+    for (name, value) in actor.headers { request = request.with_header(name, value) catch { _ => fail bad_header(name) } }
+    output_of(accepted(exchange(gateway, actor, move request, until)?)?)?
+}
+
+/// The body of a response that is not an error.
+priv fn accepted(response: http.ClientResponse) -> Vec<u8> fails { Error } {
+    if !response.is_ok() {
+        fail reported_error(response.body) ?? Error.new("client", "http_status", "the server answered ${response.status}")
+    }
+    response.body.clone()
+}
+
+/// Sends an HTTP request to the actor. Any status is a response, not an error.
+priv fn fetch_over_http(gateway: Gateway, actor: ActorRef, sent: Request, until: u64) -> Response needs { Web } fails { Error } {
+    let request = http.ClientRequest.new(http_method(sent.method)?, gateway_url(gateway, actor, request_path(sent.uri))?)
+        .with_bytes_body(sent.body.clone())
+    for (name, value) in sent.headers { request = request.with_header(name, value) catch { _ => fail bad_header(name) } }
+    for (name, value) in actor.headers {
+        if sent.header(name).is_none() { request = request.with_header(name, value) catch { _ => fail bad_header(name) } }
+    }
+    let response = exchange(gateway, actor, move request, until)?
+    let headers: Vec<(str, str)> = []
+    for header in response.headers.entries() { headers.push((header.name.clone(), text_of(header.value))) }
+    Response { status: response.status, headers, body: response.body.clone() }
+}
+
+// --- Actors by id ---
+
+/// The id of the actor. Creates the actor first if the call may do that.
+priv fn resolve_over_http(gateway: Gateway, actor: ActorRef, until: u64) -> str needs { Web } fails { Error } {
+    if actor.id != "" { return actor.id.clone() }
+    if !actor.may_create { return find_actor(gateway, actor, until)? }
+    let request = http.ClientRequest.put(actors_url(gateway)?).with_json_body(create_body(gateway, actor)?)
+    created_id(accepted(exchange(gateway, actor, move request, until)?)?) catch {
+        // Another datacenter has the key, so the actor is there already.
+        Error { group: "actor", code: "key_reserved_in_different_datacenter", .. } => find_actor(gateway, actor, until)?,
+        error => fail error,
+    }
+}
+
+/// Creates the actor. Fails with `actor.duplicate_key` if there is one with this key.
+priv fn create_over_http(gateway: Gateway, actor: ActorRef, until: u64) -> str needs { Web } fails { Error } {
+    if actor.id != "" { fail Error.new("client", "invalid_actor", "an id belongs to an actor that exists, so it cannot be created") }
+    let request = http.ClientRequest.post(actors_url(gateway)?).with_json_body(create_body(gateway, actor)?)
+    created_id(accepted(exchange(gateway, actor, move request, until)?)?)?
+}
+
+priv fn find_actor(gateway: Gateway, actor: ActorRef, until: u64) -> str needs { Web } fails { Error } {
+    let key = if actor.key.is_empty() { "/" } else { join_key(actor.key, "/") }
+    let url = "${actors_url(gateway)?}&name=${url_escape(actor.name)}&key=${url_escape(key)}"
+    first_id(accepted(exchange(gateway, actor, http.ClientRequest.get(url), until)?)?)?
+}
+
+// --- The gateway in use ---
+
+/// How long the endpoint may take to name its gateway.
+priv const LOOKUP_LIMIT_MS: u64 = 30_000
+
+/// The endpoint did not name its gateway. `may_pass` says whether asking again can help.
+priv struct LookupFailed { error: Error, may_pass: bool }
+
+/// Asks the endpoint which gateway the clients of `actor` should use. An app that serves its own actors
+/// names the Engine there. The Engine itself names none.
+priv fn look_up_gateway(gateway: Gateway, actor: ActorRef, until: u64) -> Gateway needs { Web } fails { LookupFailed } {
+    let endpoint = endpoint_url(gateway) catch { error => fail LookupFailed { error, may_pass: false } }
+    let limit = std.num.min(until, deadline_after(LOOKUP_LIMIT_MS))
+    let response = exchange(gateway, ActorRef { name: "metadata", key: [] }, http.ClientRequest.get("$endpoint/metadata"), limit) catch {
+        Error { code: "timed_out", .. } => {
+            let late = if is_late(until) { never_reached(actor) } else { Error.new("client", "timed_out", "the endpoint did not answer /metadata in ${LOOKUP_LIMIT_MS} ms") }
+            fail LookupFailed { error: late, may_pass: true }
+        },
+        error => {
+            let may_pass = error.code == "request_failed"
+            fail LookupFailed { error, may_pass }
+        },
+    }
+    let body = accepted(response) catch {
+        error => {
+            let busy = response.status >= 500 || response.status == 408 || response.status == 429
+            let may_pass = busy && !is_final(error)
+            fail LookupFailed { error, may_pass }
+        },
+    }
+    advertised_gateway(gateway, body) catch {
+        std.json.Bad { .. } => fail LookupFailed { error: Error.new("client", "bad_response", "the endpoint's metadata is not JSON"), may_pass: false },
+    }
+}
+
+// --- One request ---
+
+/// Every request opens its own HTTP connection. The pool of `http.Client` belongs to its layer, and
+/// that layer refuses local Engines unless it is set up here. It does not follow redirects, so the
+/// token only goes to the endpoint.
+priv fn exchange(gateway: Gateway, actor: ActorRef, move request: http.ClientRequest, until: u64) -> http.ClientResponse
+    needs { Web }
+    fails { Error }
+{
+    let limit = ms_until(until)
+    request = request.with_timeout(http.ClientTimeout { headers_ms: limit, total_ms: limit, idle_ms: 0 })
+    for (name, value) in gateway.headers {
+        if !is_ours(name) && request.headers.get(name).is_none() { request = request.with_header(name, value) catch { _ => fail bad_header(name) } }
+    }
+    if gateway.token != "" {
+        request = request.with_header("x-rivet-token", gateway.token) catch { _ => fail bad_header("x-rivet-token") }
+    }
+    if actor.params != "null" {
+        request = request.with_header("x-rivet-conn-params", ascii_json(actor.params)) catch { _ => fail bad_header("x-rivet-conn-params") }
+    }
+    provide { http.Client.Reactor(http.ClientReactorConfig { allow_http: true, allow_private_ips: true }) } {
+        http.Client.execute(request) catch {
+            http.ClientError.Request { kind: .Timeout { phase }, .. } => {
+                if !(phase is .Connect) { fail timed_out(actor) }
+                // Otherwise it was the library's own limit for connecting.
+                if is_late(until) { fail never_reached(actor) }
+                fail Error.new("client", "request_failed", "no connection in time")
+            },
+            http.ClientError.Request { kind: .Tls { detail, .. }, .. } => fail Error.new("client", "tls_failed", detail),
+            // The URL can have the create input in it, so only the actor's name is shown.
+            error => fail Error.new("client", "request_failed", error.describe().replace(request.url, actor.name)),
+        }
+    }
+}
+
+priv fn http_method(name: str) -> http.Method fails { Error } {
+    match name {
+        "GET" => .Get,
+        "HEAD" => .Head,
+        "POST" => .Post,
+        "PUT" => .Put,
+        "PATCH" => .Patch,
+        "DELETE" => .Delete,
+        "OPTIONS" => .Options,
+        _ => fail Error.new("client", "invalid_method", "$name requests are not supported"),
+    }
+}
+
+priv fn timed_out(actor: ActorRef) -> Error {
+    Error.new("client", "timed_out", "${actor.name} did not answer in ${http_limit_ms(actor)} ms, and may still do what was asked")
+}
+
+/// The same while there was no connection yet.
+priv fn never_reached(actor: ActorRef) -> Error {
+    Error.new("client", "timed_out", "no connection in ${http_limit_ms(actor)} ms, so ${actor.name} was not asked")
+}
+
+priv fn bad_header(name: str) -> Error { Error.new("client", "invalid_header", "$name cannot be sent as a header") }

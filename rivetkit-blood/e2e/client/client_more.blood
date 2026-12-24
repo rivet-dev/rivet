@@ -1,0 +1,350 @@
+/// More checks of the client: the ways to reach an actor, streamed responses, request options, and what
+/// a refused subscription looks like. `main.blood` runs them.
+namespace e2e.client
+
+/// Reaching an actor without creating it, creating it on purpose, and reaching it by its id.
+fn addressing(key: str) needs { rivet.Actors, std.sys.Clock, std.sys.Stdio } fails { rivet.Error } {
+    let probe = e2e.Probe.at_key(["$key-address", "a/b,c", ""])
+    let missing = code_of(try probe.existing().log())
+    expect("an actor that does not exist is not created ($missing)", missing == "actor.not_found")?
+    let unresolved = code_of(try probe.existing().actor.resolve())
+    expect("and has no id ($unresolved)", unresolved == "actor.not_found")?
+    let unconnected = code_of(try probe.existing().connect())
+    expect("and cannot be connected to ($unconnected)", unconnected == "actor.not_found")?
+
+    let created = probe.setup(.Some(e2e.Setup { label: "green" })).create_new()?
+    expect("an actor can be created with an input", created.log()? == ["create green", "wake"])?
+    let twice = code_of(try probe.create_new())
+    expect("but only once ($twice)", twice == "actor.duplicate_key")?
+    expect("then it is found by its key", probe.existing().log()? == ["create green", "wake"])?
+
+    let id = created.info()?.id
+    expect("a key resolves to the id", probe.actor.resolve()? == id && probe.existing().actor.resolve()? == id)?
+    let by_id = e2e.Probe.with_id(id)
+    expect("the id reaches the same actor", by_id.info()?.key == ["$key-address", "a/b,c", ""])?
+    expect("over HTTP too", by_id.serve(rivet.Request.get("/echo?a=1"))?.body_text() == "GET /echo?a=1 0 -")?
+    let live = by_id.authorize(visitor("ada")).connect()?
+    expect("and over a connection", live.whoami()? == "ada")?
+    live.actor.disconnect()
+    let socket = by_id.socket("/by-id")?
+    expect("and over a WebSocket", socket.next() == .Some(.Text("hello /by-id")))?
+    socket.close(1_000, "")?
+
+    let fresh = e2e.Probe.at("$key-resolved")
+    let new_id = fresh.setup(.Some(e2e.Setup { label: "gold" })).actor.resolve()?
+    expect("resolving creates the actor, with its input", e2e.Probe.with_id(new_id).log()? == ["create gold", "wake"])?
+    created.destroy()?
+    let gone = "ok"
+    for _ in 0..30 {
+        gone = code_of(try by_id.log())
+        if gone == "actor.not_found" { break }
+        std.time.sleep(std.time.millis(100))
+    }
+    expect("a destroyed actor is not found by its id ($gone)", gone == "actor.not_found")?
+}
+
+/// Reading a response while the actor still sends it.
+fn streaming(key: str) needs { rivet.Actors, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { rivet.Error } {
+    let probe = e2e.Probe.at("$key-stream")
+    let _ = probe.log()?
+    let started = std.sys.Clock.now()
+    let stream = probe.actor.fetch_stream(rivet.Request.get("/stream"))?
+    expect("a stream has its status and headers first", stream.status == 200 && stream.header("X-Probe") == .Some("stream"))?
+    let text = ""
+    let first_after: u64 = 0
+    while stream.next()? is .Some(piece) {
+        if text.is_empty() { first_after = (std.sys.Clock.now() - started) / 1_000_000 }
+        text.push(text_from(piece))
+    }
+    let whole_after = (std.sys.Clock.now() - started) / 1_000_000
+    expect("its body arrives whole", text == "chunk 1\nchunk 2\nchunk 3\nchunk 4\nchunk 5\n")?
+    expect("and piece by piece (from $first_after to $whole_after ms)", whole_after - first_after > 500)?
+    expect("the end stays the end", stream.next()?.is_none())?
+
+    // The head may or may not get through before the actor fails.
+    let ending = code_of(try read_whole(probe, "/broken"))
+    expect("a response that breaks off fails ($ending)", ending == "client.connection_lost" || ending == "client.request_failed")?
+    let missing = probe.actor.fetch_stream(rivet.Request.get("/nope"))?
+    expect("an error status is a response", missing.status == 404 && missing.next()? is .Some(_))?
+    missing.close()
+    let echo = probe.actor.fetch_stream(rivet.Request { headers: [("x-test", "abc")], ..rivet.Request.post("/echo", "hello") })?
+    expect("a request can have a body and headers", echo.next()? is .Some(piece) && text_from(piece) == "POST /echo 5 abc")?
+    echo.close()
+
+    // The actor writes 100 MB, which only fits if somebody reads it.
+    let large = probe.actor.fetch_stream(rivet.Request.get("/large"))?
+    std.time.sleep(std.time.seconds(2))
+    let size: u64 = 0
+    while large.next()? is .Some(piece) { size += piece.len() }
+    let took: i64 = 0
+    for line in log_like(probe, "large took ")? { took = std.num.parse_i64(line["large took ".len()..line.len()]) ?? 0 }
+    expect("a slow reader slows the actor down ($size bytes, $took ms)", size == 104_857_600 && took >= 1_500)?
+
+    let left = probe.actor.fetch_stream(rivet.Request.get("/large"))?
+    expect("a reader can leave", left.next()? is .Some(_))?
+    left.close()
+    expect("then there is nothing to read", left.next()?.is_none())?
+    std.time.sleep(std.time.seconds(1))
+    expect("and the actor stops writing", log_like(probe, "large took ")?.len() == 1)?
+
+    let quiet = probe.actor.fetch_stream(rivet.Request.get("/stream"))?
+    let _ = quiet.next()?
+    let ended_after = scope {
+        let reader = fork {
+            while (try quiet.next()) is .Ok(.Some(_)) {}
+            std.sys.Clock.now()
+        }
+        std.time.sleep(std.time.millis(100))
+        let closed = std.sys.Clock.now()
+        quiet.close()
+        (reader.join_ok() - closed) / 1_000_000
+    }
+    expect("closing ends a reader in another task (after $ended_after ms)", ended_after < 100)?
+
+    let before = probe.cancellations()?.len()
+    race {
+        { let _ = try probe.actor.fetch_stream(rivet.Request.get("/wait")) },
+        { std.time.sleep(std.time.millis(500)) },
+    }
+    let seen = seen_after(probe, before)?
+    expect("a cancelled request reaches the actor ($seen)", seen == "/wait actor.aborted")?
+}
+
+fn read_whole(probe: e2e.Probe.Client, path: str) -> u64 needs { rivet.Actors } fails { rivet.Error } {
+    let stream = probe.actor.fetch_stream(rivet.Request.get(path))?
+    let size: u64 = 0
+    while stream.next()? is .Some(piece) { size += piece.len() }
+    size
+}
+
+fn request_options(key: str) needs { rivet.Actors, std.sys.Stdio } fails { rivet.Error } {
+    let probe = e2e.Probe.at("$key-options").with_header("x-test", "from the client")
+    expect("a client can send a header", probe.serve(rivet.Request.get("/echo"))?.body_text() == "GET /echo 0 from the client")?
+    let own = rivet.Request { headers: [("X-Test", "its own")], ..rivet.Request.get("/echo") }
+    expect("which a request can replace", probe.serve(own)?.body_text() == "GET /echo 0 its own")?
+    expect("calls and connections work with it", probe.log()? == ["create none", "wake"] && probe.connect()?.whoami()? == "nobody")?
+    let bad = code_of(try probe.with_header("x-bad", "a\r\nb: c").connect())
+    expect("a header that would break the request is refused ($bad)", bad == "client.invalid_header")?
+
+    let socket = rivet.ClientSocket.open_with(probe.actor, "/chat", ["chat.v2", "chat.v1"])?
+    let agreed = socket.subprotocol() ?? "none"
+    expect("a WebSocket can offer subprotocols ($agreed)", socket.next() == .Some(.Text("hello /chat")) && agreed.starts_with("chat.v"))?
+    socket.close(1_000, "")?
+    let url = probe.actor.gateway_url("/echo?a=1")?
+    expect("an actor has a URL", url.contains("/gateway/probe/request/echo?a=1&rvt-namespace=") && url.starts_with("http"))?
+    let socket_url = probe.actor.websocket_url("chat")?
+    expect("and one for WebSockets", socket_url.contains("/gateway/probe/websocket/chat?rvt-namespace=") && socket_url.starts_with("ws"))?
+}
+
+/// A refused subscription ends the connection with the actor's own error, for good.
+fn refusals(key: str) needs { rivet.Actors, std.sys.Clock, std.sys.Stdio } fails { rivet.Error } {
+    let probe = e2e.Probe.at("$key-refusal")
+    let guest = probe.authorize(visitor("guest")).connect()?
+    expect("an open connection has no error", guest.actor.connection_error().is_none())?
+    let counted = guest.actor.events<e2e.Counted>()?
+    expect("a refused subscription ends its stream", counted.next().is_none())?
+    let why = if guest.actor.connection_error() is .Some(error) { "${error.group}.${error.code}" } else { "nothing" }
+    expect("with the actor's own error ($why)", why == "user.not_allowed")?
+    let call = code_of(try guest.whoami())
+    expect("which later calls get too ($call)", call == "user.not_allowed" && guest.actor.connection_state() == .Closed)?
+    std.time.sleep(std.time.seconds(3))
+    let joined = times(probe.log()?, "connect guest")
+    expect("and the client does not connect again ($joined)", joined == 1)?
+}
+
+fn log_like(probe: e2e.Probe.Client, start: str) -> Vec<str> needs { rivet.Actors } fails { rivet.Error } {
+    [line.clone() for line in probe.log()? if line.starts_with(start)]
+}
+
+fn text_from(bytes: Vec<u8>) -> str { std.text.from_utf8(bytes.clone()) ?? "?" }
+
+// --- Connections ---
+
+/// The connection comes back by itself while a task waits on it, and its streams go on.
+fn reconnects(key: str) needs { rivet.Actors, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { rivet.Error } {
+    let probe = e2e.Probe.at("$key-again")
+    let live = probe.authorize(visitor("ada")).connect()?
+    expect("a connection knows its actor", live.actor.connected_id() == .Some(probe.info()?.id) && probe.actor.connected_id().is_none())?
+    let said = live.actor.events<e2e.Said>()?
+    let changes = live.actor.state_changes()?
+    // Open for more than a second, so that it comes back at once.
+    std.time.sleep(std.time.millis(1_200))
+    let (heard, joined) = scope {
+        let reader = fork { said.next() }
+        let _ = try probe.kick_all()
+        let joined = joined_after(probe, "connect ada", 2)
+        let _ = try probe.say(e2e.Text { text: "back" })
+        if joined != 2 { live.actor.disconnect() }
+        (reader.join_ok(), joined)
+    }
+    expect("a kicked client connects again by itself ($joined)", joined == 2)?
+    expect("and its stream goes on", heard is .Some(one) && one.text == "back")?
+    let seen = [changes.next(), changes.next()]
+    expect("a watcher saw both changes", seen[0] == .Some(.Connecting) && seen[1] == .Some(.Open))?
+    live.actor.disconnect()
+    expect("a disconnected client has no more changes", changes.next().is_none())?
+}
+
+/// `run` keeps a connection alive while no task waits for anything. Longer than 20 seconds, after which
+/// a quiet connection needs a ping.
+fn stays_alive(key: str) needs { rivet.Actors, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { rivet.Error } {
+    let probe = e2e.Probe.at("$key-alive")
+    let live = probe.authorize(visitor("ada")).connect()?
+    let said = live.actor.events<e2e.Said>()?
+    let changes = live.actor.state_changes()?
+    let (before, after, heard, state, seen) = scope {
+        let running = fork { live.actor.run() }
+        std.time.sleep(std.time.seconds(25))
+        let before = joined_after(probe, "connect ada", 1)
+        let _ = try probe.kick_all()
+        let after = joined_after(probe, "connect ada", 2)
+        let _ = try probe.say(e2e.Text { text: "still there" })
+        // The event comes in although nobody waits for it yet.
+        std.time.sleep(std.time.millis(500))
+        let state = live.actor.connection_state()
+        // Without the second connection these would wait forever.
+        let heard = if after == 2 { said.next() } else { Option<e2e.Said>.None }
+        let seen = if after == 2 { [changes.next(), changes.next()] } else { [Option<rivet.ConnectionState>.None, Option<rivet.ConnectionState>.None] }
+        live.actor.disconnect()
+        let _ = running.join_ok()
+        (before, after, heard, state, seen)
+    }
+    expect("25 quiet seconds do not cost the connection ($before)", before == 1)?
+    expect("a kicked client connects again with only `run` going ($after)", after == 2 && state == .Open)?
+    expect("and the same stream still gets events", heard is .Some(one) && one.text == "still there")?
+    expect("the kick was the first change", seen[0] == .Some(.Connecting) && seen[1] == .Some(.Open))?
+    expect("our own disconnect leaves no error and no actor, although `run` was going", live.actor.connection_error().is_none() && live.actor.connected_id().is_none())?
+    let plain = std.sys.Clock.now()
+    probe.actor.run()
+    expect("`run` returns at once without a connection", std.sys.Clock.now() - plain < 100_000_000)?
+}
+
+/// Waits until the log has `line` `count` times, for up to 10 seconds. Returns how often it has.
+fn joined_after(probe: e2e.Probe.Client, line: str, count: u64) -> u64 needs { rivet.Actors, std.sys.Clock } {
+    let found: u64 = 0
+    for _ in 0..50 {
+        found = times((try probe.log()).ok() ?? [], line)
+        if found >= count { break }
+        std.time.sleep(std.time.millis(200))
+    }
+    found
+}
+
+/// Every stream of the same event gets all of them.
+fn shared_events(key: str) needs { rivet.Actors, std.sys.Stdio } fails { rivet.Error } {
+    let live = e2e.Probe.at("$key-shared").connect()?
+    let (one, two) = (live.actor.events<e2e.Said>()?, live.actor.events<e2e.Said>()?)
+    live.say(e2e.Text { text: "both" })?
+    expect("two streams of an event both get it", one.next() is .Some(a) && a.text == "both" && two.next() is .Some(b) && b.text == "both")?
+    one.unsubscribe()
+    live.say(e2e.Text { text: "one left" })?
+    expect("the other one goes on when the first ends", one.next().is_none() && two.next() is .Some(b) && b.text == "one left")?
+    for i in 0..1_030 { live.say(e2e.Text { text: "$i" })? }
+    let three = live.actor.events<e2e.Said>()?
+    live.say(e2e.Text { text: "last" })?
+    expect("each counts what it missed itself (${two.dropped()}, ${three.dropped()})", two.dropped() == 7 && three.dropped() == 0)?
+    live.actor.disconnect()
+}
+
+// --- Options ---
+
+fn limits_and_places(key: str) needs { rivet.Actors, std.sys.Clock, std.sys.Stdio } fails { rivet.Error } {
+    let probe = e2e.Probe.at("$key-options-more")
+    let _ = probe.log()?
+    let hasty = probe.with_time_limit(400)
+    let started = std.sys.Clock.now()
+    let call = code_of(try hasty.nap(e2e.Pause { ms: 3_000 }))
+    let live = code_of(try hasty.connect()?.nap(e2e.Pause { ms: 3_000 }))
+    let fetched = code_of(try hasty.serve(rivet.Request.get("/wait")))
+    let streamed = code_of(try hasty.actor.fetch_stream(rivet.Request.get("/wait")))
+    let took = (std.sys.Clock.now() - started) / 1_000_000
+    let all = "$call, $live, $fetched, $streamed"
+    expect("a call ends at its time limit ($all after $took ms)", took < 3_000 && all == "client.timed_out, client.timed_out, client.timed_out, client.timed_out")?
+    expect("a call that is fast enough does not", (try hasty.nap(e2e.Pause { ms: 10 })) is .Ok(_))?
+
+    let patient = probe.with_time_limit(std.u64.MAX)
+    let called = code_of(try patient.log())
+    let sent = code_of(try patient.connect()?.log())
+    let read = code_of(try { patient.actor.fetch_stream(rivet.Request.get("/log"))?.close() })
+    expect("the largest time limit is none ($called, $sent, $read)", called == "ok" && sent == "ok" && read == "ok")?
+
+    let large = e2e.Setup { label: "x".repeat(5_000) }
+    let refused = code_of(try e2e.Probe.at("$key-large").setup(.Some(large.clone())).log())
+    expect("a create input that is too large for a URL is refused ($refused)", refused == "client.input_too_large")?
+    expect("`create_new` takes it", e2e.Probe.at("$key-large").setup(.Some(large)).create_new()?.log()?[0].len() == 5_007)?
+
+    let here = e2e.Probe.at("$key-here").with_region("default").with_pool("default")
+    expect("a pool and a region can be named", here.create_new()?.log()? == ["create none", "wake"])?
+    let nowhere = code_of(try e2e.Probe.at("$key-nowhere").with_pool("nowhere").with_time_limit(3_000).log())
+    expect("an actor is not created in a pool without a server ($nowhere)", nowhere != "ok")?
+}
+
+/// What the actor sees of a WebSocket handshake.
+fn handshakes(key: str) needs { rivet.Actors, std.sys.Stdio } fails { rivet.Error } {
+    let probe = e2e.Probe.at("$key-handshake").with_header("X-Test", "from the client")
+    let socket = rivet.ClientSocket.open_with(probe.actor, "/echo-request", ["chat.v2", "chat.v1"])?
+    let seen = if socket.next() is .Some(.Text(text)) { text.clone() } else { "nothing" }
+    let asked = std.json.decode<Handshake>(seen) ?? Handshake { protocol: "" }
+    expect("the actor sees the subprotocols (${asked.protocol})", asked.protocol.contains("chat.v2") && asked.protocol.contains("chat.v1"))?
+    expect("and the header", seen.contains("\"x-test\":\"from the client\""))?
+    expect("but not the token", !seen.contains("rivet_token"))?
+    socket.close(1_000, "")?
+}
+
+@derive(std.Json)
+struct Handshake { protocol: str }
+
+// --- These need a probe that sends metadata and events with several arguments ---
+
+fn error_details(key: str) needs { rivet.Actors, std.sys.Stdio } fails { rivet.Error } {
+    let probe = e2e.Probe.at("$key-details")
+    expect("an error keeps its metadata over HTTP", has_details(try probe.fail_with_details()))?
+    expect("and over a connection", has_details(try probe.connect()?.fail_with_details()))?
+}
+
+fn has_details(result: Result<(), rivet.Error>) -> bool {
+    let .Err(error) = result else { return false }
+    let details = std.json.decode<Stock>(error.metadata) ?? Stock { item: "", left: 1 }
+    error.group == "user" && error.code == "out_of_stock" && error.message == "nothing left" && details.item == "coffee" && details.left == 0
+}
+
+@derive(std.Json)
+struct Stock { item: str, left: i64 }
+
+/// Only its name matters: `next_args` does not decode.
+@derive(std.Json, rivet.Event)
+struct Pair { first: i64 }
+
+fn pairs(key: str) needs { rivet.Actors, std.sys.Stdio } fails { rivet.Error } {
+    let live = e2e.Probe.at("$key-pair").connect()?
+    let pairs = live.actor.events<Pair>()?
+    live.emit_pair()?
+    let args = pairs.next_args() ?? []
+    expect("an event keeps all its arguments (${std.text.join(args, ", ")})", args == ["1", "\"two\""])?
+    live.actor.disconnect()
+}
+
+/// Calls by the action's name with a list of arguments, and events by theirs.
+fn untyped_calls(key: str) needs { rivet.Actors, std.sys.Stdio } fails { rivet.Error } {
+    let probe = e2e.Probe.at("$key-untyped")
+    let live = probe.connect()?
+    let said = live.actor.events_named<e2e.Text>("said")?
+    for (actor, way) in [(probe.actor.clone(), "over HTTP"), (live.actor.clone(), "over a connection")] {
+        let span = actor.call<e2e.Span>("nap", ["{\"ms\":10}"])?
+        expect("an action can be called by its name $way", span.to_ms >= span.from_ms + 10)?
+        expect("without arguments too", actor.call<Vec<str>>("log", [])?[0] == "create none")?
+        expect("an action without an output returns null", rivet.Actors.send_args(actor, "say", ["{\"text\":\"hi\"}"])? == "null")?
+        let extra = reason_of(try rivet.Actors.send_args(actor, "say", ["{\"text\":\"hi\"}", "2"]))
+        expect("an argument too many is refused ($extra)", extra == "user.invalid_input: say: takes 1 argument, but got 2")?
+        for bad in ["1,2", "{\"text\":\"hi\"}],\"name\":\"kick\",\"args\":[", ""] {
+            let split = reason_of(try rivet.Actors.send(actor, "say", bad))
+            expect("an argument has to be one JSON value $way: '$bad'", split == "client.invalid_input: say: argument 1 is not one JSON value")?
+        }
+        let data: Vec<u8> = [0, 127, 128, 255]
+        let stored = actor.call<e2e.Bytes>("storeBytes", [std.json.encode(e2e.Bytes { data: data.clone() })])?
+        expect("bytes come back", stored.data == data)?
+    }
+    let heard = [said.next(), said.next()]
+    expect("an event can be read by its name", heard[0] is .Some(first) && first.text == "hi" && heard[1] is .Some(second) && second.text == "hi")?
+    live.actor.disconnect()
+}

@@ -1,0 +1,394 @@
+/// EARLY PRE-ALPHA and UNAUDITED. Do not use in production.
+/// APIs will change.
+///
+/// The record layer (RFC 8446 §5): framing, the nonce and sequence number of each direction,
+/// sealing and opening a protected record, and the two records that travel unprotected. It
+/// knows no handshake state, so each failure is the `Rule` broken and the caller adds where.
+/// Tests: record_tests.blood (RFC 8448 §3 records under AES-128-GCM, the same shapes under
+/// ChaCha20-Poly1305).
+namespace tls;
+
+/// ContentType, legacy_record_version and a 16-bit length (§5.1).
+pub const RECORD_HEADER_LEN: u64 = 5
+/// 2^14: the most content one record carries (§5.1).
+priv const RECORD_MAX_PLAIN: u64 = 16384
+/// 2^14 + 256: the most a protected record's body may be (§5.2).
+pub const RECORD_MAX_CIPHER: u64 = RECORD_MAX_PLAIN + 256
+/// The bound AFTER authentication includes the type and every padding byte (§5.4).
+priv const RECORD_MAX_INNER: u64 = RECORD_MAX_PLAIN + 1
+/// What protection adds to a record: the header, the content type byte and the tag.
+priv const RECORD_OVERHEAD: u64 = RECORD_HEADER_LEN + 1 + AEAD_TAG_LEN
+/// Records sealed under one key before `Session.seal` updates it, and received before
+/// `Session.open` requests a `KeyUpdate` (§5.5): 2^23, well under AES-GCM's limit of
+/// 2^24.5 full records.
+priv const KEY_UPDATE_AFTER: u64 = 8388608
+/// Maximum records decrypted under one key before `HalfConn.open` refuses further records with
+/// `Rule.SeqOverflow` (§5.5): 2^24, leaving a 2^23-record window after `KEY_UPDATE_AFTER` for
+/// the peer's `KeyUpdate` to arrive while staying under AES-GCM's 2^24.5 limit. Applied
+/// uniformly across all suites, matching `KEY_UPDATE_AFTER`.
+priv const RECORD_READ_LIMIT: u64 = 16777216
+/// A protected KeyUpdate record (§4.6.3): a 5-byte message under `RECORD_OVERHEAD`.
+priv const KEY_UPDATE_RECORD_LEN: u64 = RECORD_OVERHEAD + 5
+/// The longest handshake message taken: a Certificate over 64 KiB is refused from its header
+/// alone, before any of it is buffered or parsed, and nothing else comes near.
+priv const HANDSHAKE_MAX_LEN: u64 = 65536
+
+/// What the front of a receive buffer holds.
+@derive(Eq, Show, Copy)
+pub enum Frame {
+    /// Not yet one whole record: read more.
+    Partial
+    /// A whole record of outer type `kind`: `len` body bytes after the 5-byte header.
+    Whole { kind: RecordKind, len: u64 }
+}
+
+/// Reads the record header at the front of `rx` (§5.1) and says whether its body has arrived.
+/// The header is judged as soon as its five bytes are there, before the body: `BadRecord` for
+/// a content type that is not 20..=23, and for a change_cipher_spec, alert or handshake record
+/// of length 0; `RecordOverflow` for a length over `RECORD_MAX_CIPHER` on an application_data
+/// record or over `RECORD_MAX_PLAIN` on any other. legacy_record_version is ignored, as §5.1
+/// requires.
+pub fn record_frame(rx: [u8]) -> Frame fails { RuleBroken } {
+    if rx.len < RECORD_HEADER_LEN { return Frame.Partial }
+    let kind: RecordKind = RecordKind.from_code(rx[0]) ?? fail RuleBroken { rule: Rule.BadRecord }
+    let len: u64 = be16(rx, 3).to_u64()
+    let cap: u64 = if kind is RecordKind.ApplicationData { RECORD_MAX_CIPHER } else { RECORD_MAX_PLAIN }
+    if len > cap { fail RuleBroken { rule: Rule.RecordOverflow } }
+    if len == 0 && !(kind is RecordKind.ApplicationData) { fail RuleBroken { rule: Rule.BadRecord } }
+    if rx.len < RECORD_HEADER_LEN + len { Frame.Partial } else { Frame.Whole { kind, len } }
+}
+
+/// One direction of a connection under one traffic secret (§7.3): its key, its IV, and the
+/// number of its next record (§5.3).
+pub struct HalfConn { priv key: AeadKey, priv iv: [u8; 12], priv seq: u64 }
+
+/// The keys a traffic secret stands for (§7.3), at sequence number 0:
+/// key = HKDF-Expand-Label(secret, "key", "", key_length) and
+/// iv = HKDF-Expand-Label(secret, "iv", "", 12), under the suite's hash.
+pub fn HalfConn.from_secret(suite: CipherSuite, secret: [u8]) -> HalfConn requires secret.len == suite.hash().len() {
+    let h = HalfConn { key: aead_slot(suite.aead()), iv: [0; 12], seq: 0 }
+    h.rekey(suite, secret)
+    h
+}
+
+/// First installation and all key updates use the same labels and reset the nonce (§7.3).
+pub fn HalfConn.rekey(mut h: HalfConn, suite: CipherSuite, secret: [u8])
+    requires secret.len == suite.hash().len() && suite.aead() == h.key.alg() {
+    let klen: u64 = suite.aead().key_len()
+    let key: [u8; 32] = [0; 32]
+    hkdf_expand_label(suite.hash(), secret, "key", "", mut key[0..klen])
+    aead_refill(mut h.key, key[0..klen])
+    zeroize_bytes(mut key)
+    zeroize_bytes(mut h.iv)
+    hkdf_expand_label(suite.hash(), secret, "iv", "", mut h.iv)
+    h.seq = 0
+}
+
+/// Wipes `h`'s key and IV directly in place via volatile memset and exhausts its sequence number (§5.3).
+pub fn HalfConn.retire(mut h: HalfConn) {
+    h.key.zeroize()
+    zeroize_bytes(mut h.iv)
+    h.seq = std.u64.MAX
+}
+
+/// Consumes `h`'s linear key guard after in-place `retire`.
+priv fn HalfConn.disarm(move h: HalfConn) {
+    let HalfConn { key, .. } = h
+    tls.internal.disarm_aead_key(move key)
+}
+
+/// Internal/harness-only: disarms `HalfConn`'s linear key guard without retiring.
+/// External callers must call [[HalfConn.wipe]] instead.
+@inline(always)
+pub fn tls.internal.disarm_half_conn(move h: HalfConn) { h.disarm() }
+
+/// Retires `h` in place (`retire`: wipes key and IV and exhausts the sequence number to
+/// 2^64 - 1) before consuming its linear key guard. Callers that borrowed the local or hold an
+/// `owns_buf` wrapper should call `retire(mut h)` before moving (see `Secret32.wipe`).
+pub fn HalfConn.wipe(move h: HalfConn) {
+    h.retire()
+    h.disarm()
+}
+
+pub fn HalfConn.seq(h: HalfConn) -> u64 { h.seq }
+
+/// Whether this key has reached its soft record threshold for rotation (§5.5).
+pub fn HalfConn.is_spent(h: HalfConn) -> bool { h.seq >= KEY_UPDATE_AFTER }
+
+/// The nonce of the next record (§5.3): the sequence number as 8 big-endian bytes, left-padded
+/// with zeros to 12, XOR the IV.
+@inline(always)
+pub fn HalfConn.nonce(h: HalfConn) -> [u8; 12] {
+    let n: [u8; 12] = h.iv
+    std.bytes.store_u64_be_slice(mut n, 4, std.bytes.load_u64_be(h.iv, 4) ^ h.seq)
+    n
+}
+
+/// Traps unless this direction still has a sequence number to use: §5.3 forbids it wrapping, so
+/// a key that has sealed 2^64 - 1 records has none left.
+priv fn rec_seq_ok(room: bool) requires room { () }
+
+/// Whether `kind` may be sealed as a protected inner record: `ChangeCipherSpec` is forbidden,
+/// and `Handshake` / `Alert` must carry at least one byte; only `ApplicationData` may be empty
+/// (RFC 8446 §5, §5.4).
+@inline(always)
+priv fn rec_seal_allowed(kind: RecordKind, nonempty: bool) -> bool {
+    !(kind is RecordKind.ChangeCipherSpec) && (nonempty || kind is RecordKind.ApplicationData)
+}
+
+priv fn half_uses_direct_seal(h: HalfConn) -> bool {
+    h.key.alg() is AeadAlg.ChaCha20Poly1305 || aead_has_hw_aes(h.key)
+}
+
+priv fn half_prepare_aes(h: HalfConn, mut hoist: std.crypto.AesGcmHoisted, powers: u64)
+    requires powers == 1 || powers == 4 || powers == 8 {
+    aead_prepare_aes_hoisted(h.key, mut hoist, powers)
+}
+
+/// Checks sequence-number headroom, reserves the full record (header + TLSInnerPlaintext + tag)
+/// in `out`, and writes and returns the 5-byte outer header.
+@inline(always)
+priv fn half_begin_seal(seq: u64, plain_len: u64, mut out: std.bytes.Bytes) -> [u8; 5]
+    requires plain_len <= RECORD_MAX_PLAIN {
+    rec_seq_ok(seq < std.u64.MAX)
+    let rec_body: u64 = plain_len + 1 + AEAD_TAG_LEN
+    let header: [u8; 5] = [
+        RecordKind.ApplicationData.code(),
+        0x03,
+        0x03,
+        (rec_body >> 8).to_u8(),
+        (rec_body & 0xff).to_u8(),
+    ]
+    out.reserve(RECORD_HEADER_LEN + rec_body)
+    out.push_bytes(header)
+    header
+}
+
+priv fn half_seal_pair_aes(
+    mut h: HalfConn,
+    hoist: std.crypto.AesGcmHoisted,
+    kind: RecordKind,
+    head: [u8],
+    body_part: [u8],
+    mut out: std.bytes.Bytes,
+) requires head.len + body_part.len <= RECORD_MAX_PLAIN
+    && rec_seal_allowed(kind, head.len > 0 || body_part.len > 0) {
+    let header: [u8; 5] = half_begin_seal(h.seq, head.len + body_part.len, mut out)
+    let inner_type: [u8; 1] = [kind.code()]
+    let nonce: [u8; 12] = h.nonce()
+    aead_seal_spans_aes_hoisted(hoist, nonce, header, head, body_part, inner_type, mut out)
+    zeroize_bytes(mut nonce)
+    // Checked add traps instead of wrapping or repeating nonce u64.MAX; is_spent() rotates at 2^23.
+    h.seq = h.seq + 1
+}
+
+@inline(always)
+priv fn half_seal_pair_direct(
+    mut h: HalfConn,
+    kind: RecordKind,
+    head: [u8],
+    body_part: [u8],
+    mut out: std.bytes.Bytes,
+) requires head.len + body_part.len <= RECORD_MAX_PLAIN
+    && rec_seal_allowed(kind, head.len > 0 || body_part.len > 0) {
+    let header: [u8; 5] = half_begin_seal(h.seq, head.len + body_part.len, mut out)
+    let inner_type: [u8; 1] = [kind.code()]
+    let nonce: [u8; 12] = h.nonce()
+    aead_seal_spans(h.key, nonce, header, head, body_part, inner_type, mut out)
+    zeroize_bytes(mut nonce)
+    // Checked add traps instead of wrapping or repeating nonce u64.MAX; is_spent() rotates at 2^23.
+    h.seq = h.seq + 1
+}
+
+/// Appends one protected record carrying `content` as `kind` (§5.2) and advances the sequence
+/// number: the header 0x17 0x03 0x03 and the length of what follows, then the AEAD of
+/// TLSInnerPlaintext = `content` || `kind.code()` with no padding, under `nonce()`, the header
+/// as additional data. Traps before a byte is written when `kind` is `ChangeCipherSpec`, when
+/// `Handshake` or `Alert` is empty (§5, §5.4), or when the sequence number is at 2^64 - 1
+/// (§5.3 forbids it from repeating).
+pub fn HalfConn.seal(mut h: HalfConn, kind: RecordKind, content: [u8], mut out: std.bytes.Bytes)
+    requires content.len <= RECORD_MAX_PLAIN && rec_seal_allowed(kind, content.len > 0) {
+    half_seal_pair_direct(mut h, kind, content, "", mut out)
+}
+
+/// Opens `record`, exactly one record as `record_frame` measured it (header and body), appends
+/// its content to `plain`, answers the content's real type and advances the sequence number
+/// (§5.2). On any failure `plain` and the sequence number are as they were. In the order
+/// checked: `BadRecord` unless the outer type is application_data and the header's length is the
+/// body's; `SeqOverflow` when the sequence number reached `RECORD_READ_LIMIT` (or 2^64 - 1 once retired, §5.3, §5.5); `RecordOverflow` for a body over
+/// `RECORD_MAX_CIPHER`; `BadRecordMac` for a body shorter than its 16-byte tag or one the AEAD
+/// refuses; `RecordOverflow` when TLSInnerPlaintext, including padding, exceeds 2^14 + 1;
+/// `BadRecord` for empty or all-zero inner plaintext, an unknown or forbidden type, or a
+/// handshake or alert record with no content (§5.4).
+pub fn HalfConn.open(mut h: HalfConn, record: [u8], mut plain: std.bytes.Bytes) -> RecordKind fails { RuleBroken } {
+    if record.len < RECORD_HEADER_LEN { fail RuleBroken { rule: Rule.BadRecord } }
+    if record[0] != RecordKind.ApplicationData.code() { fail RuleBroken { rule: Rule.BadRecord } }
+    if h.seq >= RECORD_READ_LIMIT { fail RuleBroken { rule: Rule.SeqOverflow } }
+    let body: [u8] = record[RECORD_HEADER_LEN..record.len]
+    if body.len > RECORD_MAX_CIPHER { fail RuleBroken { rule: Rule.RecordOverflow } }
+    if be16(record, 3).to_u64() != body.len { fail RuleBroken { rule: Rule.BadRecord } }
+    if body.len < AEAD_TAG_LEN { fail RuleBroken { rule: Rule.BadRecordMac } }
+    let mark: u64 = plain.len()
+    let nonce: [u8; 12] = h.nonce()
+    try {
+        h.key.open(nonce, record[0..RECORD_HEADER_LEN], body, mut plain)?
+    } catch { BadTag { .. } => { zeroize_bytes(mut nonce); fail RuleBroken { rule: Rule.BadRecordMac } } }
+    zeroize_bytes(mut nonce)
+    let end: u64 = plain.len()
+    let kind: RecordKind = try {
+        if end - mark > RECORD_MAX_INNER { fail RuleBroken { rule: Rule.RecordOverflow } }
+        let at: u64 = rec_last_nonzero(plain, mark, end) ?? fail RuleBroken { rule: Rule.BadRecord }
+        let k: RecordKind = RecordKind.from_code(plain.byte(at)) ?? fail RuleBroken { rule: Rule.BadRecord }
+        if k is RecordKind.ChangeCipherSpec { fail RuleBroken { rule: Rule.BadRecord } }
+        if at == mark && !(k is RecordKind.ApplicationData) { fail RuleBroken { rule: Rule.BadRecord } }
+        plain.truncate_zeroize(at)
+        k
+    } catch { err => { plain.truncate_zeroize(mark); fail err } }
+    h.seq = h.seq + 1
+    kind
+}
+
+/// Branchless index of the highest set bit in nonzero `mask` (0 when `mask == 0`).
+/// Avoids `bsr`/`lzcnt` zero-check branches on secret plaintext masks across x86-64/ARM64.
+@inline(always)
+priv fn rec_ct_msb_u64(mask: u64) -> u64 {
+    let x: u64 = mask
+    let pos: u64 = 0
+    let h32: u64 = std.crypto.ct_is_zero_u64(x >> 32) ^ 1u64
+    pos = pos | (h32 << 5); x = std.crypto.ct_select_u64(h32, x >> 32, x)
+    let h16: u64 = std.crypto.ct_is_zero_u64(x >> 16) ^ 1u64
+    pos = pos | (h16 << 4); x = std.crypto.ct_select_u64(h16, x >> 16, x)
+    let h8: u64 = std.crypto.ct_is_zero_u64(x >> 8) ^ 1u64
+    pos = pos | (h8 << 3); x = std.crypto.ct_select_u64(h8, x >> 8, x)
+    let h4: u64 = std.crypto.ct_is_zero_u64(x >> 4) ^ 1u64
+    pos = pos | (h4 << 2); x = std.crypto.ct_select_u64(h4, x >> 4, x)
+    let h2: u64 = std.crypto.ct_is_zero_u64(x >> 2) ^ 1u64
+    pos = pos | (h2 << 1); x = std.crypto.ct_select_u64(h2, x >> 2, x)
+    pos | (std.crypto.ct_is_zero_u64(x >> 1) ^ 1u64)
+}
+
+/// Branchlessly replaces `(best_off, best_mask)` with `(off, mask)` when `mask != 0` and records
+/// that at least one nonzero byte was seen.
+@inline(always)
+priv fn rec_fold_mask(off: u64, mask: u64, mut best_off: u64, mut best_mask: u64, mut found: u64) {
+    let nz: u64 = std.crypto.ct_is_zero_u64(mask) ^ 1u64
+    let sel: u64 = std.crypto.ct_mask_u64(nz)
+    best_off = std.crypto.ct_pick_u64(sel, off, best_off)
+    best_mask = std.crypto.ct_pick_u64(sel, mask, best_mask)
+    found = found | nz
+}
+
+/// The index in `plain[mark..end]` of its last nonzero byte, which is the real content type
+/// after the zero padding (§5.4), or `None` when every byte there is zero. Every byte is read and
+/// folded in whatever it holds (the scan branches strictly on the public slice length, visiting
+/// chunks in increasing offset order with an overlapping trailing 16- or 8-byte read when `n` is
+/// not chunk-aligned so a nonzero byte in the overlap still resolves to its exact absolute index),
+/// and `rec_ct_msb_u64` executes unconditionally before the final `found == 0` check (which only
+/// distinguishes all-zero input, never where the last nonzero byte sits).
+@overflow(wrap)
+priv fn rec_last_nonzero(plain: std.bytes.Bytes, mark: u64, end: u64) -> Option<u64> {
+    if end <= mark { return Option.None }
+    let s: [u8] = plain.view_of()[mark..end]
+    let n: u64 = s.len
+    if n >= 16 {
+        let z64 = std.simd.u8x64.splat(0u8)
+        let z32 = std.simd.u8x32.splat(0u8)
+        let z16 = std.simd.u8x16.splat(0u8)
+        let best_off: u64 = 0
+        let best_mask: u64 = 0
+        let found: u64 = 0
+        let i: u64 = 0
+        while i + 64 <= n {
+            rec_fold_mask(i, (std.simd.u8x64.load(s, i) != z64).bitmask(), mut best_off, mut best_mask, mut found)
+            i = i + 64
+        }
+        if i + 32 <= n {
+            let m32: u64 = ((std.simd.u8x32.load(s, i) != z32).bitmask()).to_u64()
+            rec_fold_mask(i, m32, mut best_off, mut best_mask, mut found)
+            i = i + 32
+        }
+        if i + 16 <= n {
+            let m16: u64 = ((std.simd.u8x16.load(s, i) != z16).bitmask()).to_u64()
+            rec_fold_mask(i, m16, mut best_off, mut best_mask, mut found)
+            i = i + 16
+        }
+        if i < n {
+            let tail_off: u64 = n - 16
+            let m16: u64 = ((std.simd.u8x16.load(s, tail_off) != z16).bitmask()).to_u64()
+            rec_fold_mask(tail_off, m16, mut best_off, mut best_mask, mut found)
+        }
+        let at: u64 = best_off + rec_ct_msb_u64(best_mask)
+        return if found == 0 { Option.None } else { Option.Some(mark + at) }
+    }
+    if n >= 8 {
+        let best_off: u64 = 0
+        let best_w: u64 = 0
+        let found: u64 = 0
+        rec_fold_mask(0, std.bytes.load_u64_le(s, 0), mut best_off, mut best_w, mut found)
+        if n > 8 {
+            let tail_off: u64 = n - 8
+            rec_fold_mask(tail_off, std.bytes.load_u64_le(s, tail_off), mut best_off, mut best_w, mut found)
+        }
+        let at: u64 = best_off + (rec_ct_msb_u64(best_w) >> 3)
+        return if found == 0 { Option.None } else { Option.Some(mark + at) }
+    }
+    let at: u64 = 0
+    let found: u64 = 0
+    for i in 0..n {
+        let nz: u64 = std.crypto.ct_is_zero_u64(s[i].to_u64()) ^ 1u64
+        at = std.crypto.ct_select_u64(nz, i, at)
+        found = found | nz
+    }
+    if found == 0 { Option.None } else { Option.Some(mark + at) }
+}
+
+/// Appends `body` as unprotected records of type `kind` (§5.1), a new record every
+/// `RECORD_MAX_PLAIN` bytes, each with legacy_record_version `version`: 0x0301 for the first
+/// ClientHello, which is what middleboxes expect, and 0x0303 for everything else.
+pub fn push_plain_record(kind: RecordKind, version: u16, body: [u8], mut out: std.bytes.Bytes) requires body.len >= 1 {
+    // `requires body.len >= 1` guarantees `body.len - 1` does not underflow.
+    let records: u64 = 1 + (body.len - 1) / RECORD_MAX_PLAIN
+    out.reserve(body.len + records * RECORD_HEADER_LEN)
+    loop (off: u64 = 0) {
+        let left: u64 = body.len - off
+        let n: u64 = if left > RECORD_MAX_PLAIN { RECORD_MAX_PLAIN } else { left }
+        out.push_byte(kind.code())
+        push_be16(mut out, version)
+        push_be16(mut out, n.to_u16())
+        out.push_bytes(body[off..off + n])
+        if off + n >= body.len { break () } else { continue(off + n) }
+    }
+}
+
+/// The change_cipher_spec a client sends once for middlebox compatibility (§D.4), and the only
+/// one it accepts from a server (§5).
+priv const DUMMY_CCS: [u8; 6] = [0x14, 0x03, 0x03, 0x00, 0x01, 0x01]
+
+priv fn push_dummy_ccs(mut out: std.bytes.Bytes) { out.push_bytes(DUMMY_CCS) }
+
+/// The length, its 4-byte header included, of the handshake message at the front of `inbox`
+/// (§4: type, then a 24-bit length), or `None` until it has all arrived. `inbox` is the
+/// handshake content of the records so far, in order: a message may span records and a record
+/// may hold several (§5.1). A length over `HANDSHAKE_MAX_LEN` is refused as soon as the header
+/// is there: `ChainTooLarge` for a Certificate (type 11), `Decode` for anything else.
+pub fn handshake_ready(inbox: [u8]) -> Option<u64> fails { RuleBroken } {
+    if inbox.len < 4 { return Option.None }
+    let len: u64 = be24(inbox, 1).to_u64()
+    if len > HANDSHAKE_MAX_LEN {
+        fail RuleBroken { rule: if inbox[0] == 11 { Rule.ChainTooLarge } else { Rule.Decode } }
+    }
+    let total: u64 = 4 + len
+    if inbox.len < total { Option.None } else { Option.Some(total) }
+}
+
+/// The most `Session.seal` appends for `n` bytes of plaintext: the plaintext,
+/// `RECORD_OVERHEAD` for each record of up to `RECORD_MAX_PLAIN`, and a `KEY_UPDATE_RECORD_LEN`
+/// for each KeyUpdate that can fall due.
+pub fn sealed_len(n: u64) -> u64 {
+    if n == 0 {
+        0
+    } else {
+        let records: u64 = 1 + (n - 1) / RECORD_MAX_PLAIN
+        n + records * RECORD_OVERHEAD + KEY_UPDATE_RECORD_LEN * (1 + records / KEY_UPDATE_AFTER)
+    }
+}

@@ -1,0 +1,18 @@
+/// EARLY PRE-ALPHA and UNAUDITED. Do not use in production.
+/// APIs will change.
+///
+/// `http.tls`: pure-Blood `http.Tls` provider (`http.tls.Live`) bridging `pkg/http`'s client TLS
+/// seam onto `pkg/tls/io` and `pkg/tls`. All host I/O flows through explicit `needs` services;
+/// its non-test capability ceiling matches its `http` dependency below (with no `provide` sites of
+/// its own; zero FFI).
+Package {
+    name: "http.tls"
+    src: "."
+    caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
+    test_caps: [.Clock, .Fs, .Random, .Scheduler]
+    deps: [
+        Dep { name: "http", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "tls", caps: [.Fs] }
+        Dep { name: "tls.io", caps: [.Fs, .Net] }
+    ]
+}

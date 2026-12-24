@@ -1,0 +1,15 @@
+/// The program: it hosts the agent and the orders its tools act on.
+namespace multiplayer_agent
+
+pub fn main() -> u8 {
+    let key = provide { std.sys.SystemEnv } { std.sys.Env.var("ANTHROPIC_API_KEY") ?? "" }
+
+    // Register the actors, then connect this process to Rivet and serve them.
+    provide {
+        rivet.Live, llm.Claude(key),
+        AgentLive, tools.OrderToolsLive, Agent.Host(config()),
+        order.OrderLive, order.OrderActor.Host(order.config()),
+    } {
+        rivet.serve()
+    }
+}

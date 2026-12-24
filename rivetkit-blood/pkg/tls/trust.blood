@@ -1,0 +1,315 @@
+/// EARLY PRE-ALPHA and UNAUDITED. Do not use in production.
+/// APIs will change.
+///
+/// Trust anchors: building a `TrustStore` from DER or a PEM bundle, and finding the system's.
+/// The verifier (x509.blood) is the same on every OS; only where the bundle is read differs.
+/// Tests: trust_tests.blood.
+namespace tls
+
+/// SHA-256 of the 8-byte big-endian zero count, used as the initial fingerprint for an empty
+/// `TrustStore` (non-zero, distinct from the all-zero cleartext sentinel).
+priv const TRUST_EMPTY_DIGEST: [u8; 32] = [
+    0xaf, 0x55, 0x70, 0xf5, 0xa1, 0x81, 0x0b, 0x7a,
+    0xf7, 0x8c, 0xaf, 0x4b, 0xc7, 0x0a, 0x66, 0x0f,
+    0x0d, 0xf5, 0x1e, 0x42, 0xba, 0xf9, 0x1d, 0x4d,
+    0xe5, 0xb2, 0x32, 0x8d, 0xe0, 0xe8, 0x3d, 0xfc,
+]
+
+/// Advances the incremental trust-store fingerprint by one length-prefixed DER anchor:
+/// `SHA-256(prev || u64_be(der.len) || der)`.
+priv fn trust_digest_step(prev: [u8; 32], der: [u8]) -> [u8; 32] {
+    let h: std.crypto.Sha256 = std.crypto.Sha256.new()
+    let len_buf: [u8; 8] = [0; 8]
+    std.bytes.store_u64_be_slice(mut len_buf, 0, der.len())
+    h.update(prev)
+    h.update(len_buf)
+    h.update(der)
+    h.finish()
+}
+
+/// The fingerprint of anchors chained to `digest` under the deny set `denied` (sorted ascending):
+/// `digest` itself when nothing is denied, else `SHA-256(digest || u64_be(n) || d_1 || .. || d_n)`,
+/// so it changes whenever the deny set does and never with the order denials were added.
+priv fn trust_fold_denied(digest: [u8; 32], denied: Vec<[u8; 32]>) -> [u8; 32] {
+    if denied.is_empty() { return digest }
+    let h: std.crypto.Sha256 = std.crypto.Sha256.new()
+    let len_buf: [u8; 8] = [0; 8]
+    std.bytes.store_u64_be_slice(mut len_buf, 0, denied.len())
+    h.update(digest)
+    h.update(len_buf)
+    for d in denied { h.update(d[0..32]) }
+    h.finish()
+}
+
+/// Binary-searches sorted `denied` for `key`, returning `(true, index)` when present or
+/// `(false, insert_index)` where `key` belongs to preserve ascending lexicographic order.
+priv fn trust_denied_pos(denied: Vec<[u8; 32]>, key: [u8; 32]) -> (bool, u64) {
+    let lo: u64 = 0
+    let hi: u64 = denied.len()
+    while lo < hi {
+        let mid: u64 = lo + ((hi - lo) >> 1)
+        match std.bytes.cmp(denied[mid][0..32], key[0..32]) {
+            std.Ordering.Less => lo = mid + 1
+            std.Ordering.Greater => hi = mid
+            std.Ordering.Equal => return (true, mid)
+        }
+    }
+    (false, lo)
+}
+
+/// A store that trusts nothing.
+pub fn TrustStore.new() -> TrustStore { TrustStore { anchors: [], skipped: 0, digest: TRUST_EMPTY_DIGEST, denied: [], fp: TRUST_EMPTY_DIGEST } }
+
+pub fn TrustStore.len(t: TrustStore) -> u64 { t.anchors.len() }
+
+/// How many `CERTIFICATE` blocks `TrustStore.from_pem` skipped because `Cert.parse_anchor`
+/// refused them (for example a v1 certificate, a 1024-bit RSA key, or an MD5 self-signature).
+pub fn TrustStore.skipped(t: TrustStore) -> u64 { t.skipped }
+
+/// Precomputed SHA-256 chain digest over the ordered, length-prefixed DER anchors in `t`
+/// (maintained incrementally by `insert_der`), folded with the sorted deny set when it is not
+/// empty (`insert_denied_der`), so connection pools can ensure a cached TLS socket is only reused
+/// for requests using the same trust store in O(1) without rescanning anchors.
+@inline
+pub fn TrustStore.fingerprint(t: TrustStore) -> [u8; 32] { t.fp }
+
+/// Marks the certificate `der` as distrusted by the OS: `verify_server_chain` refuses it as the
+/// leaf, as an intermediate, and as an anchor, even one added with `insert_der`. The deny set is
+/// keyed by SHA-256 of the exact DER bytes and nothing is parsed, so DER that is malformed or that
+/// `Cert.parse` refuses still blocks the same bytes. Adding the same bytes twice changes nothing.
+pub fn TrustStore.insert_denied_der(mut t: TrustStore, der: [u8]) {
+    let key: [u8; 32] = std.crypto.sha256(der)
+    let (found, pos) = trust_denied_pos(t.denied, key)
+    if found { return }
+    let i: u64 = t.denied.len()
+    t.denied.push(key)
+    while i > pos {
+        t.denied[i] = t.denied[i - 1]
+        i = i - 1
+    }
+    t.denied[pos] = key
+    t.fp = trust_fold_denied(t.digest, t.denied)
+}
+
+/// Whether the OS distrusts the certificate `der` (`insert_denied_der`), byte for byte.
+pub fn TrustStore.is_denied(t: TrustStore, der: [u8]) -> bool {
+    if t.denied.is_empty() { return false }
+    let (found, _) = trust_denied_pos(t.denied, std.crypto.sha256(der))
+    found
+}
+
+/// Appends an already-parsed anchor, taking ownership of `der` and updating `digest` and `fp`.
+priv fn TrustStore.push_parsed(mut t: TrustStore, move der: Vec<u8>, cert: Cert) {
+    let next_digest: [u8; 32] = trust_digest_step(t.digest, der.view_of())
+    t.anchors.push(TrustAnchor { der, cert })
+    t.digest = next_digest
+    t.fp = trust_fold_denied(next_digest, t.denied)
+}
+
+/// Adds the certificate `der` as an anchor, refusing what `Cert.parse_anchor` refuses:
+/// everything `Cert.parse` refuses, and no more, but for a SHA-1 signature, which only a trust
+/// anchor's own signature names and RFC 5280 §6.1 never verifies. A leaf or an intermediate with
+/// one is still refused where a server sends it. An anchor that is not a CA that may sign
+/// certificates is kept, but `verify_server_chain` trusts it only as itself, a pinned certificate.
+pub fn TrustStore.insert_der(mut t: TrustStore, der: [u8]) fails { CertRejected } {
+    let cert: Cert = Cert.parse_anchor(der)?
+    t.push_parsed(std.slice.to_vec(der), cert)
+}
+
+/// The anchors in a PEM bundle (RFC 7468 §2): every `-----BEGIN CERTIFICATE-----` block, in
+/// order. Text outside blocks, and blocks with any other label, are skipped. A CERTIFICATE block
+/// that decodes but is not a certificate this package can use as an anchor (`Cert.parse_anchor`
+/// refuses it) is skipped too, because one odd root must not cost a machine all its HTTPS; a
+/// store only ever shrinks by a skip. Fails `Error.Cert { fault: CertError.BadEncoding, depth: 0 }` for
+/// armor that is broken: a block with no END line, a label that differs between BEGIN and END,
+/// a CERTIFICATE block with nothing in it, or base64 that does not decode (whitespace between
+/// lines is fine, CRLF included).
+pub fn TrustStore.from_pem(pem: [u8]) -> TrustStore fails { Error } {
+    let store: TrustStore = TrustStore.new()
+    let text_cap: u64 = if pem.len < 2048 { pem.len } else { 2048 }
+    let text: std.bytes.Bytes = std.bytes.Bytes.with_capacity(text_cap)
+    let der: buf<u8> = std.buf.new<u8>()
+    let at: u64 = 0
+    while at < pem.len {
+        let line: PemLine = pem_line(pem, at)
+        at = line.next
+        let .Some(label) = pem_label(pem, line, PEM_BEGIN) else { continue }
+        let certificate: bool = std.bytes.eq(pem[label.from..label.to], PEM_CERTIFICATE)
+        text.clear()
+        at = pem_block(pem, at, label, certificate, mut text)?
+        if !certificate { continue }
+        // An empty block is no certificate a bundle meant to hold: the armor is broken.
+        if text.is_empty() { fail pem_broken() }
+        // RFC 4648 §4: padded, and nothing after the padding.
+        der.clear()
+        let _len: u64 = try { std.enc.base64_decode(text.view_of(), std.enc.Base64.Standard, mut der)? } catch { std.Malformed { .. } => fail pem_broken() }
+        let dv: [u8] = der.view_of()
+        let parsed: Option<Cert> = try { Option.Some(Cert.parse_anchor(dv)?) } catch { CertRejected { .. } => Option.None }
+        if parsed is .Some(cert) {
+            // Move the decoded buffer into `TrustAnchor` to avoid copying the DER bytes.
+            let owned: buf<u8> = std.mem.replace<buf<u8>>(mut der, std.buf.new<u8>())
+            store.push_parsed(Vec<u8> { items: move owned }, cert)
+        } else {
+            store.skipped += 1
+        }
+    }
+    store
+}
+
+/// The two leads of an encapsulation boundary, the dashes that close one, and the one label
+/// read (RFC 7468 §2, §5.1). They are matched byte for byte.
+priv const PEM_BEGIN: str = "-----BEGIN "
+priv const PEM_END: str = "-----END "
+priv const PEM_DASHES: str = "-----"
+priv const PEM_CERTIFICATE: str = "CERTIFICATE"
+
+/// One line of a PEM text: `pem[from..to]` is the line without its ending or the blanks before
+/// it, and `next` is where the line after it starts.
+@derive(Copy)
+priv struct PemLine { priv from: u64, priv to: u64, priv next: u64 }
+
+/// The label of a boundary, as the range of the PEM text between its lead and its dashes.
+@derive(Copy)
+priv struct PemLabel { priv from: u64, priv to: u64 }
+
+/// What broken armor fails with.
+priv fn pem_broken() -> Error { Error.Cert { fault: CertError.BadEncoding, depth: 0 } }
+
+/// The line that starts at `at`. A line ends at CR or LF (RFC 7468 §3), so CRLF reads as a line
+/// and an empty one, and an empty line is nothing to any reader here.
+@inline
+priv fn pem_line(pem: [u8], at: u64) -> PemLine {
+    let eol: u64 = std.bytes.find_byte2(pem, at, pem.len, 0x0a, 0x0d)
+    let to: u64 = eol
+    while to > at && (pem[to - 1] == 0x20 || pem[to - 1] == 0x09) { to = to - 1 }
+    PemLine { from: at, to, next: if eol < pem.len { eol + 1 } else { eol } }
+}
+
+/// The label of `line` when it is a boundary that starts with `lead`, `PEM_BEGIN` or `PEM_END`.
+@inline
+priv fn pem_label(pem: [u8], line: PemLine, lead: [u8]) -> Option<PemLabel> {
+    let from: u64 = line.from + lead.len
+    if line.to < from + PEM_DASHES.len { return .None }
+    let to: u64 = line.to - PEM_DASHES.len
+    if !std.bytes.eq(pem[line.from..from], lead) || !std.bytes.eq(pem[to..line.to], PEM_DASHES) { return .None }
+    Option.Some { value: PemLabel { from, to } }
+}
+
+/// Reads the lines of the block labelled `label` from `at`, the line after its BEGIN, to its END
+/// line, and answers where the text goes on after that. With `keep`, appends what the lines
+/// between hold to `text`, blanks dropped: the block's base64.
+priv fn pem_block(pem: [u8], at: u64, label: PemLabel, keep: bool, mut text: std.bytes.Bytes) -> u64 fails { Error } {
+    let next: u64 = at
+    while next < pem.len {
+        let line: PemLine = pem_line(pem, next)
+        next = line.next
+        if pem_label(pem, line, PEM_END) is .Some(end) {
+            if !std.bytes.eq(pem[label.from..label.to], pem[end.from..end.to]) { fail pem_broken() }
+            return next
+        }
+        if keep && line.from < line.to {
+            let ws: u64 = std.bytes.find_byte2(pem, line.from, line.to, 0x20, 0x09)
+            if ws == line.to {
+                text.push_bytes(pem[line.from..line.to])
+            } else {
+                text.push_bytes(pem[line.from..ws])
+                for i in (ws + 1)..line.to {
+                    if pem[i] != 0x20 && pem[i] != 0x09 { text.push_byte(pem[i]) }
+                }
+            }
+        }
+    }
+    fail pem_broken()
+}
+
+/// Parses one candidate DER root anchor and enforces `ca_only` when set.
+priv fn trust_try_anchor(dv: [u8], ca_only: bool) -> Option<Cert> {
+    let parsed: Option<Cert> = try { Option.Some(Cert.parse_anchor(dv)?) } catch { CertRejected { .. } => Option.None }
+    let .Some(cert) = parsed else { return .None }
+    if ca_only && !trust_cert_is_ca(cert, dv) { return .None }
+    .Some(cert)
+}
+
+/// Populates an empty `store.denied` set in one `O(n log n)` sort + deduplicate pass and folds
+/// `store.fp` once, instead of shift-inserting and rehashing the entire deny set per entry.
+priv fn trust_load_denied(mut store: TrustStore, denied: Vec<Vec<u8>>) requires store.denied.is_empty() {
+    if denied.is_empty() { return }
+    let keys: Vec<[u8; 32]> = Vec.with_capacity(denied.len())
+    for der in denied { keys.push(std.crypto.sha256(der.view_of())) }
+    std.Vec.sort_by<[u8; 32]>(mut keys, |a: [u8; 32], b: [u8; 32]| -> std.Ordering {
+        std.bytes.cmp(a[0..32], b[0..32])
+    })
+    let w: u64 = 0
+    for i in 0..keys.len() {
+        if w == 0 || !std.bytes.eq(keys[w - 1][0..32], keys[i][0..32]) {
+            if w != i { keys[w] = keys[i] }
+            w += 1
+        }
+    }
+    keys.truncate(w)
+    store.denied = move keys
+    store.fp = trust_fold_denied(store.digest, store.denied)
+}
+
+/// Builds a `TrustStore` from a list of DER-encoded root certificates, skipping any entry
+/// `Cert.parse_anchor` refuses and counting it in `skipped` (matching `TrustStore.from_pem`).
+/// With `ca_only`, a root must also be a self-issued CA that may sign certificates (RFC 5280
+/// §4.2.1.3, §4.2.1.9), so a trusted self-signed leaf never becomes an issuing anchor.
+priv fn trust_store_from_ders(ders: Vec<Vec<u8>>, ca_only: bool) -> TrustStore {
+    let store: TrustStore = TrustStore.new()
+    store.anchors.reserve(ders.len())
+    for der in ders {
+        let dv: [u8] = der.view_of()
+        let .Some(cert) = trust_try_anchor(dv, ca_only) else {
+            store.skipped += 1
+            continue
+        }
+        store.push_parsed(std.slice.to_vec(dv), cert)
+    }
+    store
+}
+
+priv fn trust_cert_is_ca(cert: Cert, der: [u8]) -> bool {
+    cert.ca && x509_self_issued(cert, der) && (match cert.key_usage { .Some(ku) => ku.key_cert_sign, .None => true })
+}
+
+/// A store from raw roots: a PEM bundle read as `TrustStore.from_pem` does, or DER certificates
+/// read as `trust_store_from_ders` does, with every certificate in `denied` added to the deny set
+/// (`insert_denied_der`) so OS distrust reaches leaves and intermediates, not only roots.
+pub fn TrustStore.from_source(src: std.sys.RootSource) -> TrustStore fails { Error } {
+    match src {
+        std.sys.RootSource.Pem { bytes } => TrustStore.from_pem(bytes.view_of())?,
+        std.sys.RootSource.Der { certs, ca_only, denied } => {
+            let store: TrustStore = trust_store_from_ders(certs, ca_only)
+            trust_load_denied(mut store, denied)
+            store
+        },
+    }
+}
+
+/// The system's anchors and the certificates the OS distrusts, loaded through the
+/// capability-checked [[std.sys.TlsRoots]] service: OS-agnostic and deterministically fakeable on
+/// every target (including Windows) via `std.sys.TlsRoots.Empty` and
+/// `std.sys.TlsRoots.Test`. Fails `Error.Io` when the underlying trust store cannot be read.
+pub fn TrustStore.system() -> TrustStore needs { std.sys.TlsRoots } fails { Error } {
+    let src: std.sys.RootSource = try {
+        std.sys.TlsRoots.system_roots()?
+    } catch { fault => fail Error.Io { fault } }
+    match src {
+        std.sys.RootSource.Pem { bytes } => TrustStore.from_pem(bytes.view_of())?,
+        std.sys.RootSource.Der { certs, ca_only, denied } => {
+            let store: TrustStore = TrustStore.new()
+            store.anchors.reserve(certs.len())
+            for i in 0..certs.len() {
+                let .Some(cert) = trust_try_anchor(certs[i].view_of(), ca_only) else {
+                    store.skipped += 1
+                    continue
+                }
+                let owned: Vec<u8> = std.mem.replace<Vec<u8>>(mut certs[i], [])
+                store.push_parsed(move owned, cert)
+            }
+            trust_load_denied(mut store, denied)
+            store
+        },
+    }
+}

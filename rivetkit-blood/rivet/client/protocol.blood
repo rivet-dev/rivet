@@ -1,0 +1,248 @@
+/// The JSON messages of the actor protocol, and the bodies of HTTP calls. Payloads stay raw JSON text
+/// until the caller decodes them. Pure functions: any task may call them.
+namespace rivet
+
+// --- Messages to the actor ---
+
+/// The arguments of an action that takes at most one. `null` is none.
+priv fn single_argument(json: str) -> Vec<str> { if json == "null" { [] } else { [json.clone()] } }
+
+/// Each argument goes into the message as it is, so text that is not one value could add arguments or name
+/// another action.
+priv fn check_arguments(action: str, args: Vec<str>) fails { Error } {
+    for i in 0..args.len() {
+        if !is_one_value(args[i]) { fail Error.new("client", "invalid_input", "$action: argument ${i + 1} is not one JSON value") }
+    }
+}
+
+priv fn is_one_value(json: str) -> bool {
+    let rest = std.json.Cursor.new(json)
+    (try rest.skip_value()) is .Ok(_) && rest.at_end()
+}
+
+priv fn json_list(items: Vec<str>) -> str { "[${std.text.join(items, ",")}]" }
+
+/// The body of an action call over HTTP. Each argument is JSON.
+priv fn action_body(args: Vec<str>) -> str { "{\"args\":${json_list(args)}}" }
+
+priv fn action_message(id: u64, action: str, args: Vec<str>) -> str {
+    "{\"body\":{\"tag\":\"ActionRequest\",\"val\":{\"id\":$id,\"name\":${std.json.encode(action)},\"args\":${json_list(args)}}}}"
+}
+
+/// Starts or ends a subscription.
+priv fn subscribe_message(event: str, wanted: bool) -> str {
+    "{\"body\":{\"tag\":\"SubscriptionRequest\",\"val\":{\"eventName\":${std.json.encode(event)},\"subscribe\":$wanted}}}"
+}
+
+// --- Messages from the actor ---
+
+priv enum Incoming {
+    Init { actor_id: str },
+    Reply { id: u64, result: Result<str, Error> },
+    Event { name: str, args: Vec<str> },
+    /// An error that answers no call. Before `Init` it means that the actor refused the connection.
+    Refused { error: Error },
+    Unknown,
+}
+
+priv fn read_message(text: [u8]) -> Incoming fails { std.json.Bad } {
+    let body = std.json.Cursor.new(text).field("body")?
+    let value = body.field("val")?
+    match body.field("tag")?.as_str()? {
+        "Init" => .Init { actor_id: value.str_or("actorId", "")? },
+        "ActionResponse" => .Reply { id: read_id(value.field("id")?)?, result: .Ok(raw_text(value.field("output")?)?) },
+        "Event" => .Event { name: value.field("name")?.as_str()?, args: read_arguments(value.field("args")?)? },
+        "Error" => {
+            let error = read_error(value)?
+            let id = value.opt_field("actionId")?
+            if id is .Some(id) && !(id.kind()? is .Null) { return .Reply { id: read_id(id)?, result: .Err(error) } }
+            .Refused { error }
+        },
+        _ => .Unknown,
+    }
+}
+
+/// JSON clients get call ids as `["$BigInt", "7"]`.
+priv fn read_id(id: std.json.Cursor) -> u64 fails { std.json.Bad } {
+    if id.kind()? is .Number { return id.as_u64()? }
+    std.num.parse_u64(id.index(1)?.as_str()?) ?? 0
+}
+
+/// The arguments an event was sent with: one from most actors, any number from a TypeScript one. What
+/// is not a list is one argument.
+priv fn read_arguments(args: std.json.Cursor) -> Vec<str> fails { std.json.Bad } {
+    if !(args.kind()? is .Array) { return [raw_text(args)?] }
+    let read: Vec<str> = []
+    let items = args
+    while items.next_elem()? is .Some(item) { read.push(raw_text(item)?) }
+    read
+}
+
+priv fn read_error(value: std.json.Cursor) -> Error fails { std.json.Bad } {
+    let metadata = value.opt_field("metadata")?
+    Error {
+        group: value.field("group")?.as_str()?, code: value.field("code")?.as_str()?, message: value.str_or("message", "")?
+        metadata: if metadata is .Some(json) && !(json.kind()? is .Null) { raw_text(json)? } else { "" }
+    }
+}
+
+priv fn raw_text(value: std.json.Cursor) -> str fails { std.json.Bad } { std.text.from_utf8_slice(value.raw()?) ?? "null" }
+
+// --- Values from TypeScript ---
+
+/// Decodes JSON that may come from a TypeScript program. First as it is: a list of texts from a Blood or
+/// Go actor can look like one of TypeScript's pairs, and only TypeScript marks those that do. The pairs
+/// are read as such only if the type does not fit.
+priv fn decode_from_any<T: std.Json>(json: str) -> T fails { std.json.Bad } {
+    let first = try std.json.decode<T>(json)
+    match move first {
+        .Ok(value) => move value,
+        .Err(problem) => {
+            let second = try std.json.decode<T>(plain_json(json))
+            match move second {
+                .Ok(value) => move value,
+                .Err(_) => fail problem,
+            }
+        },
+    }
+}
+
+/// TypeScript actors write what JSON has no form for as a pair, such as `["$BigInt","7"]`. This
+/// turns the pairs into what `std.Json` reads into a Blood type: a big integer into a number, bytes
+/// into a list of numbers, a set into a list, `undefined` into `null`. An array that only looks like
+/// a pair has one more `$` in front, which is taken off.
+priv fn plain_json(json: str) -> str {
+    if !json.contains("[\"$$") { return json.clone() }
+    let value = std.json.Value.parse(json) catch { std.json.Bad { .. } => return json.clone() }
+    let out = ""
+    write_plain(mut out, value)
+    out
+}
+
+priv fn write_plain(mut out: str, value: std.json.Value) {
+    match value {
+        .List(items) => {
+            if items.len() == 2 && items[0] is .Str(tag) && tag.starts_with("$$") {
+                if write_pair(mut out, tag, items[1]) { return }
+            }
+            write_items(mut out, items)
+        },
+        .Object { keys, values } => {
+            out.push("{")
+            for i in 0..keys.len() {
+                if i > 0 { out.push(",") }
+                out.push(std.json.encode(keys[i]))
+                out.push(":")
+                write_plain(mut out, values[i])
+            }
+            out.push("}")
+        },
+        .Str(text) => out.push(std.json.encode(text)),
+        .Number(number) => out.push(number.text),
+        .Bool(yes) => out.push(if yes { "true" } else { "false" }),
+        .Null => out.push("null"),
+    }
+}
+
+priv fn write_items(mut out: str, items: buf<std.json.Value>) {
+    out.push("[")
+    for i in 0..items.len() {
+        if i > 0 { out.push(",") }
+        write_plain(mut out, items[i])
+    }
+    out.push("]")
+}
+
+/// Returns false for a pair it does not know, which then stays as it is.
+priv fn write_pair(mut out: str, tag: str, value: std.json.Value) -> bool {
+    match (tag, value) {
+        ("$$BigInt", .Str(digits)) => {
+            if !is_integer(digits) { return false }
+            out.push(digits)
+        },
+        ("$$Uint8Array", .Str(text)) | ("$$ArrayBuffer", .Str(text)) => {
+            let bytes = std.buf.new<u8>()
+            let decoded = try std.enc.base64_decode(text, std.enc.Base64.Standard, mut bytes)
+            if decoded is .Err(_) { return false }
+            out.push("[")
+            for i in 0..bytes.len() {
+                if i > 0 { out.push(",") }
+                out.push("${bytes[i]}")
+            }
+            out.push("]")
+        },
+        // One by one, because the list itself is never a pair: `["$Set",["$Undefined","x"]]` has two texts.
+        ("$$Set", .List(items)) => write_items(mut out, items),
+        ("$$Undefined", _) => out.push("null"),
+        _ => {
+            if !tag.starts_with("$$$$") { return false }
+            out.push("[")
+            out.push(std.json.encode(tag[1..tag.len()]))
+            out.push(",")
+            write_plain(mut out, value)
+            out.push("]")
+        },
+    }
+    true
+}
+
+priv fn is_integer(text: str) -> bool {
+    let digits = if text.starts_with("-") { text[1..text.len()] } else { text[0..text.len()] }
+    if digits.len() == 0 { return false }
+    for i in 0..digits.len() { if digits.byte(i) < 48 || digits.byte(i) > 57 { return false } }
+    true
+}
+
+// --- HTTP bodies ---
+
+priv fn output_of(body: Vec<u8>) -> str fails { Error } {
+    try { raw_text(std.json.Cursor.new(body).field("output")?)? } catch {
+        std.json.Bad { .. } => fail Error.new("client", "bad_response", "the answer has no output"),
+    }
+}
+
+/// What creates an actor. The input is base64 here. There is no crash policy, because actors always
+/// sleep after a crash.
+priv fn create_body(gateway: Gateway, actor: ActorRef) -> str fails { Error } {
+    let key = if actor.key.is_empty() { "/" } else { join_key(actor.key, "/") }
+    let input = if actor.input == "null" { "" } else { ",\"input\":\"${encode_create_input(actor.input, .Standard)?}\"" }
+    let place = if actor.region_name == "" { "" } else { ",\"datacenter\":${std.json.encode(actor.region_name)}" }
+    "{\"name\":${std.json.encode(actor.name)},\"key\":${std.json.encode(key)},\"pool\":${std.json.encode(pool_of(gateway, actor))}$place$input}"
+}
+
+priv fn created_id(body: Vec<u8>) -> str fails { Error } {
+    try { std.json.Cursor.new(body).field("actor")?.field("actor_id")?.as_str()? } catch { std.json.Bad { .. } => fail bad_list() }
+}
+
+/// The id of the only actor in a list.
+priv fn first_id(body: Vec<u8>) -> str fails { Error } {
+    try {
+        let actors = std.json.Cursor.new(body).field("actors")?
+        let .Some(actor) = actors.next_elem()? else { fail Error.new("actor", "not_found", "there is no actor with this key") }
+        actor.field("actor_id")?.as_str()?
+    } catch {
+        std.json.Bad { .. } => fail bad_list(),
+        other => fail other,
+    }
+}
+
+priv fn bad_list() -> Error { Error.new("client", "bad_response", "the answer names no actor") }
+
+/// The gateway that the endpoint wants its clients to use. What it does not mention stays.
+priv fn advertised_gateway(gateway: Gateway, body: Vec<u8>) -> Gateway fails { std.json.Bad } {
+    let metadata = std.json.Cursor.new(body)
+    Gateway {
+        endpoint: text_or(metadata, "clientEndpoint", gateway.endpoint)?
+        namespace_name: text_or(metadata, "clientNamespace", gateway.namespace_name)?
+        token: text_or(metadata, "clientToken", gateway.token)?
+        ..gateway.clone()
+    }
+}
+
+priv fn text_or(object: std.json.Cursor, name: str, other: str) -> str fails { std.json.Bad } {
+    let value = object.opt_field(name)?
+    if value is .Some(value) && !(value.kind()? is .Null) { value.as_str()? } else { other.clone() }
+}
+
+/// The error in a response body, if it is one.
+priv fn reported_error(body: [u8]) -> Option<Error> { (try read_error(std.json.Cursor.new(body))).ok() }

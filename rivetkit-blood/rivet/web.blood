@@ -1,0 +1,162 @@
+/// Plain HTTP requests and WebSockets, for callers that do not speak Rivet's protocol.
+///
+/// The gateway sends `/gateway/{actor}/request/{path}` to the op marked `@rivet.on_request()` and
+/// `/gateway/{actor}/websocket/{path}` to the one marked `@rivet.on_websocket()`.
+namespace rivet
+
+// --- HTTP ---
+
+/// `uri` is the path and query, such as `/export?format=csv`.
+pub struct Request {
+    pub method: str
+    pub uri: str
+    pub headers: Vec<(str, str)> = []
+    pub body: Vec<u8> = []
+}
+
+pub fn Request.get(uri: str) -> Request { Request { method: "GET", uri: uri.clone() } }
+
+pub fn Request.post(uri: str, body: str) -> Request {
+    Request { method: "POST", uri: uri.clone(), body: bytes_of(body) }
+}
+
+/// The path, without the query.
+pub fn Request.path(request: Request) -> str {
+    let cut = std.text.split_once(request.uri, "?") catch { _ => return request.uri.clone() }
+    cut.before
+}
+
+/// The first header with this name, in any letter case.
+pub fn Request.header(request: Request, name: str) -> Option<str> { find_header(request.headers, name) }
+
+/// The body as text. Bytes that are not UTF-8 are replaced.
+pub fn Request.text(request: Request) -> str { text_of(request.body) }
+
+pub struct Response {
+    pub status: u16
+    pub headers: Vec<(str, str)> = []
+    pub body: Vec<u8> = []
+}
+
+pub fn Response.text(status: u16, body: str) -> Response {
+    Response {
+        status
+        headers: [("content-type", "text/plain; charset=utf-8")]
+        body: bytes_of(body)
+    }
+}
+
+pub fn Response.json<T: std.Json>(status: u16, value: T) -> Response {
+    Response {
+        status
+        headers: [("content-type", "application/json")]
+        body: bytes_of(std.json.encode(value))
+    }
+}
+
+pub fn Response.with_header(move response: Response, name: str, value: str) -> Response {
+    let wanted = std.text.lower(name)
+    // Another cookie is not a new value for the first one.
+    if wanted != "set-cookie" { response.headers.retain({ one => std.text.lower(one.0) != wanted }) }
+    response.headers.push((name.clone(), value.clone()))
+    response
+}
+
+pub fn Response.header(response: Response, name: str) -> Option<str> {
+    find_header(response.headers, name)
+}
+
+// --- Streaming ---
+
+/// A response whose body is sent piece by piece.
+///
+/// ```
+/// let body = rivet.Response.stream(200, [("content-type", "text/plain")])?
+/// for line in lines { body.write_text(line)? }
+/// body.end()
+/// ```
+pub struct Body { priv stream: u64, priv status: u16, priv headers: Vec<(str, str)> }
+
+/// Sends the status and headers now. Use it in the op marked `@rivet.on_request()`, once per request,
+/// and return [[Body.end]].
+pub fn Response.stream(status: u16, headers: Vec<(str, str)>) -> Body needs { Context } fails { Error } {
+    Body { stream: Context.open_stream(status, headers)?, status, headers: headers.clone() }
+}
+
+/// Sends one piece. It returns when Rivet has room for more, so a slow reader slows the writer down.
+/// It fails once the reader has left.
+pub fn Body.write(body: Body, data: Vec<u8>) needs { Context } fails { Error } {
+    Context.write_stream(body.stream, data)?
+}
+
+pub fn Body.write_text(body: Body, text: str) needs { Context } fails { Error } {
+    Context.write_stream(body.stream, bytes_of(text))?
+}
+
+/// What the op returns. The body ends when it does. If the op fails instead, the reader sees the
+/// transfer break off.
+pub fn Body.end(body: Body) -> Response {
+    Response { status: body.status, headers: body.headers.clone() }
+}
+
+pub fn Response.body_text(response: Response) -> str { text_of(response.body) }
+
+// --- WebSockets ---
+
+/// What happens on a WebSocket, in order.
+pub enum SocketEvent {
+    Open { socket: Socket, request: Request }
+    Message { socket: Socket, data: SocketData }
+    Closed { socket: Socket, code: u16, reason: str }
+}
+
+@derive(std.Eq)
+pub enum SocketData {
+    Text(str)
+    Binary(Vec<u8>)
+}
+
+/// One open WebSocket. It closes when the actor sleeps, so do not store its id.
+@derive(std.Eq)
+pub struct Socket { pub id: u64 }
+
+pub fn Socket.send(socket: Socket, text: str) needs { Sockets } fails { Error } {
+    Sockets.send(socket.id, .Text(text.clone()))?
+}
+
+pub fn Socket.send_binary(socket: Socket, data: Vec<u8>) needs { Sockets } fails { Error } {
+    Sockets.send(socket.id, .Binary(data.clone()))?
+}
+
+pub fn Socket.close(socket: Socket, code: u16, reason: str) needs { Sockets } fails { Error } {
+    Sockets.close(socket.id, code, reason)?
+}
+
+/// The actor's open WebSockets.
+pub shareable service Sockets {
+    fn list() -> Vec<Socket>;
+    fn send(id: u64, data: SocketData) fails { Error } {}
+    fn close(id: u64, code: u16, reason: str) fails { Error } {}
+}
+
+// --- Helpers ---
+
+priv fn find_header(headers: Vec<(str, str)>, name: str) -> Option<str> {
+    let wanted = std.text.lower(name)
+    for entry in headers {
+        if std.text.lower(entry.0) == wanted { return .Some(entry.1.clone()) }
+    }
+    .None
+}
+
+priv fn bytes_of(text: str) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_str(text)
+    out.into_vec()
+}
+
+priv fn text_of(bytes: Vec<u8>) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(bytes.view_of())
+    out.into_str_lossy()
+}

@@ -1,0 +1,66 @@
+/// The rules, tested with no database, no clock and no Engine.
+namespace order
+
+// --- Happy path ---
+
+test "an order reaches the customer" {
+    let placed = after([place_event()])?
+    assert placed.order.phase == .AwaitingPayment { pay_by_unix_ms: 31_000 }
+    assert placed.effects == [.ArmPaymentTimer { delay_ms: 30_000 }]
+
+    let sent = after([place_event(), .Pay, .Ship { tracking: "T1" }])?
+    assert sent.order.phase == .InTransit { tracking: "T1" }
+
+    let done = after([place_event(), .Pay, .Ship { tracking: "T1" }, .Deliver])?
+    assert done.order == Order { item: .Some("keyboard"), phase: .Delivered }
+}
+
+// --- Cancelling ---
+
+test "cancelling a paid order refunds it" {
+    let step = after([place_event(), .Pay, .Cancel])?
+    assert step.order.phase == .Cancelled { reason: .ByCustomer }
+    assert step.effects == [.Refund]
+}
+
+test "cancelling an unpaid order refunds nothing" {
+    let step = after([place_event(), .Cancel])?
+    assert step.order.phase == .Cancelled { reason: .ByCustomer }
+    assert step.effects.is_empty()
+}
+
+// --- Refusals ---
+
+test "an unpaid order cannot ship" {
+    let refused = try { after([place_event(), .Ship { tracking: "T1" }])? }
+    assert refused is .Err(NotAllowed { phase: .AwaitingPayment { .. }, event: .Ship { .. } })
+}
+
+test "an order in transit cannot be cancelled" {
+    let refused = try { after([place_event(), .Pay, .Ship { tracking: "T1" }, .Cancel])? }
+    assert refused is .Err(NotAllowed { phase: .InTransit { .. }, event: .Cancel })
+}
+
+// --- Payment timer ---
+
+test "an order nobody pays for expires" {
+    let step = after([place_event(), .PaymentTimer])?
+    assert step.order.phase == .Cancelled { reason: .PaymentExpired }
+}
+
+test "a late payment timer changes nothing" {
+    let step = after([place_event(), .Pay, .PaymentTimer])?
+    assert step.order.phase == .Packing
+    assert step.effects.is_empty()
+}
+
+// --- Helpers ---
+
+priv fn place_event() -> Event { .Place { item: "keyboard" } }
+
+/// Sends events to a new order and returns the last step.
+priv fn after(events: Vec<Event>) -> Step fails { NotAllowed } {
+    let step = Step { order: Order { item: .None, phase: .NotPlaced }, effects: [] }
+    for event in events { step = transition(step.order, event, 1_000)? }
+    step
+}

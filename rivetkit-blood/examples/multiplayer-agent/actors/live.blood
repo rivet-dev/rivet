@@ -1,0 +1,121 @@
+/// The agent's implementation: one actor and one SQLite database per conversation.
+namespace multiplayer_agent
+
+const MAX_MODEL_CALLS: u64 = 10
+
+const INSTRUCTIONS: str = """
+    You are the support agent for a small demo shop. Several people may share the conversation:
+    each message starts with its sender's name. Do not start yours with a name. You can place,
+    look up and cancel orders with your tools. Answer in one or two short sentences. When a tool
+    says something is not allowed, explain why in plain words and say what the customer can do
+    instead.
+    """
+
+// --- Actor Implementation ---
+
+pub layer AgentLive: Agent needs { llm.Llm, tools.OrderTools, rivet.Sql, rivet.Events } {
+    // The loop runs inside the actor, and every turn is saved before the next step starts.
+    fn send_message(input: SendMessage) -> Reply fails { llm.LlmUnavailable, rivet.Error } {
+        close_interrupted_turn()?
+        insert("user", llm.text_content("${input.sender}: ${input.text}"))?
+
+        for _ in 0..MAX_MODEL_CALLS {
+            // Ask the model
+            let answer = llm.Llm.ask(INSTRUCTIONS, tools.OrderTools.all(), conversation()?)?
+            if answer.stop_reason == "refusal" { return notice("I can't help with that.")? }
+            insert("assistant", answer.content)?
+
+            // Done, unless it wants to use tools
+            if answer.stop_reason != "tool_use" {
+                return Reply { text: llm.text_of(answer.content)? }
+            }
+
+            // Run the tools and show it the results
+            insert("user", tools.run_all(answer.content)?)?
+        }
+
+        notice("I stopped after $MAX_MODEL_CALLS steps without finishing. Please ask again.")?
+    }
+
+    fn get_history() -> Vec<Entry> fails { rivet.Error } {
+        [row.entry()? for row in turns()?]
+    }
+}
+
+// --- Helpers ---
+
+/// Tools that were running when the program died never reported back. Tell the model so.
+priv fn close_interrupted_turn() needs { rivet.Sql, rivet.Events } fails { rivet.Error } {
+    let last: Vec<Row> = rivet.sql"""
+        SELECT id, role, content FROM turns ORDER BY id DESC LIMIT 1
+        """.all()?
+
+    for row in last {
+        if row.role == "assistant" { insert("user", tools.interrupted(row.content)?)? }
+    }
+}
+
+/// A reply that is shown but not saved.
+priv fn notice(text: str) -> Reply needs { rivet.Events } fails { rivet.Error } {
+    let reply = Reply { text: text.clone() }
+    rivet.Events.broadcast(reply)?
+    reply
+}
+
+// --- Storage ---
+
+/// `content` is the exact JSON the API sent or will receive.
+@derive(std.Json)
+pub struct Row {
+    pub id: u64
+    pub role: str
+    pub content: str
+}
+
+priv fn Row.entry(row: Row) -> Entry fails { rivet.Error } {
+    Entry { id: row.id, role: row.role.clone(), blocks: llm.visible(row.content)? }
+}
+
+priv fn insert(role: str, content: str)
+    needs { rivet.Sql, rivet.Events }
+    fails { rivet.Error }
+{
+    // The API rejects an empty turn in a history.
+    if content == "[]" { return }
+
+    // Each turn is saved in the actor's SQLite database: https://rivet.dev/docs/actors/sqlite
+    let row: Row = rivet.sql"""
+        INSERT INTO turns (role, content) VALUES ($role, $content)
+        RETURNING id, role, content
+        """.one()?
+    // Send the new turn to everyone in the conversation: https://rivet.dev/docs/actors/events
+    rivet.Events.broadcast(row.entry()?)?
+}
+
+priv fn turns() -> Vec<Row> needs { rivet.Sql } fails { rivet.Error } {
+    rivet.sql"SELECT id, role, content FROM turns ORDER BY id".all()?
+}
+
+priv fn conversation() -> Vec<llm.Turn> needs { rivet.Sql } fails { rivet.Error } {
+    [llm.Turn { role: row.role.clone(), content: row.content.clone() } for row in turns()?]
+}
+
+// --- Settings ---
+
+pub fn config() -> rivet.Config {
+    rivet.Config {
+        // A model loop can take minutes. The default action timeout is 60 seconds.
+        action_timeout_ms: 300_000
+        // Two people can write at once. The model answers one message before it reads the next.
+        one_at_a_time: true
+        migrations: [
+            rivet.sql"""
+            CREATE TABLE IF NOT EXISTS turns (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                role TEXT NOT NULL,
+                content TEXT NOT NULL
+            )
+            """,
+        ]
+    }
+}

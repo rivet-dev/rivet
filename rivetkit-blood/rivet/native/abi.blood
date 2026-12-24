@@ -1,0 +1,289 @@
+/// Calls into `host.c`, which holds the Rivet library. Private to this package.
+///
+/// `request` starts an operation and blocks this thread until its result is there. It works on the
+/// event that the thread handles, between `begin_event` and `Abi.finish()`. The top of `host.c`
+/// describes the threads, the order of events, and who answers and releases what.
+namespace rivet
+
+priv shareable extern service Abi {
+    fn call(op: u32, target: u64, token: u64, args: [u8]) = "rivet_blood_call";
+    fn token() -> u64 = "rivet_blood_token";
+    fn wait(token: u64, mut meta: [u64]) = "rivet_blood_wait";
+    fn wake_fd() -> i32 = "rivet_blood_wake_fd";
+    fn next(news: bool) -> u64 = "rivet_blood_next";
+    fn begin(event: u64, mut meta: [u64]) = "rivet_blood_begin";
+    fn take(mut out: [u8]) = "rivet_blood_take";
+    fn reply(kind: u32, args: [u8]) = "rivet_blood_reply";
+    fn finish() = "rivet_blood_finish";
+    fn call_lines() -> bool = "rivet_blood_call_lines";
+    fn current_actor() -> u64 = "rivet_blood_current_actor";
+    fn current_call() -> u64 = "rivet_blood_current_call";
+    fn cancelled() -> bool = "rivet_blood_cancelled";
+    fn server() -> u64 = "rivet_blood_server";
+    fn stop(server: u64) = "rivet_blood_stop";
+    fn drive(server: u64) -> bool = "rivet_blood_drive";
+    fn give_up() -> bool = "rivet_blood_give_up";
+    fn close() -> i32 = "rivet_blood_close";
+}
+
+// --- Calls ---
+
+/// The `OP_*` codes of `host.c`.
+@derive(Copy, Eq)
+priv enum Op {
+    Open
+    Register
+    Serve
+    Metrics
+    ActiveActors
+    Variable
+    Sql
+    TxSql
+    TxBegin
+    TxCommit
+    TxRollback
+    TxRelease
+    Script
+    TxScript
+    Broadcast
+    ConnList
+    ConnParams
+    ConnSend
+    ConnDisconnect
+    ScheduleAfter
+    ScheduleAt
+    ScheduleCancel
+    ScheduleList
+    CronSet
+    CronEvery
+    CronDelete
+    CronList
+    ScheduleGet
+    CronGet
+    CronHistory
+    Sleep
+    Destroy
+    KeepAwake
+    AllowSleep
+    ClientConfig
+    Background
+    Crash
+    WsSend
+    WsClose
+    WsReceive
+    WsRelease
+    StreamOpen
+    StreamWrite
+    StreamEnd
+    StreamFail
+    StreamRelease
+}
+
+priv fn Op.code(op: Op) -> u32 {
+    match op {
+        .Open => 1,
+        .Register => 2,
+        .Serve => 3,
+        .Metrics => 4,
+        .ActiveActors => 5,
+        .Variable => 6,
+        .Sql => 10,
+        .TxSql => 11,
+        .TxBegin => 12,
+        .TxCommit => 13,
+        .TxRollback => 14,
+        .TxRelease => 15,
+        .Script => 16,
+        .TxScript => 17,
+        .Broadcast => 20,
+        .ConnList => 21,
+        .ConnParams => 22,
+        .ConnSend => 23,
+        .ConnDisconnect => 24,
+        .ScheduleAfter => 30,
+        .ScheduleAt => 31,
+        .ScheduleCancel => 32,
+        .ScheduleList => 33,
+        .CronSet => 34,
+        .CronEvery => 35,
+        .CronDelete => 36,
+        .CronList => 37,
+        .ScheduleGet => 38,
+        .CronGet => 39,
+        .CronHistory => 40,
+        .Sleep => 50,
+        .Destroy => 51,
+        .KeepAwake => 52,
+        .AllowSleep => 53,
+        .ClientConfig => 54,
+        .Background => 55,
+        .Crash => 56,
+        .WsSend => 60,
+        .WsClose => 61,
+        .WsReceive => 62,
+        .WsRelease => 63,
+        .StreamOpen => 70,
+        .StreamWrite => 71,
+        .StreamEnd => 72,
+        .StreamFail => 73,
+        .StreamRelease => 74,
+    }
+}
+
+/// Runs `op` for the actor whose event this thread handles, and waits for the result.
+priv fn request(op: Op, args: Vec<Field>) -> Fields needs { Abi } fails { Error } {
+    request_on(0, op, args)?
+}
+
+/// Runs `op` on a transaction, a socket, a stream or a hold.
+priv fn request_on(target: u64, op: Op, args: Vec<Field>) -> Fields needs { Abi } fails { Error } {
+    let token = Abi.token()
+    Abi.call(op.code(), target, token, encode_fields(args))
+    let meta: [u64; 3] = [0; 3]
+    Abi.wait(token, mut meta)
+    let frame = take_frame(meta)
+    if frame.failed { fail error_of(mut frame.fields) }
+    let Frame { fields, .. } = move frame
+    fields
+}
+
+// --- Events ---
+
+@derive(Copy, Eq)
+priv enum Kind {
+    Start
+    Migrate
+    Create
+    Wake
+    Action
+    Request
+    SocketOpen
+    BeforeConnect
+    Connect
+    Disconnect
+    Subscribe
+    Sleep
+    Destroy
+    Ended
+    Registry
+    Socket
+    Background
+    Log
+    Unknown
+}
+
+/// The event kinds of `rivetkit.h`. The ones from 100 are made in `host.c`.
+priv fn Kind.from_code(code: u64) -> Kind {
+    match code {
+        1 => .Start,
+        2 => .Migrate,
+        4 => .Create,
+        6 => .Wake,
+        9 => .Action,
+        11 => .Request,
+        13 => .SocketOpen,
+        14 => .BeforeConnect,
+        16 => .Connect,
+        17 => .Disconnect,
+        18 => .Subscribe,
+        22 => .Sleep,
+        23 => .Destroy,
+        25 => .Ended,
+        28 => .Registry,
+        100 => .Socket,
+        101 => .Background,
+        102 => .Log,
+        _ => .Unknown,
+    }
+}
+
+/// The callback bit of a hook, by Rivet's name for it. Every actor has actions, and migrations run
+/// for each start.
+priv fn callback_bit(hook: str) -> u64 {
+    match hook {
+        "onMigrate" => 1 << 0,
+        "onCreate" => 1 << 2,
+        "onWake" => 1 << 4,
+        "onAction" => 1 << 7,
+        "onRequest" => 1 << 9,
+        "onWebsocket" => 1 << 11,
+        "onBeforeConnect" => 1 << 12,
+        "onConnect" => 1 << 14,
+        "onDisconnect" => 1 << 15,
+        "onSubscribe" => 1 << 16,
+        "onSleep" => 1 << 20,
+        "onDestroy" => 1 << 21,
+        _ => 0,
+    }
+}
+
+/// An event, or the result of a call.
+priv struct Frame {
+    kind: Kind
+    failed: bool
+    fields: Fields
+}
+
+priv fn take_frame(meta: [u64; 3]) -> Frame needs { Abi } {
+    let bytes: Vec<u8> = []
+    bytes.resize_u8(meta[2], 0)
+    Abi.take(mut bytes)
+    Frame {
+        kind: Kind.from_code(meta[0])
+        failed: meta[1] != 0
+        fields: Fields { bytes, at: 0 }
+    }
+}
+
+/// Makes this thread the one that handles `event`, until `Abi.finish()`.
+priv fn begin_event(event: u64) -> Frame needs { Abi } {
+    let meta: [u64; 3] = [0; 3]
+    Abi.begin(event, mut meta)
+    take_frame(meta)
+}
+
+/// What an event is answered with. Rivet gets it once.
+priv enum Answer {
+    Done
+    Output(Vec<u8>)
+    Http(Response)
+    Failed(Error)
+}
+
+priv fn send_answer(answer: Answer) needs { Abi } {
+    match answer {
+        .Done => Abi.reply(0, []),
+        .Output(bytes) => Abi.reply(1, encode_fields([.Bytes(bytes.clone())])),
+        .Http(response) => {
+            let fields = head_fields(response.status, response.headers)
+            fields.push(.Bytes(response.body.clone()))
+            Abi.reply(2, encode_fields(fields))
+        },
+        .Failed(error) => Abi.reply(3, encode_fields([
+            .Text(error.group.clone()), .Text(error.code.clone()), .Text(error.message.clone()),
+            .Text(error.metadata.clone()),
+        ])),
+    }
+}
+
+/// Rivet keeps one value for each header name. A second one must not disappear without a word.
+priv fn check_headers(headers: Vec<(str, str)>) fails { Error } {
+    let names: std.Map<str, bool> = std.Map.new<str, bool>()
+    for header in headers {
+        let name = std.text.lower(header.0)
+        if names.get_view(name) is .Some(_) {
+            fail Error.new("http", "repeated_header", "the response has two `$name` headers, and Rivet can send only one")
+        }
+        names.insert(name, true)
+    }
+}
+
+/// The status and headers of an HTTP response.
+priv fn head_fields(status: u16, headers: Vec<(str, str)>) -> Vec<Field> {
+    let fields: Vec<Field> = [.Num(status.to_u64()), .Num(headers.len())]
+    for header in headers {
+        fields.push(.Text(header.0.clone()))
+        fields.push(.Text(header.1.clone()))
+    }
+    fields
+}

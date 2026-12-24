@@ -1,0 +1,551 @@
+/// An actor that uses every feature of the SDK, for `e2e.client` to check against a real Engine.
+namespace e2e
+
+// --- Types ---
+
+@derive(std.Json)
+pub struct Setup { pub label: str }
+
+@derive(std.Json)
+pub struct Visitor { pub name: str }
+
+@derive(std.Json)
+pub struct Text { pub text: str }
+
+@derive(std.Json)
+pub struct Number { pub value: i64 }
+
+/// Two halves of a number above 2^63.
+@derive(std.Json)
+pub struct Whole { pub start: u64, pub add: u64 }
+
+@derive(std.Json)
+pub struct Bytes { pub data: Vec<u8> }
+
+@derive(std.Json)
+pub struct Planned { pub one_time: Vec<str>, pub repeating: Vec<str> }
+
+@derive(std.Json, std.Eq)
+pub struct Position { pub x: i64, pub y: i64 }
+
+@derive(std.Json)
+pub struct Pause { pub ms: i64 }
+
+@derive(std.Json)
+pub struct Span { pub from_ms: i64, pub to_ms: i64 }
+
+@derive(rivet.Failure)
+@rivet.Failure(message: "{name} is banned")
+pub struct Banned { pub name: str }
+
+@derive(rivet.Failure)
+@rivet.Failure(message: "only {left} of {item} left")
+pub struct SoldOut { pub item: str, pub left: u64, pub refill: bool }
+
+/// Each kind of column value.
+@derive(std.Json, std.Eq)
+pub struct Row {
+    pub yes: bool, pub no: bool, pub unknown: Option<bool>, pub maybe: Option<bool>
+    pub small: i32, pub large: u32, pub half: f32, pub whole: i64, pub real: f64, pub text: str, pub data: Vec<u8>
+}
+
+@derive(rivet.Failure)
+@rivet.Failure(message: "stopped half way")
+pub struct HalfWay {}
+
+// --- Events ---
+
+@derive(std.Json, rivet.Event)
+pub struct Said { pub text: str }
+
+@derive(std.Json, rivet.Event)
+pub struct Counted { pub value: i64 }
+
+// --- Actor Definition ---
+
+@derive(rivet.Actor)
+pub shareable service Probe {
+    @rivet.on_create()
+    fn setup(input: Option<Setup>) fails { rivet.Error };
+    @rivet.on_wake()
+    fn woke() fails { rivet.Error };
+    @rivet.on_sleep()
+    fn sleeping() fails { rivet.Error };
+    @rivet.on_destroy()
+    fn destroyed() fails { rivet.Error };
+    @rivet.on_before_connect()
+    fn authorize(visitor: Option<Visitor>) fails { Banned, rivet.Error };
+    @rivet.on_connect()
+    fn joined(visitor: Option<Visitor>) fails { rivet.Error };
+    @rivet.on_disconnect()
+    fn left() fails { rivet.Error };
+    @rivet.on_subscribe()
+    fn may_listen(event: str) fails { rivet.Error };
+    @rivet.on_request()
+    fn serve(request: rivet.Request) -> rivet.Response fails { rivet.Error };
+    @rivet.on_websocket()
+    fn socket(event: rivet.SocketEvent) fails { rivet.Error };
+
+    fn info() -> rivet.Info fails { rivet.Error };
+    fn log() -> Vec<str> fails { rivet.Error };
+    fn whoami() -> str fails { rivet.Error };
+    fn say(input: Text) fails { rivet.Error };
+    fn count(input: Number) fails { rivet.Error };
+    fn whisper(input: Text) fails { rivet.Error };
+    fn emit_pair() fails { rivet.Error };
+    fn fail_with_details() fails { rivet.Error };
+    fn buy(input: Text) fails { SoldOut };
+    fn kick() fails { rivet.Error };
+    fn kick_others() fails { rivet.Error };
+    fn kick_all() fails { rivet.Error };
+
+    fn nap(input: Pause) -> Span fails { rivet.Error };
+    fn ask_self() -> str fails { rivet.Error };
+    fn ask_back(input: Text) -> str fails { rivet.Error };
+    fn answer_back(input: Text) -> str fails { rivet.Error };
+    fn hold_transaction(input: Pause) fails { HalfWay, rivet.Error };
+    fn remember(input: Text) fails { rivet.Error };
+    fn add_slowly() fails { rivet.Error };
+    fn total() -> i64 fails { rivet.Error };
+
+    fn wait_for_cancel() fails { rivet.Error };
+    fn cancellations() -> Vec<str> fails { rivet.Error };
+    fn start_work(input: Pause) fails { rivet.Error };
+    @rivet.internal()
+    fn work(input: Pause) fails { rivet.Error };
+
+    fn write_both(input: Text) fails { HalfWay, rivet.Error };
+    fn schedule_in_transaction() fails { rivet.Error };
+    fn store_bytes(input: Bytes) -> Bytes fails { rivet.Error };
+    fn spell(words: Vec<str>) -> str fails { rivet.Error };
+
+    fn store_number(input: Whole) fails { rivet.Error };
+    fn write_and_count() -> Vec<str> fails { rivet.Error };
+    fn run_script() -> Vec<str> fails { rivet.Error };
+    fn round_trip() -> Vec<Row> fails { rivet.Error };
+    fn hurry(input: Pause) fails { rivet.Error };
+
+    fn plan() -> Planned fails { rivet.Error };
+    fn unplan() -> Planned fails { rivet.Error };
+    fn tick_soon() fails { rivet.Error };
+    fn tick_at_time(input: Pause) fails { rivet.Error };
+    fn describe_plans() -> Vec<str> fails { rivet.Error };
+    fn past_ticks() -> Vec<str> fails { rivet.Error };
+    @rivet.internal()
+    fn tick() fails { rivet.Error };
+
+    fn move_to(x: i64, y: i64) -> Position fails { rivet.Error };
+    fn mark(name: str, at: Position, loud: Option<bool>) fails { rivet.Error };
+    fn mark_soon() -> str fails { rivet.Error };
+    fn mark_elsewhere(client: str, later: i64) -> Position fails { rivet.Error };
+    fn kept_runs() -> Vec<str> fails { rivet.Error };
+    fn keep_too_many() fails { rivet.Error };
+
+    fn is_new() -> bool fails { rivet.Error };
+    fn engine() -> str fails { rivet.Error };
+    fn crash(input: Text) fails { rivet.Error };
+    fn stay_awake() -> u64 fails { rivet.Error };
+    fn let_sleep(hold: u64) fails { rivet.Error };
+    fn sleep_now() fails { rivet.Error };
+    fn destroy() fails { rivet.Error };
+}
+
+// --- Actor Implementation ---
+
+pub layer ProbeLive: Probe needs { rivet.Services } {
+    // What cancelled calls saw. They can no longer write to the database.
+    let cancelled: std.sync.Shared<std.sync.Mutex<Vec<str>>> = std.sync.Shared.new_mutex<Vec<str>>([])
+
+    fn setup(input: Option<Setup>) fails { rivet.Error } {
+        note("create ${if input is .Some(setup) { setup.label.clone() } else { "none" }}")?
+    }
+    fn woke() fails { rivet.Error } { note("wake")? }
+    fn sleeping() fails { rivet.Error } { note("sleep")? }
+    /// This actor's own data is about to go, so another actor keeps the record.
+    fn destroyed() fails { rivet.Error } {
+        let key = own_key()?
+        Probe.at("$key-witness").remember(Text { text: "$key ended after ${lines()?.len()} lines" })?
+    }
+
+    fn authorize(visitor: Option<Visitor>) fails { Banned, rivet.Error } {
+        if visitor is .Some(one) && one.name == "mallory" { fail Banned { name: one.name.clone() } }
+        if sent_header("origin") is .Some(origin) && origin == "https://evil.example" { fail rivet.Error.user("wrong_origin", "not from $origin") }
+    }
+    fn joined(visitor: Option<Visitor>) fails { rivet.Error } {
+        if visitor is .Some(one) { note("connect ${one.name}")? }
+        if sent_header("cookie") is .Some(cookie) { note("connect with $cookie")? }
+    }
+    fn left() fails { rivet.Error } {
+        if caller()? is .Some(one) { note("disconnect ${one.name}")? }
+    }
+
+    fn may_listen(event: str) fails { rivet.Error } {
+        if event == "counted" && caller_name()? == "guest" { fail rivet.Error.user("not_allowed", "guests cannot listen to $event") }
+    }
+
+    fn serve(request: rivet.Request) -> rivet.Response fails { rivet.Error } {
+        match request.path() {
+            "/stream" => {
+                let body = rivet.Response.stream(200, [("content-type", "text/plain"), ("x-probe", "stream")])?
+                for i in 1..6 {
+                    body.write_text("chunk $i\n")?
+                    std.time.sleep(std.time.millis(200))
+                }
+                body.end()
+            },
+            "/no-status" => rivet.Response { status: 0 },
+            "/bad-header" => rivet.Response.text(200, "").with_header("x-name", "a\nb"),
+            "/bad-stream" => rivet.Response.stream(200, [("x-name", "a\nb")])?.end(),
+            "/cookies" => rivet.Response.text(200, "").with_header("set-cookie", "a=1").with_header("set-cookie", "b=2"),
+            "/broken" => {
+                let body = rivet.Response.stream(200, [])?
+                body.write_text("half")?
+                fail rivet.Error.user("broken", "the rest is missing")
+            },
+            "/large" => {
+                let started = rivet.now_ms()
+                let body = rivet.Response.stream(200, [])?
+                let chunk: Vec<u8> = []
+                chunk.resize_u8(65_536, 120)
+                for _ in 0..1_600 { body.write(chunk)? }
+                note("large took ${rivet.now_ms() - started}")?
+                body.end()
+            },
+            "/watched" => {
+                let body = rivet.Response.stream(200, [])?
+                body.write_text("one piece")?
+                let code = until_cancelled()?
+                cancelled.with_mutex(|mut all: Vec<str>| { all.push("/watched $code") })
+                body.end()
+            },
+            "/wait" => {
+                let code = until_cancelled()?
+                cancelled.with_mutex(|mut all: Vec<str>| { all.push("/wait $code") })
+                rivet.Response.text(200, code)
+            },
+            "/echo" => rivet.Response.text(201, "${request.method} ${request.uri} ${request.body.len()} ${request.header("X-Test") ?? "-"}")
+                .with_header("x-probe", "yes"),
+            "/log" => rivet.Response.json(200, lines()?),
+            _ => rivet.Response.text(404, "nothing here"),
+        }
+    }
+    fn socket(event: rivet.SocketEvent) fails { rivet.Error } {
+        match event {
+            .Open { socket, request } => {
+                socket.send(if request.path() == "/echo-request" { opening(request) } else { "hello ${request.path()}" })?
+            },
+            .Message { socket, data } => match data {
+                .Text(text) => {
+                    if text == "who" { socket.send("you are ${caller_name()?}")? }
+                    else if text == "bye" { socket.close(4_000, "you said bye")? }
+                    else { for one in rivet.Sockets.list() { one.send("all: $text")? } }
+                },
+                .Binary(bytes) => socket.send_binary(bytes)?,
+            },
+            .Closed { code, .. } => {
+                note("socket closed $code")?
+                if caller()? is .Some(one) { note("socket of ${one.name} closed")? }
+            },
+        }
+    }
+
+    fn info() -> rivet.Info fails { rivet.Error } { rivet.Context.info()? }
+    fn log() -> Vec<str> fails { rivet.Error } { lines()? }
+    fn whoami() -> str fails { rivet.Error } { caller_name()? }
+    fn say(input: Text) fails { rivet.Error } { rivet.Events.broadcast(Said { text: input.text.clone() })? }
+    fn count(input: Number) fails { rivet.Error } { rivet.Events.broadcast(Counted { value: input.value })? }
+    fn whisper(input: Text) fails { rivet.Error } {
+        if rivet.Connections.current()? is .Some(conn) { conn.send(Said { text: input.text.clone() })? }
+    }
+    fn emit_pair() fails { rivet.Error } { rivet.Events.send_args("pair", ["1", "\"two\""])? }
+    fn fail_with_details() fails { rivet.Error } {
+        fail rivet.Error.user("out_of_stock", "nothing left").with_metadata("{\"item\":\"coffee\",\"left\":0}")
+    }
+    fn buy(input: Text) fails { SoldOut } { fail SoldOut { item: input.text.clone(), left: 2, refill: true } }
+    fn kick() fails { rivet.Error } {
+        for conn in rivet.Connections.list()? {
+            if (try conn.params<Visitor>()).ok() is .Some(one) && one.name == "bob" { conn.disconnect("kicked")? }
+        }
+    }
+    fn kick_others() fails { rivet.Error } { rivet.Connections.disconnect_others("only one may stay")? }
+    fn kick_all() fails { rivet.Error } { rivet.Connections.disconnect_all("closing time")? }
+
+    fn nap(input: Pause) -> Span fails { rivet.Error } {
+        let from_ms = rivet.now_ms()
+        std.time.sleep(std.time.millis(input.ms))
+        Span { from_ms, to_ms: rivet.now_ms() }
+    }
+    fn ask_self() -> str fails { rivet.Error } { Probe.at(own_key()?).whoami()? }
+    fn ask_back(input: Text) -> str fails { rivet.Error } {
+        Probe.at(input.text).answer_back(Text { text: own_key()? })?
+    }
+    fn answer_back(input: Text) -> str fails { rivet.Error } { Probe.at(input.text).whoami()? }
+    fn hold_transaction(input: Pause) fails { HalfWay, rivet.Error } {
+        rivet.transaction() {
+            note("inside")?
+            std.time.sleep(std.time.millis(input.ms))
+            fail HalfWay {}
+        }?
+    }
+    fn remember(input: Text) fails { rivet.Error } { note(input.text)? }
+
+    /// Reads, waits and writes: two of these must not run between each other's statements.
+    fn add_slowly() fails { rivet.Error } {
+        rivet.transaction() {
+            let total = read_total()?
+            std.time.sleep(std.time.millis(20))
+            rivet.sql"INSERT OR REPLACE INTO totals (id, value) VALUES (1, ${total + 1})".exec()?
+        }?
+    }
+    fn total() -> i64 fails { rivet.Error } { read_total()? }
+
+    fn wait_for_cancel() fails { rivet.Error } {
+        let code = until_cancelled()?
+        cancelled.with_mutex(|mut all: Vec<str>| { all.push("action $code") })
+    }
+    fn cancellations() -> Vec<str> fails { rivet.Error } {
+        cancelled.with_mutex(|mut all: Vec<str>| -> Vec<str> { all.clone() })
+    }
+    fn start_work(input: Pause) fails { rivet.Error } { let _ = Probe.background().work(Pause { ms: input.ms })? }
+    fn work(input: Pause) fails { rivet.Error } {
+        std.time.sleep(std.time.millis(input.ms))
+        note("worked")?
+    }
+
+    fn write_both(input: Text) fails { HalfWay, rivet.Error } {
+        rivet.transaction() {
+            note("first ${input.text}")?
+            if input.text == "fail" { fail HalfWay {} }
+            note("second ${input.text}")?
+        }?
+    }
+    fn schedule_in_transaction() fails { rivet.Error } {
+        let _ = rivet.transaction() { Probe.after(1_000).tick()? }?
+    }
+    fn store_bytes(input: Bytes) -> Bytes fails { rivet.Error } {
+        rivet.sql"INSERT INTO blobs (data) VALUES (${input.data}) RETURNING data".one()?
+    }
+
+    fn store_number(input: Whole) fails { rivet.Error } {
+        rivet.sql"INSERT OR REPLACE INTO totals (id, value) VALUES (2, ${input.start + input.add})".exec()?
+    }
+
+    fn write_and_count() -> Vec<str> fails { rivet.Error } {
+        let first = rivet.sql"INSERT INTO notes (text) VALUES ('a')".write()?
+        let more = rivet.sql"INSERT INTO notes (text) VALUES ('b'), ('c')".write()?
+        let changed = rivet.sql"UPDATE notes SET text = 'x' WHERE id > ${first.last_id}".write()?
+        let none = rivet.sql"DELETE FROM notes WHERE text = ${"nothing"}".write()?
+        ["${first.rows} ${first.last_id ?? 0}", "${more.rows} ${more.last_id ?? 0}", "${changed.rows}", "${none.rows}"]
+    }
+    fn run_script() -> Vec<str> fails { rivet.Error } {
+        rivet.sql"INSERT INTO log (text) VALUES ('one; not two'); INSERT INTO log (text) VALUES ('three');".script()?
+        let undone = try {
+            rivet.transaction() {
+                rivet.sql"INSERT INTO log (text) VALUES ('undone'); INSERT INTO nowhere (text) VALUES ('x');".script()?
+            }?
+            "saved"
+        } catch { rivet.Error { .. } => "undone" }
+        let refused = try {
+            rivet.sql"SELECT ${"a"}; SELECT 2".script()?
+            "ran"
+        } catch { rivet.Error { code, .. } => code }
+        let all = lines()?
+        all.push(undone)
+        all.push(refused)
+        all
+    }
+    fn round_trip() -> Vec<Row> fails { rivet.Error } {
+        let row = sample_row()
+        for _ in 0..2 {
+            rivet.sql"INSERT INTO kinds VALUES (${row.yes}, ${row.no}, ${row.unknown}, ${row.maybe}, ${row.small}, ${row.large}, ${row.half}, ${row.whole}, ${row.real}, ${row.text}, ${row.data})".exec()?
+        }
+        rivet.sql"SELECT * FROM kinds".all()?
+    }
+    fn hurry(input: Pause) fails { rivet.Error } {
+        rivet.transaction_within(300) {
+            note("too slow")?
+            std.time.sleep(std.time.millis(input.ms))
+            note("much too slow")?
+        }?
+    }
+
+    fn plan() -> Planned fails { rivet.Error } {
+        let _ = Probe.after(3_600_000).tick()?
+        let _ = Probe.at_time(rivet.now_ms() + 7_200_000).tick()?
+        let _ = Probe.every("often", 5_000).tick()?
+        let _ = Probe.cron("daily", "0 9 * * *", "America/Los_Angeles").tick()?
+        planned()?
+    }
+    fn unplan() -> Planned fails { rivet.Error } {
+        for call in rivet.Schedule.list()? { let _ = rivet.Schedule.cancel(call.id)? }
+        for job in rivet.Schedule.repeating()? { let _ = rivet.Schedule.stop(job.name)? }
+        planned()?
+    }
+    fn tick_soon() fails { rivet.Error } { let _ = Probe.after(500).tick()? }
+    fn tick_at_time(input: Pause) fails { rivet.Error } { let _ = Probe.at_time(rivet.now_ms() + input.ms).tick()? }
+    fn describe_plans() -> Vec<str> fails { rivet.Error } {
+        let id = Probe.after(3_600_000).remember(Text { text: "later" })?
+        let _ = Probe.cron("yearly", "0 9 1 1 *", "Asia/Tokyo").remember(Text { text: "new year" })?
+        let told: Vec<str> = []
+        if rivet.Schedule.find(id)? is .Some(call) { told.push("${call.action} ${call.input<Text>()?.text}") }
+        if rivet.Schedule.find_repeating("yearly")? is .Some(call) {
+            let runs = if call.last_run_at is .Some(_) { "ran" } else { "never ran" }
+            told.push("${call.action} ${call.input<Text>()?.text} ${call.timezone} $runs")
+        }
+        if rivet.Schedule.find("nobody")?.is_none() && rivet.Schedule.find_repeating("nobody")?.is_none() { told.push("nobody") }
+        let _ = rivet.Schedule.cancel(id)?
+        let _ = rivet.Schedule.stop("yearly")?
+        told
+    }
+    fn past_ticks() -> Vec<str> fails { rivet.Error } {
+        let told: Vec<str> = []
+        for run in rivet.Schedule.history("often", 0)? {
+            if run.ended_at is .Some(ended) && ended >= run.started_at && run.started_at >= run.planned_at { told.push("${run.action} ${run.result}") }
+        }
+        // More than Rivet returns at once.
+        if rivet.Schedule.history("often", 1_000_000)?.len() < told.len() { told.push("history is short") }
+        if rivet.Schedule.find_repeating("often")? is .Some(call) && call.last_run_at is .Some(_) { told.push("ran before") }
+        told
+    }
+    fn tick() fails { rivet.Error } {
+        note("tick by ${caller_name()?}")?
+        rivet.Events.broadcast(Said { text: "tick" })?
+    }
+
+    fn is_new() -> bool fails { rivet.Error } { rivet.Context.is_new() }
+    fn engine() -> str fails { rivet.Error } {
+        let engine = rivet.Context.engine()?
+        "${engine.namespace_name} ${engine.pool} ${engine.token}"
+    }
+    fn crash(input: Text) fails { rivet.Error } { rivet.Context.stop_with_error(input.text)? }
+    fn move_to(x: i64, y: i64) -> Position fails { rivet.Error } { Position { x, y } }
+    fn spell(words: Vec<str>) -> str fails { rivet.Error } { std.text.join(words, " ") }
+    fn mark(name: str, at: Position, loud: Option<bool>) fails { rivet.Error } {
+        let how = if loud is .Some(yes) { if yes { "loudly" } else { "quietly" } } else { "" }
+        note("mark $name ${at.x} ${at.y} $how")?
+    }
+    /// Plans `mark` in every way, and says what is planned.
+    fn mark_soon() -> str fails { rivet.Error } {
+        let at = Position { x: 1, y: -2 }
+        Probe.background().mark("beside", at, .Some(true))?
+        let _ = Probe.after(300).mark("after", at, .Some(false))?
+        let _ = Probe.at_time(rivet.now_ms() + 400).mark("at a time", at, .None)?
+        let _ = Probe.every("marks", 5_000).mark("again", at, .None)?
+        let _ = Probe.every("forgotten", 5_000).keep_runs(0).mark("forgotten", at, .None)?
+        let id = Probe.after(3_600_000).mark("much later", at, .Some(true))?
+        let _ = Probe.cron("yearly-mark", "0 9 1 1 *", "Asia/Tokyo").mark("each year", at, .None)?
+        let told: Vec<str> = []
+        if rivet.Schedule.find(id)? is .Some(call) {
+            told.push("${call.argument<str>(0)?} ${call.argument<Position>(1)?.y} ${call.argument<Option<bool>>(2)? ?? false}")
+        }
+        if rivet.Schedule.find_repeating("yearly-mark")? is .Some(call) { told.push(call.input<str>()?) }
+        let _ = rivet.Schedule.cancel(id)?
+        let _ = rivet.Schedule.stop("yearly-mark")?
+        std.text.join(told, ", ")
+    }
+    /// The repeating calls that have run, and how many of their runs can be looked up.
+    fn kept_runs() -> Vec<str> fails { rivet.Error } {
+        let told: Vec<str> = []
+        for name in ["marks", "forgotten"] {
+            if rivet.Schedule.find_repeating(name)? is .Some(call) && call.last_run_at is .Some(_) {
+                told.push("$name ${rivet.Schedule.history(name, 0)?.len()}")
+            }
+        }
+        told
+    }
+    fn keep_too_many() fails { rivet.Error } { let _ = Probe.every("many", 5_000).keep_runs(1_001).tick()? }
+    /// From inside an actor, with inputs that share a name with a generated parameter.
+    fn mark_elsewhere(client: str, later: i64) -> Position fails { rivet.Error } { Probe.at(client).move_to(later, later + 1)? }
+
+    fn stay_awake() -> u64 fails { rivet.Error } { rivet.Context.keep_awake()? }
+    fn let_sleep(hold: u64) fails { rivet.Error } { rivet.Context.allow_sleep(hold) }
+    fn sleep_now() fails { rivet.Error } { rivet.Context.sleep()? }
+    fn destroy() fails { rivet.Error } { rivet.Context.destroy()? }
+}
+
+// --- Helpers ---
+
+priv fn note(text: str) needs { rivet.Sql } fails { rivet.Error } {
+    rivet.sql"INSERT INTO log (text) VALUES ($text)".exec()?
+}
+
+pub fn sample_row() -> Row {
+    Row {
+        yes: true, no: false, unknown: .None, maybe: .Some(true)
+        small: -2_147_483_648, large: 4_294_967_295, half: 0.5, whole: -9_007_199_254_740_993, real: 1.0
+        text: "0", data: [0, 1, 255]
+    }
+}
+
+/// A header of the request that the client connects with.
+priv fn sent_header(name: str) -> Option<str> needs { rivet.Context } {
+    if rivet.Context.request() is .Some(request) { request.header(name) } else { .None }
+}
+
+/// What a WebSocket client sent to open it, as JSON.
+priv fn opening(request: rivet.Request) -> str {
+    let headers: std.Map<str, str> = std.Map.new<str, str>()
+    for one in request.headers { headers.insert(std.text.lower(one.0), one.1.clone()) }
+    std.json.encode(Opening { protocol: request.header("sec-websocket-protocol") ?? "", headers })
+}
+
+@derive(std.Json)
+priv struct Opening { protocol: str, headers: std.Map<str, str> }
+
+/// Waits until this call is cancelled, and returns how the next write fails.
+priv fn until_cancelled() -> str needs { rivet.Context, rivet.Sql, std.sys.Clock } fails { rivet.Error } {
+    for _ in 0..200 {
+        if rivet.Context.cancelled() {
+            note("too late") catch { rivet.Error { group, code, .. } => return "$group.$code" }
+            return "written"
+        }
+        std.time.sleep(std.time.millis(50))
+    }
+    "never cancelled"
+}
+
+priv fn read_total() -> i64 needs { rivet.Sql } fails { rivet.Error } {
+    let rows: Vec<Number> = rivet.sql"SELECT value FROM totals".all()?
+    if rows.is_empty() { 0 } else { rows[0].value }
+}
+
+priv fn own_key() -> str needs { rivet.Context } fails { rivet.Error } { rivet.Context.info()?.key[0].clone() }
+
+priv fn lines() -> Vec<str> needs { rivet.Sql } fails { rivet.Error } {
+    let rows: Vec<Text> = rivet.sql"SELECT text FROM log ORDER BY id".all()?
+    [row.text.clone() for row in rows]
+}
+
+priv fn caller_name() -> str needs { rivet.Connections } fails { rivet.Error } {
+    if caller()? is .Some(one) { one.name.clone() } else { "nobody" }
+}
+
+priv fn caller() -> Option<Visitor> needs { rivet.Connections } fails { rivet.Error } {
+    let .Some(conn) = rivet.Connections.current()? else { return .None }
+    (try conn.params<Visitor>()).ok()
+}
+
+priv fn planned() -> Planned needs { rivet.Schedule } fails { rivet.Error } {
+    Planned {
+        one_time: [call.action.clone() for call in rivet.Schedule.list()?]
+        repeating: ["${job.name}: ${job.rule}" for job in rivet.Schedule.repeating()?]
+    }
+}
+
+// --- Settings ---
+
+pub fn config() -> rivet.Config {
+    rivet.Config {
+        sleep_after_ms: 1_500
+        action_timeout_ms: 5_000
+        migrations: [
+            rivet.sql"CREATE TABLE IF NOT EXISTS log (id INTEGER PRIMARY KEY, text TEXT NOT NULL)",
+            rivet.sql"CREATE TABLE IF NOT EXISTS blobs (id INTEGER PRIMARY KEY, data BLOB NOT NULL)",
+            rivet.sql"CREATE TABLE IF NOT EXISTS totals (id INTEGER PRIMARY KEY, value INTEGER NOT NULL)",
+            rivet.sql"
+                CREATE TABLE IF NOT EXISTS notes (id INTEGER PRIMARY KEY, text TEXT NOT NULL);
+                CREATE TABLE IF NOT EXISTS kinds (yes, no, unknown, maybe, small, large, half, whole, real, text, data);
+            ",
+        ]
+    }
+}

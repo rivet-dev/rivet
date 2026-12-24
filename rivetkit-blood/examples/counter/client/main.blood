@@ -1,0 +1,58 @@
+/// A walkthrough of the counter, called from outside.
+namespace counter.client
+
+// --- Steps ---
+
+pub fn main() needs { std.sys.Env } {
+    provide { rivet.Network, rivet.Client(rivet.Gateway.from_env()) } {
+        let key = "demo-${rivet.now_ms()}"
+
+        counter.print("== 1. Add 1 three times on actor key $key")
+        for _ in 0..3 { counter.add(key, 1) }
+
+        counter.print("== 2. A second key is a separate actor with its own count")
+        counter.add("$key-other", 1)
+
+        counter.print("== 3. A typed error: a negative amount is refused")
+        counter.add(key, -5)
+
+        counter.print("== 4. Connect, and hear about a change as it happens")
+        counter.watch(key)
+
+        counter.print("== 5. Wait 5 seconds: the actor sleeps, then the next call wakes it")
+        std.time.sleep(std.time.seconds(5))
+        counter.add(key, 1)
+    }
+}
+
+// --- Helpers ---
+
+fn counter.add(key: str, amount: i64) needs { rivet.Actors, std.sys.Stdio } {
+    try {
+        // Call the actor from outside, with the same typed client an actor uses.
+        let result = counter.Counter.at(key).increment(counter.Increment { amount })?
+        counter.print("   count: ${result.count}")
+    } catch {
+        rivet.Error { group, code, message } => counter.print("   $group.$code: $message"),
+    }
+}
+
+/// Waits for one event: https://rivet.dev/docs/actors/events
+fn counter.watch(key: str) needs { rivet.Actors, std.sys.Stdio } {
+    try {
+        let live = counter.Counter.at(key).connect()?
+        let changes = live.actor.events<counter.Count>()?
+
+        let _ = live.increment(counter.Increment { amount: 1 })?
+        if changes.next() is .Some(change) { counter.print("   countChanged: ${change.count}") }
+
+        // An actor with a client connected does not sleep.
+        live.actor.disconnect()
+    } catch {
+        rivet.Error { group, code, message } => counter.print("   $group.$code: $message"),
+    }
+}
+
+fn counter.print(line: str) needs { std.sys.Stdio } {
+    let _ = try std.sys.Stdio.write_out("$line\n")
+}

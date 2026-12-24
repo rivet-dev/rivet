@@ -1,0 +1,377 @@
+/// What the derive generates, checked with stand-in services and no Engine.
+namespace e2e
+
+// --- Stand-ins ---
+
+/// Everything the actor asked for, in order.
+shareable service Journal {
+    fn add(line: str);
+    fn lines() -> Vec<str>;
+}
+
+layer Written: Journal {
+    let all: std.sync.Shared<std.sync.Mutex<Vec<str>>> = std.sync.Shared.new_mutex<Vec<str>>([])
+
+    fn add(line: str) { all.with_mutex(|mut lines: Vec<str>| { lines.push(line.clone()) }) }
+    fn lines() -> Vec<str> { all.with_mutex(|mut lines: Vec<str>| -> Vec<str> { lines.clone() }) }
+}
+
+layer TestSql: rivet.Sql needs { Journal } {
+    fn run(query: rivet.Query) -> str fails { rivet.Error } {
+        for value in query.values() {
+            match value {
+                .Text(text) => Journal.add(text),
+                .Blob(bytes) => Journal.add("${bytes.len()} bytes"),
+                _ => {},
+            }
+        }
+        "[{\"data\":[1,2]}]"
+    }
+    fn begin() fails { rivet.Error } { Journal.add("begin") }
+    fn commit() fails { rivet.Error } { Journal.add("commit") }
+    fn rollback() { Journal.add("rollback") }
+}
+
+layer TestEvents: rivet.Events needs { Journal } {
+    fn send(name: str, json: str) fails { rivet.Error } { Journal.add("broadcast $name $json") }
+}
+
+/// Ada is calling, and Bob is connected too.
+layer TestConnections: rivet.Connections needs { Journal } {
+    fn list() -> Vec<rivet.Conn> fails { rivet.Error } {
+        [rivet.Conn.new("c1", "{\"name\":\"ada\"}"), rivet.Conn.new("c2", "{\"name\":\"bob\"}")]
+    }
+    fn current() -> Option<rivet.Conn> fails { rivet.Error } { .Some(rivet.Conn.new("c1", "{\"name\":\"ada\"}")) }
+    fn send(id: str, name: str, json: str) fails { rivet.Error } { Journal.add("$id gets $name $json") }
+    fn disconnect(id: str, reason: str) fails { rivet.Error } { Journal.add("$id is out: $reason") }
+}
+
+layer TestSchedule: rivet.Schedule needs { Journal } {
+    fn add(when: rivet.When, action: str, json: str) -> str fails { rivet.Error } {
+        Journal.add(match when {
+            .Now => "$action in the background",
+            .After { ms } => "$action after $ms",
+            .At { ms } => "$action at $ms",
+            .Every { name, ms, keep: .Some(count) } => "$action every $ms as $name, keeps $count",
+            .Every { name, ms } => "$action every $ms as $name",
+            .Cron { name, expression, timezone } => "$action on $expression $timezone as $name",
+        })
+        "id"
+    }
+}
+
+/// Says which actor was called, and what the caller sent with it.
+layer TestActors: rivet.Actors needs { Journal } {
+    fn send(actor: rivet.ActorRef, action: str, json: str) -> str fails { rivet.Error } {
+        let key = std.text.join(actor.key, "/")
+        Journal.add("${actor.name} $key $action $json params=${actor.params} input=${actor.input}")
+        "[]"
+    }
+}
+
+layer TestContext: rivet.Context {
+    fn info() -> rivet.Info fails { rivet.Error } { fail rivet.Error.new("test", "no_info", "") }
+}
+
+layer TestSockets: rivet.Sockets needs { Journal } {
+    fn list() -> Vec<rivet.Socket> { [rivet.Socket { id: 1 }, rivet.Socket { id: 2 }] }
+    fn send(id: u64, data: rivet.SocketData) fails { rivet.Error } {
+        if data is .Text(text) { Journal.add("socket $id: $text") }
+    }
+    fn close(id: u64, code: u16, reason: str) fails { rivet.Error } { Journal.add("socket $id closes: $code $reason") }
+}
+
+bundle Stand = {
+    Written, TestSql, TestEvents, TestConnections, TestSchedule, TestActors, TestContext, TestSockets,
+    std.sys.Clock.Fixed, ProbeLive, rivet.App.Empty,
+}
+
+priv fn hook(name: str, json: str) -> str needs { rivet.App } {
+    try {
+        rivet.App.hook(rivet.Call.from_hook("probe", name, json))?
+        "ok"
+    } catch {
+        rivet.Error { group, code, .. } => "$group.$code",
+    }
+}
+
+// --- Hooks ---
+
+test "the actor registers the hooks it has" {
+    provide { Stand, Probe.Host(config()) } {
+        let hosted = rivet.App.actors()
+        assert hosted.len() == 1 && hosted[0].name == "probe"
+        let names = std.text.join(hosted[0].hooks, " ")
+        assert names == "onCreate onWake onSleep onDestroy onBeforeConnect onConnect onDisconnect onSubscribe onRequest onWebsocket"
+    }
+}
+
+test "hooks run, and get what the caller sent" {
+    provide { Stand, Probe.Host(config()) } {
+        assert hook("onCreate", "{\"label\":\"blue\"}") == "ok"
+        assert hook("onCreate", "null") == "ok"
+        assert hook("onWake", "null") == "ok"
+        assert hook("onConnect", "{\"name\":\"ada\"}") == "ok"
+        assert Journal.lines() == ["create blue", "create none", "wake", "connect ada"]
+        // This actor has no such hook
+        assert hook("onMigrate", "null") == "ok"
+    }
+}
+
+test "a client can be turned away" {
+    provide { Stand, Probe.Host(config()) } {
+        assert hook("onBeforeConnect", "{\"name\":\"ada\"}") == "ok"
+        assert hook("onBeforeConnect", "{\"name\":\"mallory\"}") == "user.banned"
+        assert hook("onBeforeConnect", "{\"name\":1}") == "user.invalid_input"
+    }
+}
+
+test "a caller cannot run a hook as an action" {
+    provide { Stand, Probe.Host(config()) } {
+        for name in ["setup", "woke", "authorize", "serve", "socket", "onCreate", "tick"] {
+            let code = try {
+                let _ = rivet.App.handle(rivet.Call.new("probe", name, "null"))?
+                "ran"
+            } catch {
+                rivet.Error { code, .. } => code,
+            }
+            assert code == "action_not_found"
+        }
+    }
+}
+
+// --- Clients ---
+
+test "a client carries its key, its parameters and the create input" {
+    provide { Stand, Probe.Host(config()) } {
+        let plain = Probe.at("a").log()?
+        let several = Probe.at_key(["org", "a/b"]).setup(.Some(Setup { label: "blue" })).log()?
+        let named = Probe.at("a").authorize(.Some(Visitor { name: "ada" })).log()?
+        assert plain.is_empty() && several.is_empty() && named.is_empty()
+        assert Journal.lines() == [
+            "probe a log null params=null input=null",
+            "probe org/a/b log null params=null input={\"label\":\"blue\"}",
+            "probe a log null params={\"name\":\"ada\"} input=null",
+        ]
+    }
+}
+
+test "the actor can answer one client, or close it" {
+    provide { Stand, Probe.Host(config()) } {
+        Probe.whisper(Text { text: "psst" })?
+        Probe.kick()?
+        assert Journal.lines() == ["c1 gets said {\"text\":\"psst\"}", "c2 is out: kicked"]
+    }
+}
+
+test "an actor can close every connection, or all but the caller's" {
+    provide { Stand, Probe.Host(config()) } {
+        Probe.kick_others()?
+        Probe.kick_all()?
+        assert Journal.lines() == [
+            "c2 is out: only one may stay", "c1 is out: closing time", "c2 is out: closing time",
+        ]
+    }
+}
+
+test "a client can be refused an event" {
+    provide { Stand, Probe.Host(config()) } { assert hook("onSubscribe", "\"said\"") == "ok" }
+}
+
+test "background work is a call beside this one" {
+    provide { Stand, Probe.Host(config()) } {
+        Probe.start_work(Pause { ms: 5 })?
+        assert Journal.lines() == ["work in the background"]
+    }
+}
+
+// --- Storage and schedules ---
+
+test "a transaction commits, or rolls back when it fails" {
+    provide { Stand, Probe.Host(config()) } {
+        Probe.write_both(Text { text: "ok" })?
+        let stopped = try {
+            Probe.write_both(Text { text: "fail" })?
+            false
+        } catch {
+            HalfWay {} => true,
+            _ => ?,
+        }
+        assert stopped
+        assert Journal.lines() == [
+            "begin", "first ok", "second ok", "commit",
+            "begin", "first fail", "rollback",
+        ]
+    }
+}
+
+test "bytes are bound as a blob and read back" {
+    provide { Stand, Probe.Host(config()) } {
+        assert Probe.store_bytes(Bytes { data: [1, 2] })?.data == [1, 2]
+        assert Journal.lines() == ["2 bytes"]
+    }
+}
+
+test "there are four ways to call later" {
+    provide { Stand, Probe.Host(config()) } {
+        let _ = Probe.plan()?
+        let _ = Probe.at_time(99).tick()?
+        let lines = Journal.lines()
+        assert lines[0] == "tick after 3600000"
+        assert lines[2] == "tick every 5000 as often"
+        assert lines[3] == "tick on 0 9 * * * America/Los_Angeles as daily"
+        assert lines[4] == "tick at 99"
+    }
+}
+
+test "a repeating call says how many runs to keep" {
+    provide { Stand, Probe.Host(config()) } {
+        let _ = Probe.every("often", 5_000).keep_runs(7).tick()?
+        // There is only one run of this one
+        let _ = Probe.after(5).keep_runs(7).tick()?
+        assert Journal.lines() == ["tick every 5000 as often, keeps 7", "tick after 5"]
+    }
+}
+
+// --- Several inputs ---
+
+test "several inputs arrive in order" {
+    provide { Stand, Probe.Host(config()) } {
+        let answer = rivet.App.handle(rivet.Call.with_args("probe", "moveTo", ["3", "-4"]))?
+        assert answer.text() == "{\"x\":3,\"y\":-4}"
+        let _ = rivet.App.handle(rivet.Call.with_args("probe", "mark", ["\"ada\"", "{\"x\":1,\"y\":2}", "true"]))?
+        // An optional one at the end can be left out.
+        let _ = rivet.App.handle(rivet.Call.with_args("probe", "mark", ["\"bob\"", "{\"x\":1,\"y\":2}"]))?
+        assert Journal.lines() == ["mark ada 1 2 loudly", "mark bob 1 2 "]
+    }
+}
+
+test "too few, too many and wrong inputs are refused" {
+    provide { Stand, Probe.Host(config()) } {
+        let refused: Vec<(Vec<str>, str)> = [
+            (["3"], "moveTo: argument 2 is missing: expected i64"),
+            (["3", "4", "5"], "moveTo: takes 2 arguments, but got 3"),
+            (["3", "\"four\""], "moveTo: argument 2: expected i64"),
+        ]
+        for one in refused {
+            let reason = try {
+                let _ = rivet.App.handle(rivet.Call.with_args("probe", "moveTo", one.0))?
+                "fine"
+            } catch { rivet.Error { group, code, message } => "$group.$code $message" }
+            assert reason == "user.invalid_input ${one.1}"
+        }
+    }
+}
+
+/// Answers with what it was sent.
+layer Echo: rivet.Actors needs { Journal } {
+    fn send(actor: rivet.ActorRef, action: str, json: str) -> str fails { rivet.Error } {
+        Journal.add("$action $json")
+        "[]"
+    }
+    fn send_args(actor: rivet.ActorRef, action: str, args: Vec<str>) -> str fails { rivet.Error } {
+        Journal.add("$action of ${args.len()}: ${std.text.join(args, " ")}")
+        if action == "mark" { "null" } else { "{\"x\":${args[0]},\"y\":${args[1]}}" }
+    }
+}
+
+test "the client sends several inputs as a list, and one as before" {
+    provide { Written, Echo } {
+        let probe = Probe.at("a")
+        assert probe.move_to(3, -4)? == Position { x: 3, y: -4 }
+        probe.mark("ada", Position { x: 1, y: 2 }, .None)?
+        let _ = probe.log()?
+        assert Journal.lines() == [
+            "moveTo of 2: 3 -4", "mark of 3: \"ada\" {\"x\":1,\"y\":2} null", "log null",
+        ]
+    }
+}
+
+layer Planner: rivet.Schedule needs { Journal } {
+    fn add(when: rivet.When, action: str, json: str) -> str fails { rivet.Error } { Journal.add("$action $json"); "id" }
+    fn add_args(when: rivet.When, action: str, args: Vec<str>) -> str fails { rivet.Error } {
+        Journal.add("$action of ${args.len()}: ${std.text.join(args, " ")}")
+        "id"
+    }
+}
+
+test "later calls take several inputs too" {
+    provide { Written, Planner } {
+        let _ = Probe.after(5).move_to(3, 4)?
+        let _ = Probe.background().move_to(5, 6)?
+        let _ = Probe.every("walk", 5_000).move_to(7, 8)?
+        assert Journal.lines() == ["moveTo of 2: 3 4", "moveTo of 2: 5 6", "moveTo of 2: 7 8"]
+    }
+}
+
+test "a stand-in without `add_args` says so" {
+    provide { Written, TestSchedule } {
+        let code = try { Probe.after(5).move_to(3, 4)? } catch { rivet.Error { group, code, .. } => "$group.$code" }
+        assert code == "rivet.unsupported" && Journal.lines().is_empty()
+    }
+}
+
+// --- HTTP and WebSockets ---
+
+test "plain HTTP requests reach the actor" {
+    provide { Stand, Probe.Host(config()) } {
+        let request = rivet.Request.post("/echo?a=1", "hello")
+        let response = rivet.App.request("probe", request)?
+        assert response.status == 201 && response.body_text() == "POST /echo?a=1 5 -"
+        assert rivet.App.request("probe", rivet.Request.get("/nope"))?.status == 404
+    }
+}
+
+test "plain WebSockets reach the actor" {
+    provide { Stand, Probe.Host(config()) } {
+        let socket = rivet.Socket { id: 1 }
+        rivet.App.socket("probe", .Open { socket: rivet.Socket { id: 1 }, request: rivet.Request.get("/chat") })?
+        rivet.App.socket("probe", .Message { socket: rivet.Socket { id: 1 }, data: .Text("hi") })?
+        rivet.App.socket("probe", .Message { socket, data: .Text("bye") })?
+        assert Journal.lines() == [
+            "socket 1: hello /chat", "socket 1: all: hi", "socket 2: all: hi", "socket 1 closes: 4000 you said bye",
+        ]
+    }
+}
+
+// --- Failures ---
+
+test "the fields of a failure are its details" {
+    provide { Stand, Probe.Host(config()) } {
+        let details = try {
+            let _ = rivet.App.handle(rivet.Call.new("probe", "buy", "{\"text\":\"tea\"}"))?
+            "sold"
+        } catch { rivet.Error { code, metadata, .. } => "$code $metadata" }
+        assert details == "sold_out {\"item\":\"tea\",\"left\":2,\"refill\":true}"
+    }
+}
+
+test "an action refuses arguments it does not take" {
+    provide { Stand, Probe.Host(config()) } {
+        let code = try {
+            let _ = rivet.App.handle(rivet.Call.new("probe", "log", "1"))?
+            "ran"
+        } catch { rivet.Error { group, code, .. } => "$group.$code" }
+        assert code == "user.invalid_input"
+    }
+}
+
+// --- Names ---
+
+/// Parameters with the names that the generated methods use themselves.
+@derive(rivet.Actor)
+shareable service Introductions {
+    fn introduce(client: str, client_: str, later: i64) -> str fails { rivet.Error };
+}
+
+layer IntroductionsLive: Introductions {
+    fn introduce(client: str, client_: str, later: i64) -> str fails { rivet.Error } { "$client, $client_ and $later" }
+}
+
+test "parameters may have any name" {
+    provide { Stand, IntroductionsLive, Introductions.Host(rivet.Config {}) } {
+        let call = rivet.Call.with_args("introductions", "introduce", ["\"a\"", "\"b\"", "3"])
+        assert rivet.App.handle(call)?.json == "\"a, b and 3\""
+        let _ = try Introductions.at("x").introduce("a", "b", 3)
+    }
+}

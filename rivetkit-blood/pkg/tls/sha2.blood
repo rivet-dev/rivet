@@ -1,0 +1,247 @@
+/// EARLY PRE-ALPHA and UNAUDITED. Do not use in production.
+/// APIs will change.
+///
+/// SHA-256, SHA-384 and SHA-512 (FIPS 180-4) and HMAC over them (RFC 2104), delegating block
+/// compression, padding, HMAC, and state zeroization to `std.crypto.{Sha256,Sha384,Sha512}` and
+/// `std.crypto.{HmacSha256,HmacSha384,HmacSha512}` behind TLS's linear `WipeGuard` so states
+/// cannot be silently dropped or implicitly copied.
+/// Tests: `sha2_tests.blood` (FIPS 180-4 examples, RFC 4231, HW-vs-SW parity, in-place zeroization).
+namespace tls
+
+/// A running digest holding each SHA-2 state directly as a struct field (never inside a
+/// `@derive(Copy)` enum), so `update`, `zeroize`, and `finish_into_wipe` mutate and wipe the caller's
+/// storage directly in place via `Inout` with zero temporary copies. `finish_into` reads the
+/// digest of what was absorbed so far and leaves the state usable (RFC 8446 §4.4.1). External
+/// callers wipe with `wipe(move h)`; internal `pkg/tls/` callers and harnesses that need
+/// in-place wiping call `zeroize(mut h)` or `finish_into_wipe(mut h, mut out)` before
+/// `tls.internal.disarm_sha2(move h)`.
+pub struct Sha2 {
+    priv guard: WipeGuard
+    priv alg: HashAlg
+    priv s256: std.crypto.Sha256
+    priv s384: std.crypto.Sha384
+    priv s512: std.crypto.Sha512
+}
+
+/// The initial hash value of `alg` (§5.3.3 for SHA-256, §5.3.4 for SHA-384, §5.3.5 for SHA-512).
+@inline
+pub fn Sha2.new(alg: HashAlg) -> Sha2 {
+    Sha2 {
+        guard: WipeGuard.new(),
+        alg,
+        s256: std.crypto.Sha256.new(),
+        s384: std.crypto.Sha384.new(),
+        s512: std.crypto.Sha512.new(),
+    }
+}
+
+@inline
+pub fn Sha2.alg(h: Sha2) -> HashAlg { h.alg }
+
+/// Absorbs `data`, any length, directly into `h`'s active field (§6.2.2, §6.4.2).
+@inline
+pub fn Sha2.update(mut h: Sha2, data: [u8]) {
+    match h.alg {
+        HashAlg.Sha256 => h.s256.update(data)
+        HashAlg.Sha384 => h.s384.update(data)
+        HashAlg.Sha512 => h.s512.update(data)
+    }
+}
+
+/// Copies a running SHA-2 state explicitly; the caller must consume both.
+@inline
+pub fn Sha2.fork(h: Sha2) -> Sha2 {
+    Sha2 { guard: WipeGuard.new(), alg: h.alg, s256: h.s256, s384: h.s384, s512: h.s512 }
+}
+
+/// Wipes `h`'s active chaining state and partial block directly in the caller's storage (`Inout`).
+@inline
+pub fn Sha2.zeroize(mut h: Sha2) {
+    match h.alg {
+        HashAlg.Sha256 => h.s256.wipe()
+        HashAlg.Sha384 => h.s384.wipe()
+        HashAlg.Sha512 => h.s512.wipe()
+    }
+}
+
+/// Whether `h`'s active chaining state has been wiped in place.
+@inline
+pub fn Sha2.is_wiped(h: Sha2) -> bool {
+    match h.alg {
+        HashAlg.Sha256 => h.s256.is_wiped()
+        HashAlg.Sha384 => h.s384.is_wiped()
+        HashAlg.Sha512 => h.s512.is_wiped()
+    }
+}
+
+/// Finishes `h` into `out` and wipes `h`'s active state directly in the caller's storage (`Inout`).
+@inline
+pub fn Sha2.finish_into_wipe(mut h: Sha2, mut out: [u8]) requires out.len >= h.alg.len() {
+    match h.alg {
+        HashAlg.Sha256 => h.s256.finish_into_wipe(mut out)
+        HashAlg.Sha384 => h.s384.finish_into_wipe(mut out)
+        HashAlg.Sha512 => h.s512.finish_into_wipe(mut out)
+    }
+}
+
+/// Consumes `h`'s linear `WipeGuard` after in-place zeroization.
+@inline
+priv fn Sha2.disarm(move h: Sha2) {
+    let Sha2 { guard, .. } = h
+    tls.internal.disarm_wipe_guard(move guard)
+}
+
+/// Internal/harness-only: disarms `Sha2`'s linear guard without zeroizing.
+/// External callers must call [[Sha2.wipe]] instead.
+@inline(always)
+pub fn tls.internal.disarm_sha2(move h: Sha2) { h.disarm() }
+
+/// Zeroes `h` in place via `zeroize` before consuming its linear `WipeGuard`. Callers that
+/// borrowed the local or hold an `owns_buf` wrapper should zeroize before moving (see `Secret32.wipe`).
+@inline
+pub fn Sha2.wipe(move h: Sha2) {
+    h.zeroize()
+    h.disarm()
+}
+
+/// Writes the digest of everything absorbed so far to `out`, leaving `h` usable.
+@inline
+pub fn Sha2.finish_into(h: Sha2, mut out: [u8]) requires out.len == h.alg.len() {
+    match h.alg {
+        HashAlg.Sha256 => h.s256.finish_into(mut out)
+        HashAlg.Sha384 => h.s384.finish_into(mut out)
+        HashAlg.Sha512 => h.s512.finish_into(mut out)
+    }
+}
+
+/// The digest of `data` under `alg`, in one call, padded in place before wiping stack state.
+@inline
+pub fn hash_into(alg: HashAlg, data: [u8], mut out: [u8]) requires out.len == alg.len() {
+    match alg {
+        HashAlg.Sha256 => std.crypto.sha256_into(data, mut out)
+        HashAlg.Sha384 => std.crypto.sha384_into(data, mut out)
+        HashAlg.Sha512 => std.crypto.sha512_into(data, mut out)
+    }
+}
+
+/// A running HMAC (RFC 2104 §2) holding each `std.crypto.HmacSha*` state inline behind TLS's
+/// linear `WipeGuard` (mirroring [[Sha2]]), so updates and wipes mutate the caller's storage in
+/// place and states cannot be silently dropped or implicitly copied.
+pub struct Hmac {
+    priv guard: WipeGuard
+    priv alg: HashAlg
+    priv h256: std.crypto.HmacSha256
+    priv h384: std.crypto.HmacSha384
+    priv h512: std.crypto.HmacSha512
+}
+
+/// Starts a running HMAC-`alg` keyed with `key` (delegating to `std.crypto.HmacSha*`).
+pub fn Hmac.new(alg: HashAlg, key: [u8]) -> Hmac {
+    match alg {
+        HashAlg.Sha256 => Hmac {
+            guard: WipeGuard.new(),
+            alg,
+            h256: std.crypto.HmacSha256.new(key),
+            h384: std.crypto.Wipe.wipe_blank(),
+            h512: std.crypto.Wipe.wipe_blank(),
+        }
+        HashAlg.Sha384 => Hmac {
+            guard: WipeGuard.new(),
+            alg,
+            h256: std.crypto.Wipe.wipe_blank(),
+            h384: std.crypto.HmacSha384.new(key),
+            h512: std.crypto.Wipe.wipe_blank(),
+        }
+        HashAlg.Sha512 => Hmac {
+            guard: WipeGuard.new(),
+            alg,
+            h256: std.crypto.Wipe.wipe_blank(),
+            h384: std.crypto.Wipe.wipe_blank(),
+            h512: std.crypto.HmacSha512.new(key),
+        }
+    }
+}
+
+@inline
+pub fn Hmac.alg(m: Hmac) -> HashAlg { m.alg }
+
+@inline
+pub fn Hmac.update(mut m: Hmac, data: [u8]) {
+    match m.alg {
+        HashAlg.Sha256 => m.h256.update(data)
+        HashAlg.Sha384 => m.h384.update(data)
+        HashAlg.Sha512 => m.h512.update(data)
+    }
+}
+
+/// Writes the MAC of everything absorbed so far to `out`, leaving `m` usable and wiping its
+/// temporary forked inner and outer states.
+@inline
+pub fn Hmac.finish_into(m: Hmac, mut out: [u8]) requires out.len == m.alg().len() {
+    match m.alg {
+        HashAlg.Sha256 => m.h256.finish_into(mut out)
+        HashAlg.Sha384 => m.h384.finish_into(mut out)
+        HashAlg.Sha512 => m.h512.finish_into(mut out)
+    }
+}
+
+/// Wipes both key-derived states of `m`'s active algorithm directly in the caller's storage.
+@inline
+pub fn Hmac.zeroize(mut m: Hmac) {
+    match m.alg {
+        HashAlg.Sha256 => m.h256.wipe()
+        HashAlg.Sha384 => m.h384.wipe()
+        HashAlg.Sha512 => m.h512.wipe()
+    }
+}
+
+/// Whether `m`'s active key-derived states have been wiped in place.
+@inline
+pub fn Hmac.is_wiped(m: Hmac) -> bool {
+    match m.alg {
+        HashAlg.Sha256 => m.h256.is_wiped()
+        HashAlg.Sha384 => m.h384.is_wiped()
+        HashAlg.Sha512 => m.h512.is_wiped()
+    }
+}
+
+/// Consumes `m`'s linear `WipeGuard` after in-place zeroization.
+@inline
+priv fn Hmac.disarm(move m: Hmac) {
+    let Hmac { guard, .. } = m
+    tls.internal.disarm_wipe_guard(move guard)
+}
+
+/// Internal/harness-only: disarms `Hmac`'s linear guard without zeroizing.
+/// External callers must call [[Hmac.wipe]] instead.
+@inline(always)
+pub fn tls.internal.disarm_hmac(move m: Hmac) { m.disarm() }
+
+/// Zeroes `m` in place via `zeroize` before consuming its linear `WipeGuard`. Callers that
+/// borrowed the local or hold an `owns_buf` wrapper should zeroize before moving (see `Secret32.wipe`).
+@inline
+pub fn Hmac.wipe(move m: Hmac) {
+    m.zeroize()
+    m.disarm()
+}
+
+/// Commit a final MAC and wipe both key-derived hash states in place. As for Sha2, a caller
+/// may use a maximum-size buffer: only the first `alg.len()` bytes receive the MAC.
+@inline
+pub fn Hmac.finish_into_wipe(mut m: Hmac, mut out: [u8]) requires out.len >= m.alg().len() {
+    match m.alg {
+        HashAlg.Sha256 => m.h256.finish_into_wipe(mut out)
+        HashAlg.Sha384 => m.h384.finish_into_wipe(mut out)
+        HashAlg.Sha512 => m.h512.finish_into_wipe(mut out)
+    }
+}
+
+/// HMAC-`alg`(key, data), in one call (delegating to `std.crypto.hmac_sha*_into`).
+@inline
+pub fn hmac_into(alg: HashAlg, key: [u8], data: [u8], mut out: [u8]) requires out.len == alg.len() {
+    match alg {
+        HashAlg.Sha256 => std.crypto.hmac_sha256_into(key, data, mut out)
+        HashAlg.Sha384 => std.crypto.hmac_sha384_into(key, data, mut out)
+        HashAlg.Sha512 => std.crypto.hmac_sha512_into(key, data, mut out)
+    }
+}

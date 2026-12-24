@@ -1,0 +1,394 @@
+/// Typed clients for actors, used by other actors and by programs outside.
+namespace rivet
+
+// --- Which actor ---
+
+/// An actor by name and key, and how to introduce ourselves to it. The generated clients hold one:
+/// `ChatRoom.at("lobby").actor`.
+pub struct ActorRef {
+    pub name: str
+    pub key: Vec<str>
+    /// What the actor's connection hook receives, as JSON.
+    pub params: str = "null"
+    /// What the actor's create hook receives if this call creates it, as JSON.
+    pub input: str = "null"
+    /// The actor's id, for a client made with `with_id`. The key does not matter then.
+    pub id: str = ""
+    /// Whether a call creates the actor if there is none.
+    pub may_create: bool = true
+    /// See `with_header`.
+    pub headers: Vec<(str, str)> = []
+    /// What a WebSocket offers besides Rivet's own subprotocol.
+    pub subprotocols: Vec<str> = []
+    /// See `with_pool`. Empty for the pool of the [[Gateway]].
+    pub pool: str = ""
+    /// See `with_region`. Empty for any.
+    pub region_name: str = ""
+    /// See `with_time_limit`.
+    pub time_limit_ms: Option<u64> = .None
+    /// 0 without a connection.
+    pub connection: u64 = 0
+}
+
+pub fn ActorRef.new(name: str, key: str) -> ActorRef {
+    ActorRef { name: name.clone(), key: [key.clone()] }
+}
+
+pub fn ActorRef.from_parts(name: str, key: Vec<str>) -> ActorRef {
+    ActorRef { name: name.clone(), key: key.clone() }
+}
+
+pub fn ActorRef.with_params(actor: ActorRef, json: str) -> ActorRef {
+    ActorRef { params: json.clone(), ..actor.clone() }
+}
+
+pub fn ActorRef.with_input(actor: ActorRef, json: str) -> ActorRef {
+    ActorRef { input: json.clone(), ..actor.clone() }
+}
+
+/// Sends a header along with action calls, `fetch`, `fetch_stream`, `connect` (also when it connects
+/// again) and WebSockets. A request's own header of the same name wins. `create_new` and `resolve` do
+/// not send it, because they talk to the Engine and not to the actor.
+///
+/// The ops marked `@rivet.on_request()` and `@rivet.on_websocket()` see it in their [[Request]], and
+/// `@rivet.on_before_connect()` and `@rivet.on_connect()` with the headers of the connection. An action
+/// itself does not see it, and neither do the hooks that no client causes, such as `@rivet.on_wake()`.
+pub fn ActorRef.with_header(actor: ActorRef, name: str, value: str) -> ActorRef {
+    let changed = actor.clone()
+    changed.headers.push((name.clone(), value.clone()))
+    changed
+}
+
+/// Where the actor runs if this call creates it: on the actor nodes of `pool`.
+pub fn ActorRef.with_pool(actor: ActorRef, pool: str) -> ActorRef { ActorRef { pool: pool.clone(), ..actor.clone() } }
+
+/// The region the actor should run in if this call creates it. An Engine with only one ignores it.
+pub fn ActorRef.with_region(actor: ActorRef, name: str) -> ActorRef { ActorRef { region_name: name.clone(), ..actor.clone() } }
+
+/// Fails calls and requests with `client.timed_out` after `ms` milliseconds, which includes the time to
+/// connect. The actor may still finish what it was asked for. 0 is no limit.
+///
+/// Without this, calls and requests over HTTP have five minutes; for `fetch_stream` that is until the
+/// status and headers are there. Calls over a connection have no limit, because the connection itself
+/// notices when the network is gone. `connect` always waits for up to 30 seconds.
+pub fn ActorRef.with_time_limit(actor: ActorRef, ms: u64) -> ActorRef { ActorRef { time_limit_ms: .Some(ms), ..actor.clone() } }
+
+/// The actor with this id, whatever its key is. Calls fail with `actor.not_found` if it is gone.
+pub fn ActorRef.with_id(name: str, id: str) -> ActorRef { ActorRef { name: name.clone(), key: [], id: id.clone() } }
+
+/// The same actor, but calls fail with `actor.not_found` instead of creating it.
+pub fn ActorRef.existing(actor: ActorRef) -> ActorRef { ActorRef { may_create: false, ..actor.clone() } }
+
+/// Creates the actor now, and fails with `actor.duplicate_key` if there is one. The result reaches it
+/// by its id.
+pub fn ActorRef.create_new(actor: ActorRef) -> ActorRef needs { Actors } fails { Error } { Actors.create(actor)? }
+
+/// The id of the actor. Creates the actor first, unless the client is an `existing` one.
+pub fn ActorRef.resolve(actor: ActorRef) -> str needs { Actors } fails { Error } { Actors.resolve(actor)? }
+
+/// Calls an action by its name on the wire, for an actor in another language or one whose Blood type is
+/// not at hand. Each argument is JSON: `actor.call<i64>("add", ["1", std.json.encode(second)])?`.
+///
+/// `Actors.send_args` does the same and returns the output as the actor sent it, also for an action without one.
+pub fn ActorRef.call<T: std.Json>(actor: ActorRef, action: str, args: Vec<str>) -> T needs { Actors } fails { Error } {
+    Actors.output<T>(Actors.send_args(actor, action, args)?, action)?
+}
+
+/// The URL that reaches the actor's `@rivet.on_request()` op from any HTTP client. It has the token
+/// in it, so treat it as a secret. It points to the gateway that the endpoint names for its clients, so
+/// the first call may have to ask for that, and then fails like any request.
+pub fn ActorRef.gateway_url(actor: ActorRef, path: str) -> str needs { Actors } fails { Error } { Actors.url(actor, path, false)? }
+
+/// The same for the `@rivet.on_websocket()` op. The WebSocket client has to offer the subprotocol
+/// `rivet`.
+pub fn ActorRef.websocket_url(actor: ActorRef, path: str) -> str needs { Actors } fails { Error } { Actors.url(actor, path, true)? }
+
+/// The events of type `T` from now on, for a client that called `connect`. Every stream gets all of
+/// them, also if there are several of the same type.
+pub fn ActorRef.events<T: std.Json + Event>(actor: ActorRef) -> EventStream<T>
+    needs { Actors }
+    fails { Error }
+{
+    EventStream { actor: actor.clone(), id: Actors.subscribe(actor, Event.event_name<T>())? }
+}
+
+/// The same for events with this name on the wire, whatever type they are read into. For actors in another
+/// language: `actor.events_named<Count>("newCount")?`.
+pub fn ActorRef.events_named<T: std.Json>(actor: ActorRef, name: str) -> EventStream<T> needs { Actors } fails { Error } {
+    EventStream { actor: actor.clone(), id: Actors.subscribe(actor, name)? }
+}
+
+/// Keeps the connection alive until it is over: it answers the Engine and connects again when it is
+/// lost, also while no other task waits for anything. Run it in a task of its own, and end it with
+/// `disconnect`:
+///
+/// ```
+/// let counter = Counter.at("a").connect()?
+/// scope {
+///     let _ = fork { counter.actor.run() }
+///     ...
+///     counter.actor.disconnect()
+/// }
+/// ```
+///
+/// Without it a connection rests while no task waits on it. Then the Engine may end it, and the next
+/// call or wait connects again; events in between are missed.
+pub fn ActorRef.run(actor: ActorRef) needs { Actors } { Actors.drive(actor) }
+
+/// The id of the actor that the connection reached. `None` without a connection, and after our own
+/// `disconnect`.
+pub fn ActorRef.connected_id(actor: ActorRef) -> Option<str> needs { Actors } { Actors.connected_actor(actor) }
+
+/// Closes the connection. The end of the program's `provide` block does too.
+pub fn ActorRef.disconnect(actor: ActorRef) needs { Actors } { Actors.disconnect(actor) }
+
+/// How the connection is doing, for a client that called `connect`.
+pub fn ActorRef.connection_state(actor: ActorRef) -> ConnectionState needs { Actors } { Actors.connection_state(actor) }
+
+/// Why the connection is over for good, such as the actor's own error when it refused a subscription.
+/// `None` before that, and after our own `disconnect`.
+pub fn ActorRef.connection_error(actor: ActorRef) -> Option<Error> needs { Actors } { Actors.connection_error(actor) }
+
+/// The network is only looked at while some task calls the actor, waits for an event or runs
+/// `ActorRef.run`, so this is the state as of then.
+@derive(std.Eq, std.Show, Copy)
+pub enum ConnectionState {
+    /// Not there yet, or lost and being opened again.
+    Connecting
+    Open
+    /// Over for good, or never opened with `connect`.
+    Closed
+}
+
+/// The changes of the connection's state from now on:
+/// `while changes.next() is .Some(state) { ... }`.
+pub fn ActorRef.state_changes(actor: ActorRef) -> StateStream needs { Actors } fails { Error } {
+    StateStream { actor: actor.clone(), id: Actors.watch_connection(actor)? }
+}
+
+/// How the connection changes. Each stream gets every change.
+pub struct StateStream { priv actor: ActorRef, priv id: u64 }
+
+/// Waits for the next change. If the other side ends the connection, `Closed` is the last one. After
+/// that, and after our own `disconnect`, this returns `None`.
+pub fn StateStream.next(stream: StateStream) -> Option<ConnectionState> needs { Actors } { Actors.next_change(stream.actor, stream.id) }
+
+/// Stops watching, and ends every wait for changes.
+pub fn StateStream.unsubscribe(stream: StateStream) needs { Actors } { Actors.unsubscribe(stream.actor, stream.id) }
+
+/// Events of one type, in the order the actor sent them. A lost connection is opened again, and
+/// events sent in between are missed. Tasks that share one stream split its events; `ActorRef.events`
+/// makes another one.
+pub struct EventStream<T> { priv actor: ActorRef, priv id: u64 }
+
+/// Waits for the next event: `while messages.next() is .Some(message) { ... }`. `None` when the
+/// connection is closed for good, and `ActorRef.connection_error` says why. If the actor sent several
+/// arguments, this is the first; `next_args` has all of them.
+pub fn EventStream.next<T: std.Json>(stream: EventStream<T>) -> Option<T> needs { Actors } {
+    while Actors.next_event(stream.actor, stream.id) is .Some(json) {
+        if (try decode_from_any<T>(json)).ok() is .Some(event) { return .Some(move event) }
+        Actors.count_dropped(stream.actor, stream.id)
+    }
+    .None
+}
+
+/// Waits for the next event and returns all its arguments as the actor sent them, in JSON. TypeScript
+/// actors can send any number: `c.broadcast("moved", x, y)`. `Actors.output<T>(args[1], "moved")?` decodes one.
+pub fn EventStream.next_args<T: std.Json>(stream: EventStream<T>) -> Option<Vec<str>> needs { Actors } {
+    Actors.next_event_args(stream.actor, stream.id)
+}
+
+/// Ends this stream, and with it every wait for its events. The actor stops sending them once no other
+/// stream of the connection wants them.
+pub fn EventStream.unsubscribe<T: std.Json>(stream: EventStream<T>) needs { Actors } {
+    Actors.unsubscribe(stream.actor, stream.id)
+}
+
+/// How many events this stream lost: 1024 others were waiting to be read, or `next` got one that is no `T`.
+pub fn EventStream.dropped<T: std.Json>(stream: EventStream<T>) -> u64 needs { Actors } {
+    Actors.dropped_events(stream.actor, stream.id)
+}
+
+// --- WebSockets ---
+
+/// A WebSocket to the op an actor marked with `@rivet.on_websocket()`. The generated client opens it:
+/// `Probe.at(key).socket("/path")`. It is not opened again when it is lost.
+pub struct ClientSocket { priv actor: ActorRef }
+
+/// How the other side closed a WebSocket. The code is 1005 if it gave none, and 1006 if the network
+/// ended it.
+@derive(std.Eq)
+pub struct SocketClose { pub code: u16, pub reason: str }
+
+/// Opens a WebSocket. The params of `actor` go along. If the actor refuses them, the socket still
+/// opens, but closes at once with the error in `closed`.
+pub fn ClientSocket.open(actor: ActorRef, path: str) -> ClientSocket needs { Actors } fails { Error } {
+    ClientSocket { actor: Actors.open_socket(actor, path)? }
+}
+
+/// The same, and offers the WebSocket `subprotocols`, which the actor finds in the header
+/// `sec-websocket-protocol`. `ClientSocket.subprotocol` is the one that the Engine picked.
+pub fn ClientSocket.open_with(actor: ActorRef, path: str, subprotocols: Vec<str>) -> ClientSocket needs { Actors } fails { Error } {
+    ClientSocket.open(ActorRef { subprotocols: subprotocols.clone(), ..actor.clone() }, path)?
+}
+
+/// `None` if only Rivet's own subprotocol was agreed on, and once the socket is closed.
+pub fn ClientSocket.subprotocol(socket: ClientSocket) -> Option<str> needs { Actors } { Actors.socket_subprotocol(socket.actor) }
+
+/// Sends text. Returns once the network took it, not once the actor has it.
+pub fn ClientSocket.send(socket: ClientSocket, text: str) needs { Actors } fails { Error } {
+    Actors.send_message(socket.actor, .Text(text.clone()))?
+}
+
+pub fn ClientSocket.send_binary(socket: ClientSocket, data: Vec<u8>) needs { Actors } fails { Error } {
+    Actors.send_message(socket.actor, .Binary(data.clone()))?
+}
+
+/// Waits for the next message: `while socket.next() is .Some(data) { ... }`. `None` when the socket
+/// is closed. Several tasks can use the socket at once, for example one that reads and one that sends.
+pub fn ClientSocket.next(socket: ClientSocket) -> Option<SocketData> needs { Actors } { Actors.next_message(socket.actor) }
+
+/// Closes the socket. 1000 is a normal end, and 3000 to 4999 are free for the program to use.
+pub fn ClientSocket.close(socket: ClientSocket, code: u16, reason: str) needs { Actors } fails { Error } {
+    Actors.close_socket(socket.actor, code, reason)?
+}
+
+/// How the other side closed the socket. `None` while it is open, and after our own `close`.
+pub fn ClientSocket.closed(socket: ClientSocket) -> Option<SocketClose> needs { Actors } { Actors.socket_close(socket.actor) }
+
+// --- Streamed responses ---
+
+/// An HTTP response that is read while the actor still sends it.
+///
+/// ```
+/// let answer = probe.actor.fetch_stream(rivet.Request.get("/stream"))?
+/// while answer.next()? is .Some(piece) { ... }
+/// ```
+pub struct ResponseStream {
+    pub status: u16
+    pub headers: Vec<(str, str)>
+    priv id: u64
+}
+
+/// Sends a request to the actor's `@rivet.on_request()` op. Returns once the status and headers are
+/// there. Any status is a response, not an error.
+pub fn ActorRef.fetch_stream(actor: ActorRef, request: Request) -> ResponseStream needs { Actors } fails { Error } {
+    let (head, id) = Actors.open_response(actor, request)?
+    ResponseStream { status: head.status, headers: head.headers.clone(), id }
+}
+
+/// The next bytes, as soon as there are some. `None` at the end. Fails if the response breaks off.
+/// The network is only read here, so a slow reader slows the actor down. One task at a time.
+///
+/// This wait has no time limit, whatever `with_time_limit` says: an actor may stream for hours and be
+/// quiet in between. To give up, call `close` from another task.
+pub fn ResponseStream.next(stream: ResponseStream) -> Option<Vec<u8>> needs { Actors } fails { Error } { Actors.next_piece(stream.id)? }
+
+/// Stops before the end, which the actor notices. Call it whenever you do not read to the end: only
+/// this and the end of the program's `provide` block free the connection.
+pub fn ResponseStream.close(stream: ResponseStream) needs { Actors } { Actors.close_response(stream.id) }
+
+/// The first header with this name, in any letter case.
+pub fn ResponseStream.header(stream: ResponseStream, name: str) -> Option<str> { find_header(stream.headers, name) }
+
+// --- Service ---
+
+/// Calls to actors, created on first use. Use the generated `ChatRoom.at(key).join(input)`. A
+/// stand-in for a test only needs `send`.
+pub shareable service Actors {
+    /// Calls an action that takes at most one argument. `json` is that argument, and `null` is none.
+    fn send(actor: ActorRef, action: str, json: str) -> str fails { Error };
+    /// Calls an action with these arguments, each as JSON. A stand-in that only has `send` gets up to one
+    /// argument there, and fails for more.
+    fn send_args(actor: ActorRef, action: str, args: Vec<str>) -> str fails { Error } {
+        if args.len() > 1 { fail no_stand_in("send_args") }
+        Actors.send(actor, action, if args.is_empty() { "null" } else { args[0].clone() })?
+    }
+
+    fn create(actor: ActorRef) -> ActorRef fails { Error } { actor.clone() }
+    fn resolve(actor: ActorRef) -> str fails { Error } { fail no_stand_in("resolve") }
+    fn url(actor: ActorRef, path: str, websocket: bool) -> str fails { Error } { fail no_stand_in("url") }
+
+    /// Opens a connection. The result sends its calls over it.
+    fn connect(actor: ActorRef) -> ActorRef fails { Error } { actor.clone() }
+    /// Starts a stream. The number names it in the ops below.
+    fn subscribe(actor: ActorRef, event: str) -> u64 fails { Error } { 0 }
+    /// The first argument of the next event.
+    fn next_event(actor: ActorRef, stream: u64) -> Option<str> { .None }
+    fn next_event_args(actor: ActorRef, stream: u64) -> Option<Vec<str>> { .None }
+    fn unsubscribe(actor: ActorRef, stream: u64) {}
+    fn dropped_events(actor: ActorRef, stream: u64) -> u64 { 0 }
+    fn count_dropped(actor: ActorRef, stream: u64) {}
+    /// The same for the state of the connection.
+    fn watch_connection(actor: ActorRef) -> u64 fails { Error } { 0 }
+    fn next_change(actor: ActorRef, stream: u64) -> Option<ConnectionState> { .None }
+    fn connected_actor(actor: ActorRef) -> Option<str> { .None }
+    fn drive(actor: ActorRef) {}
+    fn connection_state(actor: ActorRef) -> ConnectionState { .Closed }
+    fn connection_error(actor: ActorRef) -> Option<Error> { .None }
+    fn disconnect(actor: ActorRef) {}
+
+    /// A plain HTTP request to the actor.
+    fn fetch(actor: ActorRef, request: Request) -> Response fails { Error } {
+        fail Error.new("actor", "handler_not_defined", "${actor.name} does not answer HTTP requests")
+    }
+
+    /// The same, but returns as soon as the head is there. The number names the body in the next two.
+    fn open_response(actor: ActorRef, request: Request) -> (Response, u64) fails { Error } { fail no_stand_in("open_response") }
+    fn next_piece(id: u64) -> Option<Vec<u8>> fails { Error } { .None }
+    fn close_response(id: u64) {}
+
+    /// Opens a WebSocket to the actor. The result is only for the ops below.
+    fn open_socket(actor: ActorRef, path: str) -> ActorRef fails { Error } {
+        fail Error.new("actor", "handler_not_defined", "${actor.name} does not accept WebSockets")
+    }
+    fn send_message(actor: ActorRef, data: SocketData) fails { Error } {}
+    fn next_message(actor: ActorRef) -> Option<SocketData> { .None }
+    fn close_socket(actor: ActorRef, code: u16, reason: str) fails { Error } {}
+    fn socket_close(actor: ActorRef) -> Option<SocketClose> { .None }
+    fn socket_subprotocol(actor: ActorRef) -> Option<str> { .None }
+}
+
+priv fn no_stand_in(op: str) -> Error { Error.new("client", "unsupported", "this stand-in for `Actors` has no `$op`") }
+
+/// Decodes what another actor returned, or one argument of its events. Bytes, big integers, sets and
+/// `undefined` from a TypeScript actor are read too, where the type does not fit the JSON as it is.
+pub fn Actors.output<T: std.Json>(json: str, action: str) -> T fails { Error } {
+    decode_from_any<T>(json) catch {
+        std.json.Bad { .. } => fail Error.new("actor", "invalid_output", "$action returned an unexpected shape"),
+    }
+}
+
+/// For the ops Rivet runs by itself, which nobody can call.
+pub fn not_callable(op: str) -> Error {
+    Error.new("client", "not_callable", "Rivet runs $op by itself, so it cannot be called")
+}
+
+// --- Settings ---
+
+/// Where the actors are. `endpoint` has no namespace or token in it, those are fields of their own.
+pub struct Gateway {
+    pub endpoint: str
+    pub namespace_name: str
+    pub token: str
+    pub pool: str
+    /// Sent with every request and handshake, also those to the Engine itself. `ActorRef.with_header` wins
+    /// over a header of the same name here.
+    pub headers: Vec<(str, str)> = []
+    /// The largest create input in bytes that goes into a URL. `create_new` and `resolve` have no limit.
+    pub max_input_bytes: u64 = 4_096
+    /// Asks `/metadata` of the endpoint once, before the first request. An app that serves its own actors
+    /// can send its clients to another endpoint, namespace or token there. A failed lookup fails the
+    /// call. Turn it off for an endpoint that is known to be the Engine: `Gateway { metadata_lookup: false, ..gateway }`.
+    pub metadata_lookup: bool = true
+}
+
+/// The same `RIVET_*` variables that `serve` reads. `RIVET_ENDPOINT` can carry the namespace and token,
+/// as in `https://namespace:token@host`; giving one of them separately too makes every call fail with
+/// `client.invalid_endpoint`.
+pub fn Gateway.from_env() -> Gateway needs { std.sys.Env } {
+    gateway_from(
+        std.sys.Env.var("RIVET_ENDPOINT") ?? "http://127.0.0.1:6420",
+        std.sys.Env.var("RIVET_NAMESPACE"), std.sys.Env.var("RIVET_TOKEN"), std.sys.Env.var("RIVET_POOL"),
+    )
+}

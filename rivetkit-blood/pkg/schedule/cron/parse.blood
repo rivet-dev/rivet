@@ -1,0 +1,327 @@
+/// Cron field specs, month/weekday/preset lookup, and field expression parsing.
+namespace schedule
+
+@inline(always)
+priv fn field_spec(field: CronField) -> FieldSpec {
+    match field {
+        CronField.Minute => FieldSpec { field, min_val: 0, max_val: 59, star_max: 59, all_mask: ALL_MINUTES },
+        CronField.Hour => FieldSpec { field, min_val: 0, max_val: 23, star_max: 23, all_mask: ALL_HOURS.to_u64() },
+        CronField.DayOfMonth => FieldSpec { field, min_val: 1, max_val: 31, star_max: 31, all_mask: ALL_DAYS.to_u64() },
+        CronField.Month => FieldSpec { field, min_val: 1, max_val: 12, star_max: 12, all_mask: ALL_MONTHS.to_u64() },
+        CronField.DayOfWeek => FieldSpec { field, min_val: 0, max_val: 7, star_max: 6, all_mask: ALL_WEEKDAYS.to_u64() },
+        CronField.Expression => FieldSpec { field, min_val: 0, max_val: 0, star_max: 0, all_mask: 0 },
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn is_ws(c: u8) -> bool {
+    c <= 32u8 && ((0x1_0000_3600u64 >> c.to_u64()) & 1u64) != 0u64
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn pack3_lower(b: [u8], lo: u64) -> u32 {
+    (b[lo].to_u32() | (b[lo + 1].to_u32() << 8u32) | (b[lo + 2].to_u32() << 16u32)) | 0x0020_2020u32
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn lookup_month(b: [u8], lo: u64, hi: u64) -> Option<u64> {
+    if hi - lo != 3 {
+        return Option.None
+    }
+    match pack3_lower(b, lo) {
+        0x006e616au32 => Option.Some(1),
+        0x00626566u32 => Option.Some(2),
+        0x0072616du32 => Option.Some(3),
+        0x00727061u32 => Option.Some(4),
+        0x0079616du32 => Option.Some(5),
+        0x006e756au32 => Option.Some(6),
+        0x006c756au32 => Option.Some(7),
+        0x00677561u32 => Option.Some(8),
+        0x00706573u32 => Option.Some(9),
+        0x0074636fu32 => Option.Some(10),
+        0x00766f6eu32 => Option.Some(11),
+        0x00636564u32 => Option.Some(12),
+        _ => Option.None,
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn lookup_weekday(b: [u8], lo: u64, hi: u64) -> Option<u64> {
+    if hi - lo != 3 {
+        return Option.None
+    }
+    match pack3_lower(b, lo) {
+        0x006e7573u32 => Option.Some(0),
+        0x006e6f6du32 => Option.Some(1),
+        0x00657574u32 => Option.Some(2),
+        0x00646577u32 => Option.Some(3),
+        0x00756874u32 => Option.Some(4),
+        0x00697266u32 => Option.Some(5),
+        0x00746173u32 => Option.Some(6),
+        _ => Option.None,
+    }
+}
+
+@inline(always)
+priv fn mk_cron(hours: u32, days: u32, months: u16, weekdays: u8) -> CronSchedule {
+    CronSchedule { minutes: 1, hours, days, months, weekdays, day_match: DayMatch.All }
+}
+
+@overflow(wrap)
+priv fn parse_preset(b: [u8], lo: u64, hi: u64) -> CronSchedule fails { CronError } {
+    let p: u64 = lo + 1
+    let len: u64 = hi - p
+    // For any ASCII lowercase target 'a'..'z', (byte | 0x20) == target iff byte is that letter.
+    if len == 5 {
+        let w: u32 = std.bytes.load_u32_le(b, p) | 0x2020_2020u32
+        if w == 0x6c696164u32 && (b[p + 4] | 0x20u8) == 0x79u8 {
+            return mk_cron(1, ALL_DAYS, ALL_MONTHS, ALL_WEEKDAYS)
+        }
+    } else if len == 6 {
+        let w: u32 = std.bytes.load_u32_le(b, p) | 0x2020_2020u32
+        let t: u16 = std.bytes.load_u16_le(b, p + 4) | 0x2020u16
+        if t == 0x796cu16 {
+            if w == 0x72616579u32 { return mk_cron(1, 1u32 << 1, 1u16 << 1, ALL_WEEKDAYS) }
+            if w == 0x6b656577u32 { return mk_cron(1, ALL_DAYS, ALL_MONTHS, 1) }
+            if w == 0x72756f68u32 { return mk_cron(ALL_HOURS, ALL_DAYS, ALL_MONTHS, ALL_WEEKDAYS) }
+        }
+    } else if len == 7 {
+        let w: u32 = std.bytes.load_u32_le(b, p) | 0x2020_2020u32
+        let t: u16 = std.bytes.load_u16_le(b, p + 4) | 0x2020u16
+        if w == 0x746e6f6du32 && t == 0x6c68u16 && (b[p + 6] | 0x20u8) == 0x79u8 {
+            return mk_cron(1, 1u32 << 1, ALL_MONTHS, ALL_WEEKDAYS)
+        }
+    } else if len == 8 {
+        let w: u64 = std.bytes.load_u64_le(b, p) | 0x2020_2020_2020_2020u64
+        if w == 0x796c6c61756e6e61u64 { return mk_cron(1, 1u32 << 1, 1u16 << 1, ALL_WEEKDAYS) }
+        if w == 0x746867696e64696du64 { return mk_cron(1, ALL_DAYS, ALL_MONTHS, ALL_WEEKDAYS) }
+    }
+    fail CronError { kind: CronErrorKind.UnknownPreset, field: CronField.Expression, at: lo }
+}
+
+@cold
+priv fn parse_step_long(b: [u8], lo: u64, hi: u64, field: CronField) -> u64 fails { CronError } {
+    if lo >= hi {
+        fail CronError { kind: CronErrorKind.InvalidStep, field, at: lo }
+    }
+    let val: u64 = loop (i: u64 = lo, acc: u64 = 0) {
+        if i >= hi { break acc }
+        let c: u8 = b[i]
+        if c < '0' || c > '9' {
+            fail CronError { kind: CronErrorKind.InvalidStep, field, at: i }
+        }
+        let d: u64 = (c - '0').to_u64()
+        let next: u64 = try {
+            acc.checked_mul(10)?.checked_add(d)?
+        } catch {
+            std.Overflow { .. } => fail CronError { kind: CronErrorKind.InvalidStep, field, at: lo },
+        }
+        continue(i + 1, next)
+    }
+    if val == 0 {
+        fail CronError { kind: CronErrorKind.InvalidStep, field, at: lo }
+    }
+    val
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn parse_step(b: [u8], lo: u64, hi: u64, field: CronField) -> u64 fails { CronError } {
+    let len: u64 = hi - lo
+    if len == 1u64 {
+        let d0: u8 = b[lo] - '0'
+        if d0 >= 1u8 && d0 <= 9u8 { return d0.to_u64() }
+    } else if len == 2u64 {
+        let d0: u8 = b[lo] - '0'; let d1: u8 = b[lo + 1u64] - '0'
+        if d0 <= 9u8 && d1 <= 9u8 && (d0 | d1) != 0u8 { return d0.to_u64() * 10u64 + d1.to_u64() }
+    }
+    parse_step_long(b, lo, hi, field)?
+}
+
+@cold
+priv fn parse_atom_digits_long(b: [u8], lo: u64, hi: u64, spec: FieldSpec) -> u64 fails { CronError } {
+    // Saturate on overflow so arbitrarily long digit strings cleanly fail OutOfRange.
+    let val: u64 = loop (i: u64 = lo, acc: u64 = 0) {
+        if i >= hi { break acc }
+        let c: u8 = b[i]
+        if c < '0' || c > '9' {
+            fail CronError { kind: CronErrorKind.InvalidSyntax, field: spec.field, at: i }
+        }
+        let d: u64 = (c - '0').to_u64()
+        continue(i + 1, std.u64.saturating_add(std.u64.saturating_mul(acc, 10), d))
+    }
+    if val < spec.min_val || val > spec.max_val {
+        fail CronError { kind: CronErrorKind.OutOfRange, field: spec.field, at: lo }
+    }
+    val
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn parse_atom(b: [u8], lo: u64, hi: u64, spec: FieldSpec) -> u64 fails { CronError } {
+    if lo >= hi {
+        fail CronError { kind: CronErrorKind.InvalidSyntax, field: spec.field, at: lo }
+    }
+    let d0: u8 = b[lo] - '0'
+    if d0 <= 9u8 {
+        let len: u64 = hi - lo
+        if len <= 2u64 {
+            let v: u64 = if len == 1u64 { d0.to_u64() } else {
+                let d1: u8 = b[lo + 1u64] - '0'
+                if d1 > 9u8 { fail CronError { kind: CronErrorKind.InvalidSyntax, field: spec.field, at: lo + 1u64 } }
+                d0.to_u64() * 10u64 + d1.to_u64()
+            }
+            if v >= spec.min_val && v <= spec.max_val { return v }
+            fail CronError { kind: CronErrorKind.OutOfRange, field: spec.field, at: lo }
+        }
+        return parse_atom_digits_long(b, lo, hi, spec)?
+    }
+    let named: Option<u64> = match spec.field {
+        CronField.Month => lookup_month(b, lo, hi),
+        CronField.DayOfWeek => lookup_weekday(b, lo, hi),
+        _ => Option.None,
+    }
+    match named {
+        Option.Some(v) => v,
+        Option.None => fail CronError { kind: CronErrorKind.InvalidSyntax, field: spec.field, at: lo },
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn field_bit(field: CronField, v: u64) -> u64 {
+    1u64 << (if field is CronField.DayOfWeek && v == 7u64 { 0u64 } else { v })
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn parse_fast_tok(b: [u8], lo: u64, hi: u64, spec: FieldSpec) -> u64 {
+    let len: u64 = hi - lo
+    if len == 1u64 {
+        let c0: u8 = b[lo]
+        if c0 == '*' { return spec.all_mask }
+        let d0: u8 = c0 - '0'
+        if d0 <= 9u8 {
+            let v: u64 = d0.to_u64()
+            if v >= spec.min_val && v <= spec.max_val { return field_bit(spec.field, v) }
+        }
+    } else if len == 2u64 {
+        let d0: u8 = b[lo] - '0'
+        let d1: u8 = b[lo + 1u64] - '0'
+        if d0 <= 9u8 && d1 <= 9u8 {
+            let v: u64 = d0.to_u64() * 10u64 + d1.to_u64()
+            if v >= spec.min_val && v <= spec.max_val { return field_bit(spec.field, v) }
+        }
+    }
+    0u64
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn parse_item(b: [u8], lo: u64, hi: u64, spec: FieldSpec) -> u64 fails { CronError } {
+    if lo >= hi {
+        fail CronError { kind: CronErrorKind.EmptyItem, field: spec.field, at: lo }
+    }
+    let slash: u64 = hi
+    let dash: u64 = hi
+    let extra_dash: u64 = hi
+    for i: u64 in lo..hi {
+        let c: u8 = b[i]
+        if c == '/' {
+            if slash < hi {
+                fail CronError { kind: CronErrorKind.InvalidSyntax, field: spec.field, at: i }
+            }
+            if i == lo {
+                fail CronError { kind: CronErrorKind.InvalidSyntax, field: spec.field, at: lo }
+            }
+            slash = i
+        } else if c == '-' && slash == hi {
+            if dash == hi { dash = i } else if extra_dash == hi { extra_dash = i }
+        }
+    }
+    let has_step: bool = slash < hi
+    let base_hi: u64 = slash
+    let is_star: bool = base_hi - lo == 1 && b[lo] == '*'
+    let start: u64 = 0
+    let end: u64 = 0
+    if is_star {
+        if !has_step { return spec.all_mask }
+        start = spec.min_val
+        end = spec.star_max
+    } else if dash < base_hi {
+        if dash == lo || dash + 1 >= base_hi {
+            fail CronError { kind: CronErrorKind.InvalidSyntax, field: spec.field, at: dash }
+        }
+        if extra_dash < base_hi {
+            fail CronError { kind: CronErrorKind.InvalidSyntax, field: spec.field, at: extra_dash }
+        }
+        start = parse_atom(b, lo, dash, spec)?
+        end = parse_atom(b, dash + 1, base_hi, spec)?
+        if start > end {
+            fail CronError { kind: CronErrorKind.ReversedRange, field: spec.field, at: lo }
+        }
+    } else {
+        let v: u64 = parse_atom(b, lo, base_hi, spec)?
+        if !has_step { return field_bit(spec.field, v) }
+        start = if spec.field is CronField.DayOfWeek && v == 7 { 0 } else { v }
+        end = spec.star_max
+    }
+    let step: u64 = if has_step { parse_step(b, slash + 1, hi, spec.field)? } else { 1 }
+    if step == 1 {
+        let m: u64 = ((1u64 << (end - start + 1)) - 1) << start
+        return if spec.field is CronField.DayOfWeek && (m & (1u64 << 7)) != 0 {
+            (m & 0x7fu64) | 1u64
+        } else {
+            m
+        }
+    }
+    let mask: u64 = loop (v: u64 = start, acc: u64 = 0) {
+        let next_mask: u64 = acc | (1u64 << v)
+        if end - v < step { break next_mask }
+        continue(v + step, next_mask)
+    }
+    if spec.field is CronField.DayOfWeek && (mask & (1u64 << 7)) != 0 {
+        (mask & 0x7fu64) | 1u64
+    } else {
+        mask
+    }
+}
+
+@overflow(wrap)
+priv fn parse_field_slow(b: [u8], lo: u64, hi: u64, spec: FieldSpec) -> ParsedField fails { CronError } {
+    // Match Vixie cron / cronie `entry.c` (`DOM_STAR` / `DOW_STAR`): set when the first byte is `*`.
+    let starts_with_star: bool = lo < hi && b[lo] == '*'
+    let mask: u64 = loop (pos: u64 = lo, acc: u64 = 0) {
+        let comma: u64 = loop (i: u64 = pos) {
+            if i >= hi || b[i] == ',' { break i }
+            continue(i + 1)
+        }
+        let fast: u64 = parse_fast_tok(b, pos, comma, spec)
+        let next_acc: u64 = acc | (if fast != 0u64 { fast } else { parse_item(b, pos, comma, spec)? })
+        if comma >= hi { break next_acc }
+        continue(comma + 1, next_acc)
+    }
+    ParsedField { mask, starts_with_star }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn parse_field(b: [u8], lo: u64, hi: u64, field: CronField) -> ParsedField fails { CronError } {
+    let spec: FieldSpec = field_spec(field)
+    let fast: u64 = parse_fast_tok(b, lo, hi, spec)
+    if fast != 0u64 {
+        return ParsedField { mask: fast, starts_with_star: b[lo] == '*' }
+    }
+    parse_field_slow(b, lo, hi, spec)?
+}
+
+@inline(always)
+priv fn has_reachable_day(months: u16, days: u32, day_match: DayMatch) -> bool {
+    day_match is DayMatch.Either || (days & 0x3fff_fffeu32) != 0u32
+        || ((days & (1u32 << 30u32)) != 0u32 && (months & 0x1ffau16) != 0u16)
+        || ((days & (1u32 << 31u32)) != 0u32 && (months & 0x15aau16) != 0u16)
+}

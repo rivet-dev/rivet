@@ -1,0 +1,703 @@
+/// EARLY PRE-ALPHA and UNAUDITED. Do not use in production.
+/// APIs will change.
+///
+/// X.509 name constraints (§4.2.1.10) and server names: DNS, IP and Directory subtree
+/// matching, and the host syntax a `ServerName` takes. Tests: x509_tests.blood.
+namespace tls
+
+/// The name forms a constraint is compared in (§4.2.1.10).
+@derive(Copy)
+priv enum X509Form { Dns, Ip, Directory }
+
+/// The subtrees of one form in one nameConstraints, in the order written: each the contents of
+/// its base in the issuer's bytes, and for a directoryName the contents of its Name.
+priv struct X509Subtrees { priv permitted: Vec<std.bytes.Span>, priv excluded: Vec<std.bytes.Span> }
+
+/// One nameConstraints sorted by form, so that a name meets only the subtrees it is compared
+/// with and every one it meets is counted.
+priv struct X509Limits {
+    priv dns: X509Subtrees
+    priv ip: X509Subtrees
+    priv directory: X509Subtrees
+    /// Bit n is set when a subtree's base is GeneralName alternative [n], a form never compared.
+    priv unread: u16
+}
+
+/// emailAddress (RFC 5280 §4.1.2.6): the DER contents of OID 1.2.840.113549.1.9.1.
+priv const X509_EMAIL_OID: [u8; 9] = [0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x09, 0x01]
+priv const X509_RFC822_BIT: u16 = 1u16 << 1u16
+
+/// Whether `oid`, the contents of a DER OBJECT IDENTIFIER in `der`, is emailAddress.
+priv fn x509_is_email_oid(der: [u8], oid: std.bytes.Span) -> bool {
+    std.bytes.eq(span_bytes(der, oid), X509_EMAIL_OID)
+}
+
+/// The depth of the first certificate on `path`, the nearest below the issuer first, with a
+/// name the nameConstraints of `issuer` refuse, or `None` when it has none or allows them all.
+/// A self-issued intermediate is passed over (§6.1.3(b), (c)); the leaf, at depth 0, is always
+/// judged, self-issued or not.
+priv fn x509_constrained(issuer: Cert, issuer_der: [u8], src: [u8], path: Vec<X509Link>, mut search: X509Search) -> Option<u8> fails { CertRejected } {
+    let constraints: std.bytes.Span = match issuer.name_constraints {
+        .Some(value) => value
+        .None => return .None
+    }
+    let limits: X509Limits = X509Limits {
+        dns: X509Subtrees { permitted: [], excluded: [] },
+        ip: X509Subtrees { permitted: [], excluded: [] },
+        directory: X509Subtrees { permitted: [], excluded: [] },
+        unread: 0,
+    }
+    // `Cert.parse` validated these spans once; surface any decoding fault as `BadEncoding` at the
+    // offending certificate's depth rather than masking it as `NameConstraints`.
+    try { x509_sort_subtrees(issuer_der, constraints, mut limits)? } catch { BadDer { .. } => fail CertRejected { fault: CertError.BadEncoding, depth: path.len().to_u8() } }
+    let dir_sc = x509_dir_scratch_new()
+    for back in 0..path.len() {
+        let at: u64 = path.len() - 1 - back
+        let link: X509Link = path[at]
+        let der: [u8] = span_bytes(src, link.at)
+        if at > 0 && x509_self_issued(link.cert, der) { continue }
+        let depth: u8 = at.to_u8()
+        let ok: bool = try {
+            x509_cert_names_allowed(link.cert, der, issuer_der, limits, depth, mut search, mut dir_sc)?
+        } catch {
+            BadDer { .. } => fail CertRejected { fault: CertError.BadEncoding, depth }
+            err => fail err
+        }
+        if !ok { return .Some(depth) }
+    }
+    Option.None
+}
+
+/// Sorts the subtrees of the nameConstraints `constraints`, a range of `der`, into `out`.
+priv fn x509_sort_subtrees(der: [u8], constraints: std.bytes.Span, mut out: X509Limits) fails { BadDer } {
+    let top: DerReader = DerReader.new(der)
+    let lists: DerReader = top.over(constraints)?
+    while !lists.done() {
+        let list: DerItem = lists.next(der)?
+        if list.tag != X509_PERMITTED && list.tag != X509_EXCLUDED { fail BadDer { at: list.whole.off.to_u64() } }
+        let kind: X509SubtreeKind = if list.tag == X509_EXCLUDED { X509SubtreeKind.Excluded } else { X509SubtreeKind.Permitted }
+        let trees: DerReader = lists.enter(list)?
+        while !trees.done() {
+            let tree: DerItem = trees.expect(der, DER_SEQUENCE)?
+            let fields: DerReader = trees.enter(tree)?
+            let base: DerItem = fields.next(der)?
+            if base.tag == X509_NAME_DNS {
+                x509_add_subtree(mut out.dns, kind, base.body)
+            } else if base.tag == X509_NAME_IP {
+                x509_add_subtree(mut out.ip, kind, base.body)
+            } else if base.tag == X509_NAME_DIRECTORY {
+                let inner: DerReader = fields.enter(base)?
+                let name: DerItem = inner.expect(der, DER_SEQUENCE)?
+                x509_add_subtree(mut out.directory, kind, name.body)
+            } else {
+                let alt: u8 = base.tag & 0x1f
+                if alt > 8 { fail BadDer { at: base.whole.off.to_u64() } }
+                out.unread = out.unread | (1u16 << alt.to_u16())
+            }
+        }
+    }
+}
+
+/// Whether a NameConstraints subtree list permits or excludes matching names.
+@derive(Copy)
+priv enum X509SubtreeKind {
+    Permitted
+    Excluded
+}
+
+priv fn x509_add_subtree(mut trees: X509Subtrees, kind: X509SubtreeKind, base: std.bytes.Span) {
+    match kind {
+        X509SubtreeKind.Excluded => trees.excluded.push(base)
+        X509SubtreeKind.Permitted => trees.permitted.push(base)
+    }
+}
+
+/// Whether `limits` allow one GeneralName (`tag`, `bytes` in `der`) at `depth` above the leaf.
+priv fn x509_name_allowed(
+    tag: u8,
+    bytes: std.bytes.Span,
+    der: [u8],
+    issuer: [u8],
+    limits: X509Limits,
+    depth: u8,
+    mut search: X509Search,
+    mut dir_sc: X509DirScratch,
+) -> bool fails { CertRejected } {
+    let name: [u8] = span_bytes(der, bytes)
+    if tag == X509_NAME_DNS {
+        x509_allowed(X509Form.Dns, name, issuer, limits.dns, depth, mut search, mut dir_sc)?
+    } else if tag == X509_NAME_IP {
+        x509_allowed(X509Form.Ip, name, issuer, limits.ip, depth, mut search, mut dir_sc)?
+    } else if tag == X509_NAME_DIRECTORY {
+        x509_allowed(X509Form.Directory, name, issuer, limits.directory, depth, mut search, mut dir_sc)?
+    } else {
+        // A form that is never compared: a constraint that names it vouches for no such name.
+        let alt: u8 = tag & 0x1f
+        alt <= 8 && (limits.unread & (1u16 << alt.to_u16()) == 0)
+    }
+}
+
+/// Checks each name of `cert` (in `der`) bound by `limits` directly as it is decoded, without
+/// staging a temporary `Vec`: each subjectAltName entry in order, then the non-empty subject as a
+/// directoryName, and (only when `limits.unread` names `rfc822Name`) subject `emailAddress` RDNs
+/// (RFC 5280 §4.2.1.10). `Cert.parse` has already validated `cert.subject` and `cert.san` syntax.
+priv fn x509_cert_names_allowed(
+    cert: Cert,
+    der: [u8],
+    issuer: [u8],
+    limits: X509Limits,
+    depth: u8,
+    mut search: X509Search,
+    mut dir_sc: X509DirScratch,
+) -> bool fails { BadDer, CertRejected } {
+    let top: DerReader = DerReader.new(der)
+    if cert.san is .Some(san) {
+        let entries: DerReader = top.over(san)?
+        while !entries.done() {
+            let entry: DerItem = entries.next(der)?
+            let body: std.bytes.Span = if entry.tag == X509_NAME_DIRECTORY {
+                let inner: DerReader = entries.enter(entry)?
+                inner.expect(der, DER_SEQUENCE)?.body
+            } else {
+                entry.body
+            }
+            if !x509_name_allowed(entry.tag, body, der, issuer, limits, depth, mut search, mut dir_sc)? {
+                return false
+            }
+        }
+    }
+    let whole: DerReader = top.over(cert.subject)?
+    let subject: DerItem = whole.expect(der, DER_SEQUENCE)?
+    if subject.body.len != 0 {
+        if !x509_name_allowed(X509_NAME_DIRECTORY, subject.body, der, issuer, limits, depth, mut search, mut dir_sc)? {
+            return false
+        }
+        // Only emailAddress RDNs emit an rfc822Name, which is always allowed unless rfc822Name is constrained.
+        if (limits.unread & X509_RFC822_BIT) != 0 {
+            let rdns: DerReader = whole.enter(subject)?
+            while !rdns.done() {
+                let rdn: DerItem = rdns.expect(der, DER_SET)?
+                let atvs: DerReader = rdns.enter(rdn)?
+                while !atvs.done() {
+                    let atv: DerItem = atvs.expect(der, DER_SEQUENCE)?
+                    let fields: DerReader = atvs.enter(atv)?
+                    let oid: DerItem = fields.expect(der, DER_OID)?
+                    let _val: DerItem = fields.next(der)?
+                    fields.finish()?
+                    if x509_is_email_oid(der, der_oid(der, oid)?) {
+                        return false
+                    }
+                }
+            }
+        }
+    }
+    true
+}
+
+/// Whether `name`, of form `form`, falls in no excluded subtree of `trees` and, when any is
+/// permitted, in a permitted one. Each subtree it is compared with is one comparison of the
+/// name budget.
+priv fn x509_allowed(form: X509Form, name: [u8], issuer: [u8], trees: X509Subtrees, depth: u8, mut search: X509Search, mut dir_sc: X509DirScratch) -> bool fails { CertRejected } {
+    if trees.excluded.len() == 0 && trees.permitted.len() == 0 { return true }
+    // What is no DNS name is compared with nothing, so no subtree can vouch for it.
+    if form is X509Form.Dns && x509_labels(name, 0) == 0 { return false }
+    let dir_state = X509DirState.Unparsed
+    for i in 0..trees.excluded.len() {
+        x509_count_comparison(mut search, depth)?
+        let base: [u8] = span_bytes(issuer, trees.excluded[i])
+        if x509_holds(form, name, base, X509SubtreeKind.Excluded, mut dir_state, mut dir_sc) { return false }
+        if form is X509Form.Dns && x509_wildcard_reaches(name, base) { return false }
+        if form is X509Form.Ip && base.len == 8 && x509_is_ipv4_mapped(name) && x509_ip_within(name[12..16], base) { return false }
+    }
+    if trees.permitted.len() == 0 { return true }
+    for i in 0..trees.permitted.len() {
+        x509_count_comparison(mut search, depth)?
+        if x509_holds(form, name, span_bytes(issuer, trees.permitted[i]), X509SubtreeKind.Permitted, mut dir_state, mut dir_sc) { return true }
+    }
+    false
+}
+
+/// Takes one comparison of the name budget for the certificate `depth` above the leaf.
+priv fn x509_count_comparison(mut search: X509Search, depth: u8) fails { CertRejected } {
+    if search.comparisons == X509_NAME_BUDGET { fail CertRejected { fault: CertError.ConstraintBudget, depth } }
+    search.comparisons = search.comparisons + 1
+}
+
+/// Whether `name` falls in the subtree `base`, both of form `form`, as `verify_server_chain`
+/// says for each form. `kind` selects the fail-closed direction for unnormalized `directoryName`
+/// values (`Excluded` treats ambiguity as a match; `Permitted` requires exact DER).
+priv fn x509_holds(form: X509Form, name: [u8], base: [u8], kind: X509SubtreeKind, mut dir_state: X509DirState, mut dir_sc: X509DirScratch) -> bool {
+    match form {
+        X509Form.Dns => x509_dns_within(name, base)
+        X509Form.Ip => x509_ip_within(name, base)
+        X509Form.Directory => x509_dir_within_cached(name, base, kind, mut dir_state, mut dir_sc)
+    }
+}
+
+/// Canonicalized ASCII string value or raw tag + bytes for an RDN AttributeTypeAndValue.
+@derive(Copy)
+priv enum X509AtvVal {
+    Normalized { val: std.bytes.Span }
+    Opaque { tag: u8, val: std.bytes.Span }
+}
+
+/// One parsed AttributeTypeAndValue inside an RDN `SET`.
+@derive(Copy)
+priv struct X509Atv {
+    priv oid: std.bytes.Span
+    priv val: X509AtvVal
+}
+
+/// ASCII whitespace mapped to SPACE (0x20) by RFC 4518 §2.2.
+priv fn x509_is_dir_space(b: u8) -> bool {
+    b == 0x20 || (b >= 0x09 && b <= 0x0d)
+}
+
+/// Whether every byte of `raw` is printable ASCII (0x20..=0x7e) or whitespace (0x09..=0x0d), the
+/// values `x509_norm_ascii` canonicalizes. RFC 4518 §2.2 maps the other ASCII controls (0x00..=0x08,
+/// 0x0e..=0x1f, 0x7f) to nothing; a value holding one is compared as opaque instead, so it fails
+/// closed rather than slipping past an excluded subtree that differs from it only by such a byte.
+priv fn x509_is_dir_printable(raw: [u8]) -> bool {
+    for i in 0..raw.len {
+        let b: u8 = raw[i]
+        if !((b >= 0x20 && b <= 0x7e) || (b >= 0x09 && b <= 0x0d)) { return false }
+    }
+    true
+}
+
+/// Appends the RFC 5280 §7.1 / RFC 4518 normalized form of ASCII `raw` to `out`: leading and
+/// trailing whitespace removed, internal whitespace runs collapsed to one 0x20, ASCII lowercased.
+/// An empty value or one of whitespace only becomes one 0x20 (RFC 4518 §2.6.1).
+priv fn x509_norm_ascii(raw: [u8], mut out: std.bytes.Bytes) -> std.bytes.Span {
+    let start: u64 = out.len()
+    let i: u64 = 0
+    while i < raw.len && x509_is_dir_space(raw[i]) { i = i + 1 }
+    if i == raw.len { out.push_byte(0x20) }
+    let end: u64 = raw.len
+    while end > i && x509_is_dir_space(raw[end - 1]) { end = end - 1 }
+    let prev_space: bool = false
+    while i < end {
+        let b: u8 = raw[i]
+        if x509_is_dir_space(b) {
+            if !prev_space {
+                out.push_byte(0x20)
+                prev_space = true
+            }
+        } else {
+            out.push_byte(std.text.ascii_lower(b))
+            prev_space = false
+        }
+        i = i + 1
+    }
+    std.bytes.Span { off: start.to_u32(), len: (out.len() - start).to_u32() }
+}
+
+/// Whether `tag` is one of the three directory string tags canonicalized for ASCII values.
+priv fn x509_is_norm_str_tag(tag: u8) -> bool {
+    tag == DER_UTF8_STRING || tag == DER_PRINTABLE_STRING || tag == DER_IA5_STRING
+}
+
+/// Appends each RDN `SET`'s body span from `seq_body` (contents of a `Name` `SEQUENCE`).
+priv fn x509_split_rdns(seq_body: [u8], mut out: Vec<std.bytes.Span>) fails { BadDer } {
+    if seq_body.len > 0xffffffff { fail BadDer { at: 0 } }
+    let r: DerReader = DerReader.new(seq_body)
+    while !r.done() {
+        let rdn: DerItem = r.expect(seq_body, DER_SET)?
+        if rdn.body.len == 0 { fail BadDer { at: rdn.whole.off.to_u64() } }
+        out.push(rdn.body)
+    }
+}
+
+/// Decodes every `AttributeTypeAndValue` inside `rdn_body` (a range of `src`) into `out`,
+/// appending canonicalized or raw value bytes into `norm`.
+priv fn x509_read_rdn_atvs(src: [u8], rdn_body: std.bytes.Span, mut norm: std.bytes.Bytes, mut out: Vec<X509Atv>) fails { BadDer } {
+    let top: DerReader = DerReader.new(src)
+    let r: DerReader = top.over(rdn_body)?
+    if r.done() { fail BadDer { at: rdn_body.off.to_u64() } }
+    while !r.done() {
+        let atv: DerItem = r.expect(src, DER_SEQUENCE)?
+        let fields: DerReader = r.enter(atv)?
+        let oid: std.bytes.Span = der_oid(src, fields.expect(src, DER_OID)?)?
+        let val: DerItem = fields.next(src)?
+        fields.finish()?
+        let raw: [u8] = span_bytes(src, val.body)
+        if x509_is_norm_str_tag(val.tag) && x509_is_dir_printable(raw) {
+            let span: std.bytes.Span = x509_norm_ascii(raw, mut norm)
+            out.push(X509Atv { oid, val: X509AtvVal.Normalized { val: span } })
+        } else {
+            let start: u64 = norm.len()
+            norm.push_bytes(raw)
+            let span: std.bytes.Span = std.bytes.Span { off: start.to_u32(), len: raw.len.to_u32() }
+            out.push(X509Atv { oid, val: X509AtvVal.Opaque { tag: val.tag, val: span } })
+        }
+    }
+}
+
+/// Total order on `X509Atv` within one RDN `SET`: OID bytes, then normalized before opaque, then
+/// raw tag, then value bytes. Groups identical OIDs together and canonicalizes multi-valued RDN
+/// `SET` order.
+priv fn x509_atv_cmp(oid_src: [u8], norm: [u8], a: X509Atv, b: X509Atv) -> std.Ordering {
+    let oc: std.Ordering = std.slice.cmp(span_bytes(oid_src, a.oid), span_bytes(oid_src, b.oid))
+    if !(oc is std.Ordering.Equal) { return oc }
+    match a.val {
+        X509AtvVal.Normalized { val: av } => match b.val {
+            X509AtvVal.Normalized { val: bv } => std.slice.cmp(span_bytes(norm, av), span_bytes(norm, bv))
+            X509AtvVal.Opaque { .. } => std.Ordering.Less
+        }
+        X509AtvVal.Opaque { tag: atag, val: av } => match b.val {
+            X509AtvVal.Normalized { .. } => std.Ordering.Greater
+            X509AtvVal.Opaque { tag: btag, val: bv } => {
+                if atag != btag {
+                    return if atag < btag { std.Ordering.Less } else { std.Ordering.Greater }
+                }
+                std.slice.cmp(span_bytes(norm, av), span_bytes(norm, bv))
+            }
+        }
+    }
+}
+
+priv const X509_RDN_BAD: u32 = 0xffff_ffffu32
+
+priv fn x509_atv_val_eq(name_norm: [u8], base_norm: [u8], a: X509AtvVal, b: X509AtvVal) -> bool {
+    match a {
+        X509AtvVal.Normalized { val: av } => match b {
+            X509AtvVal.Normalized { val: bv } => std.bytes.eq(span_bytes(name_norm, av), span_bytes(base_norm, bv))
+            X509AtvVal.Opaque { .. } => false
+        }
+        X509AtvVal.Opaque { tag: atag, val: av } => match b {
+            X509AtvVal.Normalized { .. } => false
+            X509AtvVal.Opaque { tag: btag, val: bv } => atag == btag && std.bytes.eq(span_bytes(name_norm, av), span_bytes(base_norm, bv))
+        }
+    }
+}
+
+@derive(Copy)
+priv enum X509DirState { Unparsed, Parsed, Malformed }
+
+/// Reusable scratch buffers and lazy per-RDN decoded/sorted ATV cache for `directoryName`
+/// constraint comparisons across a single `x509_constrained` pass. All containers start empty (no
+/// allocation when unused). `name_rdn_atvs[i].len` is 0 while unparsed, `X509_RDN_BAD` when RDN
+/// `i` failed DER decoding (with `off` holding the byte offset), or the sorted slice count inside
+/// `na[off..off + len]` backed by `name_norm` (valid RDNs always have `>= 1` ATV, and `seq_body`
+/// is capped at `0xffffffff` bytes so `count < X509_RDN_BAD`).
+priv struct X509DirScratch {
+    priv name_rdns: Vec<std.bytes.Span>
+    priv name_rdn_atvs: Vec<std.bytes.Span>
+    priv base_rdns: Vec<std.bytes.Span>
+    priv name_norm: std.bytes.Bytes
+    priv base_norm: std.bytes.Bytes
+    priv na: Vec<X509Atv>
+    priv ba: Vec<X509Atv>
+}
+
+priv fn x509_dir_scratch_new() -> X509DirScratch {
+    X509DirScratch {
+        name_rdns: [], name_rdn_atvs: [], base_rdns: [],
+        name_norm: std.bytes.Bytes.new(), base_norm: std.bytes.Bytes.new(),
+        na: [], ba: [],
+    }
+}
+
+/// Lazily decodes, normalizes, and sorts `name`'s RDN `idx` into `sc.na` / `sc.name_norm` at most
+/// once per `dir_state`, preserving strict on-demand evaluation order when an earlier RDN fails
+/// to match before reaching a malformed later RDN.
+priv fn x509_ensure_name_rdn(name_src: [u8], idx: u64, mut sc: X509DirScratch) -> std.bytes.Span fails { BadDer } {
+    let slot = sc.name_rdn_atvs[idx]
+    if slot.len == X509_RDN_BAD { fail BadDer { at: slot.off.to_u64() } }
+    if slot.len > 0u32 { return slot }
+    let norm_mark: u64 = sc.name_norm.len()
+    sc.ba.clear()
+    try {
+        x509_read_rdn_atvs(name_src, sc.name_rdns[idx], mut sc.name_norm, mut sc.ba)?
+    } catch {
+        err => {
+            sc.name_norm.truncate(norm_mark)
+            sc.ba.clear()
+            sc.name_rdn_atvs[idx] = std.bytes.Span { off: err.at.to_u32(), len: X509_RDN_BAD }
+            fail err
+        }
+    }
+    let count: u64 = sc.ba.len()
+    let start: u64 = sc.na.len()
+    if count == 0 || start >= 0xffff_ffffu64 || count >= 0xffff_ffffu64 || sc.name_norm.len() > 0xffff_ffffu64 {
+        sc.name_norm.truncate(norm_mark)
+        sc.ba.clear()
+        sc.name_rdn_atvs[idx] = std.bytes.Span { off: 0u32, len: X509_RDN_BAD }
+        fail BadDer { at: 0 }
+    }
+    if count > 1 {
+        let nb: [u8] = sc.name_norm.view_of()
+        sc.ba.sort_by(|a: X509Atv, b: X509Atv| -> std.Ordering { x509_atv_cmp(name_src, nb, a, b) })
+    }
+    for i in 0..count { sc.na.push(sc.ba[i]) }
+    let span = std.bytes.Span { off: start.to_u32(), len: count.to_u32() }
+    sc.name_rdn_atvs[idx] = span
+    span
+}
+
+/// Whether cached `name` RDN `idx` matches `base_rdn` under RFC 5280 §7.1 (ignoring ATV order).
+priv fn x509_rdn_matches_cached(
+    name_src: [u8], idx: u64, base_src: [u8], base_rdn: std.bytes.Span, kind: X509SubtreeKind,
+    mut sc: X509DirScratch,
+) -> bool fails { BadDer } {
+    let nspan = x509_ensure_name_rdn(name_src, idx, mut sc)?
+    let noff: u64 = nspan.off.to_u64()
+    let n: u64 = nspan.len.to_u64()
+    sc.base_norm.clear()
+    sc.ba.clear()
+    x509_read_rdn_atvs(base_src, base_rdn, mut sc.base_norm, mut sc.ba)?
+    if sc.ba.len() != n { return false }
+    let nnb: [u8] = sc.name_norm.view_of()
+    let bnb: [u8] = sc.base_norm.view_of()
+    if n > 1 {
+        sc.ba.sort_by(|a: X509Atv, b: X509Atv| -> std.Ordering { x509_atv_cmp(base_src, bnb, a, b) })
+    }
+    for i in 0..n {
+        if !std.bytes.eq(span_bytes(name_src, sc.na[noff + i].oid), span_bytes(base_src, sc.ba[i].oid)) { return false }
+    }
+    let at: u64 = 0
+    while at < n {
+        let end: u64 = at + 1
+        while end < n && std.bytes.eq(span_bytes(base_src, sc.ba[at].oid), span_bytes(base_src, sc.ba[end].oid)) {
+            end = end + 1
+        }
+        let has_opaque: bool = false
+        for k in at..end {
+            if sc.na[noff + k].val is X509AtvVal.Opaque || sc.ba[k].val is X509AtvVal.Opaque { has_opaque = true }
+        }
+        if !(kind is X509SubtreeKind.Excluded && has_opaque) {
+            for k in at..end {
+                if !x509_atv_val_eq(nnb, bnb, sc.na[noff + k].val, sc.ba[k].val) {
+                    return false
+                }
+            }
+        }
+        at = end
+    }
+    true
+}
+
+/// Whether the directoryName `name` (body of its `Name` `SEQUENCE`) falls within subtree `base`
+/// (RFC 5280 §4.2.1.10, §7.1). On any malformed DER or unnormalized string with a matching OID,
+/// fails closed: returns `true` for `Excluded`, `false` for `Permitted`. Lazily splits `name` once
+/// per `dir_state` (an empty `base` still matches without parsing `name`), caches each decoded and
+/// sorted RDN ATV slice on first demand, and reuses `sc`.
+priv fn x509_dir_within_cached(name: [u8], base: [u8], kind: X509SubtreeKind, mut dir_state: X509DirState, mut sc: X509DirScratch) -> bool {
+    if base.len == 0 { return true }
+    if dir_state is X509DirState.Unparsed {
+        sc.name_rdns.clear()
+        sc.name_rdn_atvs.clear()
+        sc.name_norm.clear()
+        sc.na.clear()
+        dir_state = try {
+            x509_split_rdns(name, mut sc.name_rdns)?
+            for _ in 0..sc.name_rdns.len() { sc.name_rdn_atvs.push(std.bytes.Span { off: 0u32, len: 0u32 }) }
+            X509DirState.Parsed
+        } catch { BadDer { .. } => X509DirState.Malformed }
+    }
+    if dir_state is X509DirState.Malformed { return kind is X509SubtreeKind.Excluded }
+    try {
+        sc.base_rdns.clear()
+        x509_split_rdns(base, mut sc.base_rdns)?
+        if sc.base_rdns.len() > sc.name_rdns.len() { return false }
+        for i in 0..sc.base_rdns.len() {
+            if !x509_rdn_matches_cached(name, i, base, sc.base_rdns[i], kind, mut sc)? { return false }
+        }
+        true
+    } catch { BadDer { .. } => kind is X509SubtreeKind.Excluded }
+}
+
+/// Standalone entry point for `directoryName` subtree matching using fresh scratch buffers.
+priv fn x509_dir_within(name: [u8], base: [u8], kind: X509SubtreeKind) -> bool {
+    let sc = x509_dir_scratch_new()
+    let dir_state = X509DirState.Unparsed
+    x509_dir_within_cached(name, base, kind, mut dir_state, mut sc)
+}
+
+/// Whether the DNS name `name` is the subtree `base` or under it. A `base` that begins with a
+/// dot holds only what is under it.
+priv fn x509_dns_within(name: [u8], base: [u8]) -> bool {
+    if base.len == 0 { return true }
+    if name.len < base.len { return false }
+    let cut: u64 = name.len - base.len
+    if !x509_same_name(name, cut, base) { return false }
+    if base[0] == X509_DOT { cut > 0 } else { cut == 0 || name[cut - 1] == X509_DOT }
+}
+
+/// Whether the wildcard name `name`, `*.` before a parent, covers a host in the subtree `base`
+/// without lying in it: `base` is one label under that parent.
+priv fn x509_wildcard_reaches(name: [u8], base: [u8]) -> bool {
+    if name.len < 3 || name[0] != X509_STAR || name[1] != X509_DOT { return false }
+    let dot: u64 = std.bytes.find_byte(base, 0, base.len, X509_DOT)
+    if dot == 0 || dot >= base.len { return false }
+    x509_same_name(name, 2, base[dot + 1..base.len])
+}
+
+/// The 96-bit prefix of an IPv4-mapped IPv6 address (`::ffff:0:0/96`, RFC 4291 §2.5.5.2).
+priv const X509_IPV4_MAPPED_PREFIX: [u8; 12] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff]
+
+/// Whether `name` is an IPv4-mapped IPv6 address (`::ffff:0:0/96`, RFC 4291 §2.5.5.2).
+priv fn x509_is_ipv4_mapped(name: [u8]) -> bool {
+    name.len == 16 && std.bytes.eq(name[0..12], X509_IPV4_MAPPED_PREFIX)
+}
+
+/// Whether the address `name` is in the subtree `base`, an address of its family and a mask.
+priv fn x509_ip_within(name: [u8], base: [u8]) -> bool {
+    if base.len != 2 * name.len { return false }
+    for i in 0..name.len {
+        if (name[i] ^ base[i]) & base[name.len + i] != 0 { return false }
+    }
+    true
+}
+
+/// Reads a host as the name to verify (RFC 9525 §6.1): an IPv4 dotted quad (four decimal octets,
+/// no leading zeros), an IPv6 literal (RFC 4291 §2.2, with or without `[` `]`), or a DNS name,
+/// lowercased, one trailing dot dropped, each label 1 to 63 bytes of letters, digits, `-` and
+/// `_`, 253 bytes at most in all. A host whose last label is all digits is an IPv4 address or
+/// nothing, so `192.0.2` and `192.0.2.07` are refused, not read as names. A U-label must arrive
+/// as its A-label: a byte over 0x7f is refused, and so is a wildcard.
+pub fn ServerName.parse(host: str) -> ServerName fails { BadServerName } { x509_host(host)? }
+
+/// `ServerName.parse` over the host's bytes.
+priv fn x509_host(host: [u8]) -> ServerName fails { BadServerName } {
+    if host.len == 0 { fail BadServerName {} }
+    // A bracket or a colon is in no name and no dotted quad: the host is an IPv6 literal or nothing.
+    if host[0] == 0x5b {
+        if host[host.len - 1] != 0x5d { fail BadServerName {} }
+        let ip: std.sys.Ipv6Addr = try {
+            std.sys.Ipv6Addr.parse_bytes(host[1..host.len - 1])?
+        } catch {
+            std.Malformed { .. } => fail BadServerName {},
+        }
+        return ServerName.Ip6 { hi: ip.hi, lo: ip.lo }
+    }
+    if std.bytes.find_byte(host, 0, host.len, X509_COLON) < host.len {
+        let ip: std.sys.Ipv6Addr = try {
+            std.sys.Ipv6Addr.parse_bytes(host)?
+        } catch {
+            std.Malformed { .. } => fail BadServerName {},
+        }
+        return ServerName.Ip6 { hi: ip.hi, lo: ip.lo }
+    }
+    // One trailing dot is the root, which a name is compared without.
+    let end: u64 = if host[host.len - 1] == X509_DOT { host.len - 1 } else { host.len }
+    let last: u64 = end
+    while last > 0 && std.text.is_ascii_digit(host[last - 1]) { last = last - 1 }
+    // The last label is all digits: a dotted quad as written, the dot at its end included, or nothing.
+    if last < end && (last == 0 || host[last - 1] == X509_DOT) {
+        let ip: std.sys.Ipv4Addr = try {
+            std.sys.Ipv4Addr.parse_bytes(host)?
+        } catch {
+            std.Malformed { .. } => fail BadServerName {},
+        }
+        return ServerName.Ip4 { addr: ip.addr }
+    }
+    x509_dns_host(host, end)?
+}
+
+/// Whether `label` is a valid DNS host label (RFC 1123 §2.1, plus `_` for service labels):
+/// 1 to 63 bytes of ASCII letters, digits, `-` and `_`, neither starting nor ending with `-`.
+priv fn x509_host_label_ok(label: [u8]) -> bool {
+    if label.len == 0 || label.len > 63 { return false }
+    if label[0] == 0x2d || label[label.len - 1] == 0x2d { return false }
+    for i in 0..label.len {
+        let b: u8 = label[i]
+        if !std.text.is_ascii_alnum(b) && b != 0x2d && b != 0x5f { return false }
+    }
+    true
+}
+
+/// The DNS name `host[0..end]` as `ServerName.Dns` holds it.
+priv fn x509_dns_host(host: [u8], end: u64) -> ServerName fails { BadServerName } {
+    if end == 0 || end > 253 { fail BadServerName {} }
+    let start: u64 = 0
+    for i in 0..end {
+        if host[i] == X509_DOT {
+            if !x509_host_label_ok(host[start..i]) { fail BadServerName {} }
+            start = i + 1
+        }
+    }
+    if !x509_host_label_ok(host[start..end]) { fail BadServerName {} }
+    let name: str = ""
+    for i in 0..end {
+        let c: u8 = host[i]
+        // Every byte of a validated label is ASCII (x509_host_label_ok refuses the rest), so a
+        // byte at or past 128 is a certificate this parser will not take rather than a trap.
+        if c < 128u8 { name.push_byte(std.text.ascii_lower(c)) } else { fail BadServerName {} }
+    }
+    ServerName.Dns { name }
+}
+
+/// Counts valid host labels (`x509_host_label_ok`) in `name[from..]`, or returns 0 when any
+/// label is invalid or the final label is all ASCII digits (an IPv4 literal, never a DNS name).
+priv fn x509_host_labels(name: [u8], from: u64) -> u64 {
+    if from >= name.len { return 0 }
+    let labels: u64 = 0
+    let start: u64 = from
+    for i in from..name.len {
+        if name[i] == X509_DOT {
+            if !x509_host_label_ok(name[start..i]) { return 0 }
+            labels = labels + 1
+            start = i + 1
+        }
+    }
+    let tail: [u8] = name[start..name.len]
+    if !x509_host_label_ok(tail) { return 0 }
+    let all_digits: bool = for i in 0..tail.len {
+        if !std.text.is_ascii_digit(tail[i]) { break false }
+    } else { true }
+    if all_digits { return 0 }
+    labels + 1
+}
+
+/// Whether the dNSName `pattern` from a certificate covers the lowercase host `host` (RFC 9525
+/// §6.3). Compared without regard to ASCII case. `*` is honoured only as the whole leftmost
+/// label, where it stands for exactly one label, which is not empty: `*.example.test` covers
+/// `x.example.test`, never `example.test` or `x.y.example.test`. A pattern with `*` anywhere else,
+/// with fewer than two labels after `*.` (`*.test`), with an empty label (a trailing dot is one), or whose
+/// wildcard would stand for a label that begins `xn--`, covers nothing.
+pub fn dns_name_matches(pattern: [u8], host: [u8]) -> bool {
+    if pattern.len == 0 || pattern.len > 253 || host.len == 0 || host.len > 253 { return false }
+    let wild: bool = pattern.len >= 2 && pattern[0] == X509_STAR && pattern[1] == X509_DOT
+    let from: u64 = if wild { 2 } else { 0 }
+    if std.bytes.find_byte(pattern, from, pattern.len, X509_STAR) < pattern.len { return false }
+    let labels: u64 = x509_host_labels(pattern, from)
+    if !wild { return labels >= 1 && x509_same_name(host, 0, pattern) }
+    // The wildcard is the host's first label, and the rest of the host the rest of the pattern.
+    let dot: u64 = std.bytes.find_byte(host, 0, host.len, X509_DOT)
+    if labels < 2 || dot == 0 || dot == host.len { return false }
+    if !x509_host_label_ok(host[0..dot]) { return false }
+    let a_label: str = "xn--"
+    if dot >= a_label.len && x509_same_name(host[0..a_label.len], 0, a_label) { return false }
+    x509_same_name(host, dot + 1, pattern[2..pattern.len])
+}
+
+/// How many labels the DNS name `name[from..]` has, or 0 when it is no name: it is empty, a
+/// label is (a dot at either end, or two together), or a byte is not printable ASCII.
+priv fn x509_labels(name: [u8], from: u64) -> u64 {
+    if from >= name.len { return 0 }
+    let labels: u64 = 1
+    let label: u64 = 0
+    for i in from..name.len {
+        let b: u8 = name[i]
+        if b == X509_DOT {
+            if label == 0 { return 0 }
+            labels = labels + 1
+            label = 0
+        } else if b < 0x21 || b > 0x7e {
+            return 0
+        } else {
+            label = label + 1
+        }
+    }
+    if label == 0 { 0 } else { labels }
+}
+
+/// Whether `a[from..]` and `b` are the same bytes, ASCII case aside (RFC 4343 §3).
+priv fn x509_same_name(a: [u8], from: u64, b: [u8]) -> bool {
+    if from > a.len || a.len - from != b.len { return false }
+    for i in 0..b.len {
+        if std.text.ascii_lower(a[from + i]) != std.text.ascii_lower(b[i]) { return false }
+    }
+    true
+}

@@ -1,0 +1,56 @@
+/// More calls than `e2e.small` can take: `blood run e2e.small.client.main`, with `e2e.small.main` running.
+namespace e2e.small.client
+
+pub fn main() -> u8 needs { std.sys.Env } {
+    let gateway = rivet.Gateway.from_env()
+    provide { rivet.Network, rivet.Client(gateway) } { run() }
+}
+
+fn run() -> u8 needs { rivet.Actors, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+    try {
+        overload("small-${rivet.now_ms()}")?
+        print("all passed")
+        0
+    } catch {
+        rivet.Error { group, code, message, .. } => {
+            print("FAILED $group.$code: $message")
+            1
+        },
+    }
+}
+
+/// Seven calls run at once, since one of the eight places is for starting and stopping actors. Twenty
+/// wait, and the rest are refused.
+fn overload(key: str) needs { rivet.Actors, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { rivet.Error } {
+    let probe = e2e.Probe.at(key)
+    let _ = probe.log()?
+    let results = scope {
+        let calls = Vec.new_linear<std.tasks.Task<str, std.tasks.NoError>>()
+        for _ in 0..60 { calls.push_linear(fork { nap(probe) }) }
+        let all: Vec<str> = []
+        for call in move calls { all.push(std.tasks.Task.join_ok<str>(move call)) }
+        all
+    }
+    let answered: u64 = 0
+    let refused: u64 = 0
+    for one in results {
+        if one == "ok" { answered += 1 }
+        if one == "actor.overloaded" { refused += 1 }
+    }
+    expect("a small program answers what it can and refuses the rest ($answered and $refused of 60)", answered >= 7 && answered <= 27 && answered + refused == 60)?
+    expect("and still works afterwards", probe.log()? == ["create none", "wake"])?
+}
+
+fn nap(probe: e2e.Probe.Client) -> str needs { rivet.Actors } {
+    try {
+        let _ = probe.nap(e2e.Pause { ms: 1_000 })?
+        "ok"
+    } catch { rivet.Error { group, code, .. } => "$group.$code" }
+}
+
+fn expect(what: str, passed: bool) needs { std.sys.Stdio } fails { rivet.Error } {
+    if !passed { fail rivet.Error.new("e2e", "failed", what) }
+    print("ok  $what")
+}
+
+fn print(line: str) needs { std.sys.Stdio } { let _ = try std.sys.Stdio.write_out("$line\n") }

@@ -1,0 +1,337 @@
+/// EARLY PRE-ALPHA and UNAUDITED. Do not use in production.
+/// APIs will change.
+///
+/// A strict DER reader (ITU-T X.690 §10, §11): exactly one encoding per value, so what a
+/// signature covers is what was parsed. Everything is a range of a buffer the caller passes to
+/// each call; nothing is copied and nothing allocates. Tests: der_tests.blood.
+///
+/// Every refusal is `BadDer { at }`, and `at` is one thing throughout: the offset in the buffer
+/// of the identifier octet of the value at fault. Two refusals have no such value and say so
+/// below: `next` with nothing left to read, and `finish` with something left.
+///
+/// The decoders (`der_bool` to `der_time`) read the contents of an item and leave its identifier
+/// to the caller, who asked for it with `expect`: an IMPLICIT tag keeps the contents and changes
+/// the identifier. `der_time` alone reads the identifier, to tell its two forms apart.
+///
+/// Supply the same source buffer for every call. Range checks cannot establish buffer identity.
+namespace tls
+
+/// Identifier octets this package reads (X.690 §8), constructed bit included where DER fixes it.
+priv const DER_BOOLEAN: u8 = 0x01
+priv const DER_INTEGER: u8 = 0x02
+priv const DER_BIT_STRING: u8 = 0x03
+priv const DER_OCTET_STRING: u8 = 0x04
+priv const DER_NULL: u8 = 0x05
+priv const DER_OID: u8 = 0x06
+priv const DER_UTF8_STRING: u8 = 0x0c
+priv const DER_NUMERIC_STRING: u8 = 0x12
+priv const DER_PRINTABLE_STRING: u8 = 0x13
+priv const DER_TELETEX_STRING: u8 = 0x14
+priv const DER_IA5_STRING: u8 = 0x16
+priv const DER_VISIBLE_STRING: u8 = 0x1a
+priv const DER_GENERAL_STRING: u8 = 0x1b
+priv const DER_UNIVERSAL_STRING: u8 = 0x1c
+priv const DER_BMP_STRING: u8 = 0x1e
+priv const DER_UTC_TIME: u8 = 0x17
+priv const DER_GENERALIZED_TIME: u8 = 0x18
+priv const DER_SEQUENCE: u8 = 0x30
+priv const DER_SET: u8 = 0x31
+
+/// A cursor sits at most this many values deep. The deepest thing x509.blood reads, the
+/// relative names of a directoryName inside nameConstraints, sits at 11.
+priv const DER_MAX_DEPTH: u8 = 12
+/// Maximum encoded OID contents length in bytes (well above 128-bit UUID OIDs, caps huge OIDs).
+priv const DER_MAX_OID_LEN: u64 = 128
+
+/// Universal forms in DER (X.680 §8, X.690 §8.1.2 and §10.2). The high-tag form was
+/// already rejected. Other classes get their form from the surrounding ASN.1 schema.
+priv fn der_universal_ok(tag: u8) -> bool {
+    if tag & 0xc0 != 0 { return true }
+    let constructed = tag & 0x20 != 0
+    match tag & 0x1f {
+        0 | 15 => false // BER end-of-contents and reserved
+        8 | 11 | 16 | 17 | 29 => constructed // EXTERNAL, EMBEDDED PDV, SEQUENCE, SET, CHARACTER STRING
+        _ => !constructed
+    }
+}
+
+/// The identifier octet of context tag `[n]` (X.690 §8.14): constructed for an EXPLICIT tag and
+/// for an IMPLICIT one over a constructed type.
+pub fn der_context(n: u8, constructed: bool) -> u8 requires n <= 30 {
+    if constructed { 0xa0 | n } else { 0x80 | n }
+}
+
+/// One value: its identifier octet, and where it and its contents sit in the buffer.
+@derive(Copy)
+pub struct DerItem {
+    pub tag: u8
+    /// Identifier, length and contents: the bytes a signature over the value covers.
+    pub whole: std.bytes.Span
+    pub body: std.bytes.Span
+}
+
+/// A cursor over the values in one range of a buffer, `depth` constructed values deep. Its
+/// offsets are in the buffer each call passes, which must hold the whole range.
+@derive(Copy)
+pub struct DerReader { priv start: u64, priv at: u64, priv end: u64, priv depth: u8 }
+
+/// A cursor over all of `src`, at depth 0.
+pub fn DerReader.new(src: [u8]) -> DerReader requires src.len <= 0xffffffff {
+    DerReader { start: 0, at: 0, end: src.len, depth: 0 }
+}
+
+/// Whether every byte of the range has been read.
+pub fn DerReader.done(r: DerReader) -> bool { r.at == r.end }
+
+/// The identifier octet of the next value, or `None` at the end of the range or when `src`
+/// does not hold it: how an OPTIONAL or DEFAULT field is told from its successor.
+pub fn DerReader.peek(r: DerReader, src: [u8]) -> Option<u8> {
+    if r.at < r.end && r.end <= src.len { Option.Some(src[r.at]) } else { Option.None }
+}
+
+/// Reads the next value's header and steps over the whole value. Refused: a high tag number
+/// (identifier & 0x1f == 0x1f, §8.1.2.4); a universal identifier no DER value has, that is EOC,
+/// reserved tag number 15, or a constructed/primitive form its type forbids (§8.1.2, §10.2);
+/// the indefinite length 0x80 and the reserved 0xff (§8.1.3); a length not in its shortest form,
+/// that is the long form for a length under 128 or a leading zero length octet (§10.1); more than
+/// four length octets; a header or contents that run past the range; and a `src` that does not
+/// hold the range at all. With nothing left to read, refused at the end of the range. A refusal
+/// leaves the cursor where it was.
+@inline
+pub fn DerReader.next(mut r: DerReader, src: [u8]) -> DerItem fails { BadDer } {
+    let at = r.at
+    if at >= r.end || r.end > src.len { fail BadDer { at } }
+    let tag = src[at]
+    if (tag & 0x1f) == 0x1f { fail BadDer { at: at } }
+    if !der_universal_ok(tag) { fail BadDer { at: at } }
+    if at + 1 >= r.end { fail BadDer { at: at } }
+    let first = src[at + 1]
+    if first == 0x80 || first == 0xff { fail BadDer { at: at } }
+    let count: u64 = 0
+    let len: u64 = first.to_u64()
+    if first > 0x80 {
+        count = (first & 0x7f).to_u64()
+        // More than four length octets: the shortest form five octets spell never fits a range.
+        if count > 4 { fail BadDer { at: at } }
+        if at + 2 + count > r.end { fail BadDer { at: at } }
+        // A leading zero length octet: §10.1's shortest form.
+        if src[at + 2] == 0x00 { fail BadDer { at: at } }
+        len = be_uint(src, at + 2, count)
+        // The long form for a length the short form holds.
+        if len < 0x80 { fail BadDer { at: at } }
+    }
+    let body_at = at + 2 + count
+    if body_at > r.end { fail BadDer { at: at } }
+    // Every Span has 32-bit offsets and lengths; check the end before narrowing either.
+    if len > r.end - body_at || body_at + len > 0xffffffff { fail BadDer { at } }
+    r.at = body_at + len
+    DerItem {
+        tag: tag,
+        whole: std.bytes.Span { off: at.to_u32(), len: (body_at + len - at).to_u32() },
+        body: std.bytes.Span { off: body_at.to_u32(), len: len.to_u32() },
+    }
+}
+
+/// `next`, refusing any identifier but `tag`.
+pub fn DerReader.expect(mut r: DerReader, src: [u8], tag: u8) -> DerItem fails { BadDer } {
+    let at = r.at
+    let item = r.next(src)?
+    if item.tag != tag {
+        // A refusal leaves the cursor at the value it would have read.
+        r.at = at
+        fail BadDer { at: at }
+    }
+    item
+}
+
+/// A cursor over the contents of `item`, one level deeper than `r`. Refused: a primitive `item`
+/// (bit 0x20 of its identifier clear), contents outside `item.whole`, a value outside `r`'s
+/// range, and a depth past `DER_MAX_DEPTH`.
+pub fn DerReader.enter(r: DerReader, item: DerItem) -> DerReader fails { BadDer } {
+    let at = item.whole.off.to_u64()
+    if (item.tag & 0x20) == 0 { fail BadDer { at: at } }
+    if r.depth >= DER_MAX_DEPTH { fail BadDer { at: at } }
+    if !der_item_shape_ok(item) { fail BadDer { at: at } }
+    if at < r.start || at + item.whole.len.to_u64() > r.end { fail BadDer { at } }
+    r.over(item.body)?
+}
+
+/// A cursor over `body`, one level deeper than `r`: how the DER inside a primitive string is
+/// read, an extension's value in its OCTET STRING or an RSA key in its BIT STRING (RFC 5280
+/// §4.1). Refused, at the first byte of `body`, past `DER_MAX_DEPTH` or a `body` outside `r`'s
+/// range.
+pub fn DerReader.over(r: DerReader, body: std.bytes.Span) -> DerReader fails { BadDer } {
+    let at = body.off.to_u64()
+    let end = at + body.len.to_u64()
+    if r.depth >= DER_MAX_DEPTH { fail BadDer { at: at } }
+    if at < r.start || end > r.end { fail BadDer { at } }
+    DerReader { start: at, at, end, depth: r.depth + 1 }
+}
+
+/// Fails unless the range is spent, at the first byte not read: a constructed value holds
+/// nothing its grammar does not name.
+pub fn DerReader.finish(r: DerReader) fails { BadDer } {
+    if r.at != r.end { fail BadDer { at: r.at } }
+}
+
+/// Whether `item`'s contents sit inside its whole value, as `next` always answers: a span from
+/// some other arrangement of bytes is not a child range.
+priv fn der_item_shape_ok(item: DerItem) -> bool {
+    let at = item.whole.off.to_u64()
+    let whole_end = at + item.whole.len.to_u64()
+    let body_at = item.body.off.to_u64()
+    let body_end = body_at + item.body.len.to_u64()
+    body_at >= at + 2 && body_at <= at + 6 && body_end == whole_end && whole_end <= 0xffffffff
+}
+
+/// Fails at `item`'s identifier octet unless `src` holds its whole value: a span is only
+/// meaningful in the buffer it was read from.
+priv fn der_item_in(src: [u8], item: DerItem) fails { BadDer } {
+    let at = item.whole.off.to_u64()
+    if !der_item_shape_ok(item) { fail BadDer { at: at } }
+    if at + item.whole.len.to_u64() > src.len { fail BadDer { at: at } }
+}
+
+/// BOOLEAN (§11.1): one octet, 0xff for true and 0x00 for false, nothing else.
+pub fn der_bool(src: [u8], item: DerItem) -> bool fails { BadDer } {
+    der_item_in(src, item)?
+    let at = item.whole.off.to_u64()
+    if item.body.len != 1 { fail BadDer { at: at } }
+    match src[item.body.off.to_u64()] {
+        0xff => true,
+        0x00 => false,
+        _ => fail BadDer { at: at },
+    }
+}
+
+/// Canonical two's-complement INTEGER (§8.3), negative values permitted (for legacy trust
+/// anchor serial numbers, RFC 5280 §4.1.2.2 note). Refused: empty contents, and a leading 0x00
+/// or 0xff byte that the next byte's sign bit already carries (§8.3.2).
+pub fn der_int(src: [u8], item: DerItem) -> std.bytes.Span fails { BadDer } {
+    der_item_in(src, item)?
+    let at = item.whole.off.to_u64()
+    let body = span_bytes(src, item.body)
+    if body.len == 0 { fail BadDer { at: at } }
+    if body.len > 1 {
+        if body[0] == 0x00 && (body[1] & 0x80) == 0 { fail BadDer { at: at } }
+        if body[0] == 0xff && (body[1] & 0x80) != 0 { fail BadDer { at: at } }
+    }
+    item.body
+}
+
+/// INTEGER (§8.3) that must not be negative, as every peer certificate integer must be. Refused: empty
+/// contents, a set top bit (negative), and a leading 0x00 the value does not need. Answers the
+/// magnitude with the sign octet dropped; zero is its one 0x00.
+pub fn der_uint(src: [u8], item: DerItem) -> std.bytes.Span fails { BadDer } {
+    let body = der_int(src, item)?
+    let at = body.off.to_u64()
+    if src[at] & 0x80 != 0 { fail BadDer { at: item.whole.off.to_u64() } }
+    if src[at] == 0 && body.len > 1 {
+        std.bytes.Span { off: body.off + 1u32, len: body.len - 1u32 }
+    } else {
+        body
+    }
+}
+
+/// `der_uint` for a value that must fit 64 bits.
+pub fn der_u64(src: [u8], item: DerItem) -> u64 fails { BadDer } {
+    let mag = der_uint(src, item)?
+    if mag.len.to_u64() > 8 { fail BadDer { at: item.whole.off.to_u64() } }
+    be_uint(src, mag.off.to_u64(), mag.len.to_u64())
+}
+
+/// A BIT STRING's bytes and how many low bits of the last are unused.
+@derive(Copy)
+pub struct DerBits { pub bytes: std.bytes.Span, pub unused: u8 }
+
+/// BIT STRING (§8.6, §11.2). Refused: empty contents, an unused count over 7, a count other than
+/// 0 with no bytes, and unused bits that are not zero.
+pub fn der_bits(src: [u8], item: DerItem) -> DerBits fails { BadDer } {
+    der_item_in(src, item)?
+    let at = item.whole.off.to_u64()
+    let body = span_bytes(src, item.body)
+    if body.len == 0 { fail BadDer { at: at } }
+    let unused = body[0]
+    if unused > 7 { fail BadDer { at: at } }
+    if body.len == 1 && unused != 0 { fail BadDer { at: at } }
+    let bytes = std.bytes.Span { off: item.body.off + 1u32, len: item.body.len - 1u32 }
+    if unused != 0 && (src[item.body.off.to_u64() + item.body.len.to_u64() - 1] & ((1u8 << unused) - 1u8)) != 0 {
+        fail BadDer { at: at }
+    }
+    DerBits { bytes: bytes, unused: unused }
+}
+
+/// OBJECT IDENTIFIER (§8.19), answered as its contents, which is how one OID is compared with
+/// another. Refused: empty contents, contents over `DER_MAX_OID_LEN`, a subidentifier with a
+/// leading 0x80, and a last octet with its continuation bit set.
+pub fn der_oid(src: [u8], item: DerItem) -> std.bytes.Span fails { BadDer } {
+    der_item_in(src, item)?
+    let at = item.whole.off.to_u64()
+    let body = span_bytes(src, item.body)
+    if body.len == 0 || body.len > DER_MAX_OID_LEN { fail BadDer { at: at } }
+    for i in 0..body.len {
+        let b = body[i]
+        // A subidentifier padded with a leading 0x80: every one starts minimal (§8.19).
+        if (i == 0 || (body[i - 1] & 0x80) == 0) && b == 0x80 { fail BadDer { at: at } }
+        // The last octet saying another follows.
+        if i + 1 == body.len && (b & 0x80) != 0 { fail BadDer { at: at } }
+    }
+    item.body
+}
+
+/// NULL (§8.8): no contents.
+pub fn der_null(src: [u8], item: DerItem) fails { BadDer } {
+    der_item_in(src, item)?
+    if item.body.len != 0 { fail BadDer { at: item.whole.off.to_u64() } }
+}
+
+/// UTCTime or GeneralizedTime as RFC 5280 §4.1.2.5 writes them, in Unix seconds, told apart by
+/// `item.tag`: exactly `YYMMDDHHMMSSZ` under `DER_UTC_TIME` (13 bytes; YY >= 50 is 19YY, else
+/// 20YY) or `YYYYMMDDHHMMSSZ` under `DER_GENERALIZED_TIME` (15 bytes). Refused: any other
+/// identifier, any other length, a missing `Z`, an offset, a fraction, a non-digit, and a field
+/// out of range (month 1..=12, day within the month with leap years by the Gregorian rule, hour
+/// under 24, minute and second under 60).
+pub fn der_time(src: [u8], item: DerItem) -> i64 fails { BadDer } {
+    der_item_in(src, item)?
+    let at = item.whole.off.to_u64()
+    let body = span_bytes(src, item.body)
+    let year: u64 = 0
+    let off: u64 = 2
+    if item.tag == DER_UTC_TIME {
+        if body.len != 13 { fail BadDer { at: at } }
+        let yy = der_two(body, 0, at)?
+        year = if yy >= 50 { 1900 + yy } else { 2000 + yy }
+    } else if item.tag == DER_GENERALIZED_TIME {
+        if body.len != 15 { fail BadDer { at: at } }
+        year = der_two(body, 0, at)? * 100 + der_two(body, 2, at)?
+        off = 4
+    } else {
+        fail BadDer { at: at }
+    }
+    if body[off + 10] != 0x5a { fail BadDer { at: at } }
+    let month = der_two(body, off, at)?
+    let day = der_two(body, off + 2, at)?
+    let hour = der_two(body, off + 4, at)?
+    let minute = der_two(body, off + 6, at)?
+    let second = der_two(body, off + 8, at)?
+    if month < 1 || month > 12 { fail BadDer { at: at } }
+    if day < 1 || day > 31 { fail BadDer { at: at } }
+    let date: std.time.Date = try {
+        std.time.date(year.to_i32(), std.time.Month(month.to_u8()), std.time.Day(day.to_u8()))?
+    } catch { std.Malformed { .. } => fail BadDer { at: at } }
+    if hour >= 24 || minute >= 60 || second >= 60 { fail BadDer { at: at } }
+    std.time.days_from_civil(date) * 86400
+        + hour.to_i64() * 3600 + minute.to_i64() * 60 + second.to_i64()
+}
+
+/// A decimal digit at `at`, refused at `refused_at` when it is not one.
+priv fn der_digit(src: [u8], at: u64, refused_at: u64) -> u64 fails { BadDer } {
+    let b = src[at]
+    if b < 0x30 || b > 0x39 { fail BadDer { at: refused_at } }
+    (b - 0x30).to_u64()
+}
+
+/// The two-digit number at `at`.
+priv fn der_two(src: [u8], at: u64, refused_at: u64) -> u64 fails { BadDer } {
+    der_digit(src, at, refused_at)? * 10 + der_digit(src, at + 1, refused_at)?
+}

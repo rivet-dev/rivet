@@ -1,0 +1,353 @@
+/// An HTTP response that is read while it arrives, behind [[ResponseStream]].
+///
+/// Each has its own socket. A read takes the [[Exchange]] out of the [[BodyState]] and puts it back, so
+/// one task at a time may read, and any task may close. The socket is only read when a task asks for
+/// more, which is what slows down an actor that is faster than its reader.
+namespace rivet
+
+/// A handle. `share_body` makes another one, and each must be released.
+priv struct BodyStream {
+    state: std.sync.Shared<std.sync.Mutex<BodyState>>
+    /// Ends the reader's wait for the socket.
+    waker: std.sys.Waker
+}
+
+priv struct BodyState {
+    closed: bool = false
+    /// One while nobody reads, else none.
+    idle: Vec<Exchange>
+}
+
+/// A socket with one request and its response on it.
+priv struct Exchange {
+    poll: std.sys.Poller
+    transport: Transport
+    framing: http.BodyFraming = .Empty
+    chunks: http.ChunkedDecoder = http.ChunkedDecoder.new()
+    /// Body bytes that are still to come, if the length was given.
+    left: u64 = 0
+    /// What arrived and is not decoded yet.
+    arrived: std.bytes.Bytes = std.bytes.Bytes.new()
+}
+
+priv const MAX_HEAD: u64 = 1024 * 1024
+
+// --- Open and close ---
+
+/// Sends the request and reads the head of the response. `until` is only for the head: the body has no
+/// limit, because an actor may be quiet for hours.
+priv fn open_body(gateway: Gateway, actor: ActorRef, sent: Request, until: u64) -> (Response, BodyStream) needs { Web } fails { Error } {
+    let target = gateway_url(gateway, actor, request_path(sent.uri))?
+    let url = http.ws_parse_url("ws${target["http".len()..target.len()]}") catch { _ => fail bad_endpoint("is not a URL") }
+    let request = request_bytes(gateway, actor, sent, url)?
+    let settings = if url.scheme is .Https { Option.Some(tls_settings(url.host)?) } else { Option<tls.ClientConfig>.None }
+
+    let poll = std.sys.Poll.open() catch { error => fail Error.new("client", "no_poller", "$error") }
+    let exchange = Exchange { poll: move poll, transport: .Gone }
+    let waker = try exchange.poll.waker(CALLER)
+    match move waker {
+        .Err(error) => {
+            close_exchange(move exchange)
+            fail Error.new("client", "no_poller", "$error")
+        },
+        .Ok(waker) => {
+            let answer = try start_exchange(mut exchange, url, settings, request, sent.method == "HEAD", until)
+            match answer {
+                .Err(error) => {
+                    std.sys.Waker.release(move waker)
+                    close_exchange(move exchange)
+                    fail error
+                },
+                .Ok(head) => {
+                    let idle = Vec.new_linear<Exchange>()
+                    idle.push_linear(move exchange)
+                    (head, BodyStream { state: std.sync.Shared.new_mutex<BodyState>(BodyState { idle: move idle }), waker: move waker })
+                },
+            }
+        },
+    }
+}
+
+/// Closes the socket. A task that reads right now does it instead.
+priv fn close_body(body: BodyStream) needs { std.sys.Net, std.sys.Poll } {
+    let exchange = body.state.with_mutex() { mut state: BodyState =>
+        state.closed = true
+        (try state.idle.pop_linear()).ok()
+    }
+    match move exchange {
+        .Some(exchange) => close_exchange(move exchange),
+        .None => body.waker.wake(),
+    }
+}
+
+priv fn share_body(body: BodyStream) -> BodyStream {
+    BodyStream { state: std.sync.Shared.share(body.state), waker: body.waker.share() }
+}
+
+priv fn release_body(move body: BodyStream) needs { std.sys.Net, std.sys.Poll } {
+    let BodyStream { state, waker } = move body
+    std.sys.Waker.release(move waker)
+    std.sync.Shared.release_mutex_with(move state) { move last =>
+        let BodyState { idle, .. } = move last
+        idle.drain_with() { move exchange => close_exchange(move exchange) }
+    }
+}
+
+priv fn close_exchange(move exchange: Exchange) needs { std.sys.Net, std.sys.Poll } {
+    let Exchange { poll, transport, .. } = move exchange
+    unwatch_transport(mut poll, transport)
+    close_transport(move transport)
+    std.sys.Poll.close(mut poll) ?? ()
+}
+
+// --- Reading ---
+
+/// The next piece of the body. `None` at the end and after `close_body`.
+priv fn read_body(body: BodyStream) -> Option<Vec<u8>> needs { Web } fails { Error } {
+    let taken = body.state.with_mutex() { mut state: BodyState =>
+        (try state.idle.pop_linear()).ok()
+    }
+    match move taken {
+        .None => {
+            if is_body_closed(body) { return .None }
+            fail Error.new("client", "busy", "another task reads this response")
+        },
+        .Some(exchange) => {
+            let piece = try next_piece_of(body, mut exchange)
+            let left = body.state.with_mutex() { mut state: BodyState =>
+                if state.closed {
+                    Option.Some(move exchange)
+                } else {
+                    state.idle.push_linear(move exchange)
+                    Option<Exchange>.None
+                }
+            }
+            if move left is .Some(exchange) {
+                close_exchange(move exchange)
+                return .None
+            }
+            piece?
+        },
+    }
+}
+
+priv fn is_body_closed(body: BodyStream) -> bool { body.state.with_mutex() { mut state: BodyState => state.closed } }
+
+priv fn next_piece_of(body: BodyStream, mut exchange: Exchange) -> Option<Vec<u8>> needs { Web } fails { Error } {
+    loop {
+        let piece = decode_piece(mut exchange)?
+        if !piece.is_empty() { return .Some(piece) }
+        if is_complete(exchange) { return .None }
+        match read_transport(mut exchange.transport, mut exchange.arrived) catch { Broken { problem } => fail broken_off(problem) } {
+            .Bytes => {},
+            .End => {
+                if exchange.framing is .UntilClose { return .None }
+                fail broken_off("the server closed the connection")
+            },
+            .Nothing => {
+                wait_for_exchange(mut exchange, .Readable, NEVER)?
+                if is_body_closed(body) { return .None }
+            },
+        }
+    }
+}
+
+/// Takes the framing off what arrived.
+priv fn decode_piece(mut exchange: Exchange) -> Vec<u8> fails { Error } {
+    let piece = std.bytes.Bytes.new()
+    let used = match exchange.framing {
+        .Empty => exchange.arrived.len(),
+        .UntilClose => {
+            piece.push_bytes(exchange.arrived)
+            exchange.arrived.len()
+        },
+        .Sized { .. } => {
+            let count = std.num.min(exchange.left, exchange.arrived.len())
+            piece.push_bytes(exchange.arrived.view_of()[0..count])
+            exchange.left -= count
+            count
+        },
+        .Chunked => {
+            if exchange.arrived.is_empty() { 0 }
+            else { exchange.chunks.feed(exchange.arrived, mut piece) catch { _ => fail broken_off("the chunks are malformed") } }
+        },
+    }
+    drop_front(mut exchange.arrived, used)
+    piece.into_vec()
+}
+
+priv fn is_complete(exchange: Exchange) -> bool {
+    match exchange.framing {
+        .Empty => true,
+        .Sized { .. } => exchange.left == 0,
+        .Chunked => exchange.chunks.is_done(),
+        .UntilClose => false,
+    }
+}
+
+priv fn drop_front(mut bytes: std.bytes.Bytes, count: u64) {
+    let rest = bytes.view_of()[count..bytes.len()].to_vec()
+    bytes.clear()
+    bytes.push_bytes(rest)
+}
+
+priv fn broken_off(problem: str) -> Error { Error.new("client", "connection_lost", "the response broke off: $problem") }
+
+// --- The request ---
+
+priv fn request_bytes(gateway: Gateway, actor: ActorRef, sent: Request, url: http.Url) -> Vec<u8> fails { Error } {
+    let _ = http_method(sent.method)?
+    let headers: Vec<(str, str)> = [("host", "${url.host}:${url.port}"), ("connection", "close")]
+    if gateway.token != "" { headers.push(("x-rivet-token", gateway.token.clone())) }
+    if actor.params != "null" { headers.push(("x-rivet-conn-params", ascii_json(actor.params))) }
+    if !sent.body.is_empty() || sent.method == "POST" || sent.method == "PUT" || sent.method == "PATCH" {
+        headers.push(("content-length", "${sent.body.len()}"))
+    }
+    for (name, value) in sent.headers {
+        if !is_ours(name) { headers.push((name.clone(), value.clone())) }
+    }
+    for (name, value) in with_shared_headers(gateway, actor).headers {
+        if !is_ours(name) && sent.header(name).is_none() { headers.push((name.clone(), value.clone())) }
+    }
+    let text = "${sent.method} ${url.target} HTTP/1.1\r\n"
+    for (name, value) in headers {
+        check_header(name, value)?
+        text.push("$name: $value\r\n")
+    }
+    text.push("\r\n")
+    let bytes = bytes_of(text)
+    bytes.push_bytes(sent.body)
+    bytes
+}
+
+/// `actor` with the headers of the gateway that it does not set itself.
+priv fn with_shared_headers(gateway: Gateway, actor: ActorRef) -> ActorRef {
+    let headers = actor.headers.clone()
+    for (name, value) in gateway.headers {
+        if !is_ours(name) && find_header(actor.headers, name).is_none() { headers.push((name.clone(), value.clone())) }
+    }
+    ActorRef { headers, ..actor.clone() }
+}
+
+/// Headers that describe the connection itself.
+priv fn is_ours(name: str) -> bool {
+    let lower = std.text.lower(name)
+    for ours in ["host", "connection", "content-length", "transfer-encoding", "x-rivet-token", "x-rivet-conn-params"] {
+        if lower == ours { return true }
+    }
+    false
+}
+
+/// Fails with `client.invalid_header` for a name or value that would break the request apart.
+priv fn check_header(name: str, value: str) fails { Error } {
+    let _ = http.ClientRequest.get("").with_header(name, value) catch { _ => fail bad_header(name) }
+}
+
+/// Dials, sends the request and reads the head.
+priv fn start_exchange(mut exchange: Exchange, url: http.Url, settings: Option<tls.ClientConfig>, request: Vec<u8>, head_only: bool, until: u64) -> Response
+    needs { Web }
+    fails { Error }
+{
+    let problem = "no address for ${url.host}"
+    let connected = false
+    for address in (try addresses_of(url)).ok() ?? [] {
+        let result = try connect_exchange(mut exchange, address, std.num.min(until, std.sys.Clock.now() + DIAL_LIMIT))
+        if result is .Ok(_) { connected = true; break }
+        if result is .Err(error) {
+            if error.code == "cancelled" || is_late(until) { fail error.clone() }
+            problem = error.message.clone()
+        }
+    }
+    if !connected { fail request_failed(problem) }
+    let agree_until = std.num.min(until, std.sys.Clock.now() + DIAL_LIMIT)
+    if settings is .Some(settings) {
+        add_tls(mut exchange.transport, settings, random_seed() catch { Broken { problem } => fail request_failed(problem) })
+        while !(agree(mut exchange.transport) catch { error => fail Error.new("client", "tls_failed", "no secure connection to ${url.host}: $error") }) {
+            wait_for_exchange(mut exchange, if is_writing(exchange.transport) { .Writable } else { .Readable }, agree_until) catch {
+                // Before `until` it was only the limit for this step.
+                error => fail if error.code == "timed_out" && !is_late(until) { request_failed("no secure connection to ${url.host} in time") } else { error },
+            }
+        }
+    }
+    send_all(mut exchange, request, until)?
+    read_head(mut exchange, head_only, until)?
+}
+
+priv fn connect_exchange(mut exchange: Exchange, address: std.sys.SocketAddr, until: u64) needs { Web } fails { Error } {
+    unwatch_transport(mut exchange.poll, exchange.transport)
+    let before = std.mem.replace<Transport>(mut exchange.transport, .Gone)
+    close_transport(move before)
+    let started = std.sys.Net.connect_start(address) catch { error => fail request_failed("$error") }
+    let (socket, connected) = match move started {
+        .Connected(fd) => (fd, true),
+        .InProgress(fd) => (fd, false),
+    }
+    let registered = try std.sys.Poll.register_fd(mut exchange.poll, socket.borrow(), SOCKET, std.sys.Interest.of(.Writable))
+    let empty = std.mem.replace<Transport>(mut exchange.transport, .Plain { socket: move socket })
+    close_transport(move empty)
+    if registered is .Err(error) { fail request_failed("$error") }
+    if !connected { wait_for_exchange(mut exchange, .Writable, until)? }
+    finish_connect(exchange.transport) catch { Broken { problem } => fail request_failed(problem) }
+}
+
+priv fn send_all(mut exchange: Exchange, request: Vec<u8>, until: u64) needs { Web } fails { Error } {
+    let at: u64 = 0
+    while at < request.len() || is_writing(exchange.transport) {
+        let sent = try {
+            let sent = if at < request.len() { write_transport(mut exchange.transport, request.view_of()[at..request.len()])? } else { 0 }
+            flush_transport(mut exchange.transport)?
+            sent
+        } catch { Broken { problem } => fail request_failed(problem) }
+        at += sent
+        if sent == 0 && (at < request.len() || is_writing(exchange.transport)) {
+            wait_for_exchange(mut exchange, .Writable, until)?
+        }
+    }
+}
+
+priv fn read_head(mut exchange: Exchange, head_only: bool, until: u64) -> Response needs { Web } fails { Error } {
+    loop {
+        if has_head(exchange.arrived) {
+            let head = http.parse_reply_head(exchange.arrived, head_only) catch { _ => fail request_failed("the answer is not HTTP") }
+            drop_front(mut exchange.arrived, head.body_start)
+            // Such as 100: the real answer follows.
+            if head.status < 200 { continue }
+            exchange.framing = head.framing
+            if head.framing is .Sized { len } { exchange.left = len }
+            return Response { status: head.status, headers: header_lines(head.headers) }
+        }
+        if exchange.arrived.len() > MAX_HEAD { fail request_failed("the head of the answer is too long") }
+        match read_transport(mut exchange.transport, mut exchange.arrived) catch { Broken { problem } => fail request_failed(problem) } {
+            .Bytes => {},
+            .End => fail request_failed("the server closed the connection"),
+            .Nothing => wait_for_exchange(mut exchange, .Readable, until)?,
+        }
+    }
+}
+
+priv fn has_head(bytes: [u8]) -> bool {
+    let at: u64 = 3
+    while at < bytes.len() {
+        if bytes[at] == 10 && bytes[at - 1] == 13 && bytes[at - 2] == 10 && bytes[at - 3] == 13 { return true }
+        at += 1
+    }
+    false
+}
+
+priv fn header_lines(text: str) -> Vec<(str, str)> {
+    let headers: Vec<(str, str)> = []
+    for line in text.split("\r\n") {
+        if (try line.find(":")) is .Ok(colon) { headers.push((line[0..colon].clone(), line[colon + 1..line.len()].trim().clone())) }
+    }
+    headers
+}
+
+priv fn request_failed(problem: str) -> Error { Error.new("client", "request_failed", problem) }
+
+/// Waits for the socket or for `close_body`. Fails at `until`, and when the task is cancelled.
+priv fn wait_for_exchange(mut exchange: Exchange, readiness: std.sys.InterestFlag, until: u64) needs { Web } fails { Error } {
+    watch_transport(mut exchange.poll, exchange.transport, std.sys.Interest.of(readiness)) catch { Broken { problem } => fail request_failed(problem) }
+    let _ = wait_for_socket(mut exchange.poll, until)
+    if std.tasks.scope_cancelled() { fail Error.new("client", "cancelled", "the response was not needed any more") }
+    if is_late(until) { fail Error.new("client", "timed_out", "no answer in time") }
+}

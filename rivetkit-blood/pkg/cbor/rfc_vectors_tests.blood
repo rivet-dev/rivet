@@ -1,0 +1,530 @@
+/// Official RFC 8949 Appendix A test vectors, Appendix F well-formedness & malformed inputs,
+/// and Section 4.2 Core Deterministic Encoding conformance tests across `validate`, `Doc`,
+/// `decode`/`encode`, and 1-byte-chunked `StreamDecoder`.
+namespace cbor;
+
+priv fn from_hex(hex: str) -> Vec<u8> {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let _ = try { out.push_hex_decoded(hex)? } catch { std.Malformed { .. } => { assert false; 0u64 } }
+    out.into_vec()
+}
+
+priv struct ResolvedEvent {
+    priv event: Event
+    priv payload: Vec<u8>
+}
+
+priv fn resolve_stream_event(s: StreamDecoder, ev: Event) -> ResolvedEvent {
+    match ev {
+        .Bytes { start, len } => {
+            let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(len)
+            if len != 0u64 { b.push_bytes(s.buffer()[start..start + len]) }
+            ResolvedEvent { event: .Bytes { start: 0u64, len }, payload: b.into_vec() }
+        },
+        .Text { start, len } => {
+            let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(len)
+            if len != 0u64 { b.push_bytes(s.buffer()[start..start + len]) }
+            ResolvedEvent { event: .Text { start: 0u64, len }, payload: b.into_vec() }
+        },
+        _ => ResolvedEvent { event: ev, payload: Vec.new<u8>() },
+    }
+}
+
+priv fn stream_all_events(data: [u8], options: Options, chunk_size: u64) -> Vec<ResolvedEvent> fails { Error } {
+    let s: StreamDecoder = StreamDecoder.with_options(options)
+    let events: Vec<ResolvedEvent> = Vec.new<ResolvedEvent>()
+    let at: u64 = 0u64
+    while at < data.len {
+        let end: u64 = if at + chunk_size < data.len { at + chunk_size } else { data.len }
+        s.push(data[at..end])?
+        at = end
+        loop {
+            match s.next()? {
+                .Event { event } => events.push(resolve_stream_event(s, event)),
+                .NeedMore => break,
+                .Eof => break,
+            }
+        }
+    }
+    s.finish()
+    loop {
+        match s.next()? {
+            .Event { event } => events.push(resolve_stream_event(s, event)),
+            .NeedMore => fail Error { at: s.offset(), fault: .UnexpectedEof },
+            .Eof => break,
+        }
+    }
+    events
+}
+
+priv fn assert_all_ok_and_det_roundtrip(hex: str, expected: Value) {
+    let ok: bool = try {
+        let raw: Vec<u8> = from_hex(hex)
+        let bytes: [u8] = raw.view_of()
+        // 1. Single-pass validator
+        validate(bytes, Options.standard())?
+        // 2. Flat-arena Doc + Value conversion
+        let doc: Doc = Doc.parse(bytes)?
+        let got: Value = doc.to_value(doc.root(), bytes)
+        assert got == expected
+        // 3. Top-level decode
+        let got2: Value = decode(bytes)?
+        assert got2 == expected
+        // 4. Streaming 1-byte and 3-byte chunk parity
+        let ev1: Vec<ResolvedEvent> = stream_all_events(bytes, Options.standard(), 1u64)?
+        let ev3: Vec<ResolvedEvent> = stream_all_events(bytes, Options.standard(), 3u64)?
+        assert ev1.len() == ev3.len()
+        for i in 0u64..ev1.len() {
+            assert ev1[i].event == ev3[i].event
+            assert std.bytes.eq(ev1[i].payload.view_of(), ev3[i].payload.view_of())
+        }
+        // 5. Re-encode deterministically -> must match exact canonical RFC 8949 Appendix A bytes
+        let re_val: Vec<u8> = encode_deterministic(expected)?
+        assert std.bytes.eq(re_val.view_of(), bytes)
+        let re_doc: Vec<u8> = doc.encode_deterministic(bytes)?
+        assert std.bytes.eq(re_doc.view_of(), bytes)
+        // 6. Deterministic validator & Doc & StreamDecoder must accept canonical bytes
+        validate(bytes, Options.deterministic())?
+        let _ = Doc.parse_deterministic(bytes)?
+        let _ = stream_all_events(bytes, Options.deterministic(), 1u64)?
+        true
+    } catch {
+        Error { .. } => false,
+    }
+    assert ok
+}
+
+priv fn assert_all_fail(hex: str, options: Options) {
+    let raw: Vec<u8> = from_hex(hex)
+    let bytes: [u8] = raw.view_of()
+    let v_failed: bool = try { validate(bytes, options)?; false } catch { Error { .. } => true }
+    assert v_failed
+    let d_failed: bool = try { let _ = Doc.parse_with(bytes, options)?; false } catch { Error { .. } => true }
+    assert d_failed
+    let val_failed: bool = try { let _ = decode_with(bytes, options)?; false } catch { Error { .. } => true }
+    assert val_failed
+    let st_failed: bool = try { let _ = stream_all_events(bytes, options, 1u64)?; false } catch { Error { .. } => true }
+    assert st_failed
+}
+
+test "RFC 8949 Appendix A: unsigned and negative integers" {
+    assert_all_ok_and_det_roundtrip("00", .Unsigned { v: 0u64 })
+    assert_all_ok_and_det_roundtrip("01", .Unsigned { v: 1u64 })
+    assert_all_ok_and_det_roundtrip("0a", .Unsigned { v: 10u64 })
+    assert_all_ok_and_det_roundtrip("17", .Unsigned { v: 23u64 })
+    assert_all_ok_and_det_roundtrip("1818", .Unsigned { v: 24u64 })
+    assert_all_ok_and_det_roundtrip("1819", .Unsigned { v: 25u64 })
+    assert_all_ok_and_det_roundtrip("1864", .Unsigned { v: 100u64 })
+    assert_all_ok_and_det_roundtrip("1903e8", .Unsigned { v: 1000u64 })
+    assert_all_ok_and_det_roundtrip("1a000f4240", .Unsigned { v: 1_000_000u64 })
+    assert_all_ok_and_det_roundtrip("1b000000e8d4a51000", .Unsigned { v: 1_000_000_000_000u64 })
+    assert_all_ok_and_det_roundtrip("1bffffffffffffffff", .Unsigned { v: 18_446_744_073_709_551_615u64 })
+
+    // Bignum tags 2 and 3 (2^64 and -2^64 - 1)
+    assert_all_ok_and_det_roundtrip(
+        "c249010000000000000000",
+        Value.tagged(TAG_UNSIGNED_BIGNUM, .Bytes { v: from_hex("010000000000000000") }),
+    )
+    assert_all_ok_and_det_roundtrip(
+        "c349010000000000000000",
+        Value.tagged(TAG_NEGATIVE_BIGNUM, .Bytes { v: from_hex("010000000000000000") }),
+    )
+
+    // Negative integers (-1 .. -2^64)
+    assert_all_ok_and_det_roundtrip("20", .Negative { v: 0u64 })
+    assert_all_ok_and_det_roundtrip("29", .Negative { v: 9u64 })
+    assert_all_ok_and_det_roundtrip("3863", .Negative { v: 99u64 })
+    assert_all_ok_and_det_roundtrip("3903e7", .Negative { v: 999u64 })
+    assert_all_ok_and_det_roundtrip("3bffffffffffffffff", .Negative { v: 18_446_744_073_709_551_615u64 })
+}
+
+test "RFC 8949 Appendix A: IEEE 754 half, single, and double floats" {
+    assert_all_ok_and_det_roundtrip("f90000", .Float { v: 0.0 })
+    assert_all_ok_and_det_roundtrip("f98000", .Float { v: std.f64.from_bits(0x8000_0000_0000_0000u64) })
+    assert_all_ok_and_det_roundtrip("f93c00", .Float { v: 1.0 })
+    assert_all_ok_and_det_roundtrip("fb3ff199999999999a", .Float { v: 1.1 })
+    assert_all_ok_and_det_roundtrip("f93e00", .Float { v: 1.5 })
+    assert_all_ok_and_det_roundtrip("f97bff", .Float { v: 65504.0 })
+    assert_all_ok_and_det_roundtrip("fa47c35000", .Float { v: 100000.0 })
+    assert_all_ok_and_det_roundtrip("fa7f7fffff", .Float { v: std.f32.MAX.to_f64() })
+    assert_all_ok_and_det_roundtrip("fb7e37e43c8800759c", .Float { v: 1.0e300 })
+    assert_all_ok_and_det_roundtrip("f90001", .Float { v: f16_to_f64(0x0001u16) })
+    assert_all_ok_and_det_roundtrip("f90400", .Float { v: 0.00006103515625 })
+    assert_all_ok_and_det_roundtrip("f9c400", .Float { v: -4.0 })
+    assert_all_ok_and_det_roundtrip("fbc010666666666666", .Float { v: -4.1 })
+    assert_all_ok_and_det_roundtrip("f97c00", .Float { v: std.f64.INFINITY })
+    assert_all_ok_and_det_roundtrip("f97e00", .Float { v: f16_to_f64(0x7e00u16) })
+    assert_all_ok_and_det_roundtrip("f9fc00", .Float { v: std.f64.NEG_INFINITY })
+
+    // Non-preferred f32/f64 forms from Appendix A decode to the same values in standard mode
+    // and canonicalize to f16 in deterministic re-encoding.
+    let f32_inf: Vec<u8> = from_hex("fa7f800000")
+    let f32_nan: Vec<u8> = from_hex("fa7fc00000")
+    let f32_ninf: Vec<u8> = from_hex("faff800000")
+    let f64_inf: Vec<u8> = from_hex("fb7ff0000000000000")
+    let f64_nan: Vec<u8> = from_hex("fb7ff8000000000000")
+    let f64_ninf: Vec<u8> = from_hex("fbfff0000000000000")
+
+    let d1: Doc = Doc.parse(f32_inf.view_of())?
+    assert d1.as_f64(d1.root()) == .Some(std.f64.INFINITY)
+    assert std.bytes.eq(d1.encode_deterministic(f32_inf.view_of())?.view_of(), from_hex("f97c00").view_of())
+
+    let d2: Doc = Doc.parse(f32_nan.view_of())?
+    assert d2.as_f64(d2.root()) is .Some(v2) && v2.is_nan()
+    assert std.bytes.eq(d2.encode_deterministic(f32_nan.view_of())?.view_of(), from_hex("f97e00").view_of())
+
+    let d3: Doc = Doc.parse(f32_ninf.view_of())?
+    assert d3.as_f64(d3.root()) == .Some(std.f64.NEG_INFINITY)
+    assert std.bytes.eq(d3.encode_deterministic(f32_ninf.view_of())?.view_of(), from_hex("f9fc00").view_of())
+
+    let d4: Doc = Doc.parse(f64_inf.view_of())?
+    assert d4.as_f64(d4.root()) == .Some(std.f64.INFINITY)
+    assert std.bytes.eq(d4.encode_deterministic(f64_inf.view_of())?.view_of(), from_hex("f97c00").view_of())
+
+    let d5: Doc = Doc.parse(f64_nan.view_of())?
+    assert d5.as_f64(d5.root()) is .Some(v5) && v5.is_nan()
+    assert std.bytes.eq(d5.encode_deterministic(f64_nan.view_of())?.view_of(), from_hex("f97e00").view_of())
+
+    let d6: Doc = Doc.parse(f64_ninf.view_of())?
+    assert d6.as_f64(d6.root()) == .Some(std.f64.NEG_INFINITY)
+    assert std.bytes.eq(d6.encode_deterministic(f64_ninf.view_of())?.view_of(), from_hex("f9fc00").view_of())
+}
+
+test "RFC 8949 Appendix A: simple values, tags, strings, arrays, and maps" {
+    assert_all_ok_and_det_roundtrip("f4", .Bool { v: false })
+    assert_all_ok_and_det_roundtrip("f5", .Bool { v: true })
+    assert_all_ok_and_det_roundtrip("f6", .Null)
+    assert_all_ok_and_det_roundtrip("f7", .Undefined)
+    assert_all_ok_and_det_roundtrip("f0", .Simple { v: 16u8 })
+    assert_all_ok_and_det_roundtrip("f8ff", .Simple { v: 255u8 })
+
+    // Semantic tags
+    assert_all_ok_and_det_roundtrip(
+        "c074323031332d30332d32315432303a30343a30305a",
+        Value.tagged(TAG_DATE_TIME_STR, .Text { v: "2013-03-21T20:04:00Z" }),
+    )
+    assert_all_ok_and_det_roundtrip(
+        "c11a514b67b0",
+        Value.tagged(TAG_EPOCH_TIME, .Unsigned { v: 1_363_896_240u64 }),
+    )
+    assert_all_ok_and_det_roundtrip(
+        "c1fb41d452d9ec200000",
+        Value.tagged(TAG_EPOCH_TIME, .Float { v: 1_363_896_240.5 }),
+    )
+    assert_all_ok_and_det_roundtrip(
+        "d74401020304",
+        Value.tagged(TAG_EXPECTED_BASE16, .Bytes { v: from_hex("01020304") }),
+    )
+    assert_all_ok_and_det_roundtrip(
+        "d818456449455446",
+        Value.tagged(TAG_ENCODED_CBOR, .Bytes { v: from_hex("6449455446") }),
+    )
+    assert_all_ok_and_det_roundtrip(
+        "d82076687474703a2f2f7777772e6578616d706c652e636f6d",
+        Value.tagged(TAG_URI, .Text { v: "http://www.example.com" }),
+    )
+
+    // Byte strings and UTF-8 text strings (including 2-, 3-, and 4-byte UTF-8)
+    assert_all_ok_and_det_roundtrip("40", .Bytes { v: Vec.new<u8>() })
+    assert_all_ok_and_det_roundtrip("4401020304", .Bytes { v: from_hex("01020304") })
+    assert_all_ok_and_det_roundtrip("60", .Text { v: "" })
+    assert_all_ok_and_det_roundtrip("6161", .Text { v: "a" })
+    assert_all_ok_and_det_roundtrip("6449455446", .Text { v: "IETF" })
+    assert_all_ok_and_det_roundtrip("62225c", .Text { v: "\"\\" })
+    assert_all_ok_and_det_roundtrip("62c3bc", .Text { v: "ü" })
+    assert_all_ok_and_det_roundtrip("63e6b0b4", .Text { v: "水" })
+    assert_all_ok_and_det_roundtrip("64f0908591", .Text { v: "𐅑" })
+
+    // Definite arrays
+    assert_all_ok_and_det_roundtrip("80", .Array { items: Vec.new<Value>() })
+    assert_all_ok_and_det_roundtrip(
+        "83010203",
+        .Array { items: [.Unsigned { v: 1u64 }, .Unsigned { v: 2u64 }, .Unsigned { v: 3u64 }] },
+    )
+    assert_all_ok_and_det_roundtrip(
+        "8301820203820405",
+        .Array {
+            items: [
+                .Unsigned { v: 1u64 },
+                .Array { items: [.Unsigned { v: 2u64 }, .Unsigned { v: 3u64 }] },
+                .Array { items: [.Unsigned { v: 4u64 }, .Unsigned { v: 5u64 }] },
+            ],
+        },
+    )
+    let arr25: Vec<Value> = Vec.new<Value>()
+    for i in 1u64..=25u64 { arr25.push(.Unsigned { v: i }) }
+    assert_all_ok_and_det_roundtrip(
+        "98190102030405060708090a0b0c0d0e0f101112131415161718181819",
+        .Array { items: arr25 },
+    )
+
+    // Definite maps
+    assert_all_ok_and_det_roundtrip("a0", .Map { entries: Vec.new<MapEntry>() })
+    assert_all_ok_and_det_roundtrip(
+        "a201020304",
+        .Map {
+            entries: [
+                MapEntry { key: .Unsigned { v: 1u64 }, value: .Unsigned { v: 2u64 } },
+                MapEntry { key: .Unsigned { v: 3u64 }, value: .Unsigned { v: 4u64 } },
+            ],
+        },
+    )
+    assert_all_ok_and_det_roundtrip(
+        "a26161016162820203",
+        .Map {
+            entries: [
+                MapEntry { key: .Text { v: "a" }, value: .Unsigned { v: 1u64 } },
+                MapEntry { key: .Text { v: "b" }, value: .Array { items: [.Unsigned { v: 2u64 }, .Unsigned { v: 3u64 }] } },
+            ],
+        },
+    )
+    assert_all_ok_and_det_roundtrip(
+        "826161a161626163",
+        .Array {
+            items: [
+                .Text { v: "a" },
+                .Map { entries: [MapEntry { key: .Text { v: "b" }, value: .Text { v: "c" } }] },
+            ],
+        },
+    )
+    assert_all_ok_and_det_roundtrip(
+        "a56161614161626142616361436164614461656145",
+        .Map {
+            entries: [
+                MapEntry { key: .Text { v: "a" }, value: .Text { v: "A" } },
+                MapEntry { key: .Text { v: "b" }, value: .Text { v: "B" } },
+                MapEntry { key: .Text { v: "c" }, value: .Text { v: "C" } },
+                MapEntry { key: .Text { v: "d" }, value: .Text { v: "D" } },
+                MapEntry { key: .Text { v: "e" }, value: .Text { v: "E" } },
+            ],
+        },
+    )
+}
+
+test "RFC 8949 Appendix A: indefinite-length byte strings, text strings, arrays, and maps" {
+    // (_ h'0102', h'030405')
+    let b_indef: Vec<u8> = from_hex("5f42010243030405ff")
+    validate(b_indef.view_of(), Options.standard())?
+    let b_val: Value = decode(b_indef.view_of())?
+    assert b_val == .Bytes { v: from_hex("0102030405") }
+    let _ = stream_all_events(b_indef.view_of(), Options.standard(), 1u64)?
+    assert_all_fail("5f42010243030405ff", Options.deterministic())
+
+    // (_ "strea", "ming")
+    let t_indef: Vec<u8> = from_hex("7f657374726561646d696e67ff")
+    validate(t_indef.view_of(), Options.standard())?
+    assert decode(t_indef.view_of())? == .Text { v: "streaming" }
+    let _ = stream_all_events(t_indef.view_of(), Options.standard(), 1u64)?
+    assert_all_fail("7f657374726561646d696e67ff", Options.deterministic())
+
+    // [_ ]
+    let a_empty: Vec<u8> = from_hex("9fff")
+    assert decode(a_empty.view_of())? == .Array { items: Vec.new<Value>() }
+    let _ = stream_all_events(a_empty.view_of(), Options.standard(), 1u64)?
+
+    // [_ 1, [2, 3], [_ 4, 5]]
+    let a_nested: Vec<u8> = from_hex("9f018202039f0405ffff")
+    let expected_nested: Value = .Array {
+        items: [
+            .Unsigned { v: 1u64 },
+            .Array { items: [.Unsigned { v: 2u64 }, .Unsigned { v: 3u64 }] },
+            .Array { items: [.Unsigned { v: 4u64 }, .Unsigned { v: 5u64 }] },
+        ],
+    }
+    assert decode(a_nested.view_of())? == expected_nested
+    assert decode(from_hex("83018202039f0405ff").view_of())? == expected_nested
+    assert decode(from_hex("83019f0203ff820405").view_of())? == expected_nested
+    let _ = stream_all_events(a_nested.view_of(), Options.standard(), 1u64)?
+
+    // [_ 1..25]
+    let a25: Vec<u8> = from_hex("9f0102030405060708090a0b0c0d0e0f101112131415161718181819ff")
+    let arr25: Vec<Value> = Vec.new<Value>()
+    for i in 1u64..=25u64 { arr25.push(.Unsigned { v: i }) }
+    assert decode(a25.view_of())? == .Array { items: arr25 }
+
+    // {_ "a": 1, "b": [_ 2, 3]}
+    let m1: Vec<u8> = from_hex("bf61610161629f0203ffff")
+    let d_m1: Doc = Doc.parse(m1.view_of())?
+    assert std.bytes.eq(d_m1.encode_deterministic(m1.view_of())?.view_of(), from_hex("a26161016162820203").view_of())
+    let _ = stream_all_events(m1.view_of(), Options.standard(), 1u64)?
+
+    // ["a", {_ "b": "c"}]
+    let m2: Vec<u8> = from_hex("826161bf61626163ff")
+    assert decode(m2.view_of())? == decode(from_hex("826161a161626163").view_of())?
+
+    // {_ "Fun": true, "Amt": -2}
+    let m3: Vec<u8> = from_hex("bf6346756ef563416d7421ff")
+    let v3: Value = decode(m3.view_of())?
+    assert v3.get_text("Fun") == .Some(.Bool { v: true })
+    assert v3.get_text("Amt") == .Some(.Negative { v: 1u64 })
+    // Deterministic encoding must sort "Amt" before "Fun" (0x63 0x41 ... < 0x63 0x46 ...)
+    let det3: Vec<u8> = encode_deterministic(v3)?
+    assert std.bytes.eq(det3.view_of(), from_hex("a263416d74216346756ef5").view_of())
+}
+
+test "RFC 8949 Section 4.2.1: deterministic map key sorting and duplicate rejection" {
+    // Exact RFC 8949 §4.2.1 key order: 10, 100, -1, "z", "aa", [100], [-1], false
+    let unsorted: Value = .Map {
+        entries: [
+            MapEntry { key: .Bool { v: false }, value: .Unsigned { v: 8u64 } },
+            MapEntry { key: .Array { items: [.Negative { v: 0u64 }] }, value: .Unsigned { v: 7u64 } },
+            MapEntry { key: .Text { v: "aa" }, value: .Unsigned { v: 5u64 } },
+            MapEntry { key: .Text { v: "z" }, value: .Unsigned { v: 4u64 } },
+            MapEntry { key: .Unsigned { v: 100u64 }, value: .Unsigned { v: 2u64 } },
+            MapEntry { key: .Negative { v: 0u64 }, value: .Unsigned { v: 3u64 } },
+            MapEntry { key: .Array { items: [.Unsigned { v: 100u64 }] }, value: .Unsigned { v: 6u64 } },
+            MapEntry { key: .Unsigned { v: 10u64 }, value: .Unsigned { v: 1u64 } },
+        ],
+    }
+    let det: Vec<u8> = encode_deterministic(unsorted)?
+    // Expected wire order:
+    // a8
+    //   0a 01            (10: 1)
+    //   1864 02          (100: 2)
+    //   20 03            (-1: 3)
+    //   617a 04          ("z": 4)
+    //   626161 05        ("aa": 5)
+    //   811864 06        ([100]: 6)
+    //   8120 07          ([-1]: 7)
+    //   f4 08            (false: 8)
+    let want: Vec<u8> = from_hex("a80a011864022003617a046261610581186406812007f408")
+    assert std.bytes.eq(det.view_of(), want.view_of())
+    validate(det.view_of(), Options.deterministic())?
+    let _ = Doc.parse_deterministic(det.view_of())?
+    let _ = stream_all_events(det.view_of(), Options.deterministic(), 1u64)?
+
+    // Swapping any two keys violates deterministic decoding everywhere
+    assert_all_fail("a21864020a01", Options.deterministic())
+    assert_all_fail("a22003186402", Options.deterministic())
+    assert_all_fail("a262616105617a04", Options.deterministic())
+    // Duplicate keys fail both deterministic decode and deterministic encode
+    assert_all_fail("a20a010a02", Options.deterministic())
+    let dup_val: Value = .Map {
+        entries: [
+            MapEntry { key: .Text { v: "dup" }, value: .Unsigned { v: 1u64 } },
+            MapEntry { key: .Text { v: "dup" }, value: .Unsigned { v: 2u64 } },
+        ],
+    }
+    let dup_err: bool = try { let _ = encode_deterministic(dup_val)?; false } catch {
+        Error { fault: .DuplicateMapKey, .. } => true,
+        Error { .. } => false,
+    }
+    assert dup_err
+}
+
+test "RFC 8949 Appendix F: malformed and not-well-formed inputs rejected across all decoders" {
+    let std_opts: Options = Options.standard()
+    // Empty input
+    assert_all_fail("", std_opts)
+    // Trailing bytes
+    assert_all_fail("0000", std_opts)
+    assert_all_fail("80ff", std_opts)
+    // Truncated integer / float arguments
+    assert_all_fail("18", std_opts)
+    assert_all_fail("1901", std_opts)
+    assert_all_fail("1a010203", std_opts)
+    assert_all_fail("1b01020304050607", std_opts)
+    assert_all_fail("38", std_opts)
+    assert_all_fail("58", std_opts)
+    assert_all_fail("78", std_opts)
+    assert_all_fail("98", std_opts)
+    assert_all_fail("b8", std_opts)
+    assert_all_fail("d8", std_opts)
+    assert_all_fail("f8", std_opts)
+    assert_all_fail("f900", std_opts)
+    assert_all_fail("fa000000", std_opts)
+    assert_all_fail("fb00000000000000", std_opts)
+    // Truncated byte/text string payloads
+    assert_all_fail("41", std_opts)
+    assert_all_fail("44010203", std_opts)
+    assert_all_fail("61", std_opts)
+    assert_all_fail("64616263", std_opts)
+    // Truncated arrays, maps, tags, indefinite containers
+    assert_all_fail("81", std_opts)
+    assert_all_fail("8201", std_opts)
+    assert_all_fail("a1", std_opts)
+    assert_all_fail("a101", std_opts)
+    assert_all_fail("c0", std_opts)
+    assert_all_fail("5f", std_opts)
+    assert_all_fail("5f4100", std_opts)
+    assert_all_fail("7f", std_opts)
+    assert_all_fail("7f6161", std_opts)
+    assert_all_fail("9f", std_opts)
+    assert_all_fail("9f01", std_opts)
+    assert_all_fail("bf", std_opts)
+    assert_all_fail("bf0102", std_opts)
+    // Odd number of items in indefinite map
+    assert_all_fail("bf01ff", std_opts)
+    assert_all_fail("bf6161016162ff", std_opts)
+    // Unexpected break stop code
+    assert_all_fail("ff", std_opts)
+    assert_all_fail("81ff", std_opts)
+    assert_all_fail("a1ff", std_opts)
+    assert_all_fail("a101ff", std_opts)
+    assert_all_fail("c0ff", std_opts)
+    // Reserved additional info 28, 29, 30 across major types
+    assert_all_fail("1c", std_opts)
+    assert_all_fail("1d", std_opts)
+    assert_all_fail("1e", std_opts)
+    assert_all_fail("3c", std_opts)
+    assert_all_fail("5d", std_opts)
+    assert_all_fail("7e", std_opts)
+    assert_all_fail("9c", std_opts)
+    assert_all_fail("bd", std_opts)
+    assert_all_fail("de", std_opts)
+    assert_all_fail("fc", std_opts)
+    assert_all_fail("fd", std_opts)
+    assert_all_fail("fe", std_opts)
+    // Indefinite additional info 31 on major types 0, 1, 6
+    assert_all_fail("1f", std_opts)
+    assert_all_fail("3f", std_opts)
+    assert_all_fail("df", std_opts)
+    // Invalid 1-byte simple values 0..=31 (RFC 8949 §3.3)
+    assert_all_fail("f800", std_opts)
+    assert_all_fail("f813", std_opts)
+    assert_all_fail("f814", std_opts)
+    assert_all_fail("f818", std_opts)
+    assert_all_fail("f81f", std_opts)
+    // Invalid chunks inside indefinite byte/text strings (nested indef or wrong major type)
+    assert_all_fail("5f00ff", std_opts)
+    assert_all_fail("5f6161ff", std_opts)
+    assert_all_fail("5f5fffff", std_opts)
+    assert_all_fail("7f00ff", std_opts)
+    assert_all_fail("7f4161ff", std_opts)
+    assert_all_fail("7f7fffff", std_opts)
+    // Invalid UTF-8 in text strings (lone continuation, overlong, surrogate, > U+10FFFF, split across indef chunks)
+    assert_all_fail("6180", std_opts)
+    assert_all_fail("62c0af", std_opts)
+    assert_all_fail("63eda080", std_opts)
+    assert_all_fail("64f4908080", std_opts)
+    assert_all_fail("7f61c361bcff", std_opts)
+}
+
+test "RFC 8949 Section 4.2: non-canonical integers and floats rejected in deterministic mode" {
+    let det: Options = Options.deterministic()
+    // Non-minimal unsigned integers
+    assert_all_fail("1800", det)
+    assert_all_fail("1817", det)
+    assert_all_fail("1900ff", det)
+    assert_all_fail("1a0000ffff", det)
+    assert_all_fail("1b00000000ffffffff", det)
+    // Non-minimal negative, length, tag
+    assert_all_fail("3800", det)
+    assert_all_fail("580100", det)
+    assert_all_fail("780161", det)
+    assert_all_fail("980100", det)
+    assert_all_fail("b8010000", det)
+    assert_all_fail("d80000", det)
+    // Non-preferred floats (1.0 in f32/f64, 100000.0 in f64, non-canonical NaN payloads)
+    assert_all_fail("fa3f800000", det)
+    assert_all_fail("fb3ff0000000000000", det)
+    assert_all_fail("fb40f86a0000000000", det)
+    assert_all_fail("f97e01", det)
+    assert_all_fail("f9fe00", det)
+    assert_all_fail("fa7fc00000", det)
+    assert_all_fail("fb7ff8000000000000", det)
+    // Same non-canonical items MUST succeed in standard mode!
+    validate(from_hex("1800").view_of(), Options.standard())?
+    validate(from_hex("fa3f800000").view_of(), Options.standard())?
+    validate(from_hex("f97e01").view_of(), Options.standard())?
+}

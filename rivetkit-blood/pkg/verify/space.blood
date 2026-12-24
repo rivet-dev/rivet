@@ -1,0 +1,726 @@
+namespace verify
+
+/// What one exhaustive walk may spend: an optional suite name (defaulting to `"explore"` when
+/// empty), how many states it may check and how deep (`None` for no bound), and whether a state
+/// with no legal action is a deadlock. Folding is not a setting: call `Spec.fold` before
+/// `Spec.try_explore` or `Spec.explore`.
+pub struct ExploreOptions {
+    pub name: str = "",
+    pub max_states: Option<u64> = Option.None,
+    pub max_depth: Option<u64> = Option.None,
+    pub deadlock: bool = false,
+}
+
+/// Whether `n` is past an optional bound. Internal to the walk.
+priv fn past(bound: Option<u64>, n: u64) -> bool {
+    match (bound) {
+        Option.Some { value } => n >= value,
+        Option.None => false,
+    }
+}
+
+/// The index of one distinct state in a `Space`: dense, typed, and never a bare index.
+@derive(Eq, Ord, Hash, Copy)
+pub struct StateId { priv raw: u32 }
+
+impl std.arena.Ordinal for StateId {
+    fn of(value: u64) -> Self { StateId { raw: std.arena.narrow_u32(value) } }
+    fn index(id: Self) -> u64 { id.raw.to_u64() }
+}
+
+/// `i` as a state id.
+priv fn state_id(i: u64) -> StateId { StateId { raw: std.arena.narrow_u32(i) } }
+
+/// How a distinct state was first reached: as an initial state, or by one action from its parent.
+/// A breadth-first walk reaches every state by its shortest prefix, so this arrival tree is the
+/// shortest counterexample path to anything in the graph.
+@derive(Copy)
+pub enum Arrival<A> {
+    Root,
+    Edge { from: StateId, act: A },
+}
+
+/// One transition explored during a walk, from an expanded representative `from` along `act` to
+/// the interned representative `to` (`states.at(to)`).
+@derive(Copy)
+priv struct SpaceEdge<A> {
+    priv from: StateId,
+    priv to: StateId,
+    priv act: A,
+}
+
+/// Max reachable concrete states checked when certifying `Symmetric.canonical` soundness.
+priv const SYM_CONCRETE_LIMIT: u64 = 32768u64;
+
+/// Every distinct state of one machine, how it was first reached, its depth, the transitions the
+/// walk actually expanded (resolved to interned representative `StateId`s), and the `std.Map`
+/// index over canonical keys. `states` holds the concrete state a walk first reached and `seen`
+/// maps its canonical key to its `StateId`, so identity comes from `canonical` while every trace
+/// stays a real path from `init` without keeping a second `Arena` copy of keys.
+pub struct Space<S, A, C> {
+    priv states: std.arena.Arena<StateId, S>,
+    priv arrivals: std.arena.Arena<StateId, Arrival<A>>,
+    priv depth: std.arena.Arena<StateId, u32>,
+    priv seen: std.Map<S, StateId>,
+    priv queue: Vec<StateId>,
+    priv generated: u64,
+    priv deepest: u32,
+    priv folded: u64,
+    priv symmetry: bool,
+    priv exhausted: bool,
+    priv mode: C,
+    /// Explored transitions kept for `mermaid.blood` (`Spec.render_statechart`); `liveness.blood`'s
+    /// `csr_of` recomputes transitions directly from `Model`.
+    priv edges: Vec<SpaceEdge<A>> = [],
+}
+
+/// Number of distinct states currently stored in `g`.
+pub fn Space.states_len<S, A, C>(g: Space<S, A, C>) -> u64 { g.states.len() }
+
+/// Owned clone of the `idx`-th explored state in breadth-first admission order, or `.None` when
+/// `idx >= g.states_len()`.
+pub fn Space.get_cloned<S: std.Clone, A, C>(g: Space<S, A, C>, idx: u64) -> Option<S> {
+    if idx >= g.queue.len() { Option.None } else { Option.Some(g.states.at(g.queue[idx])) }
+}
+
+/// Total transitions recorded while walking `g` (matching `g.edges.len()`: edges from expanded
+/// representatives/states to already-seen or admitted states).
+pub fn Space.generated_edges<S, A, C>(g: Space<S, A, C>) -> u64 { g.generated }
+
+/// Whether the walk that built `g` finished without hitting a bound or violation.
+pub fn Space.is_exhausted<S, A, C>(g: Space<S, A, C>) -> bool { g.exhausted }
+
+/// An empty space tagged with symmetry mode `mode`, with room for `slots` states before its index
+/// first grows.
+priv fn Space.new<S, A, C>(slots: u64, move mode: C) -> Space<S, A, C> {
+    Space<S, A, C> {
+        states: std.arena.Arena.with_capacity<StateId, S>(slots),
+        arrivals: std.arena.Arena.with_capacity<StateId, Arrival<A>>(slots),
+        depth: std.arena.Arena.with_capacity<StateId, u32>(slots),
+        seen: std.Map.with_capacity<S, StateId>(slots),
+        queue: Vec.with_capacity<StateId>(slots),
+        generated: 0,
+        deepest: 0u32,
+        folded: 0,
+        symmetry: false,
+        exhausted: false,
+        mode,
+        edges: Vec.with_capacity<SpaceEdge<A>>(slots),
+    }
+}
+
+/// The shortest prefix that reaches `id`: the actions from an initial state, in order.
+pub fn Space.trace<S, A: std.Clone, C>(g: Space<S, A, C>, id: StateId) -> Vec<A> {
+    let back: Vec<A> = [];
+    loop (cur: StateId = id) {
+        match (g.arrivals.at(cur)) {
+            Arrival.Root => break (),
+            Arrival.Edge { from, act } => {
+                back.push(act);
+                continue(from)
+            },
+        }
+    }
+    back.reverse();
+    back
+}
+
+/// The id of the class `key_opt` (or `raw` when unfolded) names, adding `raw` as `arrival` at
+/// `depth` only when the class is new (avoiding cloning `raw` on already-visited states).
+priv fn Space.intern<S: std.Clone + std.Eq + std.Hash, A, C>(mut g: Space<S, A, C>, move key_opt: Option<S>, move raw: S, move arrival: Arrival<A>, depth: u32) -> StateId {
+    match (key_opt) {
+        Option.Some(k) => match (g.seen.get_cloned(k)) {
+            Option.Some { value } => value,
+            Option.None => {
+                let id: StateId = g.states.alloc(raw);
+                let _a: StateId = g.arrivals.alloc(arrival);
+                let _d: StateId = g.depth.alloc(depth);
+                g.queue.push(id);
+                g.seen.insert(k, id);
+                id
+            },
+        },
+        Option.None => match (g.seen.get_cloned(raw)) {
+            Option.Some { value } => value,
+            Option.None => {
+                let id: StateId = g.states.alloc(raw.clone()); // Both `states` arena and `seen` map own a copy of new state `raw`.
+                let _a: StateId = g.arrivals.alloc(arrival);
+                let _d: StateId = g.depth.alloc(depth);
+                g.queue.push(id);
+                g.seen.insert(raw, id);
+                id
+            },
+        },
+    }
+}
+
+/// One exhaustive walk: the space it built and what it decided.
+pub struct Explored<S, A, C> {
+    pub space: Space<S, A, C>,
+    pub verdict: Proof<A>,
+}
+
+priv fn try_explore_spec<M: Model<S, A>, S: std.Clone + std.Eq + std.Hash, A: std.Clone, C: SymmetryMode<M, S>>(
+    m: M,
+    c: C,
+    options: ExploreOptions,
+) -> Explored<S, A, C> {
+    let suite: str = resolve_trial_suite(options.name, "explore");
+    if SymmetryMode.folds(c) {
+        explore_folded_in<M, C, S, A>(suite, m, c, options)
+    } else {
+        explore_in<M, S, A, C>(suite, m, c, options)
+    }
+}
+
+/// Explores every state reachable from `Model.init` breadth first under `s`'s symmetry mode `C`,
+/// returning both the built `Space<S, A, C>` and the pure `Proof<A>`.
+///
+/// In exact mode every state is its own class. In folded mode (via `Spec.fold`) the returned
+/// `Space` keeps one concrete representative per canonical class (the first reached) so
+/// representative paths replay step for step via `Model.step`, while certifying concrete safety,
+/// deadlocks, `Symmetric.canonical` idempotence, and 1-step canonical-successor multiset
+/// equivalence in strict BFS order up to `options.max_states` (and at most `SYM_CONCRETE_LIMIT` =
+/// 32,768), returning `Bounded` when `options` limits hit first or `Unknown` at
+/// `SYM_CONCRETE_LIMIT`.
+pub fn Spec.try_explore<M: Model<S, A>, S: std.Clone + std.Eq + std.Hash, A: std.Clone, C: SymmetryMode<M, S>>(
+    s: Spec<M, S, A, C>,
+    options: ExploreOptions,
+) -> Explored<S, A, C> {
+    try_explore_spec<M, S, A, C>(s.model, s.mode, options)
+}
+
+/// Fail-by-default shell over `Spec.try_explore`: asserts `Proof.assert_proved()` (rejecting
+/// `Violated`, `Unknown`, and `Bounded`) and returns the explored `Space<S, A, C>`.
+///
+/// Callers who intentionally run a `Bounded` walk, inspect `.verdict` / stats, or pass a
+/// verdict to `verify.breaks` must call `Spec.try_explore`.
+pub fn Spec.explore<M: Model<S, A>, S: std.Clone + std.Eq + std.Hash, A: std.Clone, C: SymmetryMode<M, S>>(
+    s: Spec<M, S, A, C>,
+    options: ExploreOptions,
+) -> Space<S, A, C> needs { std.test.Asserts } {
+    let found: Explored<S, A, C> = try_explore_spec<M, S, A, C>(s.model, s.mode, options);
+    found.verdict.assert_proved();
+    found.space
+}
+
+priv fn safety_violated<A>(name: str, raw_bug: FailureId, depth: u64, move trace: Vec<A>) -> Proof<A> {
+    let bug: FailureId = stamp(raw_bug, name);
+    let detail: str = "${name} breaks ${bug.op} ${bug.kind.text()} after ${depth} steps";
+    Proof.Violated {
+        id: bug,
+        witness: Witness.Trace { steps: trace },
+        secondary: [],
+        detail,
+    }
+}
+
+priv fn deadlock_violated<A>(name: str, depth: u64, move trace: Vec<A>) -> Proof<A> {
+    Proof.Violated {
+        id: FailureId.in_suite(name, "state", FailureKind.Deadlock),
+        witness: Witness.Trace { steps: trace },
+        secondary: [],
+        detail: "${name} has no legal action after ${depth} steps",
+    }
+}
+
+priv fn init_none_violated<A>(name: str) -> Proof<A> {
+    Proof.Violated {
+        id: FailureId.in_suite(name, "model", FailureKind.InitNone),
+        witness: Witness.Trace { steps: [] },
+        detail: "${name}: Model.init produced no initial state",
+        secondary: [],
+    }
+}
+
+priv fn symmetry_violated<A>(name: str, move kind: FailureKind, move detail: str, move trace: Vec<A>) -> Proof<A> {
+    Proof.Violated {
+        id: FailureId.in_suite(name, "symmetry", move kind),
+        witness: Witness.Trace { steps: trace },
+        secondary: [],
+        detail,
+    }
+}
+
+/// One `(canonical-key-id, multiplicity)` entry in a sorted representative successor signature.
+@derive(Copy, Eq)
+priv struct SigEntry {
+    priv id: u64,
+    priv count: u64,
+}
+
+/// Assigns or looks up a dense id for canonical key `k` in the walk's shared signature index.
+priv fn sig_key_id<S: std.Clone + std.Eq + std.Hash>(mut ix: std.Map<S, u64>, k: S) -> u64 {
+    match ix.get_cloned(k) {
+        Option.Some(id) => id,
+        Option.None => {
+            let id: u64 = ix.len();
+            // Borrows `k`; the shared index owns one copy per distinct canonical key.
+            ix.insert(k.clone(), id);
+            id
+        },
+    }
+}
+
+/// Sorts `raw_ids` in place and compresses runs into a sorted run-length-encoded multiset.
+priv fn finish_sig(mut raw_ids: Vec<u64>) -> Vec<SigEntry> {
+    raw_ids.sort_u64();
+    let out: Vec<SigEntry> = [];
+    let i: u64 = 0u64;
+    while i < raw_ids.len() {
+        let id: u64 = raw_ids[i];
+        let j: u64 = i + 1u64;
+        while j < raw_ids.len() && raw_ids[j] == id { j = j + 1u64 }
+        out.push(SigEntry { id, count: j - i });
+        i = j;
+    }
+    out
+}
+
+/// Whether sorted `raw_ids` represents the exact same multiset as `rep`.
+priv fn sig_matches_sorted(raw_ids: Vec<u64>, rep: Vec<SigEntry>) -> bool {
+    let i: u64 = 0u64;
+    let r: u64 = 0u64;
+    while i < raw_ids.len() {
+        if r >= rep.len() { return false }
+        let id: u64 = raw_ids[i];
+        let j: u64 = i + 1u64;
+        while j < raw_ids.len() && raw_ids[j] == id { j = j + 1u64 }
+        if rep[r].id != id || rep[r].count != (j - i) { return false }
+        i = j;
+        r = r + 1u64;
+    }
+    r == rep.len()
+}
+
+/// Checks whether the canonical-successor multiset of `s` matches `rep` under `sig_ix`, reusing
+/// `acts` and `raw_ids` without allocating per-state hash maps.
+priv fn canon_sig_matches<M: Model<S, A>, C: SymmetryMode<M, S>, S: std.Clone + std.Eq + std.Hash, A: std.Clone>(
+    m: M,
+    c: C,
+    s: S,
+    sig_ix: std.Map<S, u64>,
+    mut acts: Vec<A>,
+    mut raw_ids: Vec<u64>,
+    rep: Vec<SigEntry>,
+) -> bool {
+    acts.clear();
+    raw_ids.clear();
+    Model.actions(m, s, mut acts);
+    for i in 0u64..acts.len() {
+        if Model.step(m, s, acts[i]) is Option.Some(nxt) {
+            let nk: S = match (SymmetryMode.key(c, m, nxt)) {
+                Option.Some { value } => value,
+                Option.None => nxt,
+            };
+            match sig_ix.get_cloned(nk) {
+                Option.Some(id) => raw_ids.push(id),
+                Option.None => return false,
+            }
+        }
+    }
+    raw_ids.sort_u64();
+    sig_matches_sorted(raw_ids, rep)
+}
+
+/// Whether `s` has at least one legal outgoing transition, reusing `acts`.
+priv fn has_legal_action<M: Model<S, A>, S, A>(m: M, s: S, mut acts: Vec<A>) -> bool {
+    acts.clear();
+    Model.actions(m, s, mut acts);
+    for ai in 0u64..acts.len() {
+        if Model.step(m, s, acts[ai]) is Option.Some(_) { return true }
+    }
+    false
+}
+
+priv fn bfs_trace<A: std.Clone>(parents: Vec<u64>, via: Vec<Option<A>>, node: u64) -> Vec<A> {
+    let tail: Vec<A> = [];
+    loop (cur: u64 = node) {
+        match (via[cur]) {
+            Option.None => break (),
+            Option.Some { value } => {
+                // Reconstructs an owned trace from borrowed `via`.
+                tail.push(value.clone());
+                continue(parents[cur])
+            },
+        }
+    }
+    tail.reverse();
+    tail
+}
+
+priv fn record_pending_sym<A>(mut pending: Vec<Proof<A>>, mut pending_d: u64, d: u64, move err: Proof<A>) {
+    if d < pending_d {
+        pending_d = d;
+        pending.clear();
+        pending.push(err);
+    }
+}
+
+priv fn take_pending_sym<A>(name: str, mut pending: Vec<Proof<A>>) -> Proof<A> {
+    try { pending.pop()? } catch { NotFound {} => Proof.Unknown { reason: UnknownReason.Internal, detail: "${name}: lost pending symmetry verdict" } }
+}
+
+/// Single strict concrete BFS for folded `Spec.try_explore`: keeps the folded quotient graph in
+/// `g` (interning only the first concrete state of each class and edges out of representatives)
+/// while strictly ordering admission, safety, and deadlock checks by concrete BFS order and
+/// counting every state passed to `Model.check` (including off-graph canonical images) against
+/// `cfg.max_states`. Stops generating transitions as soon as `cfg.max_states` or
+/// `SYM_CONCRETE_LIMIT` is hit, matching `explore_in`, and increments `g.generated` only for
+/// recorded representative transitions (`g.generated == g.edges.len()`).
+priv fn explore_folded_in<M: Model<S, A>, C: SymmetryMode<M, S>, S: std.Clone + std.Eq + std.Hash, A: std.Clone>(
+    name: str,
+    m: M,
+    c: C,
+    cfg: ExploreOptions,
+) -> Explored<S, A, C> {
+    let g: Space<S, A, C> = Space.new<S, A, C>(1024, SymmetryMode.copy_mode(c));
+    g.symmetry = true;
+    let init: Vec<S> = [];
+    Model.init(m, mut init);
+    if init.len() == 0u64 {
+        return Explored { space: g, verdict: init_none_violated<A>(name) }
+    }
+    let seen: std.Map<S, u64> = std.Map.new<S, u64>();
+    let nodes: Vec<S> = [];
+    let parents: Vec<u64> = [];
+    let via: Vec<Option<A>> = [];
+    let depths: Vec<u32> = [];
+    let rep_eids: Vec<i64> = [];
+    let rep_sig_done: Vec<bool> = [];
+    let rep_sigs: Vec<Vec<SigEntry>> = [];
+    let sig_ix: std.Map<S, u64> = std.Map.new<S, u64>();
+    let raw_ids: Vec<u64> = [];
+    let rep_keys: Vec<S> = [];
+    let rep_key_nodes: Vec<u64> = [];
+    let rep_key_eids: Vec<u64> = [];
+    let hit_states: bool = false;
+    let hit_limit: bool = false;
+    let hit_depth: bool = false;
+
+    init.reverse();
+    while init.len() > 0 {
+        let raw: S = try { init.pop()? } catch { NotFound {} => break };
+        if seen.contains(raw) { continue }
+        if past(cfg.max_states, nodes.len()) {
+            hit_states = true;
+            break
+        }
+        if nodes.len() >= SYM_CONCRETE_LIMIT {
+            hit_limit = true;
+            break
+        }
+        let qidx: u64 = nodes.len();
+        seen.insert(raw.clone(), qidx + 1u64);
+        let key_opt: Option<S> = SymmetryMode.key(c, m, raw);
+        let is_new_cls: bool = match key_opt {
+            Option.Some(k) => !g.seen.contains(k),
+            Option.None => !g.seen.contains(raw),
+        };
+        let reid: i64 = if is_new_cls {
+            let save_k: S = match key_opt {
+                Option.Some(k) => k.clone(),
+                Option.None => raw.clone(),
+            };
+            let eid: StateId = g.intern(key_opt, raw.clone(), Arrival.Root, 0u32);
+            let ei: u64 = eid.index();
+            while rep_sig_done.len() <= ei {
+                rep_sig_done.push(false);
+                rep_sigs.push([]);
+            }
+            rep_keys.push(save_k);
+            rep_key_nodes.push(qidx);
+            rep_key_eids.push(ei);
+            ei.to_i64()
+        } else {
+            -1i64
+        };
+        nodes.push(raw);
+        parents.push(0u64);
+        via.push(Option<A>.None);
+        depths.push(0u32);
+        rep_eids.push(reid);
+    }
+
+    let pending_sym: Vec<Proof<A>> = [];
+    let pending_sym_d: u64 = std.u64.MAX;
+    let acts: Vec<A> = [];
+    let broken: Vec<FailureId> = [];
+    let head: u64 = 0u64;
+    while head < nodes.len() {
+        let cd: u32 = depths[head];
+        let cdu: u64 = cd.to_u64();
+        if pending_sym.len() > 0u64 && cdu > pending_sym_d {
+            return Explored { space: g, verdict: take_pending_sym(name, mut pending_sym) }
+        }
+        let cur: S = nodes[head].clone();
+        broken.clear();
+        Model.check(m, cur, mut broken);
+        if broken.len() > 0u64 {
+            let tr: Vec<A> = bfs_trace(parents, via, head);
+            return Explored { space: g, verdict: safety_violated(name, broken[0], cdu, tr) }
+        }
+        let key_opt: Option<S> = SymmetryMode.key(c, m, cur);
+        if key_opt is Option.Some(key) {
+            if SymmetryMode.key(c, m, key) is Option.Some(key2) && !std.Eq.eq(key2, key) {
+                if cdu < pending_sym_d {
+                    let tr: Vec<A> = bfs_trace(parents, via, head);
+                    record_pending_sym(mut pending_sym, mut pending_sym_d, cdu, symmetry_violated(name, FailureKind.SymmetryNonIdempotent, "${name}: Symmetric.canonical is not idempotent after ${cd} steps", tr));
+                }
+            }
+        }
+        if past(cfg.max_depth, cdu) {
+            if cfg.deadlock && !has_legal_action<M, S, A>(m, cur, mut acts) {
+                let tr: Vec<A> = bfs_trace(parents, via, head);
+                return Explored { space: g, verdict: deadlock_violated(name, cdu, tr) }
+            }
+            hit_depth = true;
+            head = head + 1u64;
+            continue
+        }
+        if hit_states || hit_limit {
+            if cfg.deadlock && !has_legal_action<M, S, A>(m, cur, mut acts) {
+                let tr: Vec<A> = bfs_trace(parents, via, head);
+                return Explored { space: g, verdict: deadlock_violated(name, cdu, tr) }
+            }
+            head = head + 1u64;
+            continue
+        }
+        let has_pending: bool = pending_sym.len() > 0u64;
+        if has_pending && !cfg.deadlock {
+            head = head + 1u64;
+            continue
+        }
+        let reid: i64 = rep_eids[head];
+        let is_rep: bool = reid >= 0i64 && !has_pending;
+        acts.clear();
+        Model.actions(m, cur, mut acts);
+        acts.reverse();
+        let legal: u64 = 0u64;
+        raw_ids.clear();
+        let nd: u32 = cd + 1u32;
+        while acts.len() > 0 {
+            let a: A = try { acts.pop()? } catch { NotFound {} => break };
+            if Model.step(m, cur, a) is Option.Some(v) {
+                legal = legal + 1u64;
+                if has_pending { break }
+                let v_qidx: u64 = match seen.get_cloned(v) {
+                    Option.Some(tag) => tag - 1u64,
+                    Option.None => {
+                        if past(cfg.max_states, nodes.len()) {
+                            hit_states = true;
+                            break
+                        }
+                        if nodes.len() >= SYM_CONCRETE_LIMIT {
+                            hit_limit = true;
+                            break
+                        }
+                        let qi: u64 = nodes.len();
+                        seen.insert(v.clone(), qi + 1u64);
+                        nodes.push(v.clone());
+                        parents.push(head);
+                        via.push(Option.Some(a.clone()));
+                        depths.push(nd);
+                        rep_eids.push(-1i64);
+                        qi
+                    },
+                };
+                let vkey_opt: Option<S> = SymmetryMode.key(c, m, v);
+                let vkey: S = match vkey_opt {
+                    Option.Some(k) => k.clone(),
+                    Option.None => v.clone(),
+                };
+                raw_ids.push(sig_key_id<S>(mut sig_ix, vkey));
+                if is_rep {
+                    g.generated = g.generated + 1u64;
+                    if !std.Eq.eq(vkey, v) { g.folded = g.folded + 1u64 }
+                    if nd > g.deepest { g.deepest = nd }
+                    let was_new: bool = !g.seen.contains(vkey);
+                    let edge_act: A = a.clone();
+                    let kid: StateId = g.intern(vkey_opt, v, Arrival.Edge { from: state_id(reid.to_u64()), act: a }, nd);
+                    g.edges.push(SpaceEdge<A> { from: state_id(reid.to_u64()), to: kid, act: edge_act });
+                    if was_new {
+                        let ki: u64 = kid.index();
+                        while rep_sig_done.len() <= ki {
+                            rep_sig_done.push(false);
+                            rep_sigs.push([]);
+                        }
+                        rep_eids[v_qidx] = ki.to_i64();
+                        rep_keys.push(vkey);
+                        rep_key_nodes.push(v_qidx);
+                        rep_key_eids.push(ki);
+                    }
+                }
+            }
+        }
+        if cfg.deadlock && legal == 0u64 {
+            let tr: Vec<A> = bfs_trace(parents, via, head);
+            return Explored { space: g, verdict: deadlock_violated(name, cdu, tr) }
+        }
+        if !has_pending && !hit_states && !hit_limit {
+            if is_rep {
+                let ei: u64 = reid.to_u64();
+                rep_sig_done[ei] = true;
+                rep_sigs[ei] = finish_sig(mut raw_ids);
+            } else {
+                let ckey: S = match key_opt {
+                    Option.Some(k) => k,
+                    Option.None => cur,
+                };
+                match g.seen.get_cloned(ckey) {
+                    Option.Some(eid) => {
+                        let ei: u64 = eid.index();
+                        if ei < rep_sig_done.len() && rep_sig_done[ei] {
+                            raw_ids.sort_u64();
+                            if !sig_matches_sorted(raw_ids, rep_sigs[ei]) && cdu < pending_sym_d {
+                                let tr: Vec<A> = bfs_trace(parents, via, head);
+                                record_pending_sym(mut pending_sym, mut pending_sym_d, cdu, symmetry_violated(name, FailureKind.SymmetryUnsound, "${name}: Symmetric.canonical collapsed states with different transitions after ${cd} steps", tr));
+                            }
+                        }
+                    },
+                    Option.None => if cdu < pending_sym_d {
+                        let tr: Vec<A> = bfs_trace(parents, via, head);
+                        record_pending_sym(mut pending_sym, mut pending_sym_d, cdu, symmetry_violated(name, FailureKind.SymmetryUnsound, "${name}: Symmetric.canonical hid a reachable class after ${cd} steps", tr));
+                    },
+                }
+            }
+        }
+        head = head + 1u64;
+    }
+
+    if pending_sym.len() > 0u64 {
+        return Explored { space: g, verdict: take_pending_sym(name, mut pending_sym) }
+    }
+    if hit_states {
+        return Explored { space: g, verdict: Proof.Bounded { states: g.states.len(), edges: g.generated, depth: g.deepest, reason: StopReason.MaxStates } }
+    }
+    if hit_limit {
+        return Explored { space: g, verdict: Proof.Unknown { reason: UnknownReason.BudgetExceeded, detail: "${name}: symmetry verification exceeded ${SYM_CONCRETE_LIMIT} reachable concrete states; soundness unverified" } }
+    }
+    if hit_depth {
+        return Explored { space: g, verdict: Proof.Bounded { states: g.states.len(), edges: g.generated, depth: g.deepest, reason: StopReason.MaxDepth } }
+    }
+
+    // Verify any canonical key never visited as a concrete state, inside the same `cfg.max_states` budget.
+    let checked_off: u64 = 0u64;
+    for i in 0u64..rep_keys.len() {
+        let key: S = rep_keys[i].clone();
+        if seen.contains(key) { continue }
+        if past(cfg.max_states, nodes.len() + checked_off) {
+            return Explored { space: g, verdict: Proof.Bounded { states: g.states.len(), edges: g.generated, depth: g.deepest, reason: StopReason.MaxStates } }
+        }
+        checked_off = checked_off + 1u64;
+        let qi: u64 = rep_key_nodes[i];
+        let ei: u64 = rep_key_eids[i];
+        broken.clear();
+        Model.check(m, key, mut broken);
+        if broken.len() > 0u64 {
+            let tr: Vec<A> = bfs_trace(parents, via, qi);
+            return Explored { space: g, verdict: symmetry_violated(name, FailureKind.SymmetryUnsound, "${name}: Symmetric.canonical maps a safe state to one breaking ${broken[0].op} ${broken[0].kind.text()}", tr) }
+        }
+        if !canon_sig_matches<M, C, S, A>(m, c, key, sig_ix, mut acts, mut raw_ids, rep_sigs[ei]) {
+            let rd: u32 = depths[qi];
+            let tr: Vec<A> = bfs_trace(parents, via, qi);
+            return Explored { space: g, verdict: symmetry_violated(name, FailureKind.SymmetryUnsound, "${name}: Symmetric.canonical changed enabled transitions after ${rd} steps", tr) }
+        }
+    }
+    g.exhausted = true;
+    Explored { space: g, verdict: Proof.Proved { stats: ProofStats.Graph { states: g.states.len(), edges: g.generated, depth: g.deepest, folded: g.folded, sccs: 0, fair: 0 } } }
+}
+
+/// Unfolded breadth-first walk used by exact `Spec.try_explore`. Matches `explore_folded_in` on
+/// `max_states` admission (never admitting more than `k` distinct states while still checking
+/// already-admitted states for safety and deadlocks), on checking deadlocks at the `max_depth`
+/// boundary, and on incrementing `g.generated` only for recorded transitions
+/// (`g.generated == g.edges.len()`).
+priv fn explore_in<M: Model<S, A>, S: std.Clone + std.Eq + std.Hash, A: std.Clone, C: SymmetryMode<M, S>>(
+    name: str,
+    m: M,
+    c: C,
+    cfg: ExploreOptions,
+) -> Explored<S, A, C> {
+    let g: Space<S, A, C> = Space.new<S, A, C>(1024, SymmetryMode.copy_mode(c));
+    let broken: Vec<FailureId> = [];
+    let init: Vec<S> = [];
+    Model.init(m, mut init);
+    if init.len() == 0u64 {
+        return Explored { space: g, verdict: init_none_violated<A>(name) }
+    }
+    let hit_states: bool = false;
+    init.reverse();
+    while init.len() > 0 {
+        let raw: S = try { init.pop()? } catch { NotFound {} => break };
+        if g.seen.contains(raw) { continue }
+        if past(cfg.max_states, g.states.len()) {
+            hit_states = true;
+            break
+        }
+        let _root: StateId = g.intern(Option<S>.None, raw, Arrival.Root, 0u32);
+    }
+    let out: Vec<A> = [];
+    let trunc: bool = false;
+    let verdict: Proof<A> = loop (head: u64 = 0) {
+        if head >= g.queue.len() {
+            if hit_states {
+                break Proof.Bounded { states: g.states.len(), edges: g.generated, depth: g.deepest, reason: StopReason.MaxStates }
+            } else if trunc {
+                break Proof.Bounded { states: g.states.len(), edges: g.generated, depth: g.deepest, reason: StopReason.MaxDepth }
+            } else {
+                g.exhausted = true;
+                break Proof.Proved { stats: ProofStats.Graph { states: g.states.len(), edges: g.generated, depth: g.deepest, folded: g.folded, sccs: 0, fair: 0 } }
+            }
+        };
+        let id: StateId = g.queue[head];
+        let s: S = g.states.at(id);
+        let d: u32 = g.depth.at(id);
+        broken.clear();
+        Model.check(m, s, mut broken);
+        if broken.len() > 0 {
+            break safety_violated(name, broken[0], d.to_u64(), g.trace(id))
+        };
+        if past(cfg.max_depth, d.to_u64()) {
+            if cfg.deadlock && !has_legal_action<M, S, A>(m, s, mut out) {
+                break deadlock_violated(name, d.to_u64(), g.trace(id))
+            };
+            trunc = true;
+        } else if hit_states {
+            if cfg.deadlock && !has_legal_action<M, S, A>(m, s, mut out) {
+                break deadlock_violated(name, d.to_u64(), g.trace(id))
+            };
+        } else {
+            let legal: u64 = 0;
+            out.clear();
+            Model.actions(m, s, mut out);
+            out.reverse();
+            while out.len() > 0 {
+                let a: A = try { out.pop()? } catch { NotFound {} => break };
+                match (Model.step(m, s, a)) {
+                    Option.Some(raw) => {
+                        legal = legal + 1;
+                        let nd: u32 = d + 1u32;
+                        if g.seen.get_cloned(raw) is Option.Some { value: kid } {
+                            g.generated = g.generated + 1;
+                            if nd > g.deepest { g.deepest = nd };
+                            g.edges.push(SpaceEdge<A> { from: id, to: kid, act: a });
+                        } else if past(cfg.max_states, g.states.len()) {
+                            hit_states = true;
+                            break
+                        } else {
+                            g.generated = g.generated + 1;
+                            if nd > g.deepest { g.deepest = nd };
+                            let edge_act: A = a.clone();
+                            let kid: StateId = g.intern(Option<S>.None, raw, Arrival.Edge { from: id, act: a }, nd);
+                            g.edges.push(SpaceEdge<A> { from: id, to: kid, act: edge_act });
+                        };
+                    },
+                    Option.None => (),
+                }
+            };
+            if cfg.deadlock && legal == 0 {
+                break deadlock_violated(name, d.to_u64(), g.trace(id))
+            };
+        };
+        continue(head + 1)
+    };
+    Explored { space: g, verdict }
+}

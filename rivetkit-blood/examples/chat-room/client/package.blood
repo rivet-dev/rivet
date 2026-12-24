@@ -1,0 +1,8 @@
+Package {
+    name: "chat-room-client"
+    entry: "chat_room.client.main"
+    deps: [
+        Dep { name: "rivet", allow_ffi: true, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "chat-room", allow_ffi: true, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
+}

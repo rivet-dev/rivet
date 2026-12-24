@@ -1,0 +1,5 @@
+/// `verify`: model checking. Copied from Blood 0.0.19 without its own tests.
+Package {
+    name: "verify"
+    caps: []
+}

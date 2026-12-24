@@ -1,0 +1,58 @@
+/// A walkthrough of the order state machine, called from outside.
+namespace order.client
+
+// --- Steps ---
+
+pub fn main() needs { std.sys.Env } {
+    provide { rivet.Network, rivet.Client(rivet.Gateway.from_env()) } {
+        let id = "demo-${rivet.now_ms()}"
+        // Call the actor from outside, with the same typed client an actor uses.
+        let paid = order.OrderActor.at(id)
+        let late = order.OrderActor.at("$id-late")
+
+        order.print("== 1. Place order $id")
+        order.show(try paid.place(order.Place { item: "lamp" }))
+
+        order.print("== 2. Ship it before it is paid: refused")
+        order.show(try paid.ship(order.Ship { tracking: "T-1" }))
+
+        order.print("== 3. Pay, then cancel: one refund")
+        order.show(try paid.pay())
+        order.show(try paid.cancel())
+
+        order.print("== 4. A second order: its payment timer is internal")
+        order.show(try late.place(order.Place { item: "lamp" }))
+        order.show(try late.payment_timer())
+
+        order.print("== 5. Wait 31 seconds without paying: it cancels itself")
+        std.time.sleep(std.time.seconds(31))
+        order.show(try late.get())
+        order.show_history(try late.get())
+    }
+}
+
+// --- Helpers ---
+
+fn order.show(answer: Result<order.Snapshot, rivet.Error>) needs { std.sys.Stdio } {
+    match answer {
+        .Ok(now) => {
+            let reason = match now.phase {
+                .Cancelled { reason: .PaymentExpired } => ", reason: payment_expired",
+                .Cancelled { reason: .ByCustomer } => ", reason: by_customer",
+                _ => "",
+            }
+            order.print("   the order ${now.phase.describe()}$reason, refunds: ${now.refunds}")
+        },
+        .Err(e) => order.print("   ${e.group}.${e.code}: ${e.message}"),
+    }
+}
+
+fn order.show_history(answer: Result<order.Snapshot, rivet.Error>) needs { std.sys.Stdio } {
+    let .Ok(now) = answer else { return }
+    let events = std.text.join([entry.event.clone() for entry in now.history], ", ")
+    order.print("   history: $events")
+}
+
+fn order.print(line: str) needs { std.sys.Stdio } {
+    let _ = try std.sys.Stdio.write_out("$line\n")
+}

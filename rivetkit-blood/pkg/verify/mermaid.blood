@@ -1,0 +1,268 @@
+/// Mermaid `stateDiagram-v2` rendering over `@derive(verify.Statechart)` and `verify.Model`.
+///
+/// Every view preserves verdict honesty: `Bounded`, `Sampled` and `Unknown` say they are not
+/// proofs both in headers and in rendered diagram notes, and unvisited enum variants under a
+/// bounded walk are marked `unvisited within bound`, never `unreachable` (and other partial walks
+/// such as an early violation stop mark them `not reached before stop`).
+namespace verify
+
+/// Sanitizes text for a single-line Mermaid label or note (stripping newlines and quotes).
+/// Slices only at ASCII replacement boundaries so multibyte UTF-8 scalars stay intact.
+priv fn mermaid_clean(raw: str) -> str {
+    let rb: [u8] = raw
+    let n: u64 = rb.len
+    let first: u64 = std.bytes.find_byte3(rb, 0u64, n, '\n', '\r', '"')
+    if first >= n { return raw.clone() }
+    let out: str = std.text.with_capacity(n)
+    let start: u64 = 0u64
+    let i: u64 = first
+    while i < n {
+        if i > start { out.push(raw[start..i]) }
+        if rb[i] == '"' { out.push("'") } else { out.push(" ") }
+        start = i + 1u64
+        i = std.bytes.find_byte3(rb, start, n, '\n', '\r', '"')
+    }
+    if start < n { out.push(raw[start..n]) }
+    out
+}
+
+/// Verdict header comment (`%% verdict: ...`) and optional visible warning note for non-proofs.
+priv fn push_verdict_banner<A>(suite: str, anchor: str, proof: Proof<A>, mut out: str) {
+    match proof {
+        Proof.Proved { stats } => match stats {
+            ProofStats.Graph { states, edges, depth, .. } => {
+                out.push("    %% verdict: PROVED ${mermaid_clean(suite)} (${states} states, ${edges} edges, depth ${depth})\n")
+            },
+            ProofStats.Linear { calls, configs, keys } => {
+                out.push("    %% verdict: PROVED ${mermaid_clean(suite)} (${calls} calls, ${configs} configs, ${keys} keys)\n")
+            },
+        },
+        Proof.Bounded { states, edges, depth, reason } => {
+            let why: str = stop_name(reason)
+            out.push("    %% verdict: BOUNDED ${mermaid_clean(suite)} (${states} states, ${edges} edges, depth ${depth}, stopped at ${why} — NOT A PROOF)\n")
+            if anchor != "" {
+                out.push("    note right of ${anchor} : BOUNDED (${why}): ${states} states, depth ${depth} — not a proof\n")
+            }
+        },
+        Proof.Sampled { accepted, rejected, masked } => {
+            out.push("    %% verdict: SAMPLED ${mermaid_clean(suite)} (${accepted} accepted, ${rejected} rejected, ${masked} masked — EVIDENCE, NOT A PROOF)\n")
+            if anchor != "" {
+                out.push("    note right of ${anchor} : SAMPLED: ${accepted} accepted — evidence, not a proof\n")
+            }
+        },
+        Proof.Unknown { reason, detail } => {
+            let clean: str = mermaid_clean(detail)
+            let why: str = unknown_reason_name(reason)
+            out.push("    %% verdict: UNKNOWN ${mermaid_clean(suite)} (${why}: ${clean} — NOT A PROOF)\n")
+            if anchor != "" {
+                out.push("    note right of ${anchor} : UNKNOWN (${why}): ${clean} — not a proof\n")
+            }
+        },
+        Proof.Violated { id, witness, detail, .. } => {
+            let clean: str = mermaid_clean(detail)
+            out.push("    %% verdict: VIOLATED ${mermaid_clean(id.text())} — ${clean}\n")
+            if witness_token(witness) is .Some(tok) {
+                let tb: [u8] = tok
+                if std.bytes.find_byte2(tb, 0u64, tb.len, '\n', '\r') >= tb.len {
+                    if replay_token_line("    %% ", tok) is .Some(rline) {
+                        out.push(rline)
+                    }
+                }
+            }
+            if anchor != "" {
+                out.push("    note right of ${anchor} : VIOLATED ${mermaid_clean(id.text())}\n")
+            }
+        },
+    }
+}
+
+priv fn push_declared_nodes(nodes: Vec<ChartNode>, mut out: str) {
+    for i in 0..nodes.len() {
+        let n: ChartNode = nodes[i]
+        if n.label != n.id {
+            out.push("    state \"${mermaid_clean(n.label)}\" as ${n.id}\n")
+        } else {
+            out.push("    state ${n.id}\n")
+        }
+    }
+    for i in 0..nodes.len() {
+        let n: ChartNode = nodes[i]
+        if n.mark is ChartMark.Initial | ChartMark.InitialTerminal {
+            out.push("    [*] --> ${n.id}\n")
+        }
+        if n.via != "" {
+            let via_clean: str = mermaid_clean(n.via)
+            for j in 0..n.targets.len() {
+                out.push("    ${n.id} --> ${n.targets[j]} : ${via_clean}\n")
+            }
+        } else {
+            for j in 0..n.targets.len() {
+                out.push("    ${n.id} --> ${n.targets[j]}\n")
+            }
+        }
+        if n.mark is ChartMark.Terminal | ChartMark.InitialTerminal {
+            out.push("    ${n.id} --> [*]\n")
+        }
+    }
+}
+
+/// Renders a static Mermaid `stateDiagram-v2` directly from a `@derive(verify.Statechart)` enum's
+/// declared variants and `@verify.Statechart(initial, terminal, label, to, via)` attributes.
+pub fn render_enum_statechart<S: Statechart>(title: str) -> str {
+    let nodes: Vec<ChartNode> = Statechart.chart_nodes<S>()
+    let out: str = "stateDiagram-v2\n"
+    if title != "" { out.push("    %% title: ${mermaid_clean(title)}\n") }
+    push_declared_nodes(nodes, mut out)
+    out
+}
+
+/// Renders a Mermaid `stateDiagram-v2` from an explored `Space` and `Proof`, folding states onto
+/// `S`'s `@derive(verify.Statechart)` control nodes and preserving `Bounded`/`Sampled` honesty.
+priv fn push_action_names<M: Named<A>, A>(m: M, trace: Vec<A>, first: bool, mut out: str) -> bool {
+    let is_first: bool = first
+    for i in 0..trace.len() {
+        if !is_first { out.push(" -> ") }
+        out.push(mermaid_clean(Named.action_name(m, trace[i])))
+        is_first = false
+    }
+    is_first
+}
+
+/// Preserves declared control-state node ids (so enum/phase states fold onto them) while
+/// disambiguating colliding undeclared node ids (such as flat structs whose display strings
+/// collide) with `_s1`, `_s2`, ... so distinct states never collapse into a self-loop.
+priv fn unique_mermaid_node(move base: str, declared_ids: Set<str>, mut claimed: Set<str>) -> str {
+    if declared_ids.contains(base) { return base }
+    if !claimed.contains(base) {
+        // `claimed` retains a copy to detect later collisions while the caller owns `base`.
+        let _c = claimed.insert(base.clone())
+        return base
+    }
+    loop (seq: u64 = 1u64) {
+        let cand: str = "${base}_s${seq}"
+        if !claimed.contains(cand) && !declared_ids.contains(cand) {
+            // `claimed` retains a copy to detect later collisions while the caller owns `cand`.
+            let _c = claimed.insert(cand.clone())
+            break cand
+        }
+        continue(seq + 1u64)
+    }
+}
+
+priv fn statechart_mermaid<M: Model<S, A> + Named<A>, S: Clone + Eq + Hash + Statechart, A: Clone, C>(
+    m: M,
+    suite: str,
+    g: Space<S, A, C>,
+    proof: Proof<A>,
+) -> str {
+    let declared: Vec<ChartNode> = Statechart.chart_nodes<S>()
+    let declared_ids: Set<str> = Set.new()
+    for i in 0..declared.len() {
+        // `declared_ids` owns a copy of each declared node name while `declared` stays borrowed.
+        let _di = declared_ids.insert(declared[i].id.clone())
+    }
+    let claimed: Set<str> = Set.new()
+    let visited: Set<str> = Set.new()
+    let inits: Vec<str> = []
+    let init_seen: Set<str> = Set.new()
+    let edges: Vec<str> = []
+    let edge_seen: Set<str> = Set.new()
+    let node_ids: Vec<str> = std.Vec.with_capacity<str>(g.states.len())
+    for i in 0..g.states.len() {
+        let id: StateId = state_id(i)
+        let s: S = g.states.at(id)
+        let from_node: str = unique_mermaid_node(Statechart.chart_id(s), declared_ids, mut claimed)
+        // `visited` owns a copy of each distinct node name while `node_ids` caches it for edges.
+        if !visited.contains(from_node) { let _v = visited.insert(from_node.clone()); }
+        if g.arrivals.at(id) is Arrival.Root && !init_seen.contains(from_node) {
+            // Both `init_seen` and `inits` own a copy of each distinct initial node name.
+            let _is = init_seen.insert(from_node.clone())
+            inits.push(from_node.clone())
+        }
+        node_ids.push(from_node)
+    }
+    // Render only transitions the walk actually generated, using each endpoint's stored
+    // representative so unexpanded frontier states are not expanded and folded targets stay folded.
+    for i in 0..g.edges.len() {
+        let from_i: u64 = g.edges[i].from.raw.to_u64()
+        let to_i: u64 = g.edges[i].to.raw.to_u64()
+        if from_i < node_ids.len() && to_i < node_ids.len() {
+            let act_label: str = mermaid_clean(Named.action_name(m, g.edges[i].act))
+            let line: str = "${node_ids[from_i]} --> ${node_ids[to_i]} : ${act_label}"
+            if !edge_seen.contains(line) {
+                // Both `edge_seen` and `edges` own each distinct rendered edge line.
+                let _es = edge_seen.insert(line.clone())
+                edges.push(line)
+            }
+        }
+    }
+    let out: str = if g.symmetry {
+        "stateDiagram-v2\n    %% suite: ${mermaid_clean(suite)}\n    %% representative-only (symmetry folded)\n"
+    } else {
+        "stateDiagram-v2\n    %% suite: ${mermaid_clean(suite)}\n"
+    }
+    if inits.len() > 0 {
+        push_verdict_banner(suite, inits[0], proof, mut out)
+    } else if declared.len() > 0 {
+        push_verdict_banner(suite, declared[0].id, proof, mut out)
+    } else {
+        push_verdict_banner(suite, "", proof, mut out)
+    }
+    for i in 0..declared.len() {
+        let n: ChartNode = declared[i]
+        if n.label != n.id || visited.contains(n.id) || declared.len() > 1 || inits.len() == 0 {
+            // Skip a flat struct's sole type-name placeholder when explored states use hashed ids.
+            // Use `state "label" as id` even when label == id because Mermaid treats bare `state id` as a no-op.
+            out.push("    state \"${mermaid_clean(n.label)}\" as ${n.id}\n")
+        }
+    }
+    for i in 0..inits.len() {
+        out.push("    [*] --> ${inits[i]}\n")
+    }
+    for i in 0..edges.len() {
+        out.push("    ${edges[i]}\n")
+    }
+    for i in 0..declared.len() {
+        let n: ChartNode = declared[i]
+        if n.mark is ChartMark.Terminal | ChartMark.InitialTerminal && visited.contains(n.id) {
+            out.push("    ${n.id} --> [*]\n")
+        }
+        if !visited.contains(n.id) && declared.len() > 1 {
+            if g.symmetry {
+                out.push("    %% not a symmetry representative: ${n.id}\n")
+            } else if proof is Proof.Proved { .. } {
+                out.push("    %% unreachable: ${n.id}\n")
+            } else if proof is Proof.Bounded { .. } {
+                out.push("    %% unvisited within bound: ${n.id}\n")
+            } else {
+                out.push("    %% not reached before stop: ${n.id}\n")
+            }
+        }
+    }
+    if proof is Proof.Violated { witness, .. } {
+        let path_text: str = ""
+        let still_empty: bool = match witness {
+            Witness.Trace { steps, .. } => push_action_names(m, steps, true, mut path_text),
+            Witness.Edge { steps, .. } => push_action_names(m, steps, true, mut path_text),
+            Witness.Lasso { stem, cycle, .. } => {
+                let f1: bool = push_action_names(m, stem, true, mut path_text)
+                push_action_names(m, cycle, f1, mut path_text)
+            },
+            Witness.Tape { .. } => true,
+        }
+        if !still_empty {
+            out.push("    %% counterexample: ${path_text}\n")
+        }
+    }
+    out
+}
+
+/// Convenience wrapper rendering a finished `Explored<S, A, C>` walk as a Mermaid
+/// `stateDiagram-v2` from the transitions recorded in `found.space.edges` during `Spec.try_explore`.
+pub fn Spec.render_statechart<M: Model<S, A> + Named<A>, S: Clone + Eq + Hash + Statechart, A: Clone, C>(
+    m: M,
+    suite: str,
+    found: Explored<S, A, C>,
+) -> str {
+    statechart_mermaid(m, suite, found.space, found.verdict)
+}

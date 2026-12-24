@@ -1,0 +1,10 @@
+/// The program: it hosts the actors that `e2e.client` checks.
+namespace e2e
+
+pub fn main() -> u8 {
+    provide {
+        rivet.Live, ProbeLive, Probe.Host(config()), turns.TurnsLive, turns.Turns.Host(turns.config()),
+        limits.TightLive, limits.Tight.Host(limits.tight()), limits.AwakeLive, limits.Awake.Host(limits.awake()),
+        limits.LateLive, limits.Late.Host(limits.late()),
+    } { rivet.serve_with(rivet.ServeOptions { engine_download: .Some(true) }) }
+}

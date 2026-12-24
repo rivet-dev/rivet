@@ -1,0 +1,621 @@
+/// EARLY PRE-ALPHA and UNAUDITED. Do not use in production.
+/// APIs will change.
+///
+/// Connection setup, `http.Tls` provider operations, and the `http.tls.Live` layer for
+/// `native_tls.blood`.
+namespace http.tls;
+
+/// Converts an opaque `u64` transport token into a non-negative `i32` descriptor without
+/// truncation. Returns `None` when `token` exceeds `std.i32.MAX`.
+priv fn token_to_raw_fd(token: u64) -> Option<i32> {
+    if token > std.i32.MAX.to_u64() {
+        Option.None
+    } else {
+        Option.Some(token.to_i32())
+    }
+}
+
+priv fn prepare_conn(
+    fd_raw_or_token: u64,
+    config: http.TlsConnectConfig,
+) -> NativeConn from {}
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+    fails { http.ClientError } {
+    let raw_fd: i32 = match token_to_raw_fd(fd_raw_or_token) {
+        .Some(value) => value,
+        .None => fail make_tls_error(
+            config.server_name,
+            http.TlsErrorKind.Handshake,
+            "transport descriptor token out of i32 range",
+        ),
+    }
+    if config.server_name.len == 0u64 {
+        fail make_tls_error(config.server_name, http.TlsErrorKind.Handshake, "empty TLS server name")
+    }
+    let parsed_name: tls.ServerName = try {
+        tls.ServerName.parse(config.server_name)?
+    } catch {
+        tls.BadServerName {} => fail make_tls_error(
+            config.server_name,
+            http.TlsErrorKind.Handshake,
+            "invalid TLS server name",
+        ),
+    }
+    let roots: tls.TrustStore = try {
+        tls.TrustStore.system()?
+    } catch {
+        err => {
+            let detail: str = "failed to load system trust roots: "
+            err.show(mut detail)
+            fail make_tls_error(config.server_name, http.TlsErrorKind.UnknownCa, move detail)
+        },
+    }
+    let seed: [u8; 32] = draw_seed(config.server_name)?
+    let poll: std.sys.Poller = try {
+        std.sys.Poll.open()?
+    } catch {
+        fault => {
+            zero_seed(mut seed)
+            fail make_io_error(config.server_name, http.TlsErrorKind.Handshake, "poll open: ", fault)
+        },
+    }
+    let fd: std.os.Fd = std.os.from_raw(raw_fd)
+    let nb_err: Option<std.sys.IoError> = try {
+        std.sys.Net.set_nonblocking(fd, true)?
+        Option.None
+    } catch {
+        fault => Option.Some(fault),
+    }
+    match nb_err {
+        .Some(fault) => {
+            zero_seed(mut seed)
+            close_poll(mut poll)
+            let _ = std.os.into_raw(move fd)
+            fail make_io_error(config.server_name, http.TlsErrorKind.Handshake, "set nonblocking: ", fault)
+        },
+        .None => (),
+    }
+    let wire: tls.io.Wire = tls.io.Wire.new(move fd)
+    let reg_err: Option<std.sys.IoError> = try {
+        std.sys.Poll.register_fd(
+            mut poll,
+            wire.borrow(),
+            std.sys.Token { raw: 1u64 },
+            std.sys.Interest.of(.Readable).with(.Writable),
+        )?
+        Option.None
+    } catch {
+        fault => Option.Some(fault),
+    }
+    match reg_err {
+        .Some(fault) => {
+            zero_seed(mut seed)
+            close_poll(mut poll)
+            release_wire(move wire)
+            fail make_io_error(config.server_name, http.TlsErrorKind.Handshake, "poll register: ", fault)
+        },
+        .None => (),
+    }
+    let alpn_list: Vec<str> = []
+    if config.alpn_h2 {
+        alpn_list.push("h2")
+    }
+    alpn_list.push("http/1.1")
+    let tls_cfg: tls.ClientConfig = tls.ClientConfig {
+        server_name: parsed_name,
+        roots,
+        alpn: alpn_list,
+    }
+    let hs: tls.TlsHandshake = tls.TlsHandshake.client(tls_cfg, seed, std.sys.Clock.wall())
+    zero_seed(mut seed)
+    NativeConn.Handshaking {
+        hs,
+        wire,
+        server_name: config.server_name.clone(),
+        poll,
+        events: [],
+        deadline_ns: compute_handshake_deadline(std.sys.Clock.now(), config.timeout_ms),
+    }
+}
+
+priv fn compute_handshake_deadline(now_ns: u64, timeout_ms: u64) -> u64 {
+    if timeout_ms > 0u64 {
+        http.read_deadline(now_ns, timeout_ms)
+    } else {
+        sat_add_u64(now_ns, DEFAULT_HANDSHAKE_TIMEOUT_NS)
+    }
+}
+
+priv fn box_and_alloc_conn(
+    store: std.sync.Shared<std.sync.Mutex<NativeTlsState>>,
+    move conn: NativeConn,
+    server_name: str,
+) -> http.TlsStream from {} needs { std.sys.Poll } fails { http.ClientError } {
+    let box_raw: u64 = match std.hot.try_box_new_shared_with_key<NativeConn>(move conn, STREAM_KEY) {
+        .Ok(value) => value,
+        .Err(back) => {
+            release_conn_without_closing(move back)
+            fail make_tls_error(server_name, http.TlsErrorKind.Handshake, "TLS stream box table exhausted")
+        },
+    }
+    match alloc_slot(store, box_raw) {
+        SlotAlloc.Assigned { cap, slot, gen } => http.TlsStream.mint(cap, slot, gen),
+        SlotAlloc.Full => {
+            reclaim_box_without_closing(box_raw)
+            fail make_tls_error(server_name, http.TlsErrorKind.Handshake, "TLS stream slot table exhausted")
+        },
+    }
+}
+
+priv fn native_connect(
+    store: std.sync.Shared<std.sync.Mutex<NativeTlsState>>,
+    fd_raw_or_token: u64,
+    config: http.TlsConnectConfig,
+) -> http.TlsOpened
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+    fails { http.ClientError } {
+    if std.tasks.scope_cancelled() {
+        fail make_cancelled_error(config.server_name)
+    }
+    let conn: NativeConn = prepare_conn(fd_raw_or_token, config)?
+    let (back, outcome, deadline_ns): (NativeConn, HsOutcome, u64) = match move conn {
+        NativeConn.Handshaking { hs, wire, server_name, poll, events, deadline_ns } => {
+            let (next_conn, res): (NativeConn, HsOutcome) = step_handshaking_until(
+                store,
+                Option.None,
+                move hs,
+                move wire,
+                move server_name,
+                move poll,
+                move events,
+                Option.Some(deadline_ns),
+                deadline_ns,
+            )
+            (move next_conn, move res, deadline_ns)
+        },
+        other => (
+            other,
+            HsOutcome.Failed {
+                err: tls.Error.Protocol { rule: tls.Rule.InternalError, at: tls.Phase.ClientHello },
+                url: config.server_name.clone(),
+            },
+            0u64,
+        ),
+    }
+    match outcome {
+        HsOutcome.Failed { err, url } => {
+            release_conn_without_closing(move back)
+            fail map_tls_error(err, url)
+        },
+        HsOutcome.Cancelled => {
+            release_conn_without_closing(move back)
+            fail make_cancelled_error(config.server_name)
+        },
+        HsOutcome.Pending => {
+            release_conn_without_closing(move back)
+            fail make_tls_error(config.server_name, http.TlsErrorKind.Handshake, "TLS handshake timed out")
+        },
+        HsOutcome.Established { alpn } => if std.sys.Clock.now() >= deadline_ns {
+            release_conn_without_closing(move back)
+            fail make_tls_error(config.server_name, http.TlsErrorKind.Handshake, "TLS handshake timed out")
+        } else {
+            http.TlsOpened {
+                stream: box_and_alloc_conn(store, move back, config.server_name)?,
+                alpn,
+            }
+        },
+    }
+}
+
+priv fn native_connect_start(
+    store: std.sync.Shared<std.sync.Mutex<NativeTlsState>>,
+    fd_raw_or_token: u64,
+    config: http.TlsConnectConfig,
+) -> http.TlsStream from {}
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+    fails { http.ClientError } {
+    if std.tasks.scope_cancelled() {
+        fail make_cancelled_error(config.server_name)
+    }
+    let conn: NativeConn = prepare_conn(fd_raw_or_token, config)?
+    box_and_alloc_conn(store, move conn, config.server_name)?
+}
+
+priv fn foreign_issuer_error() -> http.ClientError {
+    make_tls_error("", http.TlsErrorKind.Protocol, "TLS stream handle belongs to a different http.Tls provider")
+}
+
+priv fn stream_busy_error() -> http.ClientError {
+    make_tls_error("", http.TlsErrorKind.Protocol, "TLS stream is busy")
+}
+
+priv fn stream_closed_error() -> http.ClientError {
+    make_tls_error("", http.TlsErrorKind.Closed, "TLS stream handle is invalid or already closed")
+}
+
+priv fn acquire_or_fail(
+    store: std.sync.Shared<std.sync.Mutex<NativeTlsState>>,
+    issuer: u64,
+    slot: u32,
+    gen: u32,
+) -> u64 fails { http.ClientError } {
+    match acquire_slot(store, issuer, slot, gen) {
+        SlotAcquire.Acquired { box_raw } => box_raw,
+        SlotAcquire.Busy => fail stream_busy_error(),
+        SlotAcquire.ForeignIssuer => fail foreign_issuer_error(),
+        SlotAcquire.InvalidSlot => fail stream_closed_error(),
+    }
+}
+
+priv fn claim_native_conn(
+    store: std.sync.Shared<std.sync.Mutex<NativeTlsState>>,
+    issuer: u64,
+    slot: u32,
+    gen: u32,
+) -> (u64, std.hot.BoxLease<NativeConn>, NativeConn) needs { std.sys.Net, std.sys.Poll } fails { http.ClientError } {
+    let box_raw: u64 = acquire_or_fail(store, issuer, slot, gen)?
+    match std.hot.try_box_ticket<NativeConn>(box_raw, STREAM_KEY) {
+        .Claimed(ticket) => {
+            let (lease, conn): (std.hot.BoxLease<NativeConn>, NativeConn) =
+                std.hot.box_open<NativeConn>(move ticket)
+            (box_raw, move lease, move conn)
+        },
+        .Busy => {
+            finish_slot_lease(store, issuer, slot, gen, box_raw)
+            fail stream_busy_error()
+        },
+        .Invalid => {
+            finish_slot_lease(store, issuer, slot, gen, box_raw)
+            fail stream_closed_error()
+        },
+    }
+}
+
+priv fn finish_native_conn<T>(
+    store: std.sync.Shared<std.sync.Mutex<NativeTlsState>>,
+    issuer: u64,
+    slot: u32,
+    gen: u32,
+    box_raw: u64,
+    move lease: std.hot.BoxLease<NativeConn>,
+    move back: NativeConn,
+    move outcome: Result<T, http.ClientError>,
+) -> T needs { std.sys.Net, std.sys.Poll } fails { http.ClientError } {
+    std.hot.box_restore<NativeConn>(move lease, move back)
+    finish_slot_lease(store, issuer, slot, gen, box_raw)
+    match move outcome {
+        .Ok(value) => move value,
+        .Err(error) => fail error,
+    }
+}
+
+priv fn reject_unopen_conn<T>(move conn: NativeConn) -> (NativeConn, Result<T, http.ClientError>) {
+    match move conn {
+        NativeConn.Failed { fd } => (NativeConn.Failed { fd }, .Err(stream_closed_error())),
+        other => (
+            move other,
+            .Err(make_tls_error("", http.TlsErrorKind.Protocol, "TLS handshake not completed")),
+        ),
+    }
+}
+
+priv fn map_native_io_result<T>(move res: Result<T, NativeIoErr>, server_name: str) -> Result<T, http.ClientError> {
+    match move res {
+        .Ok(value) => .Ok(move value),
+        .Err(error) => .Err(map_native_io_err(error, server_name)),
+    }
+}
+
+priv fn native_deadline(timeout_ns: Option<u64>) -> Option<u64> needs { std.sys.Clock } {
+    match timeout_ns {
+        .Some(ns) => Option.Some { value: sat_add_u64(std.sys.Clock.now(), ns) },
+        .None => Option.None,
+    }
+}
+
+priv fn expire_handshake_conn(
+    move conn: NativeConn,
+) -> (NativeConn, Result<Option<http.TlsAlpn>, http.ClientError>) needs { std.sys.Poll } {
+    let (failed_conn, url): (NativeConn, str) = match move conn {
+        NativeConn.Handshaking { hs, wire, server_name, poll, events: _, deadline_ns: _ } => {
+            let _ = hs.abort()
+            let (fc, _) = fail_wire(move wire, mut poll, tls.Error.Protocol { rule: tls.Rule.InternalError, at: tls.Phase.ClientHello }, "")
+            (move fc, server_name)
+        },
+        NativeConn.Flushing { stream, alpn: _, server_name, poll, events: _, deadline_ns: _ } => {
+            let (fc, _) = fail_stream(move stream, mut poll, tls.Error.Protocol { rule: tls.Rule.InternalError, at: tls.Phase.Finished }, "")
+            (move fc, server_name)
+        },
+        NativeConn.Open { entry, server_name, alpn: _ } => {
+            let NativeStream { stream, plain, poll, events: _ } = move entry
+            plain.zeroize()
+            let (fc, _) = fail_stream(move stream, mut poll, tls.Error.Protocol { rule: tls.Rule.InternalError, at: tls.Phase.Finished }, "")
+            (move fc, server_name)
+        },
+        other => (move other, ""),
+    }
+    (move failed_conn, .Err(make_tls_error(url, http.TlsErrorKind.Handshake, "TLS handshake timed out")))
+}
+
+priv fn conn_server_name(conn: NativeConn) -> str {
+    match conn {
+        NativeConn.Handshaking { server_name, .. } => server_name.clone(),
+        NativeConn.Flushing { server_name, .. } => server_name.clone(),
+        NativeConn.Open { server_name, .. } => server_name.clone(),
+        NativeConn.Failed { .. } => "",
+    }
+}
+
+priv fn finish_handshake_step(
+    move next_conn: NativeConn,
+    move res: HsOutcome,
+    deadline_ns: u64,
+) -> (NativeConn, Result<Option<http.TlsAlpn>, http.ClientError>) needs { std.sys.Poll, std.sys.Clock } {
+    match move res {
+        HsOutcome.Established { alpn } => if std.sys.Clock.now() >= deadline_ns {
+            expire_handshake_conn(move next_conn)
+        } else {
+            (move next_conn, .Ok(.Some(alpn)))
+        },
+        HsOutcome.Pending => if std.sys.Clock.now() >= deadline_ns {
+            expire_handshake_conn(move next_conn)
+        } else {
+            (move next_conn, .Ok(.None))
+        },
+        HsOutcome.Cancelled => {
+            let url: str = conn_server_name(next_conn)
+            (move next_conn, .Err(make_cancelled_error(url)))
+        },
+        HsOutcome.Failed { err, url } => (move next_conn, .Err(map_tls_error(err, url))),
+    }
+}
+
+priv fn clamp_slice_deadline(now: u64, timeout_ns: Option<u64>, deadline_ns: u64) -> u64 {
+    match timeout_ns {
+        .Some(ns) => {
+            let cd: u64 = sat_add_u64(now, ns)
+            if cd < deadline_ns { cd } else { deadline_ns }
+        },
+        .None => deadline_ns,
+    }
+}
+
+priv fn native_handshake_within(
+    store: std.sync.Shared<std.sync.Mutex<NativeTlsState>>,
+    issuer: u64,
+    slot: u32,
+    gen: u32,
+    timeout_ns: Option<u64>,
+) -> Option<http.TlsAlpn> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { http.ClientError } {
+    let (box_raw, lease, conn): (u64, std.hot.BoxLease<NativeConn>, NativeConn) =
+        claim_native_conn(store, issuer, slot, gen)?
+    let (back, outcome): (NativeConn, Result<Option<http.TlsAlpn>, http.ClientError>) = match move conn {
+        NativeConn.Handshaking { hs, wire, server_name, poll, events, deadline_ns } => {
+            if std.tasks.scope_cancelled() {
+                let url: str = server_name.clone()
+                (
+                    NativeConn.Handshaking { hs, wire, server_name, poll, events, deadline_ns },
+                    .Err(make_cancelled_error(url)),
+                )
+            } else {
+                let now: u64 = std.sys.Clock.now()
+                if now >= deadline_ns {
+                    expire_handshake_conn(NativeConn.Handshaking { hs, wire, server_name, poll, events, deadline_ns })
+                } else {
+                    let eff: u64 = clamp_slice_deadline(now, timeout_ns, deadline_ns)
+                    let (next_conn, res): (NativeConn, HsOutcome) = step_handshaking_until(
+                        store,
+                        .Some((issuer, slot, gen)),
+                        move hs,
+                        move wire,
+                        move server_name,
+                        move poll,
+                        move events,
+                        .Some(eff),
+                        deadline_ns,
+                    )
+                    finish_handshake_step(move next_conn, move res, deadline_ns)
+                }
+            }
+        },
+        NativeConn.Flushing { stream, alpn, server_name, poll, events, deadline_ns } => {
+            if std.tasks.scope_cancelled() {
+                let url: str = server_name.clone()
+                (
+                    NativeConn.Flushing { stream, alpn, server_name, poll, events, deadline_ns },
+                    .Err(make_cancelled_error(url)),
+                )
+            } else {
+                let now: u64 = std.sys.Clock.now()
+                if now >= deadline_ns {
+                    expire_handshake_conn(NativeConn.Flushing { stream, alpn, server_name, poll, events, deadline_ns })
+                } else {
+                    let eff: u64 = clamp_slice_deadline(now, timeout_ns, deadline_ns)
+                    let (next_conn, res): (NativeConn, HsOutcome) = drain_flushing_until(
+                        store,
+                        .Some((issuer, slot, gen)),
+                        move stream,
+                        alpn,
+                        move server_name,
+                        move poll,
+                        move events,
+                        .Some(eff),
+                        deadline_ns,
+                    )
+                    finish_handshake_step(move next_conn, move res, deadline_ns)
+                }
+            }
+        },
+        NativeConn.Open { entry, server_name, alpn } => (
+            NativeConn.Open { entry, server_name, alpn },
+            .Err(make_tls_error("", http.TlsErrorKind.Protocol, "TLS handshake already completed")),
+        ),
+        NativeConn.Failed { fd } => (
+            NativeConn.Failed { fd },
+            .Err(make_tls_error("", http.TlsErrorKind.Closed, "TLS handshake already failed")),
+        ),
+    }
+    finish_native_conn<Option<http.TlsAlpn>>(store, issuer, slot, gen, box_raw, move lease, move back, move outcome)?
+}
+
+priv fn map_native_io_err(err: NativeIoErr, server_name: str) -> http.ClientError {
+    match err {
+        NativeIoErr.Tls { error } => map_tls_error(error, ""),
+        NativeIoErr.Cancelled => make_cancelled_error(server_name),
+    }
+}
+
+priv fn native_read_within(
+    store: std.sync.Shared<std.sync.Mutex<NativeTlsState>>,
+    issuer: u64,
+    slot: u32,
+    gen: u32,
+    max_bytes: u64,
+    timeout_ns: Option<u64>,
+) -> Option<Vec<u8>> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { http.ClientError } {
+    let (box_raw, lease, conn): (u64, std.hot.BoxLease<NativeConn>, NativeConn) =
+        claim_native_conn(store, issuer, slot, gen)?
+    let deadline: Option<u64> = if max_bytes == 0u64 { Option.None } else { native_deadline(timeout_ns) }
+    let (back, outcome): (NativeConn, Result<Option<Vec<u8>>, http.ClientError>) = match move conn {
+        NativeConn.Open { entry, server_name, alpn } => {
+            let (next_entry, res): (NativeStream, Result<Option<Vec<u8>>, NativeIoErr>) =
+                native_read_inner(store, issuer, slot, gen, move entry, max_bytes, deadline)
+            let mapped = map_native_io_result<Option<Vec<u8>>>(move res, server_name)
+            (NativeConn.Open { entry: next_entry, server_name, alpn }, move mapped)
+        },
+        other => reject_unopen_conn<Option<Vec<u8>>>(move other),
+    }
+    finish_native_conn<Option<Vec<u8>>>(store, issuer, slot, gen, box_raw, move lease, move back, move outcome)?
+}
+
+priv fn native_write_some_within(
+    store: std.sync.Shared<std.sync.Mutex<NativeTlsState>>,
+    issuer: u64,
+    slot: u32,
+    gen: u32,
+    data: [u8],
+    timeout_ns: Option<u64>,
+) -> Option<u64> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { http.ClientError } {
+    let (box_raw, lease, conn): (u64, std.hot.BoxLease<NativeConn>, NativeConn) =
+        claim_native_conn(store, issuer, slot, gen)?
+    let deadline: Option<u64> = native_deadline(timeout_ns)
+    let (back, outcome): (NativeConn, Result<Option<u64>, http.ClientError>) = match move conn {
+        NativeConn.Open { entry, server_name, alpn } => {
+            let (next_entry, res): (NativeStream, Result<Option<u64>, NativeIoErr>) =
+                native_write_inner(store, issuer, slot, gen, move entry, data, deadline)
+            let mapped = map_native_io_result<Option<u64>>(move res, server_name)
+            (NativeConn.Open { entry: next_entry, server_name, alpn }, move mapped)
+        },
+        other => reject_unopen_conn<Option<u64>>(move other),
+    }
+    finish_native_conn<Option<u64>>(store, issuer, slot, gen, box_raw, move lease, move back, move outcome)?
+}
+
+priv fn native_close(
+    store: std.sync.Shared<std.sync.Mutex<NativeTlsState>>,
+    move s: http.TlsStream,
+) needs { std.sys.Net, std.sys.Poll } {
+    let cap: http.TlsMintCap = native_tls_cap(store)
+    let .Some((slot, gen)) = http.TlsStream.unpack(cap, move s) else { return }
+    match close_slot(store, cap.id(), slot, gen) {
+        SlotClose.RetireNow { box_raw } => retire_box(box_raw),
+        SlotClose.Deferred | SlotClose.Ignored => (),
+    }
+}
+
+priv fn native_peer_info(
+    store: std.sync.Shared<std.sync.Mutex<NativeTlsState>>,
+    issuer: u64,
+    slot: u32,
+    gen: u32,
+) -> http.TlsPeerInfo needs { std.sys.Net, std.sys.Poll } fails { http.ClientError } {
+    let (box_raw, lease, conn): (u64, std.hot.BoxLease<NativeConn>, NativeConn) =
+        claim_native_conn(store, issuer, slot, gen)?
+    let (back, outcome): (NativeConn, Result<http.TlsPeerInfo, http.ClientError>) = match move conn {
+        NativeConn.Open { entry, server_name, alpn } => {
+            if !entry.stream.is_alive() {
+                (
+                    NativeConn.Open { entry, server_name, alpn },
+                    .Err(make_tls_error("", http.TlsErrorKind.Closed, "TLS stream has failed or closed")),
+                )
+            } else {
+                let info = http.TlsPeerInfo { server_name: server_name.clone(), alpn }
+                (NativeConn.Open { entry, server_name, alpn }, .Ok(info))
+            }
+        },
+        other => reject_unopen_conn<http.TlsPeerInfo>(move other),
+    }
+    finish_native_conn<http.TlsPeerInfo>(store, issuer, slot, gen, box_raw, move lease, move back, move outcome)?
+}
+
+priv fn native_shutdown(
+    store: std.sync.Shared<std.sync.Mutex<NativeTlsState>>,
+) needs { std.sys.Net, std.sys.Poll } {
+    let (issuer, open_boxes, closing_slots): (u64, Vec<u64>, Vec<(u32, u32, u64)>) =
+        std.sync.Shared.with_mutex<NativeTlsState, (u64, Vec<u64>, Vec<(u32, u32, u64)>)>(
+            store,
+            |mut st: NativeTlsState| -> (u64, Vec<u64>, Vec<(u32, u32, u64)>) {
+                drain_slots_locked(mut st)
+            },
+        )
+    for box_raw in open_boxes {
+        retire_box(box_raw)
+    }
+    for entry in closing_slots {
+        let (slot, gen, box_raw): (u32, u32, u64) = entry
+        if retire_box_checked(box_raw) {
+            let _ = release_slot(store, issuer, slot, gen)
+        }
+    }
+}
+
+/// Pure-Blood `http.Tls` provider backed by `pkg/tls/io` and `pkg/tls`.
+///
+/// Each `provide { http.tls.Live }` scope creates isolated state with a unique non-zero
+/// issuer ID; the slot-table mutex is released automatically when the scope exits. Every
+/// `http.TlsStream` returned by `connect` is linear and must be closed via `http.Tls.close`
+/// before leaving the scope (which sends a best-effort `close_notify`, wipes keys, and closes the
+/// underlying descriptor via `tls.io.Stream.shutdown_write`). As a defensive backstop on scope
+/// exit, a layer `defer` drains any leftover idle `Open` or `Closing` slots without touching
+/// actively `Leased` slots.
+pub layer Live: http.Tls needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    let store: std.sync.Shared<std.sync.Mutex<NativeTlsState>> =
+        std.sync.Shared.new_mutex<NativeTlsState>(native_tls_state_new())
+    defer native_shutdown(store)
+
+    fn connect(fd_raw_or_token: u64, config: http.TlsConnectConfig) -> http.TlsOpened fails { http.ClientError } {
+        native_connect(store, fd_raw_or_token, config)?
+    }
+
+    fn connect_start(fd_raw_or_token: u64, config: http.TlsConnectConfig) -> http.TlsStream fails { http.ClientError } {
+        native_connect_start(store, fd_raw_or_token, config)?
+    }
+
+    fn handshake_within(s: http.TlsStream, timeout_ns: Option<u64>) -> Option<http.TlsAlpn> fails { http.ClientError } {
+        let cap: http.TlsMintCap = native_tls_cap(store)
+        let .Some((slot, gen)) = http.TlsStream.parts(cap, s) else { fail foreign_issuer_error() }
+        native_handshake_within(store, cap.id(), slot, gen, timeout_ns)?
+    }
+
+    fn read_within(s: http.TlsStream, max_bytes: u64, timeout_ns: Option<u64>) -> Option<Vec<u8>> fails { http.ClientError } {
+        let cap: http.TlsMintCap = native_tls_cap(store)
+        let .Some((slot, gen)) = http.TlsStream.parts(cap, s) else { fail foreign_issuer_error() }
+        native_read_within(store, cap.id(), slot, gen, max_bytes, timeout_ns)?
+    }
+
+    fn write_some_within(s: http.TlsStream, data: [u8], timeout_ns: Option<u64>) -> Option<u64> fails { http.ClientError } {
+        let cap: http.TlsMintCap = native_tls_cap(store)
+        let .Some((slot, gen)) = http.TlsStream.parts(cap, s) else { fail foreign_issuer_error() }
+        native_write_some_within(store, cap.id(), slot, gen, data, timeout_ns)?
+    }
+
+    fn peer_info(s: http.TlsStream) -> http.TlsPeerInfo fails { http.ClientError } {
+        let cap: http.TlsMintCap = native_tls_cap(store)
+        let .Some((slot, gen)) = http.TlsStream.parts(cap, s) else { fail foreign_issuer_error() }
+        native_peer_info(store, cap.id(), slot, gen)?
+    }
+
+    fn close(move s: http.TlsStream) {
+        native_close(store, move s)
+    }
+}

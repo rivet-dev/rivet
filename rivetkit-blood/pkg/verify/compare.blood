@@ -1,0 +1,133 @@
+/// Differential testing on one `std.Tape`.
+///
+/// Draws one input per trial, evaluates `fast` and `full` (the reference oracle), and checks
+/// equality. The first disagreement shrinks on its choice tape through the same `PbtRunner` /
+/// `ShrinkCursor` engine as `verify.check`, supporting the same `TrialOptions` (`seed`, `trials`,
+/// `shrink_replays`, `replay`, `regress`, `name`). Compare fallible pairs by returning
+/// `Result<T, E>` from both sides.
+namespace verify
+
+/// Pure differential-test driver returning `Proof<()>`.
+///
+/// Agreement returns `Proof.Sampled`; divergence returns `Proof.Violated` with
+/// `FailureKind.DiffDiverge`, `op == "compare"`, a compare-protocol tape witness, and
+/// `RenderedInput.Diff { input, fast, oracle }`. Replay/regress/vacuity semantics match
+/// `verify.check`.
+pub fn check_compare<I: std.Show, O: std.Eq + std.Show>(
+    options: TrialOptions,
+    gen: |mut std.Tape| -> I from {},
+    fast: |I| -> O from {},
+    full: |I| -> O from {},
+) -> Proof<()> {
+    let suite: str = resolve_trial_suite(options.name, "compare")
+    let resolved_seed: u64 = resolve_trial_seed(options.seed, suite)
+    let runner: PbtRunner = pbt_runner_new(resolved_seed, options.trials, options.shrink_replays, options.replay.len() > 0u64)
+    loop {
+        let .Some(t) = pbt_runner_next(mut runner, options) else { break () }
+        let x: I = gen(mut t)
+        let held: bool = pbt_runner_skip_judge(runner, t) || fast(x) == full(x)
+        pbt_runner_record(mut runner, t, held)
+    }
+    match pbt_runner_finish(move runner) {
+        PbtOutcome.Held { accepted, rejected } => Proof.Sampled { accepted, rejected, masked: 0u64 },
+        PbtOutcome.Failed { failure } => {
+            let draws_after: u64 = failure.draws.len()
+            let (input, a, b): (str, str, str) = compare_observe<I, O>(gen, fast, full, failure.draws)
+            let token: Option<str> = replay_token_opt(suite, failure.trial_seed, failure.draws)
+            let rej: str = if failure.rejected > 0u64 { " (${failure.rejected} rejected)" } else { "" }
+            let budget: str = if failure.stopped { " [shrink budget ran out: not proven minimal]" } else { "" }
+            let tail: str = format_seed_tail(resolved_seed, token)
+            let detail: str = "compare: ${suite} diverged at trial ${failure.trial + 1u64} of ${options.trials}${rej}: smallest diverging input found ${input}: fast ${a}, oracle ${b} (${draws_after} draws, ${failure.replays} shrink replays)${budget}${tail}"
+            let id: FailureId = FailureId.in_suite(suite, "compare", FailureKind.DiffDiverge)
+            let rendered: RenderedInput = RenderedInput.Diff { input, fast: a, oracle: b }
+            let witness: TapeWitness = make_tape_witness(
+                WitnessOrigin.Trial {
+                    attempt: failure.trial,
+                    trial_seed: failure.trial_seed,
+                    campaign_seed: resolved_seed,
+                    rejected_before: failure.rejected,
+                    draws: failure.draws,
+                    token,
+                    steps: .None,
+                },
+                ShrinkReport {
+                    draws_before: failure.found,
+                    draws_after,
+                    replays: failure.replays,
+                    stopped: failure.stopped,
+                },
+                0u64,
+                .Some(rendered),
+                TapeProtocol.Compare,
+            )
+            Proof.Violated { id, detail, witness: Witness.Tape { witness }, secondary: [] }
+        },
+        PbtOutcome.ReplayedFail { suite: rp_suite, seed: rp_seed, draws, index, from_regress } => {
+            let draws_len: u64 = draws.len()
+            let (input, a, b): (str, str, str) = compare_observe<I, O>(gen, fast, full, draws)
+            let token: Option<str> = replay_token_opt(rp_suite, rp_seed, draws)
+            let prefix: str = if rp_suite.len() == 0u64 { "" } else { "${rp_suite} " }
+            let label: str = if from_regress { "regress[${index}]" } else { "replay" }
+            let tail: str = format_seed_tail(rp_seed, token)
+            let detail: str = "compare: ${prefix}diverged on ${label}: input ${input}: fast ${a}, oracle ${b} (${draws_len} draws)${tail}"
+            let id: FailureId = FailureId.in_suite(rp_suite, "compare", FailureKind.DiffDiverge)
+            let rendered: RenderedInput = RenderedInput.Diff { input, fast: a, oracle: b }
+            let witness: TapeWitness = make_tape_witness(
+                WitnessOrigin.Trial {
+                    attempt: index,
+                    trial_seed: rp_seed,
+                    campaign_seed: rp_seed,
+                    rejected_before: 0u64,
+                    draws,
+                    token,
+                    steps: .None,
+                },
+                ShrinkReport {
+                    draws_before: draws_len,
+                    draws_after: draws_len,
+                    replays: 0u64,
+                    stopped: false,
+                },
+                0u64,
+                .Some(rendered),
+                TapeProtocol.Compare,
+            )
+            Proof.Violated { id, detail, witness: Witness.Tape { witness }, secondary: [] }
+        },
+        PbtOutcome.Undecided { reason, detail } => Proof.Unknown { reason, detail: "compare: ${detail}" },
+    }
+}
+
+/// Fail-by-default differential-test shell: calls `verify.check_compare(...).assert_ok()`.
+pub fn compare<I: std.Show, O: std.Eq + std.Show>(
+    options: TrialOptions,
+    gen: |mut std.Tape| -> I from {},
+    fast: |I| -> O from {},
+    full: |I| -> O from {},
+) needs { std.test.Asserts } {
+    check_compare<I, O>(options, gen, fast, full).assert_ok()
+}
+
+/// Renders the input and both sides' answers on `draws` under bounded strict replay, flagging
+/// drift without invoking `fast` or `full`.
+priv fn compare_observe<I: std.Show, O: std.Show>(
+    gen: |mut std.Tape| -> I from {},
+    fast: |I| -> O from {},
+    full: |I| -> O from {},
+    draws: Vec<u64>,
+) -> (str, str, str) {
+    let limit: u64 = draws.len()
+    let t: std.Tape = strict_replay_bounded(draws, limit)
+    let x: I = gen(mut t)
+    if strict_replay_drift(t, limit) is .Some(why) {
+        let msg: str = "<replay drifted: ${why}>"
+        return (msg.clone(), msg.clone(), msg)
+    }
+    if t.rejected {
+        let msg: str = "<replay drifted: the tape rejects its own witness>"
+        return (msg.clone(), msg.clone(), msg)
+    }
+    let a: O = fast(x)
+    let b: O = full(x);
+    ("${x}", "${a}", "${b}")
+}

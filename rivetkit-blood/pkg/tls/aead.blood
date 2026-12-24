@@ -1,0 +1,224 @@
+/// EARLY PRE-ALPHA and UNAUDITED. Do not use in production.
+/// APIs will change.
+///
+/// Record protection over three AEADs: bit-sliced AES-GCM and ChaCha20-Poly1305, delegating to
+/// `std.crypto.{AesGcmKey,chacha20_poly1305_*}` behind TLS's linear `WipeGuard`.
+namespace tls
+
+/// Uniform AEAD input budget. The record layer separately checks the smaller post-decrypt
+/// TLSInnerPlaintext bound, including padding (§5.4).
+pub const GCM_MAX_LEN: u64 = RECORD_MAX_CIPHER
+
+/// The most `AeadKey` seals or opens: `GCM_MAX_LEN` of plaintext and the 16-byte tag. The record
+/// layer holds a body to RFC 8446 §5.2's smaller `RECORD_MAX_CIPHER`.
+priv const AEAD_MAX_SEALED: u64 = GCM_MAX_LEN + AEAD_TAG_LEN
+
+/// A failed seal contract must trap rather than send unprotected data.
+@cold
+priv fn gcm_took(done: bool) requires done { () }
+
+/// A record-protection key: the algorithm, its inline `[u8; 32]` key bytes (zero heap allocation,
+/// AES-128 uses `key[0..16]` with trailing zeros), and an inline `std.crypto.AesGcmKey` (compact
+/// AES round keys plus GHASH `H = E_K(0^128)`), behind TLS's linear `WipeGuard` so keys cannot
+/// be silently dropped or implicitly copied and are volatile-zeroed directly in place.
+pub struct AeadKey {
+    priv guard: WipeGuard
+    priv alg: AeadAlg
+    priv key: [u8; 32]
+    priv aes: std.crypto.AesGcmKey
+    priv live: bool
+}
+
+/// The caller fills the active prefix before returning a usable key.
+priv fn aead_slot(alg: AeadAlg) -> AeadKey {
+    AeadKey { guard: WipeGuard.new(), alg, key: [0; 32], aes: std.crypto.Wipe.wipe_blank(), live: false }
+}
+
+pub fn AeadKey.new(alg: AeadAlg, key: [u8]) -> AeadKey requires key.len == alg.key_len() {
+    let k = aead_slot(alg)
+    aead_refill(mut k, key)
+    k
+}
+
+pub fn AeadKey.alg(k: AeadKey) -> AeadAlg { k.alg }
+
+/// Wipes `k`'s previous key material and installs `bytes` (plus precomputed AES round keys and
+/// GHASH `H` for AES suites) directly in place without heap allocation.
+priv fn aead_refill(mut k: AeadKey, bytes: [u8]) requires bytes.len == k.alg.key_len() {
+    k.zeroize()
+    let _ = std.slice.copy_bytes(mut k.key, bytes)
+    match k.alg {
+        AeadAlg.Aes128Gcm => {
+            try { k.aes.init_in_place(k.key[0..16])? } catch { std.crypto.AeadError.BadTag | std.crypto.AeadError.InvalidKeyLength | std.crypto.AeadError.InvalidNonceLength | std.crypto.AeadError.InputTooLong => gcm_took(false) }
+        }
+        AeadAlg.Aes256Gcm => {
+            try { k.aes.init_in_place(k.key[0..32])? } catch { std.crypto.AeadError.BadTag | std.crypto.AeadError.InvalidKeyLength | std.crypto.AeadError.InvalidNonceLength | std.crypto.AeadError.InputTooLong => gcm_took(false) }
+        }
+        AeadAlg.ChaCha20Poly1305 => ()
+    }
+    k.live = true
+}
+
+/// Overwrites `k`'s inline key bytes, compact round keys and GHASH subkey with zeros directly in
+/// the caller's storage via volatile memset.
+pub fn AeadKey.zeroize(mut k: AeadKey) {
+    k.live = false
+    zeroize_bytes(mut k.key)
+    k.aes.wipe()
+}
+
+/// Consumes `k`'s linear `WipeGuard` after in-place zeroization.
+priv fn AeadKey.disarm(move k: AeadKey) {
+    let AeadKey { guard, .. } = k
+    tls.internal.disarm_wipe_guard(move guard)
+}
+
+/// Internal/harness-only: disarms `AeadKey`'s linear guard without zeroizing.
+/// External callers must call [[AeadKey.wipe]] instead.
+@inline(always)
+pub fn tls.internal.disarm_aead_key(move k: AeadKey) { k.disarm() }
+
+/// Zeroes `k` in place via `zeroize` before consuming its linear guard. Callers that borrowed
+/// the local or hold an `owns_buf` wrapper should zeroize before moving (see `Secret32.wipe`).
+pub fn AeadKey.wipe(move k: AeadKey) {
+    k.zeroize()
+    k.disarm()
+}
+
+priv fn aead_has_hw_aes(k: AeadKey) -> bool { k.aes.has_hw() }
+
+/// Fills `hoist` in place with `k`'s AES schedule, 16-block bit-planes and GHASH nibble tables
+/// once before sealing multiple records under the same traffic key.
+priv fn aead_prepare_aes_hoisted(k: AeadKey, mut hoist: std.crypto.AesGcmHoisted, powers: u64)
+    requires powers == 1 || powers == 4 || powers == 8 {
+    k.aes.prepare_hoisted(mut hoist, powers)
+}
+
+priv fn aead_stage_copy(mut dst: [u8], s0: [u8], s1: [u8], s2: [u8])
+    requires dst.len >= s0.len + s1.len + s2.len {
+    let n0: u64 = s0.len
+    if n0 > 0 { let _ = std.slice.copy_bytes(mut dst[0..n0], s0) }
+    let n1: u64 = s1.len
+    if n1 > 0 { let _ = std.slice.copy_bytes(mut dst[n0..n0 + n1], s1) }
+    let n2: u64 = s2.len
+    if n2 > 0 { let _ = std.slice.copy_bytes(mut dst[n0 + n1..n0 + n1 + n2], s2) }
+}
+
+/// Stages `s0..s2` into the caller's stack buffer `buf`, seals with ChaCha20-Poly1305, and
+/// zeroes `buf[0..total]` via `zeroize_bytes` on both normal and error exits. Called from the
+/// three `@cold` (`cold noinline`) per-tier wrappers below so LLVM cannot inline the wrappers and
+/// hoist the 16640-byte stack buffer into `aead_chacha_seal_spans` on shorter records or the
+/// zero-staging fast path.
+priv fn aead_chacha_seal_staged(
+    key: [u8; 32],
+    nonce: [u8; 12],
+    aad: [u8],
+    s0: [u8],
+    s1: [u8],
+    s2: [u8],
+    mut buf: [u8],
+    mut out: std.bytes.Bytes,
+) fails { std.crypto.AeadSealError } requires s0.len + s1.len + s2.len <= buf.len {
+    let total: u64 = s0.len + s1.len + s2.len
+    aead_stage_copy(mut buf, s0, s1, s2)
+    try {
+        std.crypto.chacha20_poly1305_seal(key, nonce, aad, buf[0..total], mut out)?
+    } catch { err => { zeroize_bytes(mut buf[0..total]); fail err } }
+    zeroize_bytes(mut buf[0..total])
+}
+
+@cold
+priv fn aead_chacha_seal_short(key: [u8; 32], nonce: [u8; 12], aad: [u8], s0: [u8], s1: [u8], s2: [u8], mut out: std.bytes.Bytes)
+    fails { std.crypto.AeadSealError } requires s0.len + s1.len + s2.len <= 256 {
+    let buf: [u8; 256] = [0; 256]
+    aead_chacha_seal_staged(key, nonce, aad, s0, s1, s2, mut buf, mut out)?
+}
+
+@cold
+priv fn aead_chacha_seal_med(key: [u8; 32], nonce: [u8; 12], aad: [u8], s0: [u8], s1: [u8], s2: [u8], mut out: std.bytes.Bytes)
+    fails { std.crypto.AeadSealError } requires s0.len + s1.len + s2.len <= 2048 {
+    let buf: [u8; 2048] = [0; 2048]
+    aead_chacha_seal_staged(key, nonce, aad, s0, s1, s2, mut buf, mut out)?
+}
+
+@cold
+priv fn aead_chacha_seal_long(key: [u8; 32], nonce: [u8; 12], aad: [u8], s0: [u8], s1: [u8], s2: [u8], mut out: std.bytes.Bytes)
+    fails { std.crypto.AeadSealError } requires s0.len + s1.len + s2.len <= GCM_MAX_LEN {
+    let buf: [u8; 16640] = [0; 16640]
+    aead_chacha_seal_staged(key, nonce, aad, s0, s1, s2, mut buf, mut out)?
+}
+
+/// Routes `s1`-empty records with `s2.len <= 1` (single-span or 1-byte inner content type)
+/// straight to `chacha20_poly1305_seal_spans` with zero staging; stages multi-span (`s1.len > 0`
+/// or `s2.len > 1`) plaintexts into a tiered stack buffer wiped on exit.
+priv fn aead_chacha_seal_spans(key: [u8; 32], nonce: [u8; 12], aad: [u8], s0: [u8], s1: [u8], s2: [u8], mut out: std.bytes.Bytes)
+    fails { std.crypto.AeadSealError } requires s0.len + s1.len + s2.len <= GCM_MAX_LEN {
+    if s1.len == 0 && s2.len <= 1 {
+        std.crypto.chacha20_poly1305_seal_spans(key, nonce, aad, s0, s1, s2, mut out)?
+        return
+    }
+    let total: u64 = s0.len + s1.len + s2.len
+    if total <= 256 {
+        aead_chacha_seal_short(key, nonce, aad, s0, s1, s2, mut out)?
+    } else if total <= 2048 {
+        aead_chacha_seal_med(key, nonce, aad, s0, s1, s2, mut out)?
+    } else {
+        aead_chacha_seal_long(key, nonce, aad, s0, s1, s2, mut out)?
+    }
+}
+
+priv fn aead_seal_spans(k: AeadKey, nonce: [u8; 12], aad: [u8], s0: [u8], s1: [u8], s2: [u8], mut out: std.bytes.Bytes)
+    requires s0.len + s1.len + s2.len <= GCM_MAX_LEN {
+    try {
+        match k.alg {
+            AeadAlg.Aes128Gcm | AeadAlg.Aes256Gcm => k.aes.seal_spans(nonce, aad, s0, s1, s2, mut out)?
+            AeadAlg.ChaCha20Poly1305 => {
+                gcm_took(k.live)
+                aead_chacha_seal_spans(k.key, nonce, aad, s0, s1, s2, mut out)?
+            }
+        }
+    } catch {
+        std.crypto.AeadError.BadTag | std.crypto.AeadError.InvalidKeyLength | std.crypto.AeadError.InvalidNonceLength | std.crypto.AeadError.InputTooLong => gcm_took(false)
+        std.crypto.AeadSealError.InputTooLong => gcm_took(false)
+    }
+}
+
+priv fn aead_seal_spans_aes_hoisted(
+    hoist: std.crypto.AesGcmHoisted,
+    nonce: [u8; 12],
+    aad: [u8],
+    s0: [u8],
+    s1: [u8],
+    s2: [u8],
+    mut out: std.bytes.Bytes,
+) requires s0.len + s1.len + s2.len <= GCM_MAX_LEN {
+    try {
+        hoist.seal_spans(nonce, aad, s0, s1, s2, mut out)?
+    } catch {
+        std.crypto.AeadError.BadTag | std.crypto.AeadError.InvalidKeyLength | std.crypto.AeadError.InvalidNonceLength | std.crypto.AeadError.InputTooLong => gcm_took(false)
+    }
+}
+
+/// Appends the ciphertext, as long as `plain`, then the 16-byte tag (RFC 5116 §2.1).
+pub fn AeadKey.seal(k: AeadKey, nonce: [u8; 12], aad: [u8], plain: [u8], mut out: std.bytes.Bytes)
+    requires plain.len <= GCM_MAX_LEN {
+    aead_seal_spans(k, nonce, aad, plain, "", "", mut out)
+}
+
+/// `sealed` is ciphertext then tag (RFC 5116 §2.2). Appends the plaintext, or fails with `out`
+/// as it was: a wrong tag, a `sealed` under 16 bytes, or one over `AEAD_MAX_SEALED` (a
+/// `GCM_MAX_LEN` plaintext and its tag); the record layer holds a body to `RECORD_MAX_CIPHER`.
+pub fn AeadKey.open(k: AeadKey, nonce: [u8; 12], aad: [u8], sealed: [u8], mut out: std.bytes.Bytes) fails { BadTag } {
+    if sealed.len < AEAD_TAG_LEN || sealed.len > AEAD_MAX_SEALED { fail BadTag {} }
+    try {
+        match k.alg {
+            AeadAlg.Aes128Gcm | AeadAlg.Aes256Gcm => k.aes.open(nonce, aad, sealed, mut out)?
+            AeadAlg.ChaCha20Poly1305 => {
+                if !k.live { fail BadTag {} }
+                std.crypto.chacha20_poly1305_open(k.key, nonce, aad, sealed, mut out)?
+            }
+        }
+    } catch {
+        _ => fail BadTag {}
+    }
+}

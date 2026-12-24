@@ -1,0 +1,680 @@
+/// Registers the program's actors with Rivet and runs their events.
+///
+/// The thread that calls `Server.wait`, as `serve` does, stays in `hand_out_events`: it takes each
+/// event that may run and gives it to a worker. The worker runs `handle_event`, which finds the actor, calls its handler
+/// through `App`, closes what the handler left open, and sends the one answer.
+namespace rivet
+
+/// What a server runs on. `Live` provides it.
+pub bundle Serving = { App, Abi, Running, Sql, std.tasks.Tasks, std.sys.Stdio, std.sys.Poll }
+
+/// Serves the actors of `App` until Ctrl+C, which lets them sleep first. Returns the exit status.
+///
+/// The endpoint, namespace, token and pool come from the usual `RIVET_*` variables. Without
+/// `RIVET_ENDPOINT` the library runs a local Engine for as long as the program runs.
+pub fn serve() -> u8 needs { Serving } { serve_with(ServeOptions {}) }
+
+/// `serve` with settings from the program. A setting that is left out comes from its variable.
+pub fn serve_with(options: ServeOptions) -> u8 needs { Serving } {
+    try {
+        let server = begin(options, true)?
+        // The end of serving says whether it failed.
+        if server.wait_until_ready() is .Some(error) { print_error(error) }
+        server.wait()
+    } catch {
+        Error { group, code, message, .. } => {
+            std.sys.Stdio.eprintln("rivet: $group.$code: $message")
+            1
+        },
+    }
+}
+
+/// A server that the program starts and stops by itself. A program has one at a time, and can start
+/// the next one when it has ended.
+pub struct Server {
+    priv id: u64
+    priv actors: Vec<Hosted>
+    /// Open once the server has ended with `status`.
+    priv ended: std.sync.Latch
+    priv status: std.sync.Atomic<u64>
+}
+
+/// Starts serving the actors of `App`, and returns once the Engine has accepted the program. Fails if
+/// it does not, or not within `ready_within_ms`.
+///
+/// Calls are answered while a task is in [[Server.wait]], so give it one:
+/// `scope { let server = rivet.start(options)?; let serving = fork { server.wait() }; ... }`.
+/// [[while_serving]] does that by itself. Ctrl+C is left to the program.
+pub fn start(options: ServeOptions) -> Server needs { Serving } fails { Error } {
+    let server = begin(options, false)?
+    if server.wait_until_ready() is .Some(error) {
+        let _ = server.stop()
+        fail error
+    }
+    server
+}
+
+/// Serves the actors while `body` runs, then stops:
+/// `let lines = rivet.while_serving(options) { server => try use_actors(server) }?`.
+///
+/// The body returns a `Result`, because Blood lets no failure leave the body of a function that forks.
+pub fn while_serving<T>(options: ServeOptions, body: |Server| -> Result<T, Error>) -> T needs { Serving } fails { Error } {
+    let server = start(options)?
+    scope {
+        let serving = fork { server.wait() }
+        defer server.end(move serving)
+        body(server)?
+    }
+}
+
+priv fn Server.end(server: Server, move serving: std.tasks.Task<u8, std.tasks.NoError>) needs { Abi, std.tasks.Tasks } {
+    server.request_stop()
+    let _ = std.tasks.Task.join_ok<u8>(move serving)
+}
+
+/// Answers calls until the server has ended, and returns the exit status: 0 if all went well. If another
+/// task does that already, it only waits.
+pub fn Server.wait(server: Server) -> u8 needs { Serving } {
+    if Abi.drive(server.id) {
+        server.hand_out()
+        server.status.store(Abi.close().to_u64(), .Release)
+        server.ended.count_down()
+    }
+    server.ended.wait()
+    server.status.load(.Acquire).to_u8()
+}
+
+/// Stops as Ctrl+C does: the actors go to sleep first, and running calls may finish. Returns the exit
+/// status once the server has ended, and at once if it has already. It waits for running handlers, so an
+/// action of this server must not call it: [[Server.request_stop]] is for that.
+pub fn Server.stop(server: Server) -> u8 needs { Serving } {
+    server.request_stop()
+    server.wait()
+}
+
+/// [[Server.stop]] without the wait.
+pub fn Server.request_stop(server: Server) needs { Abi } { Abi.stop(server.id) }
+
+/// The metrics of the Rivet library, as Prometheus text.
+pub fn Server.metrics(server: Server) -> str needs { Abi } fails { Error } {
+    first_text(request_on(server.id, .Metrics, [])?)
+}
+
+/// How many actors are awake in this program.
+pub fn Server.active_actors(server: Server) -> u64 needs { Abi } fails { Error } {
+    first_num(request_on(server.id, .ActiveActors, [])?)
+}
+
+/// Where the program's actors live. Empty and absent settings come from the environment.
+pub struct ServeOptions {
+    /// `RIVET_ENDPOINT`: the Engine to connect to, such as `https://namespace:token@api.rivet.dev`.
+    /// Without one the program runs a local Engine.
+    pub endpoint: str = ""
+    /// `RIVET_TOKEN`
+    pub token: str = ""
+    /// `RIVET_NAMESPACE`
+    pub namespace_name: str = ""
+    /// `RIVET_POOL`: lowercase letters, digits and hyphens.
+    pub pool: str = ""
+
+    /// `RIVET_RUN_ENGINE_HOST`: where the local Engine listens.
+    pub engine_host: str = ""
+    /// `RIVET_RUN_ENGINE_PORT`
+    pub engine_port: Option<u16> = .None
+    /// `RIVET_ENGINE_BINARY_PATH`: the Engine to run.
+    pub engine_binary: str = ""
+    /// `RIVETKIT_ENGINE_AUTO_DOWNLOAD`: download the Engine if there is none.
+    pub engine_download: Option<bool> = .None
+
+    /// `RIVET_LOG_LEVEL`: which messages of the Rivet library are printed: `error`, `warn` (the usual),
+    /// `info`, `debug` or `off`. `RUST_LOG` is used when this is not set. The first server of a program
+    /// decides for the later ones too.
+    pub log_level: str = ""
+    /// `RIVET_LOG_CALLS`: whether each call, wake and sleep prints a line. Failures always do.
+    pub log_calls: Option<bool> = .None
+
+    /// How long [[start]] waits for the Engine to accept the program. With 0 only the library's own
+    /// limits count: it gives up after about 30 seconds without an answer, and then [[start]] fails too.
+    /// The time to download and start a local Engine comes on top of either.
+    pub ready_within_ms: u64 = 0
+
+    /// `RIVET_BLOOD_MAX_RUNNING`: how many events run at once. Without it, as many as this machine has
+    /// threads for, and at most 1024. An eighth of them is kept free for starting and stopping actors.
+    pub max_running: u64 = 0
+    /// `RIVET_BLOOD_MAX_WAITING`: how many calls wait for one of them. Usually 4096.
+    pub max_waiting: u64 = 0
+    /// `RIVET_BLOOD_MAX_WAIT_MS`: how long they wait before they fail with `actor.overloaded`. Usually 15000.
+    pub max_wait_ms: u64 = 0
+}
+
+// --- Settings ---
+
+/// Where to connect, with everything filled in.
+@derive(Eq)
+priv struct Target {
+    version: u64
+    endpoint: str
+    namespace_name: str
+    token: str
+    pool: str
+    /// Whether the library runs a local Engine. The rest is about that one.
+    spawn: bool
+    engine_host: str
+    engine_port: u16
+    engine_binary: str
+    engine_download: bool
+    services: bool
+    services_binary: str
+}
+
+priv fn ServeOptions.says_where(options: ServeOptions) -> bool {
+    options.endpoint != "" || options.token != "" || options.namespace_name != "" || options.pool != ""
+        || options.engine_host != "" || options.engine_port.is_some() || options.engine_binary != "" || options.engine_download.is_some()
+}
+
+/// The settings of the program, and the variables for those it leaves out: `variable` gives one, or an
+/// empty text. The rules are those of the library, which only applies them when the program says nothing.
+priv fn target_of(options: ServeOptions, variable: |str| -> str) -> Target fails { Error } {
+    let given = first_of(options.endpoint, variable("RIVET_ENDPOINT"))
+    let namespace_name = first_of(options.namespace_name, variable("RIVET_NAMESPACE"))
+    let token = first_of(options.token, variable("RIVET_TOKEN"))
+    let engine_host = first_of(options.engine_host, variable("RIVET_RUN_ENGINE_HOST"))
+    let engine_port = options.engine_port ?? std.num.parse_u16(variable("RIVET_RUN_ENGINE_PORT")) ?? 0
+    let spawning = std.text.lower(variable("RIVETKIT_ENGINE_SPAWN"))
+    let endpoint = ""
+    if given == "" {
+        let host = if engine_host == "" { "127.0.0.1" } else if engine_host.contains(":") && !engine_host.starts_with("[") { "[$engine_host]" }
+            else { engine_host.clone() }
+        endpoint = "http://$host:${if engine_port == 0 { 6420 } else { engine_port }}"
+    } else {
+        if spawning == "always" { fail invalid_settings("RIVETKIT_ENGINE_SPAWN=always runs a local Engine, but there is an endpoint too: remove one") }
+        let parsed = read_endpoint(given)?
+        if parsed.namespace_name != "" {
+            if namespace_name != "" { fail invalid_settings("the namespace is in the endpoint and also given separately: give it only once") }
+            namespace_name = parsed.namespace_name.clone()
+        }
+        if parsed.token != "" {
+            if token != "" { fail invalid_settings("the token is in the endpoint and also given separately: give it only once") }
+            token = parsed.token.clone()
+        }
+        endpoint = parsed.url.clone()
+    }
+    // Only an Engine on this machine takes this token.
+    if token == "" && is_local(endpoint) { token = "default" }
+    let version = first_of(variable("RIVET_NODE_VERSION"), variable("RIVET_ENVOY_VERSION"))
+    let download = std.text.lower(variable("RIVETKIT_ENGINE_AUTO_DOWNLOAD"))
+    Target {
+        version: (std.num.parse_u32(version) ?? 1).to_u64(), endpoint, token,
+        namespace_name: first_of(namespace_name, "default"), pool: first_of(options.pool, first_of(variable("RIVET_POOL"), "default")),
+        spawn: given == "" && spawning != "never", engine_host, engine_port,
+        engine_binary: first_of(options.engine_binary, variable("RIVET_ENGINE_BINARY_PATH")),
+        engine_download: options.engine_download ?? (download == "1" || download == "true" || download == "yes"),
+        services: variable("RIVET_RUN_SERVICES") == "1", services_binary: variable("RIVET_SERVICES_BINARY"),
+    }
+}
+
+/// What `serve` in `host.c` gets. Without settings the library reads its own variables. Only the endpoint
+/// is checked here first, because the library's error repeats it, and the token with it.
+priv fn serve_fields(options: ServeOptions, variable: |str| -> str) -> Vec<Field> fails { Error } {
+    if options.says_where() { return target_of(options, variable)?.fields() }
+    let endpoint = variable("RIVET_ENDPOINT")
+    if endpoint != "" { let _ = read_endpoint(endpoint)? }
+    [.Num(0)]
+}
+
+priv fn read_endpoint(text: str) -> Endpoint fails { Error } {
+    parse_endpoint(text) catch { Error { message, .. } => fail invalid_settings(message) }
+}
+
+priv fn first_of(given: str, other: str) -> str { if given == "" { other.clone() } else { given.clone() } }
+
+priv fn invalid_settings(problem: str) -> Error { Error.new("rivet", "invalid_config", problem) }
+
+/// In the order in which `serve` in `host.c` reads them.
+priv fn Target.fields(target: Target) -> Vec<Field> {
+    [
+        .Num(1), .Num(target.version), .Text(target.endpoint.clone()), .Text(target.namespace_name.clone()),
+        .Text(target.token.clone()), .Text(target.pool.clone()), .Num(if target.spawn { 1 } else { 0 }),
+        .Text(target.engine_host.clone()), .Num(target.engine_port.to_u64()), .Text(target.engine_binary.clone()),
+        .Num(if target.engine_download { 1 } else { 0 }), .Num(if target.services { 1 } else { 0 }),
+        .Text(target.services_binary.clone()),
+    ]
+}
+
+priv fn variable_of(name: str) -> str needs { Abi } { first_text(request(.Variable, [.Text(name.clone())]) catch { _ => return "" }) }
+
+/// Opens the library and begins to serve. `by_signal` is for a program that only serves: Ctrl+C stops
+/// it, and a handler that never returns does not keep it from ending.
+priv fn begin(options: ServeOptions, by_signal: bool) -> Server needs { App, Abi, Running, std.tasks.Tasks, std.sys.Poll } fails { Error } {
+    let actors = App.actors()
+    if actors.is_empty() { fail Error.new("rivet", "no_actors", "this program has no actors: provide the `Host` layer of each") }
+    // A thread that is waiting still counts for Blood's limit, and past the limit a task would run on
+    // the thread that hands out the events.
+    let most = std.num.min(std.tasks.Tasks.carrier_limit() - 8, 1_024)
+    let target = serve_fields(options, { name => variable_of(name) })?
+    let lines: u64 = if options.log_calls is .Some(on) { if on { 1 } else { 2 } } else { 0 }
+    let _ = request(.Open, [
+        .Num(if by_signal { 1 } else { 0 }), .Num(if by_signal { 0 } else { options.ready_within_ms }), .Num(most),
+        .Text(options.log_level.clone()), .Num(lines),
+        .Num(options.max_running), .Num(options.max_waiting), .Num(options.max_wait_ms),
+    ])?
+    errdefer { let _ = Abi.close() }
+    let poller = open_poller()?
+    errdefer { let _ = try std.sys.Poll.close(mut poller) }
+    for actor in actors { let _ = request(.Register, registration(actor)?)? }
+    let _ = request(.Serve, target)?
+    Running.keep_poller(move poller)
+    Server {
+        id: Abi.server(), actors, ended: std.sync.Latch.new(1), status: std.sync.Atomic.new<u64>(0),
+    }
+}
+
+/// Handles what the library says about itself until the Engine has answered. Returns why it did not.
+priv fn Server.wait_until_ready(server: Server) -> Option<Error> needs { Abi, Running, std.sys.Stdio, std.sys.Poll } {
+    let poller = Running.take_poller()
+    let problem = read_news(mut poller, server.actors)
+    for one in move poller { Running.keep_poller(move one) }
+    problem
+}
+
+priv fn read_news(mut poller: Vec<std.sys.Poller>, actors: Vec<Hosted>) -> Option<Error> needs { Abi, std.sys.Stdio, std.sys.Poll } {
+    while true {
+        let event = next_event(mut poller, true)
+        if event == 1 { return .None }
+        if event == 2 { return .Some(Error.new("rivet", "not_ready", "the server ended before the Engine answered")) }
+        let news = begin_event(event)
+        let problem: Option<Error> = .None
+        if news.kind is .Registry && news.failed { problem = .Some(error_of(mut news.fields)) }
+        else { print_news(actors, move news) }
+        Abi.finish()
+        if problem is .Some(_) { return problem }
+    }
+    .None
+}
+
+/// Runs the server's events until there are no more.
+priv fn Server.hand_out(server: Server) needs { Serving } {
+    let ready = std.sync.Channel.new<u64>(0)
+    let running = std.sync.Atomic.new<u64>(0)
+    let poller = Running.take_poller()
+    hand_out_events(mut poller, server.actors, ready, running)
+    for one in move poller { let _ = try std.sys.Poll.close(mut one) }
+    std.sync.Channel.release(move ready)
+}
+
+priv fn print_error(error: Error) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("rivet: ${error.group}.${error.code}: ${error.message}")
+}
+
+priv fn registration(actor: Hosted) -> Vec<Field> fails { Error } {
+    let mask: u64 = 0
+    for hook in ["onMigrate", "onAction", "onWake", "onSleep"] { mask |= callback_bit(hook) }
+    for hook in actor.hooks { mask |= callback_bit(hook) }
+    let config = actor.config
+    check_config(actor.name, config)?
+    [
+        .Text(actor.name.clone()), .Num(mask),
+        .Num(if config.one_at_a_time { 1 } else { 0 }), .Num(if config.no_sleep { 1 } else { 0 }),
+        .Text(config.icon.clone()),
+        .Num(config.sleep_after_ms), .Num(config.sleep_grace_ms), .Num(config.action_timeout_ms),
+        .Num(config.create_timeout_ms), .Num(config.wake_timeout_ms),
+        .Num(config.before_connect_timeout_ms), .Num(config.connect_timeout_ms), .Num(config.request_timeout_ms),
+        .Num(config.liveness_timeout_ms), .Num(config.liveness_interval_ms),
+        .Num(config.max_incoming_bytes), .Num(config.max_outgoing_bytes), .Num(config.socket_inbox),
+        .Num(config.max_schedules),
+    ]
+}
+
+/// The library keeps these as 32-bit numbers, and quietly uses its default for a larger one.
+priv fn check_config(actor: str, config: Config) fails { Error } {
+    let largest: u64 = 4_294_967_295
+    let settings: Vec<(str, u64)> = [
+        ("sleep_after_ms", config.sleep_after_ms), ("sleep_grace_ms", config.sleep_grace_ms),
+        ("action_timeout_ms", config.action_timeout_ms), ("create_timeout_ms", config.create_timeout_ms),
+        ("wake_timeout_ms", config.wake_timeout_ms),
+        ("before_connect_timeout_ms", config.before_connect_timeout_ms),
+        ("connect_timeout_ms", config.connect_timeout_ms), ("request_timeout_ms", config.request_timeout_ms),
+        ("liveness_interval_ms", config.liveness_interval_ms),
+        ("liveness_timeout_ms", config.liveness_timeout_ms), ("max_incoming_bytes", config.max_incoming_bytes),
+        ("max_outgoing_bytes", config.max_outgoing_bytes), ("socket_inbox", config.socket_inbox),
+        ("max_schedules", config.max_schedules),
+    ]
+    for one in settings {
+        if one.1 > largest {
+            fail Error.new("rivet", "invalid_config", "$actor: `${one.0}` is ${one.1}, but it can be at most $largest")
+        }
+    }
+}
+
+// --- Events ---
+
+/// Passes on each event that may run, until the library has stopped.
+///
+/// Every running event has a worker of its own: a call to another actor waits for that actor's
+/// event, so with a small fixed number of workers the callers would wait for each other. `host.c`
+/// holds events back at the limit from `start`, and refuses calls that wait there for long.
+priv fn hand_out_events(
+    mut poller: Vec<std.sys.Poller>,
+    actors: Vec<Hosted>,
+    ready: std.sync.Channel<u64>,
+    running: std.sync.Atomic<u64>,
+)
+    needs { App, Abi, Running, Sql, std.tasks.Tasks, std.sys.Stdio, std.sys.Poll }
+{
+    scope {
+        let workers = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        while true {
+            let event = next_event(mut poller, false)
+            if event == 1 { break }
+            if running.fetch_add(1, .AcqRel) >= workers.len() {
+                workers.push_linear(fork { run_events(actors, ready, running) })
+            }
+            let _ = ready.send(event)
+        }
+        std.sync.Channel.close(ready)
+        for worker in move workers { std.tasks.Task.join_ok<()>(move worker) }
+    }
+}
+
+priv fn open_poller() -> std.sys.Poller needs { Abi, std.sys.Poll } fails { Error } {
+    try {
+        let poller = std.sys.Poll.open()?
+        errdefer { let _ = try std.sys.Poll.close(mut poller) }
+        std.sys.Poll.register(mut poller, Abi.wake_fd(), std.sys.WAKE_TOKEN, std.sys.Interest.of(.Readable))?
+        poller
+    } catch {
+        problem => fail Error.new("rivet", "no_poller", "this program cannot wait for events: $problem"),
+    }
+}
+
+/// Failed waits in a row before the server gives up, about half a second.
+priv const MOST_FAILED_WAITS: u64 = 100
+priv const FAILED_WAIT_REST_NS: u64 = 5_000_000
+
+/// Waits for an event, or for one of the small numbers of `Abi.next`. A wait that fails is tried again
+/// after a rest. If that does not help the server stops, and looks for its last events without a wait.
+priv fn next_event(mut poller: Vec<std.sys.Poller>, news: bool) -> u64 needs { Abi, std.sys.Stdio, std.sys.Poll } {
+    let woken: Vec<std.sys.PollEvent> = []
+    let failed: u64 = 0
+    while true {
+        let event = Abi.next(news)
+        if event != 0 { return event }
+        let waited = try std.sys.Poll.wait(mut poller[0], mut woken, .None)
+        match waited {
+            .Ok(_) => { failed = 0 },
+            .Err(problem) => {
+                failed += 1
+                if failed == MOST_FAILED_WAITS && Abi.give_up() {
+                    std.sys.Stdio.eprintln("rivet: stopping, because this program cannot wait for events: $problem")
+                }
+                // Blood's own wait, so that the workers go on.
+                let _ = std.sync.WaitFlag.new().wait_timeout(FAILED_WAIT_REST_NS)
+            },
+        }
+    }
+    1
+}
+
+/// Runs one event after another.
+priv fn run_events(actors: Vec<Hosted>, ready: std.sync.Channel<u64>, running: std.sync.Atomic<u64>)
+    needs { App, Abi, Running, Sql, std.sys.Stdio }
+{
+    while (try ready.recv()) is .Ok(event) {
+        handle_event(actors, begin_event(event))
+        // Before the event's place is free again, so there is always a worker for the next event.
+        let _ = running.fetch_sub(1, .AcqRel)
+        Abi.finish()
+    }
+}
+
+priv fn handle_event(actors: Vec<Hosted>, move event: Frame) needs { App, Abi, Running, Sql, std.sys.Stdio } {
+    let current = Abi.current_actor()
+    match event.kind {
+        .Registry | .Log => return print_news(actors, move event),
+        .Start => {
+            let info = read_info(mut event.fields)
+            Running.started(current, info, event.fields.num() != 0)
+        },
+        .Ended => {
+            for socket in Running.sockets(current) { let _ = try request_on(socket, .WsRelease, []) }
+            Running.released(current)
+            return
+        },
+        _ => {},
+    }
+
+    let .Some(actor) = current_actor(actors) else {
+        // A frame that arrived while the actor stopped.
+        if event.kind is .Socket { let _ = try request_on(event.fields.num(), .WsRelease, []) }
+        send_answer(.Failed(Error.new("actor", "not_running", "this actor has stopped")))
+        return
+    }
+    let answer = answer_to(actor, move event)
+    end_call(answer)
+    send_answer(answer)
+    Running.call_ended(Abi.current_call())
+}
+
+/// The settings of the actor that the current event is for.
+priv fn current_actor(actors: Vec<Hosted>) -> Option<Hosted> needs { Abi, Running } {
+    let .Some(info) = Running.info(Abi.current_actor()) else { return .None }
+    for actor in actors {
+        if actor.name == info.name { return .Some(actor.clone()) }
+    }
+    .None
+}
+
+/// Closes what the handler left open.
+priv fn end_call(answer: Answer) needs { Abi, Running, Sql } {
+    let call = Abi.current_call()
+    if Running.transaction(call) != 0 { Sql.rollback() }
+    let stream = Running.stream(call)
+    if stream == 0 { return }
+    // Either fails when the reader has left, and then there is nobody to tell.
+    let _ = if answer is .Failed(error) {
+        try request_on(stream, .StreamFail, [.Text(error.message.clone())])
+    } else {
+        try request_on(stream, .StreamEnd, [])
+    }
+    let _ = try request_on(stream, .StreamRelease, [])
+}
+
+/// What the library says about itself.
+priv fn print_news(actors: Vec<Hosted>, move event: Frame) needs { std.sys.Stdio } {
+    if event.kind is .Log { return std.sys.Stdio.eprintln(log_line(event.fields.text())) }
+    if event.failed { return print_error(error_of(mut event.fields)) }
+    match event.fields.num() {
+        2 => {
+            for actor in actors { std.sys.Stdio.eprintln("rivet: serving ${actor.name}") }
+        },
+        100 => std.sys.Stdio.eprintln("rivet: no answer from the Engine yet, still trying. If this stays, check the endpoint, namespace and token: RIVET_ENDPOINT, RIVET_NAMESPACE, RIVET_TOKEN."),
+        _ => {},
+    }
+}
+
+priv fn read_info(mut fields: Fields) -> Info {
+    let id = fields.text()
+    let name = fields.text()
+    let key = from_json(fields.text())
+    Info {
+        id
+        name
+        key: if key is .Array(parts) { [text_of_value(part) for part in parts] } else { [] }
+        datacenter: fields.text()
+    }
+}
+
+priv fn text_of_value(value: cbor.Value) -> str {
+    if value is .Text(text) { text.clone() } else { to_json(value) }
+}
+
+priv fn answer_to(actor: Hosted, move event: Frame) -> Answer
+    needs { App, Abi, Running, Sql, std.sys.Stdio }
+{
+    try { run_event(actor, move event)? } catch {
+        Error { group, code, message, metadata } => {
+            std.sys.Stdio.eprintln("${actor.name}: $group.$code: $message")
+            .Failed(Error { group, code, message, metadata })
+        },
+    }
+}
+
+priv fn run_event(actor: Hosted, move event: Frame) -> Answer
+    needs { App, Abi, Running, Sql, std.sys.Stdio }
+    fails { Error }
+{
+    let fields = event.fields
+    let call = Abi.current_call()
+    match event.kind {
+        .Start => {},
+        .Migrate => {
+            Running.call_started(call, "onMigrate", .None)
+            for query in actor.config.migrations {
+                if query.values().is_empty() { query.script()? } else { query.exec()? }
+            }
+        },
+        .Action => {
+            let action = fields.text()
+            let args = read_args(fields.bytes())
+            let scheduled = fields.num() != 0
+            Running.call_started(call, action, read_caller(mut fields))
+            log_call("${actor.name}: $action${if scheduled { " (scheduled)" } else { "" }}")
+            let reply = App.handle(Call { actor: actor.name.clone(), action, scheduled, args })?
+            return .Output(encode_cbor(from_json(reply.json)))
+        },
+        .Background => {
+            let action = fields.text()
+            let args = read_args(fields.bytes())
+            Running.call_started(call, action, .None)
+            log_call("${actor.name}: $action (background)")
+            let _ = App.handle(Call { actor: actor.name.clone(), action, scheduled: true, args })?
+        },
+        .Create => run_hook(actor, "onCreate", .None, .None, to_json(decode_cbor(fields.bytes())))?,
+        .Wake => {
+            log_call("${actor.name}: wake")
+            run_hook(actor, "onWake", .None, .None, "null")?
+        },
+        .Sleep => {
+            log_call("${actor.name}: sleep")
+            run_hook(actor, "onSleep", .None, .None, "null")?
+        },
+        .Destroy => {
+            log_call("${actor.name}: destroy")
+            run_hook(actor, "onDestroy", .None, .None, "null")?
+        },
+        .BeforeConnect => {
+            // There is no connection to act on yet.
+            let _ = fields.text()
+            let params = to_json(decode_cbor(fields.bytes()))
+            run_hook(actor, "onBeforeConnect", .None, read_optional_request(mut fields), params)?
+        },
+        .Connect | .Disconnect => {
+            let caller = read_caller(mut fields)
+            let params = if caller is .Some(one) { one.params_json.clone() } else { "null" }
+            if event.kind is .Connect { run_hook(actor, "onConnect", caller, read_optional_request(mut fields), params)? }
+            else { run_hook(actor, "onDisconnect", caller, .None, "null")? }
+        },
+        .Subscribe => {
+            let caller = read_caller(mut fields)
+            run_hook(actor, "onSubscribe", caller, .None, std.json.encode(fields.text()))?
+        },
+        .Request => {
+            Running.call_started(call, "onRequest", .None)
+            let sent = read_request(mut fields)
+            log_call("${actor.name}: ${sent.method} ${sent.path()}")
+            let response = App.request(actor.name, sent)?
+            if Running.stream(call) == 0 { check_headers(response.headers)? }
+            return .Http(move response)
+        },
+        .SocketOpen => {
+            let socket = Socket { id: fields.num() }
+            let caller = read_caller(mut fields)
+            Running.call_started(call, "onWebsocket", caller)
+            open_socket(actor, socket, caller, read_request(mut fields))?
+        },
+        .Socket => {
+            let socket = Socket { id: fields.num() }
+            Running.call_started(call, "onWebsocket", Running.socket_caller(Abi.current_actor(), socket.id))
+            read_socket(actor, socket, mut fields)?
+        },
+        _ => fail Error.new("rivet", "unsupported", "this SDK does not handle that event"),
+    }
+    .Done
+}
+
+/// Only runs the hooks the actor has.
+priv fn run_hook(actor: Hosted, hook: str, caller: Option<Caller>, request: Option<Request>, json: str)
+    needs { App, Abi, Running }
+    fails { Error }
+{
+    let call = Abi.current_call()
+    Running.call_started(call, hook, caller)
+    if request is .Some(_) { Running.set_request(call, request) }
+    if actor.hooks.contains(hook) { App.hook(Call.from_hook(actor.name, hook, json))? }
+}
+
+priv fn read_caller(mut fields: Fields) -> Option<Caller> {
+    let id = fields.text()
+    let params_json = to_json(decode_cbor(fields.bytes()))
+    if id == "" { .None } else { .Some(Caller { id, params_json }) }
+}
+
+// --- WebSockets ---
+
+/// Rivet hands over one frame for each time it is asked.
+priv fn open_socket(actor: Hosted, socket: Socket, caller: Option<Caller>, move request: Request)
+    needs { App, Abi, Running }
+    fails { Error }
+{
+    Running.socket_opened(Abi.current_actor(), socket.id, caller)
+    errdefer close_socket(socket)
+    // The gateway's prefix is not part of the path the client asked for.
+    if request.uri.starts_with("/websocket") {
+        request.uri = request.uri["/websocket".len()..request.uri.len()].clone()
+    }
+    App.socket(actor.name, .Open { socket: socket.clone(), request })?
+    let _ = request_on(socket.id, .WsReceive, [])?
+}
+
+priv fn read_socket(actor: Hosted, socket: Socket, mut fields: Fields) needs { App, Abi, Running } fails { Error } {
+    let closed = fields.num() != 0
+    let code = fields.num()
+    let bytes = fields.bytes()
+    if closed {
+        close_socket(socket)
+        App.socket(actor.name, .Closed { socket: socket.clone(), code: code.to_u16(), reason: text_of(bytes) })?
+        return
+    }
+    defer { let _ = try request_on(socket.id, .WsReceive, []) }
+    let data: SocketData = if code != 0 { .Binary(move bytes) } else { .Text(text_of(bytes)) }
+    App.socket(actor.name, .Message { socket: socket.clone(), data })?
+}
+
+priv fn close_socket(socket: Socket) needs { Abi, Running } {
+    Running.socket_closed(Abi.current_actor(), socket.id)
+    let _ = try request_on(socket.id, .WsRelease, [])
+}
+
+// --- Logs ---
+
+/// A line about a call that went well.
+priv fn log_call(line: str) needs { Abi, std.sys.Stdio } { if Abi.call_lines() { std.sys.Stdio.eprintln(line) } }
+
+@derive(std.Json)
+priv struct LogRecord {
+    level: str
+    target: str
+    message: str
+    @std.Json(raw: true) fields: str = "{}"
+}
+
+/// A message from the Rivet library, in the style of the other lines: `rivet: warn: ... (a=1, b=x)`.
+priv fn log_line(json: str) -> str {
+    let record = std.json.decode<LogRecord>(json) catch { std.json.Bad { .. } => return "rivet: $json" }
+    let details: Vec<str> = []
+    if from_json(record.fields) is .Map(fields) {
+        for one in fields { details.push("${text_of_value(one.key)}=${text_of_value(one.value)}") }
+    }
+    let line = "rivet: ${std.text.lower(record.level)}: ${record.message}"
+    if details.is_empty() { line } else { "$line (${std.text.join(details, ", ")})" }
+}

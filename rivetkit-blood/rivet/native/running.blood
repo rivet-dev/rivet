@@ -1,0 +1,176 @@
+/// What the program remembers about its awake actors and running calls. Private to this package.
+///
+/// The workers share it. An actor is in it from its start to its `Ended` event, a call from the
+/// moment its handler runs until its answer is sent.
+namespace rivet
+
+/// An actor that is awake, by its handle in the Rivet library.
+priv struct Awake {
+    info: Info
+    /// It has never run before.
+    is_new: bool
+    sockets: Vec<OpenSocket>
+}
+
+/// An open WebSocket, and the connection it belongs to.
+priv struct OpenSocket { id: u64, caller: Option<Caller> }
+
+/// One event that is being handled. An actor can have several at once, so whatever belongs to one
+/// call is kept here and not with the actor.
+priv struct RunningCall {
+    /// The action or hook.
+    name: str
+    /// The client behind the event.
+    caller: Option<Caller>
+    /// What that client connected with, while it connects.
+    request: Option<Request>
+    /// The open transaction, or 0.
+    transaction: u64
+    /// The HTTP response that is being streamed, or 0.
+    stream: u64
+}
+
+/// The client behind an event.
+priv struct Caller { id: str, params_json: str }
+
+priv shareable service Running {
+    /// The poller of the server, for whoever waits for its events: first `start`, then `Server.wait`.
+    /// There is one between a start and the end, so the list has one item.
+    fn keep_poller(move poller: std.sys.Poller);
+    fn take_poller() -> Vec<std.sys.Poller>;
+    fn started(actor: u64, info: Info, is_new: bool);
+    fn released(actor: u64);
+    fn info(actor: u64) -> Option<Info>;
+    fn is_new(actor: u64) -> bool;
+    fn socket_opened(actor: u64, socket: u64, caller: Option<Caller>);
+    fn socket_closed(actor: u64, socket: u64);
+    fn sockets(actor: u64) -> Vec<u64>;
+    fn socket_caller(actor: u64, socket: u64) -> Option<Caller>;
+
+    fn call_started(call: u64, name: str, caller: Option<Caller>);
+    fn call_ended(call: u64);
+    fn call_name(call: u64) -> str;
+    fn caller(call: u64) -> Option<Caller>;
+    fn request(call: u64) -> Option<Request>;
+    fn set_request(call: u64, request: Option<Request>);
+    fn transaction(call: u64) -> u64;
+    fn set_transaction(call: u64, transaction: u64);
+    fn stream(call: u64) -> u64;
+    fn set_stream(call: u64, stream: u64);
+}
+
+pub layer Running.Live: Running {
+    let actors: std.sync.Shared<std.sync.Mutex<std.Map<u64, Awake>>> =
+        std.sync.Shared.new_mutex<std.Map<u64, Awake>>(std.Map.new<u64, Awake>())
+    let calls: std.sync.Shared<std.sync.Mutex<std.Map<u64, RunningCall>>> =
+        std.sync.Shared.new_mutex<std.Map<u64, RunningCall>>(std.Map.new<u64, RunningCall>())
+
+    let pollers: std.sync.Shared<std.sync.Mutex<Vec<std.sys.Poller>>> =
+        std.sync.Shared.new_mutex<Vec<std.sys.Poller>>(Vec.new_linear<std.sys.Poller>())
+
+    fn keep_poller(move poller: std.sys.Poller) {
+        pollers.with_mutex() { mut kept: Vec<std.sys.Poller> => kept.push_linear(move poller) }
+    }
+    fn take_poller() -> Vec<std.sys.Poller> {
+        let taken = Vec.new_linear<std.sys.Poller>()
+        pollers.with_mutex() { mut kept: Vec<std.sys.Poller> =>
+            while (try kept.pop_linear()) is .Ok(poller) { taken.push_linear(move poller) }
+        }
+        taken
+    }
+
+    // --- Actors ---
+
+    fn started(actor: u64, info: Info, is_new: bool) {
+        let awake = Awake { info: info.clone(), is_new, sockets: [] }
+        actors.with_mutex({ mut all: std.Map<u64, Awake> => all.insert(actor, awake) })
+    }
+    fn released(actor: u64) {
+        actors.with_mutex({ mut all: std.Map<u64, Awake> => { let _ = all.remove(actor) } })
+    }
+    fn info(actor: u64) -> Option<Info> {
+        actors.with_mutex(|mut all: std.Map<u64, Awake>| -> Option<Info> {
+            if all.get_view(actor) is .Some(one) { .Some(one.info.clone()) } else { .None }
+        })
+    }
+    fn is_new(actor: u64) -> bool {
+        actors.with_mutex(|mut all: std.Map<u64, Awake>| -> bool {
+            if all.get_view(actor) is .Some(one) { one.is_new } else { false }
+        })
+    }
+    fn socket_opened(actor: u64, socket: u64, caller: Option<Caller>) {
+        let opened = OpenSocket { id: socket, caller: caller.clone() }
+        actors.with_mutex({ mut all: std.Map<u64, Awake> =>
+            let _ = all.modify(actor, { mut one: Awake => one.sockets.push(opened.clone()) })
+        })
+    }
+    fn socket_closed(actor: u64, socket: u64) {
+        actors.with_mutex({ mut all: std.Map<u64, Awake> =>
+            let _ = all.modify(actor, { mut one: Awake => forget_socket(mut one.sockets, socket) })
+        })
+    }
+    fn sockets(actor: u64) -> Vec<u64> {
+        actors.with_mutex(|mut all: std.Map<u64, Awake>| -> Vec<u64> {
+            if all.get_view(actor) is .Some(one) { [socket.id for socket in one.sockets] } else { [] }
+        })
+    }
+    fn socket_caller(actor: u64, socket: u64) -> Option<Caller> {
+        actors.with_mutex(|mut all: std.Map<u64, Awake>| -> Option<Caller> {
+            let .Some(one) = all.get_view(actor) else { return .None }
+            for open in one.sockets { if open.id == socket { return open.caller.clone() } }
+            .None
+        })
+    }
+
+    // --- Calls ---
+
+    fn call_started(call: u64, name: str, caller: Option<Caller>) {
+        let started = RunningCall { name: name.clone(), caller: caller.clone(), request: .None, transaction: 0, stream: 0 }
+        calls.with_mutex({ mut all: std.Map<u64, RunningCall> => all.insert(call, started) })
+    }
+    fn call_ended(call: u64) {
+        calls.with_mutex({ mut all: std.Map<u64, RunningCall> => { let _ = all.remove(call) } })
+    }
+    fn call_name(call: u64) -> str {
+        calls.with_mutex(|mut all: std.Map<u64, RunningCall>| -> str {
+            if all.get_view(call) is .Some(one) { one.name.clone() } else { "" }
+        })
+    }
+    fn caller(call: u64) -> Option<Caller> {
+        calls.with_mutex(|mut all: std.Map<u64, RunningCall>| -> Option<Caller> {
+            if all.get_view(call) is .Some(one) { one.caller.clone() } else { .None }
+        })
+    }
+    fn request(call: u64) -> Option<Request> {
+        calls.with_mutex(|mut all: std.Map<u64, RunningCall>| -> Option<Request> {
+            if all.get_view(call) is .Some(one) { one.request.clone() } else { .None }
+        })
+    }
+    fn set_request(call: u64, request: Option<Request>) {
+        calls.with_mutex({ mut all: std.Map<u64, RunningCall> =>
+            let _ = all.modify(call, { mut one: RunningCall => one.request = request.clone() })
+        })
+    }
+    fn transaction(call: u64) -> u64 {
+        calls.with_mutex(|mut all: std.Map<u64, RunningCall>| -> u64 {
+            if all.get_view(call) is .Some(one) { one.transaction } else { 0 }
+        })
+    }
+    fn set_transaction(call: u64, transaction: u64) {
+        calls.with_mutex({ mut all: std.Map<u64, RunningCall> =>
+            let _ = all.modify(call, { mut one: RunningCall => one.transaction = transaction })
+        })
+    }
+    fn stream(call: u64) -> u64 {
+        calls.with_mutex(|mut all: std.Map<u64, RunningCall>| -> u64 {
+            if all.get_view(call) is .Some(one) { one.stream } else { 0 }
+        })
+    }
+    fn set_stream(call: u64, stream: u64) {
+        calls.with_mutex({ mut all: std.Map<u64, RunningCall> =>
+            let _ = all.modify(call, { mut one: RunningCall => one.stream = stream })
+        })
+    }
+}
+
+priv fn forget_socket(mut sockets: Vec<OpenSocket>, closed: u64) { sockets.retain({ open => open.id != closed }) }

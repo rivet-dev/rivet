@@ -1,0 +1,98 @@
+/// The chat room: what callers can ask it, and what it tells them.
+namespace chat_room
+
+// --- Types ---
+
+@derive(std.Json)
+pub struct Join { pub name: str }
+
+@derive(std.Json)
+pub struct Joined { pub member_count: u64 }
+
+@derive(std.Json)
+pub struct Leave { pub name: str }
+
+@derive(std.Json)
+pub struct SendMessage {
+    pub sender: str
+    pub text: str
+}
+
+@derive(std.Json)
+pub struct Welcome { pub name: str }
+
+/// What a client says about itself when it connects.
+@derive(std.Json)
+pub struct Visitor { pub name: str }
+
+// A typed error the client can match on by code: https://rivet.dev/docs/actors/errors
+@derive(rivet.Failure)
+@rivet.Failure(message: "{name} is not a member of this room")
+pub struct NotAMember { pub name: str }
+
+@derive(rivet.Failure)
+@rivet.Failure(message: "the name {name} is taken by the room itself")
+pub struct ReservedName { pub name: str }
+
+@derive(rivet.Failure)
+@rivet.Failure(message: "write something first")
+pub struct EmptyMessage {}
+
+// --- Events ---
+
+@derive(std.Json, rivet.Event)
+pub struct MemberJoined {
+    pub name: str
+    pub member_count: u64
+}
+
+@derive(std.Json, rivet.Event)
+pub struct MemberLeft {
+    pub name: str
+    pub member_count: u64
+}
+
+@derive(std.Json, rivet.Event)
+@rivet.Event(name: "newMessage")
+pub struct Message {
+    pub id: u64
+    pub sender: str
+    pub text: str
+    pub created_at: i64
+}
+
+@derive(std.Json, rivet.Event)
+@rivet.Event(name: "presenceChanged")
+pub struct Presence { pub online: Vec<str> }
+
+// --- Actor Definition ---
+
+// One actor per room key, each with its own database: https://rivet.dev/docs/actors/keys
+@derive(rivet.Actor)
+pub shareable service ChatRoom {
+    // Callable functions from clients: https://rivet.dev/docs/actors/actions
+    fn join(input: Join) -> Joined fails { rivet.Error };
+
+    fn send_message(input: SendMessage) -> Message
+        fails { NotAMember, EmptyMessage, rivet.Error };
+
+    fn get_history() -> Vec<Message> fails { rivet.Error };
+
+    fn leave(input: Leave) fails { NotAMember, rivet.Error };
+
+    // Only the room's own schedule can run this action, never a client.
+    @rivet.internal()
+    fn welcome(input: Welcome) -> Message fails { rivet.Error };
+
+    fn get_online() -> Presence fails { rivet.Error };
+
+    // Runs before a client may connect or call, and can refuse it:
+    // https://rivet.dev/docs/actors/authentication
+    @rivet.on_before_connect()
+    fn authorize(visitor: Option<Visitor>) fails { ReservedName, rivet.Error };
+
+    // Runs when a client connects or disconnects: https://rivet.dev/docs/actors/connections
+    @rivet.on_connect()
+    @rivet.on_disconnect()
+    fn presence_changed() fails { rivet.Error };
+}

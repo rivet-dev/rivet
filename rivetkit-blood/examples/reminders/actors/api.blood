@@ -1,0 +1,51 @@
+/// Reminders: what callers can ask, and what they get back.
+namespace reminders
+
+// --- Types ---
+
+@derive(std.Json)
+pub struct Remind {
+    pub text: str
+    pub in_seconds: u32
+}
+
+@derive(std.Json)
+pub struct Reminder {
+    pub id: i64
+    pub text: str
+    pub due_at: i64
+    pub fired_at: Option<i64>
+}
+
+@derive(std.Json)
+pub struct Fire { pub id: i64 }
+
+// A typed error the client can match on by code: https://rivet.dev/docs/actors/errors
+@derive(rivet.Failure)
+@rivet.Failure(message: "say what to remind you about")
+pub struct EmptyText {}
+
+@derive(std.Json)
+pub struct Cancel { pub id: i64 }
+
+@derive(rivet.Failure)
+@rivet.Failure(message: "there is no reminder {id} left to cancel")
+pub struct NothingToCancel { pub id: i64 }
+
+// --- Actor Definition ---
+
+// A Rivet Actor is a small stateful server. Each key is its own instance with its own database,
+// for example one per person: https://rivet.dev/docs/actors/keys
+@derive(rivet.Actor)
+pub shareable service Reminders {
+    // Callable functions from clients: https://rivet.dev/docs/actors/actions
+    fn remind(input: Remind) -> Reminder fails { EmptyText, rivet.Error };
+
+    fn list() -> Vec<Reminder> fails { rivet.Error };
+
+    fn cancel(input: Cancel) fails { NothingToCancel, rivet.Error };
+
+    // Only the actor's own schedule can run this action, never a client.
+    @rivet.internal()
+    fn fire(input: Fire) fails { rivet.Error };
+}

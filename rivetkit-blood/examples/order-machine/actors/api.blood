@@ -1,0 +1,63 @@
+/// An order: what callers can ask it, and what it tells them.
+namespace order
+
+// --- Types ---
+
+@derive(std.Json)
+pub struct Place { pub item: str }
+
+@derive(std.Json)
+pub struct Ship { pub tracking: str }
+
+/// Everything a page shows about an order.
+@derive(std.Json, rivet.Event)
+@rivet.Event(name: "orderChanged")
+pub struct Snapshot {
+    pub item: Option<str>
+    pub phase: Phase
+    pub history: Vec<Entry>
+    pub refunds: u64
+}
+
+@derive(std.Json)
+pub struct Entry {
+    pub event: str
+    pub phase: Phase
+    pub at: i64
+}
+
+pub struct NotAllowed {
+    pub phase: Phase
+    pub event: Event
+}
+
+impl Show for NotAllowed {
+    fn show(x: Self, mut s: str) {
+        s.push("an order that ${x.phase.describe()} cannot be ${x.event.describe()}")
+    }
+}
+
+// --- Events ---
+
+@derive(std.Json, rivet.Event)
+pub struct RefundIssued { pub item: str }
+
+// --- Actor Definition ---
+
+// One actor per order key, each with its own database: https://rivet.dev/docs/actors/keys
+@derive(rivet.Actor)
+@rivet.Actor(name: "order")
+pub shareable service OrderActor {
+    // Callable functions from clients: https://rivet.dev/docs/actors/actions
+    fn place(input: Place) -> Snapshot fails { NotAllowed, rivet.Error };
+    fn pay() -> Snapshot fails { NotAllowed, rivet.Error };
+    fn ship(input: Ship) -> Snapshot fails { NotAllowed, rivet.Error };
+    fn deliver() -> Snapshot fails { NotAllowed, rivet.Error };
+    fn cancel() -> Snapshot fails { NotAllowed, rivet.Error };
+
+    // Only the order's own schedule can run this action, never a client.
+    @rivet.internal()
+    fn payment_timer() -> Snapshot fails { NotAllowed, rivet.Error };
+
+    fn get() -> Snapshot fails { rivet.Error };
+}

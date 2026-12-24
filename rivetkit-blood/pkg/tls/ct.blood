@@ -1,0 +1,32 @@
+/// EARLY PRE-ALPHA and UNAUDITED. Do not use in production.
+/// APIs will change.
+///
+/// Linear `WipeGuard` and `zeroize_*` helpers.
+/// Constant-time primitives live in `std/crypto/ct.blood`.
+namespace tls
+
+/// Overwrites `b` with zeros using a volatile memset (`std.mem.volatile_zero`) that LLVM cannot
+/// eliminate as a dead store.
+priv fn zeroize_bytes(mut b: [u8]) {
+    std.mem.volatile_zero(mut b)
+}
+
+/// `zeroize_bytes` for a growable buffer, which is left empty with its block kept.
+/// Wipes the full backing capacity (`0..b.cap()`), not just `0..b.len`, so bytes hidden or
+/// shifted by `Bytes.consume`, `truncate`, or `clear` cannot linger in `len..cap`.
+priv fn zeroize_buffer(mut b: std.bytes.Bytes) {
+    b.zeroize()
+}
+
+/// Linear token embedded in secret-bearing structs so the compiler rejects both implicit
+/// copies and silent drops without calling the owner's `wipe` routine.
+pub linear struct WipeGuard { priv armed: u8 }
+
+pub fn WipeGuard.new() -> WipeGuard { WipeGuard { armed: 1 } }
+
+priv fn WipeGuard.disarm(move g: WipeGuard) { let WipeGuard { armed: _ } = g }
+
+/// Internal/harness-only: disarms a linear `WipeGuard` without zeroizing its owning struct.
+/// External callers must call the owner's `wipe` method instead.
+@inline(always)
+pub fn tls.internal.disarm_wipe_guard(move g: WipeGuard) { g.disarm() }

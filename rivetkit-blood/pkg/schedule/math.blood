@@ -1,0 +1,144 @@
+/// Saturating integer nanosecond arithmetic, wide rational scaling, deterministic inclusive
+/// sampling, and the `u64` Fibonacci table (`F(1)..=F(93)`). Zero floats, zero heap allocation,
+/// and zero capabilities.
+namespace schedule
+
+/// Nanoseconds per millisecond (`1_000_000`).
+pub const MS: u64 = 1_000_000
+/// Nanoseconds per second (`1_000_000_000`).
+pub const SEC: u64 = 1_000_000_000
+/// Nanoseconds per minute (`60_000_000_000`).
+pub const MIN: u64 = 60_000_000_000
+/// Nanoseconds per hour (`3_600_000_000_000`).
+pub const HOUR: u64 = 3_600_000_000_000
+
+/// Basis-point denominator representing `1.0x` (`10_000` bps = 100%).
+pub const BPS_SCALE: u64 = 10_000
+/// Maximum basis-point multiplier accepted by `Jitter.Range` (`20_000` bps = 200%).
+pub const MAX_JITTER_BPS: u16 = 20_000
+
+/// Converts `n` milliseconds to nanoseconds, saturating at `std.u64.MAX`.
+@inline
+@budget(max_heap_allocs: 0)
+pub fn ms(n: u64) -> u64 { std.u64.saturating_mul(n, MS) }
+
+/// Converts `n` seconds to nanoseconds, saturating at `std.u64.MAX`.
+@inline
+@budget(max_heap_allocs: 0)
+pub fn secs(n: u64) -> u64 { std.u64.saturating_mul(n, SEC) }
+
+/// Converts `n` minutes to nanoseconds, saturating at `std.u64.MAX`.
+@inline
+@budget(max_heap_allocs: 0)
+pub fn mins(n: u64) -> u64 { std.u64.saturating_mul(n, MIN) }
+
+/// Converts `n` hours to nanoseconds, saturating at `std.u64.MAX`.
+@inline
+@budget(max_heap_allocs: 0)
+pub fn hours(n: u64) -> u64 { std.u64.saturating_mul(n, HOUR) }
+
+/// `base << shift`, saturating at `std.u64.MAX` when `shift >= 64` or the shifted value overflows.
+@inline
+@budget(max_heap_allocs: 0)
+pub fn sat_shl_u64(base: u64, shift: u64) -> u64 {
+    if base == 0 {
+        0
+    } else if shift >= 64 || base > (std.u64.MAX >> shift) {
+        std.u64.MAX
+    } else {
+        base << shift
+    }
+}
+
+@cold
+priv fn mul_div_sat_wide_slow(hi: u64, lo: u64, den: u64) -> u64 requires den > 0 {
+    let rem: u64 = hi
+    let q: u64 = 0
+    for i: u64 in 0..64 {
+        let top: u64 = rem >> 63
+        let bit: u64 = (lo >> (63 - i)) & 1
+        let shifted: u64 = (rem << 1) | bit
+        if top != 0 || shifted >= den {
+            rem = shifted.wrapping_sub(den)
+            q = (q << 1) | 1
+        } else {
+            rem = shifted
+            q = q << 1
+        }
+    }
+    q
+}
+
+/// Exact `floor((a * num) / den)` via `std.u64.mul_wide`, saturating at `std.u64.MAX`.
+@inline(always)
+priv fn mul_div_sat_u64(a: u64, num: u64, den: u64) -> u64 requires den > 0 {
+    let w: std.u64.Wide = a.mul_wide(num)
+    if w.hi >= den {
+        return std.u64.MAX
+    }
+    if w.hi == 0 {
+        return w.lo / den
+    }
+    if den <= 0x1_0000_0000u64 {
+        let d1: u64 = (w.hi << 32) | (w.lo >> 32)
+        let q1: u64 = d1 / den
+        let d0: u64 = ((d1 - q1 * den) << 32) | (w.lo & 0xffff_ffffu64)
+        return (q1 << 32) | (d0 / den)
+    }
+    mul_div_sat_wide_slow(w.hi, w.lo, den)
+}
+
+/// Maps `word` linearly onto the closed interval `[lo, hi]` (`0` -> `lo`, `std.u64.MAX` -> `hi`).
+/// Returns `lo` when `lo >= hi`. Never overflows or loops.
+@inline
+@budget(max_heap_allocs: 0)
+pub fn sample_inclusive(lo: u64, hi: u64, word: u64) -> u64 {
+    if lo >= hi {
+        return lo
+    }
+    let span: u64 = hi - lo
+    if span == std.u64.MAX {
+        return word
+    }
+    lo + (span + 1).mul_hi(word)
+}
+
+/// `F(1)..=F(93)`, the complete prefix of Fibonacci numbers that fit in `u64`.
+priv const FIB: [u64; 93] = [
+    1, 1, 2, 3,
+    5, 8, 13, 21,
+    34, 55, 89, 144,
+    233, 377, 610, 987,
+    1597, 2584, 4181, 6765,
+    10946, 17711, 28657, 46368,
+    75025, 121393, 196418, 317811,
+    514229, 832040, 1346269, 2178309,
+    3524578, 5702887, 9227465, 14930352,
+    24157817, 39088169, 63245986, 102334155,
+    165580141, 267914296, 433494437, 701408733,
+    1134903170, 1836311903, 2971215073, 4807526976,
+    7778742049, 12586269025, 20365011074, 32951280099,
+    53316291173, 86267571272, 139583862445, 225851433717,
+    365435296162, 591286729879, 956722026041, 1548008755920,
+    2504730781961, 4052739537881, 6557470319842, 10610209857723,
+    17167680177565, 27777890035288, 44945570212853, 72723460248141,
+    117669030460994, 190392490709135, 308061521170129, 498454011879264,
+    806515533049393, 1304969544928657, 2111485077978050, 3416454622906707,
+    5527939700884757, 8944394323791464, 14472334024676221, 23416728348467685,
+    37889062373143906, 61305790721611591, 99194853094755497, 160500643816367088,
+    259695496911122585, 420196140727489673, 679891637638612258, 1100087778366101931,
+    1779979416004714189, 2880067194370816120, 4660046610375530309, 7540113804746346429,
+    12200160415121876738
+]
+
+/// `one_ns * F(step + 1)`, returning `0` when `one_ns == 0` and saturating at `std.u64.MAX`.
+@inline(always)
+priv fn eval_fibonacci(one_ns: u64, step: u64) -> u64 {
+    if one_ns == 0 {
+        0
+    } else if step >= 93 {
+        std.u64.MAX
+    } else {
+        std.u64.saturating_mul(one_ns, FIB[step])
+    }
+}

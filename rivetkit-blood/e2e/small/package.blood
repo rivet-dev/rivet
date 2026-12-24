@@ -1,0 +1,8 @@
+Package {
+    name: "e2e-small"
+    entry: "e2e.small.main"
+    deps: [
+        Dep { name: "rivet", allow_ffi: true, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "e2e", allow_ffi: true, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
+}

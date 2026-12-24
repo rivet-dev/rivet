@@ -1,0 +1,7 @@
+/// The program: it hosts the orders.
+namespace order
+
+pub fn main() -> u8 {
+    // Register the actors, then connect this process to Rivet and serve them.
+    provide { rivet.Live, OrderLive, OrderActor.Host(config()) } { rivet.serve() }
+}

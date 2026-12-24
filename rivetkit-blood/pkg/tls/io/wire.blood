@@ -1,0 +1,165 @@
+/// EARLY PRE-ALPHA and UNAUDITED. Do not use in production.
+/// APIs will change.
+///
+/// Buffered non-blocking socket I/O shared by handshakes and established streams. The descriptor
+/// stays owned by [[Wire]] until [[Wire.close]]; readiness users borrow it without dismantling it.
+namespace tls.io;
+
+@derive(Eq, Show)
+pub enum Flow { Moved { n: u64 }, Blocked, Ended, Failed { error: tls.Error } }
+
+@derive(Eq, Show)
+pub enum Flush { Done, Pending, Failed { error: tls.Error } }
+
+/// Minimum consumed transmit prefix before [[wire_compact_tx]] shifts remaining unsent bytes down
+/// to offset zero on backpressure. Pairing this floor with `tx_at >= rem` keeps compaction amortized
+/// O(1) per byte sent while bounding `tx` even when pipelined writes never drain to zero.
+priv const WIRE_TX_COMPACT_MIN: u64 = 16384
+
+pub struct Wire {
+    priv fd: std.os.Fd,
+    priv rx: std.bytes.Bytes,
+    priv tx: std.bytes.Bytes,
+    priv sent: u64,
+    priv tx_at: u64,
+}
+
+pub fn Wire.new(move fd: std.os.Fd) -> Wire {
+    Wire { fd, rx: std.bytes.Bytes.new(), tx: std.bytes.Bytes.new(), sent: 0, tx_at: 0 }
+}
+
+/// Borrows the socket for a poller. The [[Wire]] owner remains responsible for closing it.
+pub fn Wire.borrow(w: Wire) -> std.os.BorrowedFd from { w } { w.fd.borrow() }
+
+/// True while the transmit buffer holds unsent bytes.
+pub fn Wire.wants_write(w: Wire) -> bool { w.tx_at < w.tx.len() }
+
+/// Number of unsent bytes remaining in the transmit buffer.
+pub fn Wire.pending_write(w: Wire) -> u64 { if w.tx_at < w.tx.len() { w.tx.len() - w.tx_at } else { 0 } }
+
+/// Cumulative bytes written since the last full drain (may exceed `tx.len()` after compaction).
+pub fn Wire.sent_bytes(w: Wire) -> u64 { w.sent }
+
+/// Number of unread bytes currently buffered in the receive buffer.
+pub fn Wire.buffered_read(w: Wire) -> u64 { w.rx.len() }
+
+/// Appends `bytes` to the transmit buffer without disturbing an in-progress partial send.
+pub fn Wire.queue_write(mut w: Wire, bytes: [u8]) { w.tx.push_bytes(bytes) }
+
+/// Appends `bytes` to the receive buffer ahead of parsing or handshake stepping.
+pub fn Wire.queue_read(mut w: Wire, bytes: [u8]) { w.rx.push_bytes(bytes) }
+
+/// Appends all buffered receive bytes into `dst` and clears the receive buffer.
+pub fn Wire.take_read(mut w: Wire, mut dst: std.bytes.Bytes) {
+    dst.push_bytes(w.rx.view_of())
+    w.rx.clear()
+}
+
+/// Discards all buffered receive bytes.
+pub fn Wire.clear_read(mut w: Wire) { w.rx.clear() }
+
+/// Steps a sans-I/O client handshake directly against this wire's receive and transmit buffers.
+pub fn Wire.step_client_handshake(mut w: Wire, move hs: tls.TlsHandshake) -> tls.Progress fails { tls.Error } {
+    hs.step(mut w.rx, mut w.tx)?
+}
+
+/// Reports bytes immediately readable from the underlying socket.
+pub fn Wire.readable(w: Wire) -> u64 needs { std.sys.Net } fails { std.sys.IoError } {
+    std.sys.Net.readable(w.fd)?
+}
+
+/// Performs a bare TCP write-side FIN without sending a TLS `close_notify` alert; calling it on a
+/// TLS-wrapped socket yields truncation on the peer. Use [[Stream.shutdown_write]] for a clean TLS
+/// close.
+pub fn Wire.half_close(w: Wire) needs { std.sys.Net } fails { std.sys.IoError } {
+    std.sys.Net.shutdown_write(w.fd)?
+}
+
+priv fn wire_would_block(err: std.sys.IoError) -> bool {
+    err.kind is .WouldBlock
+}
+
+/// Drops the already-sent prefix `w.tx[0..w.tx_at]` once it reaches both `WIRE_TX_COMPACT_MIN` and
+/// at least half of `w.tx`, leaving `w.sent` (cumulative bytes written since the last full drain)
+/// untouched so callers observing [[Wire.sent_bytes]] still see progress and partial-write state.
+priv fn wire_compact_tx(mut w: Wire) {
+    let len = w.tx.len()
+    if w.tx_at < len {
+        let rem = len - w.tx_at
+        if w.tx_at >= WIRE_TX_COMPACT_MIN && w.tx_at >= rem {
+            w.tx.consume(w.tx_at)
+            w.tx_at = 0
+        }
+    }
+}
+
+priv fn wire_drain(mut w: Wire) -> bool needs { std.sys.Net } fails { tls.Error } {
+    while w.wants_write() {
+        let n = try { std.sys.Net.send_from(w.fd, w.tx, w.tx_at)? } catch {
+            fault => {
+                if wire_would_block(fault) {
+                    wire_compact_tx(mut w)
+                    return false
+                }
+                fail tls.Error.Io { fault }
+            }
+        }
+        // Like std.os.send_all, treat zero progress on nonempty input as a broken pipe.
+        if n == 0 { fail tls.Error.Io { fault: std.sys.io(.BrokenPipe, "TLS socket write") } }
+        w.tx_at += n
+        w.sent += n
+    }
+    if w.tx_at > 0 || w.sent > 0 {
+        w.tx.clear()
+        w.tx_at = 0
+        w.sent = 0
+    }
+    true
+}
+
+/// Drains queued bytes, preserving the socket error. False means wait for writable readiness.
+pub fn Wire.drain(mut w: Wire) -> Result<bool, tls.Error> needs { std.sys.Net } {
+    try wire_drain(mut w)
+}
+
+pub fn Wire.flush(mut w: Wire) -> Flush needs { std.sys.Net } {
+    match w.drain() {
+        .Ok(done) => if done { Flush.Done } else { Flush.Pending },
+        .Err(error) => Flush.Failed { error },
+    }
+}
+
+/// A complete record or an invalid header can already be handled by TLS.
+pub fn Wire.needs_recv(w: Wire) -> bool {
+    if w.rx.len() == 0 { return true }
+    let frame: Result<tls.Frame, tls.RuleBroken> = try {
+        Result.Ok(tls.record_frame(w.rx.view_of())?)
+    } catch {
+        err => Result.Err(err)
+    }
+    frame is .Ok(tls.Frame.Partial)
+}
+
+/// Read ciphertext once. TLS decides whether TCP EOF follows a close_notify.
+pub fn Wire.receive(mut w: Wire) -> Flow needs { std.sys.Net } {
+    let n = try { std.sys.Net.recv_upto(w.fd, mut w.rx, tls.RECORD_HEADER_LEN + tls.RECORD_MAX_CIPHER)? } catch {
+        fault => {
+            if wire_would_block(fault) { return Flow.Blocked }
+            return Flow.Failed(tls.Error.Io { fault })
+        }
+    }
+    if n == 0 { Flow.Ended } else { Flow.Moved { n } }
+}
+
+/// Zeroizes buffered bytes and releases ownership of the underlying socket without closing it.
+pub fn Wire.into_fd(move w: Wire) -> std.os.Fd {
+    let Wire { fd, rx, tx, sent: _, tx_at: _ } = move w
+    rx.zeroize()
+    tx.zeroize()
+    fd
+}
+
+pub fn Wire.close(move w: Wire) needs { std.sys.Net } {
+    let fd = w.into_fd()
+    std.sys.Net.close(move fd) ?? ()
+}

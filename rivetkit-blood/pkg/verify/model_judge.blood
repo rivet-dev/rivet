@@ -1,0 +1,261 @@
+/// `ModelJudge`: internal tape-backed `verify.Judge` driving a pure `verify.Model<S, A> + verify.Named<A>`.
+namespace verify
+
+/// Standard internal `Judge` running any pure `Model<S, A> + Named<A>` over `Trial`, backing
+/// `Spec.campaign`, `Spec.try_campaign`, and `Spec.sweep` so random runs produce shrinkable `bt1_`
+/// tokens that `Spec.replay_trace` decodes and prints step for step.
+priv struct ModelJudge<M, S, A> {
+    priv suite: str,
+    priv m: M,
+    priv s: Option<S>,
+    priv a: Option<A>,
+}
+
+priv fn model_judge_of<M, S, A>(suite: str, move m: M) -> ModelJudge<M, S, A> {
+    // Helper borrows `suite`; `ModelJudge` owns its suite name.
+    ModelJudge<M, S, A> { suite: suite.clone(), m, s: Option.None, a: Option.None }
+}
+
+priv enum ModelWalkEnd {
+    InitNone,
+    InitBroken { bug: FailureId },
+    StepBroken { step: u64, executed: u64, bug: FailureId },
+    StepRefused { step: u64, action_tag: str },
+    Drift,
+    Passed { executed: u64, deadlocked: bool = false },
+}
+
+priv enum ModelWalkEv<S> {
+    Root { state: S },
+    Stop { step: u64 },
+    Step { executed: u64, from: S, act: str, next: S },
+    Refused { step: u64, from: S, act: str },
+}
+
+priv fn model_failure_id(suite: str, move kind: FailureKind) -> FailureId {
+    FailureId.in_suite(suite, "model", move kind)
+}
+
+/// Single authoritative `ModelJudge` tape-walk protocol shared by `ModelJudge.run`, `Spec.walk`,
+/// and `Spec.replay_trace` so execution, walk verdicts, and trace formatting cannot drift.
+priv fn walk_model_judge<M: Model<S, A> + Named<A>, S: Clone, A: Clone>(
+    m: M,
+    suite: str,
+    mut tr: Trial,
+    stop_on_drift: bool,
+    emit_events: bool,
+    on_ev: |ModelWalkEv<S>| -> (),
+) -> ModelWalkEnd {
+    let inits: Vec<S> = []
+    Model.init(m, mut inits)
+    if inits.len() == 0 {
+        return ModelWalkEnd.InitNone
+    }
+    let root_idx: u64 = if inits.len() == 1 {
+        0
+    } else if trial_draw_limit_hit(mut tr) {
+        return ModelWalkEnd.Drift
+    } else {
+        tr.pick(inits.len())
+    }
+    if stop_on_drift && trial_has_drift(tr) {
+        return ModelWalkEnd.Drift
+    }
+    let cur: S = try { inits.swap_remove(root_idx)? } catch {
+        std.NotFound {} => return ModelWalkEnd.InitNone,
+    }
+    if emit_events { on_ev(ModelWalkEv.Root { state: cur.clone() }) }
+    let broken: Vec<FailureId> = []
+    Model.check(m, cur, mut broken)
+    if broken.len() > 0 {
+        return ModelWalkEnd.InitBroken { bug: stamp(broken[0], suite) }
+    }
+    let acts: Vec<A> = []
+    let executed: u64 = 0
+    let deadlocked: bool = false
+    for step in 0..tr.planned() {
+        acts.clear()
+        Model.actions(m, cur, mut acts)
+        if acts.len() == 0 {
+            deadlocked = true
+            if emit_events { on_ev(ModelWalkEv.Stop { step }) }
+            break
+        }
+        if trial_draw_limit_hit(mut tr) {
+            return ModelWalkEnd.Drift
+        }
+        let start: u64 = tr.cursor()
+        let pick_idx: u64 = tr.pick(acts.len())
+        if stop_on_drift && trial_has_drift(tr) {
+            return ModelWalkEnd.Drift
+        }
+        let action_tag: str = Named.action_name(m, acts[pick_idx])
+        match (Model.step(m, cur, acts[pick_idx])) {
+            .Some(next) => {
+                // A frame marks the draws this step spent, so shrinking can delete it whole.
+                tr.record_span(start, tr.cursor(), action_tag)
+                executed += 1
+                if emit_events { on_ev(ModelWalkEv.Step { executed, from: cur.clone(), act: action_tag, next: next.clone() }) }
+                cur = next
+                broken.clear()
+                Model.check(m, cur, mut broken)
+                if broken.len() > 0 {
+                    return ModelWalkEnd.StepBroken { step, executed, bug: stamp(broken[0], suite) }
+                }
+            },
+            .None => {
+                // `actions` offered a step its own `step` refuses: keep the frame covering its draws
+                // so the shrinker's tail truncation cannot drop the failing pick.
+                tr.record_span(start, tr.cursor(), action_tag)
+                if emit_events { on_ev(ModelWalkEv.Refused { step, from: cur.clone(), act: action_tag.clone() }) }
+                return ModelWalkEnd.StepRefused { step, action_tag }
+            },
+        }
+    }
+    ModelWalkEnd.Passed { executed, deadlocked }
+}
+
+/// Single failure-classification helper shared by `ModelJudge.run` and `Spec.walk` so failure
+/// messages and `FailureKind`s stay identical across both drivers.
+priv fn model_walk_check(suite: str, move end: ModelWalkEnd) -> Check {
+    match end {
+        ModelWalkEnd.InitNone => Check.Fail {
+            op: "model",
+            kind: FailureKind.InitNone,
+            detail: "${suite}: Model.init produced no initial state, so no trial could start",
+        },
+        ModelWalkEnd.InitBroken { bug } => {
+            let detail: str = "${suite} breaks ${bug.op} ${bug.kind.text()} at initial state"
+            Check.Fail { op: bug.op, kind: bug.kind, detail }
+        },
+        ModelWalkEnd.StepBroken { executed, bug, .. } => {
+            let detail: str = "${suite} breaks ${bug.op} ${bug.kind.text()} after ${executed} steps"
+            Check.Fail { op: bug.op, kind: bug.kind, detail }
+        },
+        ModelWalkEnd.StepRefused { step, action_tag } => Check.Fail {
+            op: "model",
+            kind: FailureKind.StepNone,
+            detail: "${suite}: Model.actions offered ${action_tag} at step ${step + 1} and Model.step refused it",
+        },
+        ModelWalkEnd.Drift => Check.Reject,
+        ModelWalkEnd.Passed { .. } => Check.Pass,
+    }
+}
+
+/// Deterministic 64-bit identity tag for one `Spec.walk` failure so shrinking locks onto the
+/// exact `(domain, suite, op, kind)` bug rather than step count or formatting detail.
+/// Length-prefixing each component prevents delimiter/boundary collisions, and `domain`
+/// (`"bug"` vs `"internal"`) separates real model failures from `TAPE_MISSING_DETAIL`.
+priv fn walk_failure_tag(domain: str, suite: str, op: str, kind: str) -> u64 {
+    std.hash.fnv1a("${domain.len()}:${domain}\x1f${suite.len()}:${suite}\x1f${op.len()}:${op}\x1f${kind.len()}:${kind}")
+}
+
+/// `WalkResult` for `Spec.walk` from a completed walk: `Pass` for a clean walk (or a deadlock
+/// when `check_deadlock` is false), `Reject` for a drifted walk, or `Fail` with the deterministic
+/// tag and plain sentence for a broken walk (including a deadlock when `check_deadlock` is true,
+/// delegated to `model_walk_check` for every other failure).
+priv fn model_walk_failure(suite: str, move end: ModelWalkEnd, check_deadlock: bool) -> WalkResult {
+    match end {
+        ModelWalkEnd.Passed { executed, deadlocked } => {
+            if check_deadlock && deadlocked {
+                WalkResult.Fail {
+                    tag: walk_failure_tag("bug", suite, "model", FailureKind.Deadlock.text()),
+                    detail: "${suite} deadlocked after ${executed} steps",
+                }
+            } else {
+                WalkResult.Pass
+            }
+        },
+        ModelWalkEnd.Drift => WalkResult.Reject,
+        other => match model_walk_check(suite, move other) {
+            Check.Fail { op, kind, detail } => WalkResult.Fail {
+                tag: walk_failure_tag("bug", suite, op, kind.text()),
+                detail,
+            },
+            Check.Pass => WalkResult.Pass,
+            Check.Reject => WalkResult.Reject,
+        },
+    }
+}
+
+/// Outcome of one `std.Gen`-driven `Spec.walk` check: `Pass` for a clean walk, `Reject` when a
+/// pre-rejected, drifted, or draw-limited tape stopped the walk, and `Fail` with the deterministic
+/// tag and plain detail sentence for a real model failure.
+priv enum WalkResult {
+    Pass,
+    Reject,
+    Fail { tag: u64, detail: str },
+}
+
+/// Drives one `std.Gen` tape through the model walk: resolves the suite name from `options.name`
+/// (defaulting to `"walk"`), draws the planned step count at the current tape cursor, walks with
+/// `stop_on_drift`, rejects a pre-rejected, pre-drifted, or draw-limited tape before drawing,
+/// rejects on drift or draw-limit before classifying any failure, and returns `WalkResult.Fail`
+/// only for a real failure.
+priv fn walk_spec_result<M: Model<S, A> + Named<A>, S: std.Clone, A: std.Clone>(
+    m: M,
+    options: WalkOptions,
+) -> WalkResult needs { std.Gen } {
+    let suite: str = resolve_trial_suite(options.name, "walk")
+    let (tape, tok): (std.Tape, u64) = std.Gen.take_tape()
+    if tape.rejected {
+        std.Gen.put_tape(move tape, tok)
+        return WalkResult.Reject
+    }
+    if tape.draw_limit_triggered || (tape.bad is .Some(_)) || tape.draw_limit_hit() {
+        tape.reject()
+        std.Gen.put_tape(move tape, tok)
+        return WalkResult.Reject
+    }
+    let len_slot: u64 = tape.at
+    let planned: u64 = tape.uint_span(0u64, options.max_steps)
+    if tape.bad is .Some(_) {
+        tape.reject()
+        std.Gen.put_tape(move tape, tok)
+        return WalkResult.Reject
+    }
+    let tr: Trial = trial_from_tape(move tape, planned, len_slot)
+    let end: ModelWalkEnd = walk_model_judge<M, S, A>(m, suite, mut tr, true, false, |_ev: ModelWalkEv<S>| {})
+    let drifted: bool = tr.draw_limit_triggered || trial_has_drift(tr)
+    let tape_err: bool = tr.tape_error
+    let tape_out: std.Tape = match trial_take_opt(mut tr) {
+        .Some(t) => t,
+        .None => {
+            let dummy: std.Tape = std.Tape.replaying_strict([])
+            std.Gen.put_tape(move dummy, tok)
+            return WalkResult.Fail {
+                tag: walk_failure_tag("internal", suite, "model", "tape.missing"),
+                detail: "${suite}: ${TAPE_MISSING_DETAIL}",
+            }
+        },
+    }
+    if tape_err {
+        std.Gen.put_tape(move tape_out, tok)
+        return WalkResult.Fail {
+            tag: walk_failure_tag("internal", suite, "model", "tape.missing"),
+            detail: "${suite}: ${TAPE_MISSING_DETAIL}",
+        }
+    }
+    let was_rejected: bool = tape_out.rejected
+    let out_drifted: bool = drifted || tape_out.draw_limit_triggered || (tape_out.bad is .Some(_)) || (end is ModelWalkEnd.Drift)
+    if was_rejected || out_drifted {
+        if !was_rejected { tape_out.reject() }
+        std.Gen.put_tape(move tape_out, tok)
+        return WalkResult.Reject
+    }
+    std.Gen.put_tape(move tape_out, tok)
+    model_walk_failure(suite, move end, options.deadlock)
+}
+
+impl<M: Model<S, A> + Named<A>, S: Clone, A: Clone> Judge for ModelJudge<M, S, A> {
+    fn run(j: Self, mut tr: Trial) -> Check {
+        trial_set_protocol(mut tr, TapeProtocol.ModelJudge)
+        let end: ModelWalkEnd = walk_model_judge<M, S, A>(j.m, j.suite, mut tr, false, false, |_ev: ModelWalkEv<S>| {})
+        if end is ModelWalkEnd.Drift { return Check.Reject }
+        if end is ModelWalkEnd.Passed { .. } {
+            if trial_has_drift(tr) { return Check.Reject }
+            return Check.Pass
+        }
+        model_walk_check(j.suite, move end)
+    }
+}

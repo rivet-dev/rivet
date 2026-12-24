@@ -1,0 +1,133 @@
+/// The chat room's implementation: one actor and one SQLite database per room.
+namespace chat_room
+
+// --- Actor Implementation ---
+
+pub layer ChatRoomLive: ChatRoom
+    needs {
+        rivet.Sql, rivet.Events, rivet.Connections, rivet.Schedule, rivet.Actors, std.sys.Clock,
+    }
+{
+    fn join(input: Join) -> Joined fails { rivet.Error } {
+        if is_member(input.name)? { return Joined { member_count: member_count()? } }
+
+        // Save to this room's own SQLite database: https://rivet.dev/docs/actors/sqlite
+        let now = rivet.now_ms()
+        rivet.sql"INSERT OR IGNORE INTO members VALUES (${input.name}, $now)".exec()?
+        let member_count = member_count()?
+
+        // Send a realtime event to all connected clients: https://rivet.dev/docs/actors/events
+        rivet.Events.broadcast(MemberJoined { name: input.name.clone(), member_count })?
+
+        // Run `welcome` in 5 seconds, even across restarts: https://rivet.dev/docs/actors/schedule
+        let _ = ChatRoom.after(5_000).welcome(Welcome { name: input.name.clone() })?
+
+        Joined { member_count }
+    }
+
+    fn send_message(input: SendMessage) -> Message
+        fails { NotAMember, EmptyMessage, rivet.Error }
+    {
+        if !is_member(input.sender)? { fail NotAMember { name: input.sender.clone() } }
+        if input.text.trim().is_empty() { fail EmptyMessage {} }
+
+        // Call another actor by key. The moderator reviews the message, and may refuse it.
+        moderator.Moderator.at("main").review(moderator.Review { text: input.text.clone() })?
+
+        post(input.sender, input.text)?
+    }
+
+    fn get_history() -> Vec<Message> fails { rivet.Error } {
+        rivet.sql"SELECT id, sender, text, created_at FROM messages ORDER BY id".all()?
+    }
+
+    fn leave(input: Leave) fails { NotAMember, rivet.Error } {
+        if !is_member(input.name)? { fail NotAMember { name: input.name.clone() } }
+
+        rivet.sql"DELETE FROM members WHERE name = ${input.name}".exec()?
+        let member_count = member_count()?
+
+        rivet.Events.broadcast(MemberLeft { name: input.name.clone(), member_count })?
+    }
+
+    /// Scheduled by `join`. It wakes the room if the room slept.
+    fn welcome(input: Welcome) -> Message fails { rivet.Error } {
+        post("Room", "Welcome, ${input.name}!")?
+    }
+
+    fn get_online() -> Presence fails { rivet.Error } { online()? }
+
+    fn authorize(visitor: Option<Visitor>) fails { ReservedName, rivet.Error } {
+        // The room signs its own messages with this name.
+        if visitor is .Some(one) && std.text.lower(one.name) == "room" {
+            fail ReservedName { name: one.name.clone() }
+        }
+    }
+
+    fn presence_changed() fails { rivet.Error } { rivet.Events.broadcast(online()?)? }
+}
+
+// --- Settings ---
+
+pub fn config() -> rivet.Config {
+    rivet.Config {
+        // Sleeps when idle, wakes on the next call: https://rivet.dev/docs/actors/lifecycle
+        sleep_after_ms: 3_000
+        // These statements run each time a room starts.
+        migrations: [
+            rivet.sql"""
+            CREATE TABLE IF NOT EXISTS members (
+                name TEXT PRIMARY KEY,
+                joined_at INTEGER NOT NULL
+            )
+            """,
+            rivet.sql"""
+            CREATE TABLE IF NOT EXISTS messages (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                sender TEXT NOT NULL,
+                text TEXT NOT NULL,
+                created_at INTEGER NOT NULL
+            )
+            """,
+        ]
+    }
+}
+
+// --- Helpers ---
+
+priv fn post(sender: str, text: str) -> Message
+    needs { rivet.Sql, rivet.Events, std.sys.Clock }
+    fails { rivet.Error }
+{
+    let now = rivet.now_ms()
+    let message: Message = rivet.sql"""
+        INSERT INTO messages (sender, text, created_at) VALUES ($sender, $text, $now)
+        RETURNING id, sender, text, created_at
+        """.one()?
+    rivet.Events.broadcast(message)?
+    message
+}
+
+priv fn online() -> Presence needs { rivet.Connections } fails { rivet.Error } {
+    // What each connected client sent when it connected: https://rivet.dev/docs/actors/connections
+    let visitors: Vec<Visitor> = rivet.Connections.params()?
+
+    let online: Vec<str> = []
+    for visitor in visitors {
+        if !online.contains(visitor.name) { online.push(visitor.name.clone()) }
+    }
+    Presence { online }
+}
+
+@derive(std.Json)
+priv struct Count { n: u64 }
+
+priv fn is_member(name: str) -> bool needs { rivet.Sql } fails { rivet.Error } {
+    let found: Count = rivet.sql"SELECT COUNT(*) AS n FROM members WHERE name = $name".one()?
+    found.n > 0
+}
+
+priv fn member_count() -> u64 needs { rivet.Sql } fails { rivet.Error } {
+    let members: Count = rivet.sql"SELECT COUNT(*) AS n FROM members".one()?
+    members.n
+}

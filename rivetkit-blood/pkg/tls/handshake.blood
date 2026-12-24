@@ -1,0 +1,804 @@
+/// EARLY PRE-ALPHA and UNAUDITED. Do not use in production.
+/// APIs will change.
+///
+/// The TLS 1.3 client (RFC 8446 §4), sans-I/O: `TlsHandshake.step` takes the bytes that arrived
+/// and appends the bytes to send, and `Session` protects application data once a handshake
+/// has finished. Nothing here reads a socket, a clock or a random source: the caller passes
+/// `now` and a `seed`, so a recorded exchange replays byte for byte.
+/// Tests: handshake_tests.blood (RFC 8448 §3 key schedule; recorded exchanges with OpenSSL).
+namespace tls
+
+/// What a handshake was asked for.
+priv struct HelloPlan {
+    priv cfg: ClientConfig
+    /// Every random byte this handshake uses is `seed_bytes(seed, ..)`.
+    priv seed: [u8; 32]
+    priv now: std.time.Timestamp
+}
+
+/// A ClientHello that is out and unanswered.
+priv struct HelloSent {
+    priv plan: HelloPlan
+    /// The group the hello carries its one share for.
+    priv group: Group
+    /// The transcript so far as bytes, since ServerHello picks its hash: the ClientHello, or
+    /// after a HelloRetryRequest the synthetic `message_hash` message (§4.4.1), the request and
+    /// the second ClientHello.
+    priv transcript: std.bytes.Bytes
+    /// The suite a HelloRetryRequest chose, which ServerHello must repeat (§4.1.4). `Some` also
+    /// means a second request is refused.
+    priv retry: Option<CipherSuite>
+    /// Unprotected handshake content that is not yet a whole message.
+    priv inbox: std.bytes.Bytes
+    /// Whether the dummy change_cipher_spec has gone out (§D.4): once, before the client's
+    /// second flight, which is its second ClientHello or else its Finished.
+    priv ccs_sent: bool
+    /// Records dropped in a row with no effect; see `HS_MAX_IDLE`.
+    priv idle: u8
+}
+
+/// The protected part of a handshake: suite and keys fixed, the server's flight arriving. It
+/// keeps what the plan asked for but not its seed, whose last use was the (EC)DHE secret.
+priv struct Flight {
+    priv cfg: ClientConfig
+    /// The time certificates are judged at.
+    priv now: std.time.Timestamp
+    priv suite: CipherSuite
+    priv group: Group
+    /// Transcript-Hash over every handshake message so far (§4.4.1).
+    priv transcript: Sha2
+    /// The key schedule, at the Handshake Secret.
+    priv schedule: KeySchedule
+    /// client_handshake_traffic_secret and server_handshake_traffic_secret (§7.1), in the first
+    /// `suite.hash().len()` bytes: each side's Finished key comes from its own (§4.4.4).
+    priv client_secret: [u8; 48]
+    priv server_secret: [u8; 48]
+    /// The server's handshake keys, which open its flight, and the client's, which seal Finished.
+    priv read: HalfConn
+    priv write: HalfConn
+    /// Protected handshake content that is not yet a whole message.
+    priv inbox: std.bytes.Bytes
+    /// Index into `cfg.alpn` for the ALPN protocol EncryptedExtensions chose.
+    priv alpn: Option<u64>
+    /// Whether the server sent a CertificateRequest (§4.3.2), answered with an empty Certificate
+    /// (§4.4.2): this client has no certificate, and handshake requests carry an empty context.
+    priv cert_request: bool
+    priv ccs_sent: bool
+    priv idle: u8
+}
+
+/// The verified leaf that CertificateVerify is checked under.
+priv struct Leaf {
+    /// Copied public-key bytes referenced by `key` (not the full X.509 certificate DER).
+    priv key_buf: Vec<u8>
+    /// The leaf's key as ranges of `key_buf` while `scheme` is `None` (unused once `Finished`).
+    priv key: PublicKey
+    priv not_after: i64
+    priv chain_len: u8
+    /// The scheme CertificateVerify verified under, once it has.
+    priv scheme: Option<SigScheme>
+}
+
+/// An established connection's keys, and what is left of its parsing.
+@derive(Eq, Copy)
+priv enum ConnectionRole { Client, Server }
+
+/// The trailing 16-byte AEAD tag of the last `KeyUpdate(update_not_requested)` answer this
+/// session appended to `tx`, and the `tx` length it ended at. The tag is already transmitted on
+/// the wire, not secret.
+@derive(Copy, Eq)
+priv struct KeyUpdateTail { priv len: u64, priv tag: [u8; 16] }
+
+priv struct TrafficState {
+    priv suite: CipherSuite
+    priv role: ConnectionRole
+    priv read: HalfConn
+    priv write: HalfConn
+    /// server_ and client_application_traffic_secret_N (§7.1), in the first
+    /// `suite.hash().len()` bytes: what a KeyUpdate ratchets (§7.2).
+    priv read_secret: [u8; 48]
+    priv write_secret: [u8; 48]
+    /// Post-handshake content that is not yet a whole message: a NewSessionTicket may span records.
+    priv inbox: std.bytes.Bytes
+    /// Set by the peer's close_notify: nothing it sends afterwards is read.
+    priv peer_closed: bool
+    /// When `tx` ends in a `KeyUpdate(update_not_requested)` this session appended, the byte
+    /// length of `tx` and the answer's final 16-byte AEAD tag. While `.Some(saved)` with
+    /// `0 < tx.len() <= saved.len`, `tx`'s trailing bytes must match `saved.tag` (the final
+    /// `min(tx.len(), 16)` tag bytes when fewer than 16 remain), and a peer's `update_requested`
+    /// ratchets the read key without appending another answer (§4.6.3), so slow-drain backpressure
+    /// cannot grow `tx` without bound. A partial prefix drain tightens `saved.len` to `tx.len()`;
+    /// an empty `tx` (`tx.len() == 0`), external growth (`tx.len() > saved.len`), a replaced `tx`
+    /// whose tail does not match `saved.tag`, or a trailing record appended by this session
+    /// (`.Requested`, `seal`, `seal_pair`, `seal_empty`, or `hs_kill`) clears it.
+    priv key_update_tail: Option<KeyUpdateTail> = .None
+    /// Whether this session already sent `KeyUpdate(update_requested)` because the current read
+    /// key reached `KEY_UPDATE_AFTER` (§5.5). Cleared only when the peer's `KeyUpdate` ratchets
+    /// `read` to the next key epoch, so the request is sent at most once per read key.
+    priv read_key_update_requested: bool = false
+    priv idle: u8
+}
+
+/// At most this many records in a row may pass with nothing to show for them: in a handshake
+/// a server's change_cipher_spec, in a session any record that delivers no application data
+/// (a ticket, a KeyUpdate, `user_canceled`, an empty record). One more is
+/// `Rule.UnexpectedMessage`, so a peer cannot hold a connection busy with nothing.
+priv const HS_MAX_IDLE: u8 = 32
+
+/// HandshakeType (§4): the messages this client writes or reads.
+priv const HS_CLIENT_HELLO: u8 = 1
+priv const HS_SERVER_HELLO: u8 = 2
+priv const HS_NEW_SESSION_TICKET: u8 = 4
+priv const HS_ENCRYPTED_EXTENSIONS: u8 = 8
+priv const HS_CERTIFICATE: u8 = 11
+priv const HS_CERTIFICATE_REQUEST: u8 = 13
+priv const HS_CERTIFICATE_VERIFY: u8 = 15
+priv const HS_FINISHED: u8 = 20
+priv const HS_KEY_UPDATE: u8 = 24
+/// The type of the synthetic message a HelloRetryRequest puts in place of the first ClientHello
+/// (§4.4.1).
+priv const HS_MESSAGE_HASH: u8 = 254
+
+/// legacy_version of both hellos, and legacy_record_version of every record but the first
+/// ClientHello's (§4.1.2, §5.1).
+priv const HS_LEGACY_VERSION: u16 = 0x0303
+/// legacy_record_version of the first ClientHello's record, which is what middleboxes expect (§5.1).
+priv const HS_FIRST_RECORD_VERSION: u16 = 0x0301
+/// TLS 1.3, as supported_versions spells it (§4.2.1).
+priv const HS_TLS13: u16 = 0x0304
+/// ServerHello.random of a HelloRetryRequest (§4.1.3): SHA-256 of "HelloRetryRequest".
+priv const HS_RETRY_RANDOM: [u8; 32] = [
+    0xcf, 0x21, 0xad, 0x74, 0xe5, 0x9a, 0x61, 0x11, 0xbe, 0x1d, 0x8c, 0x02, 0x1e, 0x65, 0xb8, 0x91,
+    0xc2, 0xa2, 0x11, 0x16, 0x7a, 0xbb, 0x8c, 0x5e, 0x07, 0x9e, 0x09, 0xe2, 0xc8, 0xa8, 0x33, 0x9c,
+]
+/// "DOWNGRD": with 0x01 or 0x00 behind it, what a TLS 1.3 server ends ServerHello.random with
+/// when it was talked down to TLS 1.2 or older (§4.1.3).
+priv const HS_DOWNGRADE: [u8; 7] = [0x44, 0x4f, 0x57, 0x4e, 0x47, 0x52, 0x44]
+/// AlertLevel (§6).
+priv const HS_ALERT_WARNING: u8 = 1
+priv const HS_ALERT_FATAL: u8 = 2
+
+/// One extension registry for both roles and post-handshake messages (§4.2).
+@derive(std.Eq, Copy)
+priv enum HsExt { ServerName, SupportedGroups, SignatureAlgorithms, Alpn, Padding, PreSharedKey, EarlyData, SupportedVersions, Cookie, PskModes, KeyShare }
+@derive(Copy)
+priv struct HsExtRow { priv ext: HsExt, priv code: u16 }
+priv const HS_EXTS: [HsExtRow; 11] = [
+    HsExtRow { ext: HsExt.ServerName, code: 0 }, HsExtRow { ext: HsExt.SupportedGroups, code: 10 },
+    HsExtRow { ext: HsExt.SignatureAlgorithms, code: 13 }, HsExtRow { ext: HsExt.Alpn, code: 16 },
+    HsExtRow { ext: HsExt.Padding, code: 21 },
+    HsExtRow { ext: HsExt.PreSharedKey, code: 41 }, HsExtRow { ext: HsExt.EarlyData, code: 42 },
+    HsExtRow { ext: HsExt.SupportedVersions, code: 43 }, HsExtRow { ext: HsExt.Cookie, code: 44 },
+    HsExtRow { ext: HsExt.PskModes, code: 45 }, HsExtRow { ext: HsExt.KeyShare, code: 51 },
+]
+priv fn hs_ext_code(e: HsExt) -> u16 {
+    for r in HS_EXTS { if r.ext == e { break r.code } } else { 0 }
+}
+/// The extension a code stands for, or `None` for one neither role processes.
+priv fn hs_ext(code: u16) -> Option<HsExt> {
+    for r in HS_EXTS { if r.code == code { break Option.Some(r.ext) } } else { Option.None }
+}
+
+/// A cursor over the bytes `at..end` of one message. Each read moves `at`, and one that would
+/// pass `end` is `Rule.Decode`, so a length that overruns is refused before anything indexes.
+@derive(Copy)
+priv struct HsReader { priv at: u64, priv end: u64 }
+
+/// The body of a whole handshake message, past its type and 24-bit length (§4).
+priv fn hs_body(msg: [u8]) -> HsReader requires msg.len >= 4 { HsReader { at: 4, end: msg.len } }
+
+priv fn hs_left(r: HsReader) -> u64 { r.end - r.at }
+
+/// Takes `n` bytes and answers where they start.
+priv fn hs_take(mut r: HsReader, n: u64) -> u64 fails { RuleBroken } {
+    if r.end - r.at < n { fail RuleBroken { rule: Rule.Decode } }
+    let at: u64 = r.at
+    r.at = at + n
+    at
+}
+
+priv fn hs_u8(mut r: HsReader, src: [u8]) -> u8 fails { RuleBroken } {
+    let at: u64 = hs_take(mut r, 1)?
+    src[at]
+}
+
+priv fn hs_u16(mut r: HsReader, src: [u8]) -> u16 fails { RuleBroken } {
+    let at: u64 = hs_take(mut r, 2)?
+    be16(src, at)
+}
+
+/// Takes a vector led by its length in `width` bytes (§3.4) and answers a cursor over its
+/// contents.
+priv fn hs_vec(mut r: HsReader, src: [u8], width: u64) -> HsReader fails { RuleBroken } requires width >= 1 && width <= 3 {
+    let at: u64 = hs_take(mut r, width)?
+    let n: u64 = be_uint(src, at, width)
+    let start: u64 = hs_take(mut r, n)?
+    HsReader { at: start, end: start + n }
+}
+
+/// Bytes left over where a structure ends are `Rule.Decode`.
+priv fn hs_done(r: HsReader) fails { RuleBroken } {
+    if r.at != r.end { fail RuleBroken { rule: Rule.Decode } }
+}
+
+/// An extension that may come once and came again is `Rule.IllegalParameter` (§4.2).
+priv fn hs_once(mut seen: bool) fails { RuleBroken } {
+    if seen { fail RuleBroken { rule: Rule.IllegalParameter } }
+    seen = true
+}
+
+/// A nonempty vector of 16-bit codes occupying the entire extension (§4.2.1, §4.2.3, §4.2.7).
+priv fn hs_read_codes(src: [u8], body: HsReader, width: u64) -> HsReader fails { RuleBroken } {
+    let b = body
+    let list = hs_vec(mut b, src, width)?
+    hs_done(b)?
+    if hs_left(list) == 0 || hs_left(list) % 2 != 0 { fail RuleBroken { rule: .Decode } }
+    list
+}
+
+/// Bytes of a set of extension types, one bit for each of the 65536.
+priv const HS_EXT_SET_LEN: u64 = 8192
+
+/// Notes extension type `ty` in `seen`, a set `HS_EXT_SET_LEN` bytes long: one that is already
+/// there is `IllegalParameter`, since no block holds two extensions of one type (§4.2), whether
+/// this client knows the type or not. A bit per type keeps the walk linear in the list.
+priv fn hs_ext_seen(mut seen: [u8], ty: u16) fails { RuleBroken } requires seen.len == HS_EXT_SET_LEN {
+    let at: u64 = ty.to_u64() >> 3
+    let bit: u8 = 1u8 << (ty & 7).to_u8()
+    if (seen[at] & bit) != 0 { fail RuleBroken { rule: Rule.IllegalParameter } }
+    seen[at] = seen[at] | bit
+}
+
+/// Promotes a full 32-entry inline duplicate set into an 8192-byte bitmap and marks `ty`.
+@cold
+priv fn hs_seen_promote(small: [u16; 32], ty: u16) -> Vec<u8> fails { RuleBroken } {
+    let big: Vec<u8> = Vec.filled<u8>(HS_EXT_SET_LEN, 0u8)
+    let slice: [u8] = Vec.slice_mut<u8>(mut big, 0, HS_EXT_SET_LEN)
+    for i in 0u64..32u64 { hs_ext_seen(mut slice, small[i])? }
+    hs_ext_seen(mut slice, ty)?
+    big
+}
+
+/// Records `ty` in a 32-entry inline stack array (zero allocation for typical extension blocks),
+/// promoting to a 65536-bit `Vec<u8>` bitmap only past 32 distinct entries so large lists stay O(n).
+priv fn hs_seen_record(mut small: [u16; 32], mut count: u64, mut big: Vec<u8>, ty: u16) fails { RuleBroken }
+    requires count <= 32 && (big.len() == 0 || big.len() == HS_EXT_SET_LEN) {
+    if big.len() == HS_EXT_SET_LEN {
+        let slice: [u8] = Vec.slice_mut<u8>(mut big, 0, HS_EXT_SET_LEN)
+        hs_ext_seen(mut slice, ty)?
+        return
+    }
+    for i in 0u64..count {
+        if small[i] == ty { fail RuleBroken { rule: Rule.IllegalParameter } }
+    }
+    if count < 32 { small[count] = ty; count += 1 } else { big = hs_seen_promote(small, ty)? }
+}
+
+/// Check framing, uniqueness and allowed types for a NewSessionTicket extension block (§4.2, §4.6.1).
+priv fn hs_check_ticket_extensions(src: [u8], list: HsReader) fails { RuleBroken } {
+    if list.at == list.end { return }
+    let exts: HsReader = list
+    let small: [u16; 32] = [0u16; 32]; let count: u64 = 0; let big: Vec<u8> = Vec.new<u8>()
+    while exts.at < exts.end {
+        let ty: u16 = hs_u16(mut exts, src)?
+        let body = hs_vec(mut exts, src, 2)?
+        hs_seen_record(mut small, mut count, mut big, ty)?
+        match hs_ext(ty) {
+            .Some(.EarlyData) => if hs_left(body) != 4 { fail RuleBroken { rule: .Decode } }
+            .Some(_) => fail RuleBroken { rule: .IllegalParameter }
+            .None => ()
+        }
+    }
+}
+
+/// RFC 8446 §4.4.1: replace CH1 with message_hash(Hash(CH1)) before appending
+/// HelloRetryRequest. Both roles continue with the literal bytes of CH2.
+priv fn hs_retry_prefix(hash: HashAlg, mut first: std.bytes.Bytes, retry: [u8]) {
+    let n: u64 = hash.len()
+    let digest: [u8; 64] = [0; 64]
+    defer zeroize_bytes(mut digest)
+    hash_into(hash, first.view_of(), mut digest[0..n])
+    first.clear()
+    hs_push_retry_frame(digest[0..n], retry, mut first)
+}
+
+/// Reserves a `width`-byte length at the end of `out` and answers where the bytes it counts
+/// start; `hs_close_len` writes it once they are there, so a length is never worked out twice.
+priv fn hs_open_len(mut out: std.bytes.Bytes, width: u64) -> u64 {
+    for _ in 0..width { out.push_byte(0) }
+    out.len()
+}
+
+/// Writes how many bytes were appended since `hs_open_len` answered `body` into the `width`
+/// bytes before it, big-endian. A count that does not fit traps: a ClientHello cannot carry it.
+priv fn hs_close_len(mut out: std.bytes.Bytes, body: u64, width: u64)
+    requires width >= 1 && width <= 3 && body >= width && body <= out.len() && (out.len() - body) >> (8 * width) == 0 {
+    let n: u64 = out.len() - body
+    for i in 0..width { out.set(body - 1 - i, ((n >> (8 * i)) & 0xff).to_u8()) }
+}
+
+/// Appends an extension's type and reserves its 16-bit length (§4.2).
+priv fn hs_open_ext(mut out: std.bytes.Bytes, ext: HsExt) -> u64 {
+    push_be16(mut out, hs_ext_code(ext))
+    hs_open_len(mut out, 2)
+}
+
+/// 32 bytes of the handshake's own randomness: HKDF-Expand(SHA-256, PRK = `seed`, info = `label`,
+/// L = 32) (RFC 5869 §2.3). The labels: `client random` for ClientHello.random, `session id`
+/// for legacy_session_id, `x25519` for the X25519 private scalar, and `p256 0`, `p256 1`, .. for
+/// the P-256 one, the first that `p256_scalar_valid` accepts. `seed` must be 32 bytes of a
+/// cryptographic random source, fresh for each handshake.
+priv fn seed_bytes(seed: [u8; 32], label: str) -> [u8; 32] {
+    let out: [u8; 32] = [0; 32]
+    hkdf_expand(HashAlg.Sha256, seed, label, mut out)
+    out
+}
+
+priv fn hs_group_offered(ok: bool) requires ok { () }
+
+/// Writes the ephemeral X25519 or P-256 private scalar directly into the caller's `out` slot
+/// (which the caller wipes), avoiding unwiped return-slot or loop-local copies. Both roles use
+/// the same rejection sampling for P-256 with distinct labels, zeroizing rejected candidates in
+/// place. The client can derive its scalar again on receipt of ServerHello.
+priv fn hs_private_into(seed: [u8; 32], group: Group, role: ConnectionRole, mut out: [u8; 32])
+    requires group != Group.Secp384r1 {
+    match group {
+        .X25519 => hkdf_expand(HashAlg.Sha256, seed, if role is .Client { "x25519" } else { "server x25519" }, mut out)
+        .Secp256r1 => {
+            loop (i: u64 = 0) {
+                let label = if role is .Client { "p256 $i" } else { "server p256 $i" }
+                hkdf_expand(HashAlg.Sha256, seed, label, mut out)
+                if p256_scalar_valid(out) { break }
+                zeroize_bytes(mut out)
+                continue(i + 1)
+            }
+        }
+        .Secp384r1 => hs_group_offered(false)
+    }
+}
+
+/// Writes the public key_exchange (§4.2.8.2) into `out` and returns its length (32 or 65).
+priv fn hs_share_into(k: [u8; 32], group: Group, mut out: [u8; 65]) -> u64 requires group != Group.Secp384r1 {
+    match group {
+        .X25519 => { let p = std.crypto.x25519_public(k); let _ = std.slice.copy_bytes(mut out[0..32], p); 32u64 }
+        .Secp256r1 => { p256_public_into(k, mut out); 65u64 }
+        .Secp384r1 => { hs_group_offered(false); 0u64 }
+    }
+}
+
+/// Append the public key_exchange (§4.2.8.2); the caller still owns the scalar.
+priv fn hs_push_share(k: [u8; 32], group: Group, mut out: std.bytes.Bytes) requires group != Group.Secp384r1 {
+    let buf: [u8; 65] = [0; 65]
+    let n = hs_share_into(k, group, mut buf)
+    out.push_bytes(buf[0..n])
+}
+
+/// Check the peer's share (§7.4), write the secret directly into `out`, and retire the scalar
+/// in the caller's slot on both exits. `out` is wiped on every failure path.
+priv fn hs_shared_into(mut k: [u8; 32], group: Group, peer: [u8], mut out: Secret32) fails { RuleBroken } {
+    defer zeroize_bytes(mut k)
+    if peer.len != group.share_len() {
+        out.zeroize()
+        fail RuleBroken { rule: .BadKeyShare }
+    }
+    try {
+        match group {
+            .X25519 => {
+                try {
+                    std.crypto.x25519_shared_into(k, array32(peer), mut out.bytes)?
+                } catch {
+                    std.crypto.X25519Error.LowOrderPoint => fail BadKeyShare { group: Group.X25519 }
+                }
+            }
+            .Secp256r1 => p256_shared_into(k, peer, mut out)?
+            .Secp384r1 => fail BadKeyShare { group: Group.Secp384r1 }
+        }
+    } catch {
+        BadKeyShare { .. } => {
+            out.zeroize()
+            fail RuleBroken { rule: .BadKeyShare }
+        }
+    }
+}
+
+/// Appends the ClientHello handshake message (§4.1.2), header included, with a share for `group`
+/// and, in a second hello, the `cookie` a HelloRetryRequest carried (empty for none). The bytes
+/// are fixed by the plan, so both hellos agree in everything else, as §4.1.2 requires:
+///
+///   01, uint24 length
+///   legacy_version 03 03
+///   random: `seed_bytes(seed, "client random")`
+///   legacy_session_id: 20, then `seed_bytes(seed, "session id")` (32 bytes: §D.4 compatibility mode)
+///   cipher_suites: 00 06, then `SUITES` in order
+///   legacy_compression_methods: 01 00
+///   extensions: uint16 length, then in this order, each as type, uint16 length, body:
+///     server_name (0), only for `ServerName.Dns`: uint16 list length, 00, uint16 name length, name (RFC 6066 §3)
+///     supported_versions (43): 02 03 04
+///     supported_groups (10): uint16 list length, `GROUPS` in order
+///     signature_algorithms (13): uint16 list length, `cfg.sig_schemes` when non-empty else
+///       `SIG_SCHEMES` in order, then `SIG_CERT_ONLY`
+///     key_share (51): uint16 list length, `group.code()`, uint16 length, the share:
+///       `x25519_public(seed_bytes(seed, "x25519"))`, or `p256_public` of the P-256 scalar
+///     application_layer_protocol_negotiation (16), only when `cfg.alpn` is not empty:
+///       uint16 list length, then each name led by its one-byte length (RFC 7301 §3.1)
+///     cookie (44), only when `cookie` is not empty: uint16 length, `cookie` (§4.2.2)
+priv fn client_hello(plan: HelloPlan, group: Group, cookie: [u8], mut out: std.bytes.Bytes) requires group != Group.Secp384r1 {
+    out.push_byte(HS_CLIENT_HELLO)
+    let body: u64 = hs_open_len(mut out, 3)
+    push_be16(mut out, HS_LEGACY_VERSION)
+    out.push_bytes(seed_bytes(plan.seed, "client random"))
+    let id: u64 = hs_open_len(mut out, 1)
+    out.push_bytes(seed_bytes(plan.seed, "session id"))
+    hs_close_len(mut out, id, 1)
+    let suites: u64 = hs_open_len(mut out, 2)
+    for s in SUITES { push_be16(mut out, s.code()) }
+    hs_close_len(mut out, suites, 2)
+    // legacy_compression_methods: the one method, null.
+    out.push_byte(1)
+    out.push_byte(0)
+    let exts: u64 = hs_open_len(mut out, 2)
+    hs_push_extensions(plan, group, cookie, mut out)
+    hs_close_len(mut out, exts, 2)
+    hs_close_len(mut out, body, 3)
+}
+
+/// Appends the extensions of a ClientHello in the order `client_hello` gives, each as its type, a
+/// 16-bit length and its body (§4.2).
+priv fn hs_push_extensions(plan: HelloPlan, group: Group, cookie: [u8], mut out: std.bytes.Bytes) {
+    match plan.cfg.server_name {
+        ServerName.Dns { name } => {
+            let ext: u64 = hs_open_ext(mut out, HsExt.ServerName)
+            let list: u64 = hs_open_len(mut out, 2)
+            // NameType host_name.
+            out.push_byte(0)
+            let host: u64 = hs_open_len(mut out, 2)
+            out.push_str(name)
+            hs_close_len(mut out, host, 2)
+            hs_close_len(mut out, list, 2)
+            hs_close_len(mut out, ext, 2)
+        }
+        ServerName.Ip4 { .. } => { () }
+        ServerName.Ip6 { .. } => { () }
+    }
+    let versions: u64 = hs_open_ext(mut out, HsExt.SupportedVersions)
+    let offered: u64 = hs_open_len(mut out, 1)
+    push_be16(mut out, HS_TLS13)
+    hs_close_len(mut out, offered, 1)
+    hs_close_len(mut out, versions, 2)
+    let groups: u64 = hs_open_ext(mut out, HsExt.SupportedGroups)
+    let named: u64 = hs_open_len(mut out, 2)
+    for g in GROUPS { push_be16(mut out, g.code()) }
+    hs_close_len(mut out, named, 2)
+    hs_close_len(mut out, groups, 2)
+    let sigs: u64 = hs_open_ext(mut out, HsExt.SignatureAlgorithms)
+    let schemes: u64 = hs_open_len(mut out, 2)
+    if plan.cfg.sig_schemes.len() == 0 {
+        for s in SIG_SCHEMES { push_be16(mut out, s.code()) }
+    } else {
+        for s in plan.cfg.sig_schemes { push_be16(mut out, s.code()) }
+    }
+    for code in SIG_CERT_ONLY { push_be16(mut out, code) }
+    hs_close_len(mut out, schemes, 2)
+    hs_close_len(mut out, sigs, 2)
+    let key_share: u64 = hs_open_ext(mut out, HsExt.KeyShare)
+    let shares: u64 = hs_open_len(mut out, 2)
+    push_be16(mut out, group.code())
+    let share: u64 = hs_open_len(mut out, 2)
+    let scalar: [u8; 32] = [0; 32]
+    hs_private_into(plan.seed, group, .Client, mut scalar)
+    hs_push_share(scalar, group, mut out)
+    zeroize_bytes(mut scalar)
+    hs_close_len(mut out, share, 2)
+    hs_close_len(mut out, shares, 2)
+    hs_close_len(mut out, key_share, 2)
+    if plan.cfg.alpn.len() > 0 {
+        let alpn: u64 = hs_open_ext(mut out, HsExt.Alpn)
+        let names: u64 = hs_open_len(mut out, 2)
+        for name in plan.cfg.alpn {
+            let one: u64 = hs_open_len(mut out, 1)
+            out.push_str(name)
+            hs_close_len(mut out, one, 1)
+        }
+        hs_close_len(mut out, names, 2)
+        hs_close_len(mut out, alpn, 2)
+    }
+    if cookie.len > 0 {
+        let ext: u64 = hs_open_ext(mut out, HsExt.Cookie)
+        let held: u64 = hs_open_len(mut out, 2)
+        out.push_bytes(cookie)
+        hs_close_len(mut out, held, 2)
+        hs_close_len(mut out, ext, 2)
+    }
+}
+
+/// Whether `cfg` yields a valid ClientHello for `group`: a `ServerName.Dns` is a non-empty DNS
+/// host of at most 253 bytes with no trailing dot (RFC 6066 §3, not an IP literal), every ALPN
+/// protocol is 1..=255 bytes (RFC 7301 §3.1), and the total extensions fit in 16 bits (§4.1.2).
+priv fn hs_cfg_valid(cfg: ClientConfig, group: Group) -> bool {
+    let sni_ext: u64 = match cfg.server_name {
+        ServerName.Dns { name } => {
+            let raw: [u8] = name
+            if raw.len == 0 || raw.len > 253 || raw[raw.len - 1] == 0x2e { return false }
+            let ok: bool = try {
+                ServerName.parse(name)? is ServerName.Dns
+            } catch { BadServerName { .. } => false }
+            if !ok { return false }
+            9 + raw.len
+        }
+        ServerName.Ip4 { .. } => 0
+        ServerName.Ip6 { .. } => 0
+    }
+    let alpn_ext: u64 = if cfg.alpn.len() == 0 {
+        0
+    } else {
+        let list: u64 = 0
+        for proto in cfg.alpn {
+            let raw: [u8] = proto
+            if raw.len == 0 || raw.len > 255 { return false }
+            let entry: u64 = 1 + raw.len
+            if entry > 0xfffd - list { return false }
+            list = list + entry
+        }
+        6 + list
+    }
+    let scheme_count: u64 = if cfg.sig_schemes.len() == 0 { SIG_SCHEMES.len } else { cfg.sig_schemes.len() }
+    let cert_only_bytes: u64 = 2 * SIG_CERT_ONLY.len
+    if scheme_count > (0xfff9 - cert_only_bytes) / 2 { return false }
+    let fixed: u64 = 7 + (6 + 2 * GROUPS.len) + (6 + 2 * (scheme_count + SIG_CERT_ONLY.len)) + (10 + group.share_len())
+    sni_ext + fixed + alpn_ext <= 0xffff
+}
+
+/// Precomputed RFC 8446 §7.1 non-PSK `KeySchedule` constants (Early Secret,
+/// `Derive-Secret(Early Secret, "derived", "")`, and `Transcript-Hash("")`).
+priv const KS_EARLY_SHA256: [u8; 48] = [
+    0x33, 0xad, 0x0a, 0x1c, 0x60, 0x7e, 0xc0, 0x3b, 0x09, 0xe6, 0xcd, 0x98, 0x93, 0x68, 0x0c, 0xe2,
+    0x10, 0xad, 0xf3, 0x00, 0xaa, 0x1f, 0x26, 0x60, 0xe1, 0xb2, 0x2e, 0x10, 0xf1, 0x70, 0xf9, 0x2a,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+]
+priv const KS_EARLY_SHA384: [u8; 48] = [
+    0x7e, 0xe8, 0x20, 0x6f, 0x55, 0x70, 0x02, 0x3e, 0x6d, 0xc7, 0x51, 0x9e, 0xb1, 0x07, 0x3b, 0xc4,
+    0xe7, 0x91, 0xad, 0x37, 0xb5, 0xc3, 0x82, 0xaa, 0x10, 0xba, 0x18, 0xe2, 0x35, 0x7e, 0x71, 0x69,
+    0x71, 0xf9, 0x36, 0x2f, 0x2c, 0x2f, 0xe2, 0xa7, 0x6b, 0xfd, 0x78, 0xdf, 0xec, 0x4e, 0xa9, 0xb5,
+]
+priv const KS_DERIVED_EARLY_SHA256: [u8; 32] = [
+    0x6f, 0x26, 0x15, 0xa1, 0x08, 0xc7, 0x02, 0xc5, 0x67, 0x8f, 0x54, 0xfc, 0x9d, 0xba, 0xb6, 0x97,
+    0x16, 0xc0, 0x76, 0x18, 0x9c, 0x48, 0x25, 0x0c, 0xeb, 0xea, 0xc3, 0x57, 0x6c, 0x36, 0x11, 0xba,
+]
+priv const KS_DERIVED_EARLY_SHA384: [u8; 48] = [
+    0x15, 0x91, 0xda, 0xc5, 0xcb, 0xbf, 0x03, 0x30, 0xa4, 0xa8, 0x4d, 0xe9, 0xc7, 0x53, 0x33, 0x0e,
+    0x92, 0xd0, 0x1f, 0x0a, 0x88, 0x21, 0x4b, 0x44, 0x64, 0x97, 0x2f, 0xd6, 0x68, 0x04, 0x9e, 0x93,
+    0xe5, 0x2f, 0x2b, 0x16, 0xfa, 0xd9, 0x22, 0xfd, 0xc0, 0x58, 0x44, 0x78, 0x42, 0x8f, 0x28, 0x2b,
+]
+priv const KS_EMPTY_HASH_SHA256: [u8; 32] = [
+    0xe3, 0xb0, 0xc4, 0x42, 0x98, 0xfc, 0x1c, 0x14, 0x9a, 0xfb, 0xf4, 0xc8, 0x99, 0x6f, 0xb9, 0x24,
+    0x27, 0xae, 0x41, 0xe4, 0x64, 0x9b, 0x93, 0x4c, 0xa4, 0x95, 0x99, 0x1b, 0x78, 0x52, 0xb8, 0x55,
+]
+priv const KS_EMPTY_HASH_SHA384: [u8; 48] = [
+    0x38, 0xb0, 0x60, 0xa7, 0x51, 0xac, 0x96, 0x38, 0x4c, 0xd9, 0x32, 0x7e, 0xb1, 0xb1, 0xe3, 0x6a,
+    0x21, 0xfd, 0xb7, 0x11, 0x14, 0xbe, 0x07, 0x43, 0x4c, 0x0c, 0xc7, 0xbf, 0x63, 0xf6, 0xe1, 0xda,
+    0x27, 0x4e, 0xde, 0xbf, 0xe7, 0x6f, 0x65, 0xfb, 0xd5, 0x1a, 0xd2, 0xf1, 0x48, 0x98, 0xb9, 0x5b,
+]
+
+/// The key schedule of RFC 8446 §7.1 without a PSK: one secret, moving from Early to Handshake
+/// to Master, in the first `hash.len()` bytes (`Sha256` or `Sha384`).
+pub struct KeySchedule { priv guard: WipeGuard, priv hash: HashAlg, priv secret: [u8; 48], priv is_early: bool }
+
+priv fn hs_wipe_schedule(mut ks: KeySchedule) { ks.zeroize() }
+
+/// Zeroes the schedule's secret in place. The schedule still holds its linear guard: end it with
+/// `KeySchedule.wipe`.
+pub fn KeySchedule.zeroize(mut ks: KeySchedule) {
+    zeroize_bytes(mut ks.secret)
+    ks.is_early = false
+}
+
+priv fn hs_disarm_schedule(move ks: KeySchedule) {
+    let KeySchedule { guard, .. } = ks
+    tls.internal.disarm_wipe_guard(move guard)
+}
+
+/// Wipes the schedule's secret in place before consuming its linear guard. Callers that
+/// borrowed the local or hold an `owns_buf` wrapper should call `ks.zeroize()` on the slot
+/// they hold before moving it here (see `Secret32.wipe`).
+pub fn KeySchedule.wipe(move ks: KeySchedule) {
+    hs_wipe_schedule(mut ks)
+    hs_disarm_schedule(move ks)
+}
+
+/// Restrict extraction to the active prefix of the caller's secret slot.
+priv fn hs_extract(hash: HashAlg, salt: [u8], ikm: [u8], mut slot: [u8]) requires slot.len >= hash.len() {
+    zeroize_bytes(mut slot)
+    hkdf_extract(hash, salt, ikm, mut slot[0..hash.len()])
+}
+
+/// Early Secret = HKDF-Extract(salt 0, IKM `hash.len()` zero bytes): no PSK is ever offered.
+pub fn KeySchedule.early(hash: HashAlg) -> KeySchedule requires hash.len() <= 48 {
+    let secret: [u8; 48] = match hash {
+        HashAlg.Sha256 => KS_EARLY_SHA256
+        HashAlg.Sha384 => KS_EARLY_SHA384
+        HashAlg.Sha512 => { assert false; [0; 48] }
+    }
+    KeySchedule { guard: WipeGuard.new(), hash, secret, is_early: true }
+}
+
+/// The next stage of the schedule (§7.1): the secret becomes
+/// HKDF-Extract(Derive-Secret(secret, "derived", Transcript-Hash("")), `ikm`).
+priv fn hs_next_stage(mut ks: KeySchedule, ikm: [u8]) {
+    let n = ks.hash.len()
+    ks.is_early = false
+    let salt: [u8; 48] = [0; 48]
+    let empty: [u8] = match ks.hash {
+        HashAlg.Sha256 => KS_EMPTY_HASH_SHA256
+        HashAlg.Sha384 => KS_EMPTY_HASH_SHA384
+        HashAlg.Sha512 => { assert false; KS_EMPTY_HASH_SHA384 }
+    }
+    derive_secret(ks.hash, ks.secret[0..n], "derived", empty, mut salt[0..n])
+    hs_extract(ks.hash, salt[0..n], ikm, mut ks.secret)
+    zeroize_bytes(mut salt)
+}
+
+/// Advances `ks` to the handshake stage using `shared` and zeroes `shared` in place.
+/// Callers that already borrowed `shared` into a non-leaf callee (such as `hs_shared_into`)
+/// call this before `shared.wipe()` so the caller's slot is wiped directly rather than copied.
+priv fn hs_enter_handshake(mut ks: KeySchedule, mut shared: Secret32) {
+    if ks.is_early {
+        ks.is_early = false
+        match ks.hash {
+            HashAlg.Sha256 => hs_extract(ks.hash, KS_DERIVED_EARLY_SHA256, shared.bytes, mut ks.secret)
+            HashAlg.Sha384 => hs_extract(ks.hash, KS_DERIVED_EARLY_SHA384, shared.bytes, mut ks.secret)
+            HashAlg.Sha512 => assert false
+        }
+    } else {
+        hs_next_stage(mut ks, shared.bytes)
+    }
+    shared.zeroize()
+}
+
+/// Handshake Secret = HKDF-Extract(Derive-Secret(Early Secret, "derived", Transcript-Hash("")),
+/// shared). The (EC)DHE secret is wiped here, the one place it is used.
+pub fn KeySchedule.enter_handshake(mut ks: KeySchedule, move shared: Secret32) {
+    hs_enter_handshake(mut ks, mut shared)
+    shared.wipe()
+}
+
+/// Master Secret = HKDF-Extract(Derive-Secret(Handshake Secret, "derived", Transcript-Hash("")),
+/// `hash.len()` zero bytes).
+pub fn KeySchedule.enter_master(mut ks: KeySchedule) {
+    let zeros: [u8; 48] = [0; 48]
+    let n = ks.hash.len()
+    hs_next_stage(mut ks, zeros[0..n])
+}
+
+/// Derive-Secret(current secret, `label`, Messages), `transcript_hash` being
+/// Transcript-Hash(Messages): from the Handshake Secret, `c hs traffic` and `s hs traffic` over
+/// ClientHello..ServerHello; from the Master Secret, `c ap traffic` and `s ap traffic` over
+/// ClientHello..server Finished.
+pub fn KeySchedule.derive(ks: KeySchedule, label: str, transcript_hash: [u8], mut out: [u8])
+    requires transcript_hash.len == ks.hash.len() && out.len == ks.hash.len() {
+    derive_secret(ks.hash, ks.secret[0..ks.hash.len()], label, transcript_hash, mut out)
+}
+
+@derive(Copy)
+priv enum TrafficStage { Handshake, Application }
+
+/// RFC 8446 §7.1. Both roles derive the same pair in protocol order, independent of
+/// which one will read with it. Only the active bytes of SHA-256 or SHA-384 are written.
+priv fn hs_traffic(ks: KeySchedule, transcript: Sha2, stage: TrafficStage, mut client: [u8], mut server: [u8])
+    requires ks.hash == transcript.alg() && client.len >= ks.hash.len() && server.len >= ks.hash.len() {
+    let n = ks.hash.len()
+    let digest: [u8; 64] = [0; 64]
+    defer zeroize_bytes(mut digest)
+    transcript.finish_into(mut digest[0..n])
+    match stage {
+        .Handshake => {
+            ks.derive("c hs traffic", digest[0..n], mut client[0..n])
+            ks.derive("s hs traffic", digest[0..n], mut server[0..n])
+        }
+        .Application => {
+            ks.derive("c ap traffic", digest[0..n], mut client[0..n])
+            ks.derive("s ap traffic", digest[0..n], mut server[0..n])
+        }
+    }
+}
+
+/// The verify_data of a Finished (§4.4.4): HMAC(finished_key, `transcript_hash`), with
+/// finished_key = HKDF-Expand-Label(`base_key`, "finished", "", Hash.length) and `base_key` the
+/// sender's handshake traffic secret. A received one is compared with `std.crypto.ct_eq`.
+priv fn finished_mac(hash: HashAlg, base_key: [u8], transcript_hash: [u8], mut out: [u8])
+    requires base_key.len == hash.len() && transcript_hash.len == hash.len() && out.len == hash.len() {
+    let n: u64 = hash.len()
+    let key: [u8; 64] = [0; 64]
+    hkdf_expand_label(hash, base_key, "finished", "", mut key[0..n])
+    hmac_into(hash, key[0..n], transcript_hash, mut out)
+    zeroize_bytes(mut key)
+}
+
+/// A Finished is the last message under its read key (§4.4.4, §5.1). Both roles can reject
+/// a bad type on byte one and a bad length on byte four, even if the rest never arrives.
+priv fn hs_finished_size(inbox: [u8], hash: HashAlg) -> Option<u64> fails { RuleBroken } {
+    if inbox.len == 0 { return .None }
+    if inbox[0] != HS_FINISHED { fail RuleBroken { rule: .UnexpectedMessage } }
+    if inbox.len < 4 { return .None }
+    if be24(inbox, 1).to_u64() != hash.len() { fail RuleBroken { rule: .Decode } }
+    let size = 4 + hash.len()
+    if inbox.len > size { fail RuleBroken { rule: .KeyBoundary } }
+    if inbox.len == size { .Some(size) } else { .None }
+}
+
+/// Build Finished over the transcript *before* this message, for either sender.
+priv fn hs_finished(transcript: Sha2, base: [u8], mut msg: [u8]) -> u64
+    requires transcript.alg().len() <= 48 && base.len >= transcript.alg().len() && msg.len >= 4 + transcript.alg().len() {
+    let hash = transcript.alg()
+    let n = hash.len()
+    msg[0] = HS_FINISHED
+    msg[1] = 0
+    msg[2] = 0
+    msg[3] = n.to_u8()
+    let digest: [u8; 64] = [0; 64]
+    defer zeroize_bytes(mut digest)
+    transcript.finish_into(mut digest[0..n])
+    finished_mac(hash, base[0..n], digest[0..n], mut msg[4..4 + n])
+    4 + n
+}
+
+priv fn hs_check_finished(transcript: Sha2, base: [u8], msg: [u8]) fails { RuleBroken }
+    requires transcript.alg().len() <= 48 && base.len >= transcript.alg().len() {
+    let want: [u8; 52] = [0; 52]
+    let n = hs_finished(transcript, base, mut want)
+    let matches = std.crypto.ct_eq(want[0..n], msg)
+    zeroize_bytes(mut want)
+    if !matches { fail RuleBroken { rule: .BadFinished } }
+}
+
+/// application_traffic_secret_N+1 = HKDF-Expand-Label(application_traffic_secret_N,
+/// "traffic upd", "", Hash.length) (§7.2).
+priv fn next_traffic_secret(hash: HashAlg, secret: [u8], mut out: [u8])
+    requires secret.len == hash.len() && out.len >= hash.len() {
+    hkdf_expand_label(hash, secret, "traffic upd", "", mut out[0..hash.len()])
+}
+
+/// Which peer signed a CertificateVerify message (§4.4.3).
+@derive(Copy)
+priv enum VerifySide {
+    Server
+    Client
+}
+
+/// Leading 64-byte ASCII space prefix required by RFC 8446 §4.4.3 CertificateVerify inputs.
+priv const CERT_VERIFY_PAD: [u8; 64] = [0x20; 64]
+
+/// Writes what a CertificateVerify signature covers (§4.4.3) into `out` (64 bytes of 0x20,
+/// `TLS 1.3, server CertificateVerify` or `client`, one 0x00, then `transcript_hash`; at most
+/// 162 bytes) and returns the number of bytes written.
+priv fn certificate_verify_input_into(side: VerifySide, transcript_hash: [u8], mut out: [u8]) -> u64
+    requires transcript_hash.len <= 64 && out.len >= 98 + transcript_hash.len {
+    let ctx: [u8] = match side {
+        VerifySide.Server => "TLS 1.3, server CertificateVerify"
+        VerifySide.Client => "TLS 1.3, client CertificateVerify"
+    }
+    let _ = std.slice.copy_bytes(mut out[0..64], CERT_VERIFY_PAD)
+    let _ = std.slice.copy_bytes(mut out[64..64 + ctx.len], ctx)
+    let z: u64 = 64 + ctx.len
+    out[z] = 0u8
+    let _ = std.slice.copy_bytes(mut out[z + 1..z + 1 + transcript_hash.len], transcript_hash)
+    z + 1 + transcript_hash.len
+}
+
+priv fn SessionGuard.open() -> SessionGuard { SessionGuard { live: 1 } }
+
+priv fn hs_close_guard(move g: SessionGuard) { let SessionGuard { live } = g }
+
+/// The one way a session is made: by `step`, from the keys Finished confirmed.
+priv fn hs_established(move state: TrafficState) -> Session { Session { guard: SessionGuard.open(), state } }
+
+/// A client handshake for `cfg`, with nothing sent yet: the first `step` writes ClientHello.
+/// `seed` is 32 fresh random bytes and `now` the time certificates are judged at.
+///
+/// Copies `cfg` (including its roots) until a handshake can borrow its configuration.
+priv fn hs_client(cfg: ClientConfig, seed: [u8; 32], now: std.time.Timestamp) -> TlsHandshake {
+    TlsHandshake { state: HandshakeState.Start { plan: HelloPlan { cfg: cfg.clone(), seed, now } } }
+}
+
+pub fn TlsHandshake.client(cfg: ClientConfig, seed: [u8; 32], now: std.time.Timestamp) -> TlsHandshake {
+    hs_client(cfg, seed, now)
+}

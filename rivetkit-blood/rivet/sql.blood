@@ -1,0 +1,186 @@
+/// SQL for the actor's own database, written as `rivet.sql"SELECT ... WHERE name = $name"`.
+///
+/// A hole is always a bound value: the statement gets a `?` and the value travels beside it. The
+/// tag makes a [[Query]] and [[Sql]] accepts nothing else, so a statement put together from strings
+/// does not compile.
+namespace rivet
+
+/// The actor's own SQLite database. A stand-in for a test only needs `run`.
+pub shareable service Sql {
+    /// Runs one statement and returns its rows as a JSON array of objects.
+    fn run(query: Query) -> str fails { Error };
+    /// Behind [[Query.write]].
+    fn write(query: Query) -> Written fails { Error } {
+        fail Error.new("rivet", "unsupported", "this stand-in for `Sql` has no `write`")
+    }
+    /// Behind [[Query.script]].
+    fn script(text: str) fails { Error } {}
+    fn begin() fails { Error } {}
+    fn begin_within(timeout_ms: u64) fails { Error } {}
+    fn commit() fails { Error } {}
+    fn rollback() {}
+}
+
+/// Runs `body` with all of its SQL in one transaction: `rivet.transaction() { ... }?`. The changes
+/// are saved together when it returns, and none of them are when it fails.
+///
+/// Keep only SQL inside. Broadcasts and calls to other actors cannot be undone, and scheduling is
+/// refused until the transaction ends. A transaction inside another one fails.
+pub fn transaction<T>(body: () -> T fails E) -> T needs { Sql } fails { Error, E } {
+    Sql.begin()?
+    errdefer Sql.rollback()
+    let value = body()?
+    Sql.commit()?
+    move value
+}
+
+/// `transaction` with a time limit. Rivet undoes the transaction when it is over, and what `body` still
+/// does fails. Without a limit of its own a transaction gets 60 seconds.
+pub fn transaction_within<T>(timeout_ms: u64, body: () -> T fails E) -> T needs { Sql } fails { Error, E } {
+    Sql.begin_within(timeout_ms)?
+    errdefer Sql.rollback()
+    let value = body()?
+    Sql.commit()?
+    move value
+}
+
+/// One statement and the values bound to its `?` marks.
+pub struct Query { priv statement: str, priv values: Vec<Param> }
+
+/// The statement, with a `?` for every value.
+pub fn Query.statement(query: Query) -> str { query.statement.clone() }
+
+/// The bound values, in order.
+pub fn Query.values(query: Query) -> Vec<Param> { query.values.clone() }
+
+/// Runs a statement whose rows do not matter.
+pub fn Query.exec(query: Query) needs { Sql } fails { Error } {
+    let _ = Sql.run(query)?
+}
+
+/// What a statement changed.
+pub struct Written {
+    /// How many rows it inserted, updated or deleted.
+    pub rows: u64
+    /// The rowid of the last row inserted, by this statement or an earlier one.
+    pub last_id: Option<i64>
+}
+
+/// Runs an `INSERT`, `UPDATE` or `DELETE` and says what it changed.
+pub fn Query.write(query: Query) -> Written needs { Sql } fails { Error } { Sql.write(query)? }
+
+/// Runs several statements, separated by `;`. They cannot have values. Put it in a [[transaction]] if
+/// the statements belong together: without one, those before a statement that fails stay done.
+pub fn Query.script(query: Query) needs { Sql } fails { Error } {
+    if !query.values.is_empty() { fail Error.new("sql", "script_values", "a script cannot have values: run `${query.statement}` with `exec`") }
+    Sql.script(query.statement)?
+}
+
+/// Runs a statement and decodes each row by column name. A BLOB column decodes as `Vec<u8>`, and the
+/// whole numbers 0 and 1 also as a `bool`.
+pub fn Query.all<T: std.Json>(query: Query) -> Vec<T> needs { Sql } fails { Error } {
+    let rows = Sql.run(query)?
+    std.json.decode<Vec<T>>(rows) catch {
+        std.json.Bad { expected: "bool", .. } => rows_with_bools(query, rows)?,
+        std.json.Bad { .. } => fail row_mismatch(query),
+    }
+}
+
+priv fn row_mismatch(query: Query) -> Error {
+    Error.new("sql", "row_mismatch", "the rows of `${query.statement}` do not match the expected shape")
+}
+
+/// SQLite has no booleans, and only `T` knows which columns are meant as one. So each row is decoded
+/// again with `true` or `false` in the place where the decoder asked for it.
+priv fn rows_with_bools<T: std.Json>(query: Query, rows: str) -> Vec<T> fails { Error } {
+    let found: Vec<T> = []
+    let at: u64 = 1
+    while at < rows.len() && rows.byte(at) == '{' {
+        let from = at
+        std.json.skip_value(rows, mut at) catch { std.json.Bad { .. } => fail row_mismatch(query) }
+        found.push(row_with_bools(query, rows[from..at].clone())?)
+        at += 1
+    }
+    found
+}
+
+priv fn row_with_bools<T: std.Json>(query: Query, move row: str) -> T fails { Error } {
+    while true {
+        let place = try { return std.json.decode<T>(row)? } catch {
+            std.json.Bad { at, expected: "bool", .. } => at,
+            std.json.Bad { .. } => fail row_mismatch(query),
+        }
+        let digit = if place < row.len() { row.byte(place) } else { ' ' }
+        let alone = place + 1 >= row.len() || row.byte(place + 1) == ',' || row.byte(place + 1) == '}'
+        if !alone || (digit != '0' && digit != '1') { fail row_mismatch(query) }
+        let value = if digit == '1' { "true" } else { "false" }
+        row = "${row[0..place]}$value${row[place + 1..row.len()]}"
+    }
+    fail row_mismatch(query)
+}
+
+/// Runs a statement that returns at least one row and decodes the first.
+pub fn Query.one<T: std.Json>(query: Query) -> T needs { Sql } fails { Error } {
+    let rows: Vec<T> = query.all()?
+    rows.swap_remove(0) catch {
+        NotFound => fail Error.new("sql", "no_rows", "`${query.statement}` returned no rows"),
+    }
+}
+
+/// A bound value.
+@derive(std.Eq)
+pub enum Param {
+    Null
+    Int(i64)
+    /// Above what SQLite can store. The statement fails.
+    TooLarge(u64)
+    Real(f64)
+    Text(str)
+    Blob(Vec<u8>)
+}
+
+/// What a hole can hold.
+pub trait Bind { fn bind(value: Self) -> Param }
+
+impl Bind for str { fn bind(value: Self) -> Param { .Text(value.clone()) } }
+impl Bind for i64 { fn bind(value: Self) -> Param { .Int(value) } }
+impl Bind for i32 { fn bind(value: Self) -> Param { .Int(value.to_i64()) } }
+impl Bind for u32 { fn bind(value: Self) -> Param { .Int(value.to_i64()) } }
+impl Bind for u64 {
+    fn bind(value: Self) -> Param {
+        if value > 9_223_372_036_854_775_807 { .TooLarge(value) } else { .Int(value.to_i64()) }
+    }
+}
+impl Bind for f32 { fn bind(value: Self) -> Param { .Real(value.to_f64()) } }
+impl Bind for f64 { fn bind(value: Self) -> Param { .Real(value) } }
+impl Bind for Vec<u8> { fn bind(value: Self) -> Param { .Blob(value.clone()) } }
+impl Bind for bool { fn bind(value: Self) -> Param { .Int(if value { 1 } else { 0 }) } }
+impl<T: Bind> Bind for Option<T> {
+    fn bind(value: Self) -> Param {
+        match value {
+            .Some(inner) => Bind.bind(inner),
+            .None => .Null,
+        }
+    }
+}
+
+/// A [[Query]] while the compiler builds it from `rivet.sql"..."`: `lit` for the text, `val` for
+/// each hole. The compiler needs these public. Never call them: `lit` takes text as is.
+pub struct QueryParts { priv statement: str, priv values: Vec<Param> }
+
+@interpolator
+pub fn rivet.sql.begin(_holes: u64, _bytes: u64) -> QueryParts { no_parts() }
+
+priv fn no_parts() -> QueryParts { QueryParts { statement: "", values: [] } }
+
+pub fn QueryParts.lit(mut parts: QueryParts, text: str) { parts.statement.push(text) }
+
+pub fn QueryParts.val<T: Bind>(mut parts: QueryParts, value: T) {
+    parts.statement.push("?")
+    parts.values.push(Bind.bind(value))
+}
+
+pub fn QueryParts.finish(move parts: QueryParts) -> Query {
+    let QueryParts { statement, values } = move parts
+    Query { statement, values }
+}

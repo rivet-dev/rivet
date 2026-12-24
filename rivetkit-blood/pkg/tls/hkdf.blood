@@ -1,0 +1,95 @@
+/// EARLY PRE-ALPHA and UNAUDITED. Do not use in production.
+/// APIs will change.
+///
+/// HKDF (RFC 5869) adapters delegating to `std.crypto`, plus the two TLS 1.3 derivations built on
+/// them (RFC 8446 §7.1). Each output fills a caller-supplied slice with zero heap allocations.
+/// Tests: `hkdf_tests.blood` (RFC 5869 §A, RFC 8448 §3).
+namespace tls
+
+/// HKDF-Extract (RFC 5869 §2.2): PRK = HMAC-Hash(salt, IKM). An empty `salt` stands for
+/// `alg.len()` zero bytes (delegates to `std.crypto.hkdf_sha*_extract_into`).
+@inline
+pub fn hkdf_extract(alg: HashAlg, salt: [u8], ikm: [u8], mut prk: [u8]) requires prk.len == alg.len() {
+    match alg {
+        HashAlg.Sha256 => std.crypto.hkdf_sha256_extract_into(salt, ikm, mut prk)
+        HashAlg.Sha384 => std.crypto.hkdf_sha384_extract_into(salt, ikm, mut prk)
+        HashAlg.Sha512 => std.crypto.hkdf_sha512_extract_into(salt, ikm, mut prk)
+    }
+}
+
+/// Traps if the `okm.len <= 255 * alg.len()` precondition were ever bypassed.
+@cold
+priv fn hk_len_ok(ok: bool) requires ok { () }
+
+/// HKDF-Expand (RFC 5869 §2.3): fills `okm`, whose length is L, with
+/// T(1) || T(2) || .., T(i) = HMAC-Hash(PRK, T(i-1) || info || i)
+/// (delegates to `std.crypto.hkdf_sha*_expand_into`).
+@inline
+pub fn hkdf_expand(alg: HashAlg, prk: [u8], info: [u8], mut okm: [u8]) requires okm.len <= 255 * alg.len() {
+    try {
+        match alg {
+            HashAlg.Sha256 => std.crypto.hkdf_sha256_expand_into(prk, info, mut okm)?
+            HashAlg.Sha384 => std.crypto.hkdf_sha384_expand_into(prk, info, mut okm)?
+            HashAlg.Sha512 => std.crypto.hkdf_sha512_expand_into(prk, info, mut okm)?
+        }
+    } catch {
+        std.crypto.HkdfError.OutputTooLong => hk_len_ok(false)
+    }
+}
+
+/// The largest RFC 8446 §7.1 HkdfLabel: uint16 length, the one-byte length and `tls13 ` prefix
+/// plus a 249-byte label, and the one-byte length plus a 255-byte context.
+priv const HKDF_LABEL_MAX_LEN: u64 = 10 + 249 + 255
+
+/// Cold 514-byte fallback for [[hkdf_expand_label]] when `info_len > 128`.
+@cold
+priv fn hkdf_expand_label_long(alg: HashAlg, secret: [u8], label: str, context: [u8], info_len: u64, mut out: [u8])
+    requires label.len >= 1 && label.len <= 249 && context.len <= 255 && info_len == 10 + label.len + context.len && info_len <= HKDF_LABEL_MAX_LEN && out.len <= 255 * alg.len() {
+    let info: [u8; 514] = [0; 514]
+    hk_label(mut info, label, out.len, context)
+    hkdf_expand(alg, secret, info[0..info_len], mut out)
+    if context.len > 0 { zeroize_bytes(mut info[0..info_len]) }
+}
+
+/// HKDF-Expand-Label(Secret, Label, Context, Length) (RFC 8446 §7.1), Length being `out.len`:
+/// HKDF-Expand(Secret, HkdfLabel, Length) with
+/// HkdfLabel = uint16 Length || opaque<7..255> "tls13 " + Label || opaque<0..255> Context,
+/// each opaque led by its one-byte length. `label` is written without the `tls13 ` prefix.
+/// Uses a 128-byte inline stack buffer when `info_len <= 128` and a 514-byte cold fallback
+/// otherwise, with zero heap or arena allocations so `Session.seal` can rotate keys in budget.
+pub fn hkdf_expand_label(alg: HashAlg, secret: [u8], label: str, context: [u8], mut out: [u8])
+    requires label.len >= 1 && label.len <= 249 && context.len <= 255 && out.len <= 255 * alg.len() {
+    let info_len: u64 = 10 + label.len + context.len
+    if info_len <= 128 {
+        let info: [u8; 128] = [0; 128]
+        hk_label(mut info, label, out.len, context)
+        hkdf_expand(alg, secret, info[0..info_len], mut out)
+        if context.len > 0 { zeroize_bytes(mut info[0..info_len]) }
+    } else {
+        hkdf_expand_label_long(alg, secret, label, context, info_len, mut out)
+    }
+}
+
+/// Traps unless `label` is 1..=249 bytes: RFC 8446 §7.1 makes an opaque<7..255> of the six-byte
+/// "tls13 " prefix and the label, so the one-byte length in `hk_label` can never truncate.
+priv fn hk_label_ok(label_len: u64) requires label_len >= 1 && label_len <= 249 { () }
+
+/// Derive-Secret(Secret, Label, Messages) (RFC 8446 §7.1) with Transcript-Hash(Messages) already
+/// taken: HKDF-Expand-Label(Secret, Label, transcript_hash, Hash.length).
+pub fn derive_secret(alg: HashAlg, secret: [u8], label: str, transcript_hash: [u8], mut out: [u8])
+    requires transcript_hash.len == alg.len() && out.len == alg.len() {
+    hk_label_ok(label.len)
+    hkdf_expand_label(alg, secret, label, transcript_hash, mut out)
+}
+
+/// HkdfLabel (RFC 8446 §7.1): uint16 `length`, opaque "tls13 " + `label`, opaque `context`, each
+/// opaque led by its one-byte length, written into `h`.
+priv fn hk_label(mut h: [u8], label: str, length: u64, context: [u8])
+    requires h.len >= 10 + label.len + context.len && label.len >= 1 && label.len <= 249 && context.len <= 255 {
+    put_be16(mut h, 0, length.to_u16())
+    h[2] = (6 + label.len).to_u8()
+    h[3] = 0x74; h[4] = 0x6c; h[5] = 0x73; h[6] = 0x31; h[7] = 0x33; h[8] = 0x20 // "tls13 "
+    for i in 0..label.len { h[9 + i] = label.byte(i) }
+    h[9 + label.len] = context.len.to_u8()
+    if context.len > 0 { let _ = std.slice.copy_bytes(mut h[10 + label.len..10 + label.len + context.len], context) }
+}

@@ -1,0 +1,37 @@
+/// A support agent that several people talk to at once: what callers can ask it, and what it
+/// tells them.
+namespace multiplayer_agent
+
+// --- Types ---
+
+@derive(std.Json)
+pub struct SendMessage {
+    pub sender: str
+    pub text: str
+}
+
+// --- Events ---
+
+/// A turn of the conversation, as a page shows it.
+@derive(std.Json, rivet.Event)
+@rivet.Event(name: "turnAdded")
+pub struct Entry {
+    pub id: u64
+    pub role: str
+    pub blocks: Vec<llm.Block>
+}
+
+@derive(std.Json, rivet.Event)
+@rivet.Event(name: "notice")
+pub struct Reply { pub text: str }
+
+// --- Actor Definition ---
+
+// One actor per conversation key, each with its own database: https://rivet.dev/docs/actors/keys
+@derive(rivet.Actor)
+pub shareable service Agent {
+    // Callable functions from clients: https://rivet.dev/docs/actors/actions
+    fn send_message(input: SendMessage) -> Reply fails { llm.LlmUnavailable, rivet.Error };
+
+    fn get_history() -> Vec<Entry> fails { rivet.Error };
+}

@@ -1,0 +1,260 @@
+/// EARLY PRE-ALPHA and UNAUDITED. Do not use in production.
+/// APIs will change.
+///
+/// Deterministic ECDSA P-256 and P-384 signing (RFC 6979 and FIPS 186-5) over the constant-time
+/// ladder. No random source, clock or I/O: identical key and digest produce identical DER.
+namespace tls;
+
+pub linear struct SignNonce { priv guard: WipeGuard, priv alg: HashAlg, priv k: [u8; 64], priv v: [u8; 64] }
+
+/// V = HMAC_K(V), using one-shot `hmac_into` into a wiped scratch buffer so no by-value `Hmac`
+/// or `HmacSha*` return copies keyed secret state across a call frame.
+priv fn sign_advance(mut st: SignNonce) {
+    let n = st.alg.len()
+    let next: [u8; 64] = [0; 64]
+    defer zeroize_bytes(mut next)
+    hmac_into(st.alg, st.k[0..n], st.v[0..n], mut next[0..n])
+    let _ = std.slice.copy_bytes(mut st.v[0..n], next[0..n])
+}
+
+/// RFC 6979 §3.2 d-g and h.3. Stages `V || separator || int2octets(x) || bits2octets(H(m))` in a
+/// wiped fixed stack buffer (at most 64 + 1 + 48 + 48 = 161 bytes) and calls one-shot `hmac_into`,
+/// avoiding both heap allocation and by-value `Hmac` state returns. Retries omit both suffixes.
+priv fn sign_nonce_update(mut st: SignNonce, separator: u8, x: [u8], h1: [u8])
+    requires x.len <= 48 && h1.len <= 48 {
+    let n = st.alg.len()
+    let buf: [u8; 192] = [0; 192]
+    let next: [u8; 64] = [0; 64]
+    defer zeroize_bytes(mut buf)
+    defer zeroize_bytes(mut next)
+    let _ = std.slice.copy_bytes(mut buf[0..n], st.v[0..n])
+    let off: u64 = n
+    buf[off] = separator
+    off += 1
+    if x.len > 0 {
+        let _ = std.slice.copy_bytes(mut buf[off..off + x.len], x)
+        off += x.len
+    }
+    if h1.len > 0 {
+        let _ = std.slice.copy_bytes(mut buf[off..off + h1.len], h1)
+        off += h1.len
+    }
+    hmac_into(st.alg, st.k[0..n], buf[0..off], mut next[0..n])
+    let _ = std.slice.copy_bytes(mut st.k[0..n], next[0..n])
+    sign_advance(mut st)
+}
+
+/// Seeds a freshly constructed caller-owned `SignNonce` (`k = 0x00*`, `v = 0x01*`) in place so the
+/// 128-byte RFC 6979 `(K, V)` state is never returned by value through a callee return slot.
+priv fn SignNonce.seed_in_place(mut st: SignNonce, x: [u8], h1: [u8])
+    requires x.len <= 48 && h1.len <= 48 {
+    sign_nonce_update(mut st, 0, x, h1)
+    sign_nonce_update(mut st, 1, x, h1)
+}
+
+/// Writes the next accepted P-256 nonce straight into the caller's `k`, which the caller wipes,
+/// so no copy of the secret is left in a return slot.
+priv fn SignNonce.next_into(mut st: SignNonce, retry: bool, mut k: [u8; 32]) {
+    if retry { sign_nonce_update(mut st, 0, "", "") }
+    loop {
+        sign_advance(mut st)
+        for i: u64 in 0..32 { k[i] = st.v[i] }
+        if p256_scalar_valid(k) { return }
+        zeroize_bytes(mut k)
+        sign_nonce_update(mut st, 0, "", "")
+    }
+}
+
+priv fn sign_alg_for_digest(len: u64) -> HashAlg {
+    match len { 48 => HashAlg.Sha384, 64 => HashAlg.Sha512, _ => HashAlg.Sha256 }
+}
+
+/// Writes the next accepted P-384 nonce straight into the caller's `k`, which the caller wipes.
+priv fn SignNonce.next48_into(mut st: SignNonce, retry: bool, mut k: [u8; 48]) {
+    if retry { sign_nonce_update(mut st, 0, "", "") }
+    let n = st.alg.len()
+    loop {
+        // RFC 6979 §3.2 h.1-h.2: concatenate V = HMAC_K(V) blocks until at least 48 bytes (qlen).
+        let filled: u64 = 0
+        while filled < 48 {
+            sign_advance(mut st)
+            let take: u64 = if 48 - filled < n { 48 - filled } else { n }
+            for i in 0..take { k[filled + i] = st.v[i] }
+            filled += take
+        }
+        if p384_scalar_valid(k) { return }
+        zeroize_bytes(mut k)
+        sign_nonce_update(mut st, 0, "", "")
+    }
+}
+
+priv fn SignNonce.zeroize(mut st: SignNonce) {
+    zeroize_bytes(mut st.k)
+    zeroize_bytes(mut st.v)
+}
+
+priv fn SignNonce.disarm(move st: SignNonce) {
+    let SignNonce { guard, .. } = st
+    tls.internal.disarm_wipe_guard(move guard)
+}
+
+/// Minimal DER INTEGER: no redundant leading zero, one sign octet only when the high bit needs it.
+priv fn sign_der_integer(mut out: std.bytes.Bytes, magnitude: [u8]) requires magnitude.len >= 1 && magnitude.len <= 126 {
+    let at: u64 = 0
+    while at < magnitude.len - 1 && magnitude[at] == 0 { at += 1 }
+    let sign: bool = (magnitude[at] & 0x80) != 0
+    out.push_byte(DER_INTEGER)
+    out.push_byte((magnitude.len - at + if sign { 1 } else { 0 }).to_u8())
+    if sign { out.push_byte(0) }
+    out.push_bytes(magnitude[at..magnitude.len])
+}
+
+/// Signs `digest` with P-256 private scalar `d`, returning strict DER. The nonce is RFC 6979.
+/// Computes r = (kG)x mod n and s by Montgomery-multiplying k^-1*R mod n with the ordinary
+/// numerator (e + rd) mod n; every temporary scalar and coordinate is wiped. A zero r or s follows
+/// RFC 6979's retry update.
+pub fn ecdsa_p256_sign(d: [u8; 32], digest: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(72)
+    ecdsa_p256_sign_inner(d, digest, false, mut out)
+    out.into_vec()
+}
+
+priv fn ecdsa_p256_sign_into(d: [u8; 32], digest: [u8], mut out: std.bytes.Bytes) {
+    ecdsa_p256_sign_inner(d, digest, false, mut out)
+}
+
+priv fn ecdsa_p256_sign_inner(d: [u8; 32], digest: [u8], force_retry: bool, mut out: std.bytes.Bytes) {
+    ec_scalar_accepted(p256_scalar_valid(d))
+    let e: [u64; 6] = ec_mod_trim(EC_P256.n, ec_int_from_be(digest[0..if digest.len < 32 { digest.len } else { 32 }]), 0)
+    let h1: [u8; 32] = [0; 32]
+    ec_int_store32(e, mut h1)
+    let nonce = SignNonce { guard: WipeGuard.new(), alg: sign_alg_for_digest(digest.len), k: [0; 64], v: [1; 64] }
+    SignNonce.seed_in_place(mut nonce, d, h1)
+    let retry: bool = false
+    let forced: bool = force_retry
+    let k: [u8; 32] = [0; 32]
+    loop {
+        SignNonce.next_into(mut nonce, retry, mut k)
+        retry = true
+        let at: EcAffine = EcAffine { guard: WipeGuard.new(), x: [0; 6], y: [0; 6] }
+        ec_p256_mul_gen(k, mut at)
+        let r: [u64; 6] = ec_mod_trim(EC_P256.n, at.x, 0)
+        ec_int_wipe_affine(mut at)
+        ec_disarm_affine(move at)
+        let s: [u64; 6] = [0; 6]
+        p256_scalar_sign(e, r, d, k, mut s)
+        let rejected: bool = (ec_int_is_zero(r) | ec_int_is_zero(s)) != 0 || forced
+        forced = false
+        if !rejected {
+            let rb: [u8; 32] = [0; 32]
+            let sb: [u8; 32] = [0; 32]
+            ec_int_store32(r, mut rb)
+            ec_int_store32(s, mut sb)
+            out.reserve(72)
+            out.push_byte(DER_SEQUENCE)
+            let body: u64 = hs_open_len(mut out, 1)
+            sign_der_integer(mut out, rb)
+            sign_der_integer(mut out, sb)
+            hs_close_len(mut out, body, 1)
+            zeroize_bytes(mut rb)
+            zeroize_bytes(mut sb)
+            zeroize_bytes(mut k)
+            zeroize_bytes(mut h1)
+            ec_wipe_int(mut e)
+            ec_wipe_int(mut r)
+            ec_wipe_int(mut s)
+            nonce.zeroize()
+            nonce.disarm()
+            return
+        }
+        zeroize_bytes(mut k)
+        ec_wipe_int(mut r)
+        ec_wipe_int(mut s)
+    }
+}
+
+/// Signs `digest` with P-384 private scalar `d`, returning strict DER. The nonce is RFC 6979
+/// using the hash matching `digest.len` (SHA-384 for 48 B, SHA-512 for 64 B, SHA-256 otherwise).
+/// Computes r = (kG)x mod n and s by Montgomery-multiplying k^-1*R mod n with the ordinary
+/// numerator (e + rd) mod n; every temporary scalar and coordinate is wiped.
+pub fn ecdsa_p384_sign(d: [u8; 48], digest: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(104)
+    ecdsa_p384_sign_inner(d, digest, false, mut out)
+    out.into_vec()
+}
+
+priv fn ecdsa_p384_sign_into(d: [u8; 48], digest: [u8], mut out: std.bytes.Bytes) {
+    ecdsa_p384_sign_inner(d, digest, false, mut out)
+}
+
+priv fn ecdsa_p384_sign_inner(d: [u8; 48], digest: [u8], force_retry: bool, mut out: std.bytes.Bytes) {
+    ec_scalar_accepted(p384_scalar_valid(d))
+    let e: [u64; 6] = ec_mod_trim(EC_P384.n, ec_int_from_be(digest[0..if digest.len < 48 { digest.len } else { 48 }]), 0)
+    let h1: [u8; 48] = [0; 48]
+    ec_int_store48(e, mut h1)
+    let nonce = SignNonce { guard: WipeGuard.new(), alg: sign_alg_for_digest(digest.len), k: [0; 64], v: [1; 64] }
+    SignNonce.seed_in_place(mut nonce, d, h1)
+    let retry: bool = false
+    let forced: bool = force_retry
+    let k: [u8; 48] = [0; 48]
+    loop {
+        SignNonce.next48_into(mut nonce, retry, mut k)
+        retry = true
+        let g: EcPoint = ec_point_zero(EC_P384)
+        let at: EcAffine = EcAffine { guard: WipeGuard.new(), x: [0; 6], y: [0; 6] }
+        ec_p384_mul(k, g, true, mut at)
+        ec_disarm_point(move g)
+        let r: [u64; 6] = ec_mod_trim(EC_P384.n, at.x, 0)
+        ec_int_wipe_affine(mut at)
+        ec_disarm_affine(move at)
+        let dn: [u64; 6] = [0; 6]
+        let kn: [u64; 6] = [0; 6]
+        ec_int_load48(d, mut dn)
+        ec_int_load48(k, mut kn)
+        let rm: [u64; 6] = [0; 6]
+        let rd: [u64; 6] = [0; 6]
+        let km: [u64; 6] = [0; 6]
+        let k_inv: [u64; 6] = [0; 6]
+        let s: [u64; 6] = [0; 6]
+        p384_n_mul_into(r, P384_N_RR, mut rm)
+        p384_n_mul_into(rm, dn, mut rd)
+        let sum: [u64; 6] = p384_n_add(e, rd)
+        p384_n_mul_into(kn, P384_N_RR, mut km)
+        p384_n_inv_into(km, mut k_inv)
+        p384_n_mul_into(k_inv, sum, mut s)
+        ec_wipe_int(mut km)
+        ec_wipe_int(mut rd)
+        ec_wipe_int(mut rm)
+        ec_wipe_int(mut sum)
+        ec_wipe_int(mut k_inv)
+        ec_wipe_int(mut dn)
+        ec_wipe_int(mut kn)
+        let rejected: bool = (ec_int_is_zero(r) | ec_int_is_zero(s)) != 0 || forced
+        forced = false
+        if !rejected {
+            let rb: [u8; 48] = [0; 48]
+            let sb: [u8; 48] = [0; 48]
+            ec_int_store48(r, mut rb)
+            ec_int_store48(s, mut sb)
+            out.reserve(104)
+            out.push_byte(DER_SEQUENCE)
+            let body: u64 = hs_open_len(mut out, 1)
+            sign_der_integer(mut out, rb)
+            sign_der_integer(mut out, sb)
+            hs_close_len(mut out, body, 1)
+            zeroize_bytes(mut rb)
+            zeroize_bytes(mut sb)
+            zeroize_bytes(mut k)
+            zeroize_bytes(mut h1)
+            ec_wipe_int(mut e)
+            ec_wipe_int(mut r)
+            ec_wipe_int(mut s)
+            nonce.zeroize()
+            nonce.disarm()
+            return
+        }
+        zeroize_bytes(mut k)
+        ec_wipe_int(mut r)
+        ec_wipe_int(mut s)
+    }
+}

@@ -1,0 +1,494 @@
+/// `bt1_` replay and counterexample trace formatting over `@derive(verify.Statechart)`.
+namespace verify
+
+priv fn sc_node_display<S: Statechart>(s: S) -> str {
+    let id: str = Statechart.chart_id(s)
+    let det: str = Statechart.chart_detail(s)
+    if det == "" { id } else { "${id}(${det})" }
+}
+
+/// Rendered failure produced when `Spec.replay_trace` reproduces a violation.
+pub struct ReplayTrace {
+    pub id: FailureId,
+    pub text: str,
+}
+
+priv fn replay_bt1_inner<M: Model<S, A> + Named<A>, S: Clone + Statechart, A: Clone>(
+    m: M,
+    token: str,
+    max_steps: Option<u64>,
+    campaign_seed: Option<u64>,
+) -> Replay<ReplayTrace> {
+    if token.len() == 0u64 {
+        return Replay.Refused { reason: RefusalKind.EmptyToken, why: "empty replay token" }
+    }
+    let rp: std.tape.Replay = try { std.tape.decode_token(token)? } catch {
+        std.Malformed { at } => return Replay.Refused { reason: RefusalKind.MalformedToken, why: "malformed bt1 token at byte ${at}" },
+        std.Overflow { .. } => return Replay.Refused { reason: RefusalKind.Overflow, why: "overflow decoding bt1 token" },
+    }
+    let cap: u64 = max_steps ?? std.u64.MAX
+    let limit: u64 = rp.draws.len()
+    let tr: Trial = trial_replaying_strict(rp.draws, cap)
+    trial_set_draw_limit(mut tr, strict_draw_ceiling(limit))
+    let seed_info: str = match campaign_seed {
+        .Some(cs) => "trial_seed ${rp.seed}, campaign_seed ${cs}",
+        .None => "trial_seed ${rp.seed}",
+    }
+    let out: str = "TRACE ${rp.suite} (${seed_info}, ${tr.planned()} planned steps)\n"
+    let end: ModelWalkEnd = walk_model_judge<M, S, A>(m, rp.suite, mut tr, true, true, |ev: ModelWalkEv<S>| {
+        match ev {
+            ModelWalkEv.Root { state } => out.push("  0. [*] --> ${sc_node_display(state)}\n"),
+            ModelWalkEv.Stop { step } => out.push("  (stopped: no legal actions at step ${step + 1})\n"),
+            ModelWalkEv.Step { executed, from, act, next } => out.push("  ${executed}. ${sc_node_display(from)} -- ${act} --> ${sc_node_display(next)}\n"),
+            ModelWalkEv.Refused { step, from, act } => out.push("  ${step + 1}. ${sc_node_display(from)} -- ${act} -x refused\n"),
+        }
+    })
+    if tr.draw_limit_triggered {
+        return Replay.Refused { reason: RefusalKind.DrawLimit, why: strict_draw_limit_msg(limit) }
+    }
+    let .Some(tape) = trial_take_opt(mut tr) else {
+        return Replay.Refused { reason: RefusalKind.Drifted, why: TAPE_MISSING_DETAIL.clone() }
+    }
+    if strict_replay_drift(tape, limit) is .Some(why) {
+        return Replay.Refused { reason: RefusalKind.Drifted, why }
+    }
+    let has_suite: bool = rp.suite.len() > 0u64
+    let used: Vec<u64> = tape.used_draws()
+    match end {
+        ModelWalkEnd.InitNone => {
+            let bug: FailureId = model_failure_id(rp.suite, FailureKind.InitNone)
+            out.push("  FAIL ${bug.text()}: Model.init produced no initial state, so no trial could start\n")
+            if has_suite { out.push(format_valid_replay_line("  ", token)) }
+            Replay.Fails { draws: used, info: ReplayTrace { id: bug, text: out } }
+        },
+        ModelWalkEnd.Drift => Replay.Refused { reason: RefusalKind.Drifted, why: "${rp.suite}: replay tape drifted from model" },
+        ModelWalkEnd.InitBroken { bug } => {
+            out.push("  FAIL ${bug.text()} at initial state\n")
+            if has_suite { out.push(format_valid_replay_line("  ", token)) }
+            Replay.Fails { draws: used, info: ReplayTrace { id: bug, text: out } }
+        },
+        ModelWalkEnd.StepBroken { executed, bug, .. } => {
+            out.push("  FAIL ${bug.text()} after ${executed} steps\n")
+            if has_suite { out.push(format_valid_replay_line("  ", token)) }
+            Replay.Fails { draws: used, info: ReplayTrace { id: bug, text: out } }
+        },
+        ModelWalkEnd.StepRefused { step, action_tag } => {
+            let bug: FailureId = model_failure_id(rp.suite, FailureKind.StepNone)
+            out.push("  FAIL ${bug.text()} at step ${step + 1}: Model.actions offered ${action_tag} and Model.step refused it\n")
+            if has_suite { out.push(format_valid_replay_line("  ", token)) }
+            Replay.Fails { draws: used, info: ReplayTrace { id: bug, text: out } }
+        },
+        ModelWalkEnd.Passed { .. } => Replay.Passes,
+    }
+}
+
+/// Decodes a `bt1_` counterexample token and replays its `Trial` tape strictly against `s.model`,
+/// formatting each state transition through `S`'s `@derive(verify.Statechart)`. Pass `.Some(n)` for
+/// a strict step-count width (`n == 0` stays strict) or `.None` to decode at full `u64` width.
+/// Omits the `replay token:` line when the token's suite is empty or the replay is refused.
+pub fn Spec.replay_trace<M: Model<S, A> + Named<A>, S: Clone + Statechart, A: Clone, C>(
+    s: Spec<M, S, A, C>,
+    token: str,
+    max_steps: Option<u64>,
+) -> Replay<ReplayTrace> {
+    replay_bt1_inner<M, S, A>(s.model, token, max_steps, Option.None)
+}
+
+/// Picks the initial state that replays `stem` + `cycle` and satisfies `witness` (matching safety
+/// failure id, deadlock stuckness, or lasso cycle closure across multi-root models). Falls back to
+/// the first root that merely replays the trace only when no root satisfies the exact condition;
+/// returns `WitnessStart.None` when no initial state can replay the trace at all.
+@derive(Copy)
+priv enum WitnessStart<S> {
+    Exact(S),
+    Fallback(S),
+    None,
+}
+
+priv fn is_diag_kind(kind: FailureKind) -> bool {
+    match kind {
+        FailureKind.SymmetryNonIdempotent => true,
+        FailureKind.SymmetryUnsound => true,
+        FailureKind.InitNone => true,
+        FailureKind.DuplicateLawBit => true,
+        FailureKind.ReachSiteMismatch { .. } => true,
+        FailureKind.ReachWatermarkMismatch { .. } => true,
+        _ => false,
+    }
+}
+
+priv fn is_stutter_step(stutters: Vec<u64>, idx: u64) -> bool {
+    for j: u64 in 0u64..stutters.len() {
+        if stutters[j] == idx { return true }
+    }
+    false
+}
+
+priv fn start_of_witness<M: Model<S, A>, S: Clone + Eq, A: Clone>(
+    m: M,
+    id: FailureId,
+    witness: Witness<A>,
+    stem: Vec<A>,
+    cycle: Vec<A>,
+    edge_stutters: Vec<u64>,
+) -> WitnessStart<S> {
+    let inits: Vec<S> = []
+    Model.init(m, mut inits)
+    let fallback_idx: Option<u64> = Option.None
+    let edge_refused_idx: Option<u64> = Option.None
+    let is_edge: bool = witness is Witness.Edge { .. }
+    let stutter_mark: Vec<bool> = []
+    if is_edge && edge_stutters.len() > 8u64 && inits.len() > 0u64 && stem.len() > 0u64 {
+        stutter_mark = Vec.filled(stem.len(), false)
+        for j: u64 in 0u64..edge_stutters.len() {
+            let idx: u64 = edge_stutters[j]
+            if idx < stem.len() { stutter_mark[idx] = true }
+        }
+    }
+    let has_mark: bool = stutter_mark.len() == stem.len() && stutter_mark.len() > 0u64
+    let broken: Vec<FailureId> = []
+    for k in 0..inits.len() {
+        // Working state `cur` starts from `inits[k]` while `inits` retains the root until returned.
+        let cur: S = inits[k].clone()
+        let ok: bool = true
+        let edge_last_refused: bool = false
+        let edge_mid_refused: bool = false
+        for i in 0..stem.len() {
+            let is_stutter: bool = if is_edge {
+                if has_mark { stutter_mark[i] } else { is_stutter_step(edge_stutters, i) }
+            } else {
+                false
+            }
+            if is_stutter {
+                // Accepted stutter: `stem[i]` is legal from `cur`, while the concrete SUT stayed
+                // at the same projected state `cur`.
+                if Model.step(m, cur, stem[i]) is .None {
+                    ok = false
+                    break
+                }
+                continue
+            }
+            match Model.step(m, cur, stem[i]) {
+                .Some(next) => { cur = next },
+                .None => {
+                    if witness is Witness.Edge { .. } {
+                        if i + 1 == stem.len() {
+                            edge_last_refused = true
+                            break
+                        } else {
+                            // `Spec.try_refine` preserves the projected state across a refused
+                            // illegal action that changed hidden concrete state.
+                            edge_mid_refused = true
+                        }
+                    } else {
+                        ok = false
+                        break
+                    }
+                },
+            }
+        }
+        if !ok { continue }
+        let mid: Option<S> = if !edge_last_refused && (witness is Witness.Lasso { .. }) && cycle.len() > 0 {
+            // Lasso cycle closure compares final `cur` against the cycle entry state `mid`.
+            Option.Some(cur.clone())
+        } else {
+            Option.None
+        }
+        if !edge_last_refused {
+            for i in 0..cycle.len() {
+                match Model.step(m, cur, cycle[i]) {
+                    .Some(next) => { cur = next },
+                    .None => { ok = false; break },
+                }
+            }
+        }
+        if !ok { continue }
+        let exact: bool = if is_diag_kind(id.kind) {
+            false
+        } else {
+            match witness {
+                Witness.Trace { root: want_r, .. } => {
+                    let root_ok: bool = match want_r { .Some(ri) => k == ri, .None => true }
+                    if !root_ok {
+                        false
+                    } else if id.kind == FailureKind.Deadlock {
+                        stuck<M, S, A>(m, cur)
+                    } else {
+                        broken.clear()
+                        Model.check(m, cur, mut broken)
+                        for b in 0..broken.len() {
+                            if broken[b].op == id.op && broken[b].kind == id.kind { break true }
+                        } else { false }
+                    }
+                },
+                Witness.Lasso { root: want_r, .. } => {
+                    let root_ok: bool = match want_r { .Some(ri) => k == ri, .None => true }
+                    root_ok && match mid {
+                        .Some(entry) => std.Eq.eq(cur, entry),
+                        .None => stuck<M, S, A>(m, cur),
+                    }
+                },
+                Witness.Edge { root: want_r, .. } => {
+                    let root_ok: bool = match want_r { .Some(ri) => k == ri, .None => true }
+                    root_ok && !edge_mid_refused
+                },
+                Witness.Tape { .. } => false,
+            }
+        }
+        if exact {
+            return try { WitnessStart.Exact(inits.swap_remove(k)?) } catch { std.NotFound {} => WitnessStart.None }
+        }
+        if edge_mid_refused {
+            let root_ok: bool = match witness {
+                Witness.Edge { root: .Some(ri), .. } => k == ri,
+                _ => true,
+            }
+            if root_ok && (edge_refused_idx is .None) {
+                edge_refused_idx = Option.Some(k)
+            } else if fallback_idx is .None {
+                fallback_idx = Option.Some(k)
+            }
+        } else if fallback_idx is .None {
+            fallback_idx = Option.Some(k)
+        }
+    }
+    if edge_refused_idx is .Some(ei) {
+        return try { WitnessStart.Exact(inits.swap_remove(ei)?) } catch { std.NotFound {} => WitnessStart.None }
+    }
+    match fallback_idx {
+        .Some(fi) => try { WitnessStart.Fallback(inits.swap_remove(fi)?) } catch { std.NotFound {} => WitnessStart.None },
+        .None => WitnessStart.None,
+    }
+}
+
+priv fn format_non_violated<A>(suite: str, proof: Proof<A>) -> Option<str> {
+    match proof {
+        Proof.Proved { stats } => match stats {
+            ProofStats.Graph { states, edges, depth, .. } => Option.Some("PROVED ${suite}: ${states} states, ${edges} edges, depth ${depth}\n"),
+            ProofStats.Linear { calls, configs, keys } => Option.Some("PROVED ${suite}: ${calls} calls, ${configs} configs, ${keys} keys\n"),
+        },
+        Proof.Bounded { states, edges, depth, reason } => Option.Some("BOUNDED ${suite}: stopped at ${states} states, ${edges} edges, depth ${depth} (${stop_name(reason)}); not a proof\n"),
+        Proof.Sampled { accepted, rejected, masked } => Option.Some("SAMPLED ${suite}: ${accepted} accepted, ${rejected} rejected (${masked} masked); evidence, not a proof\n"),
+        Proof.Unknown { reason, detail } => Option.Some("UNKNOWN ${suite} (${unknown_reason_name(reason)}): ${detail}; not a proof\n"),
+        Proof.Violated { .. } => Option.None,
+    }
+}
+
+priv fn tape_protocol_name(p: TapeProtocol) -> str {
+    match p {
+        TapeProtocol.Custom => "custom",
+        TapeProtocol.ModelJudge => "model",
+        TapeProtocol.Simulate => "simulate",
+        TapeProtocol.Compare => "compare",
+        TapeProtocol.History => "history",
+    }
+}
+
+priv fn format_tape_witness<M: Model<S, A> + Named<A>, S: Clone + Statechart, A: Clone>(
+    m: M,
+    max_steps: Option<u64>,
+    id: FailureId,
+    detail: str,
+    tw: TapeWitness,
+) -> str {
+    let WitnessOrigin.Trial { trial_seed, campaign_seed, token: tok_opt, .. } = tw.origin else {
+        return match tw.origin {
+            WitnessOrigin.CampaignEnd { seed, attempted } => {
+                "FAIL ${id.text()}: ${detail}\n  (campaign_seed ${seed}, ${attempted} attempted; no replay token recorded)\n"
+            },
+            _ => "FAIL ${id.text()}: ${detail}\n  (no replay token recorded)\n",
+        }
+    }
+    let seeds: str = "trial_seed ${trial_seed}, campaign_seed ${campaign_seed}"
+    let .Some(token) = tok_opt else {
+        return "FAIL ${id.text()}: ${detail}\n  (${seeds}; no replay token recorded)\n"
+    }
+    if !(tw.protocol is TapeProtocol.ModelJudge) {
+        let rline: str = replay_token_line("  ", token) ?? ""
+        return "FAIL ${id.text()}: ${detail}\n  (${seeds}; tape uses ${tape_protocol_name(tw.protocol)} protocol; cannot replay as ModelJudge trace)\n${rline}"
+    }
+    match replay_bt1_inner<M, S, A>(m, token, max_steps, Option.Some(campaign_seed)) {
+        Replay.Fails { info, .. } => if info.id == id {
+            info.text
+        } else {
+            "FAIL ${id.text()}: ${detail}\n  (${seeds}; replay reproduced a different failure: ${info.id.text()})\n${info.text}"
+        },
+        Replay.Passes => {
+            let rline: str = replay_token_line("  ", token) ?? ""
+            "FAIL ${id.text()}: ${detail}\n  (${seeds}; witness did not reproduce against the supplied model)\n${rline}"
+        },
+        Replay.Refused { why, .. } => {
+            // Omit the replay token whenever decoding fails or the replay drifted.
+            "FAIL ${id.text()}: ${detail}\n  (${seeds})\n  token error: ${why}\n"
+        },
+    }
+}
+
+/// Stable display label for `s` within one rendered witness trace, appending `#2`, `#3`, ... when
+/// two unequal states share the same `sc_node_display` string.
+priv fn trace_node_label<S: Clone + Eq + Statechart>(
+    s: S,
+    mut seen_s: Vec<S>,
+    mut seen_base: Vec<str>,
+    mut seen_lbl: Vec<str>,
+) -> str {
+    for j in 0..seen_s.len() {
+        if std.Eq.eq(seen_s[j], s) {
+            // `seen_lbl` retains the label for later visits to the same state.
+            return seen_lbl[j].clone()
+        }
+    }
+    let base: str = sc_node_display(s)
+    let count: u64 = 0u64
+    for j in 0..seen_base.len() {
+        if seen_base[j] == base { count = count + 1u64 }
+    }
+    let lbl: str = if count == 0u64 { base.clone() } else { "${base} #${count + 1u64}" }
+    // `seen_s` and `seen_lbl` retain distinct states and labels for the rest of the trace.
+    seen_s.push(s.clone())
+    seen_base.push(base)
+    seen_lbl.push(lbl.clone())
+    lbl
+}
+
+priv fn render_witness_trace<M: Model<S, A> + Named<A>, S: Clone + Eq + Statechart, A: Clone>(
+    m: M,
+    id: FailureId,
+    witness: Witness<A>,
+    detail: str,
+    stem: Vec<A>,
+    cycle: Vec<A>,
+    edge_stutters: Vec<u64>,
+) -> str {
+    let out: str = "FAIL ${id.text()}: ${detail}\n"
+    let is_diag: bool = is_diag_kind(id.kind)
+    let (start, matched_exact): (S, bool) = match start_of_witness(m, id, witness, stem, cycle, edge_stutters) {
+        .Exact(s) => (s, true),
+        .Fallback(s) => (s, false),
+        .None => {
+            if is_diag {
+                out.push("  (diagnostic failure; no initial state matches witness trace)\n")
+            } else {
+                out.push("  (no initial state matches witness trace)\n")
+            }
+            for i in 0..stem.len() {
+                if (witness is Witness.Edge { .. }) && is_stutter_step(edge_stutters, i) {
+                    out.push("  ${i + 1}. ${Named.action_name(m, stem[i])} (stutter)\n")
+                } else {
+                    out.push("  ${i + 1}. ${Named.action_name(m, stem[i])}\n")
+                }
+            }
+            if cycle.len() > 0 {
+                out.push("  (cycle)\n")
+                for i in 0..cycle.len() {
+                    out.push("  ${stem.len() + i + 1}. ${Named.action_name(m, cycle[i])}\n")
+                }
+            }
+            return out
+        },
+    }
+    let seen_s: Vec<S> = []
+    let seen_base: Vec<str> = []
+    let seen_lbl: Vec<str> = []
+    let start_disp: str = trace_node_label(start, mut seen_s, mut seen_base, mut seen_lbl)
+    if !matched_exact {
+        if is_diag {
+            out.push("  (diagnostic failure ${id.text()}; showing replay from ${start_disp})\n")
+        } else {
+            out.push("  (warning: replay did not reproduce failure ${id.text()}; showing fallback trace from ${start_disp})\n")
+        }
+    }
+    let cur: S = start
+    out.push("  0. [*] --> ${start_disp}\n")
+    let is_edge: bool = witness is Witness.Edge { .. }
+    for i in 0..stem.len() {
+        let act: A = stem[i]
+        let from_disp: str = trace_node_label(cur, mut seen_s, mut seen_base, mut seen_lbl)
+        let act_name: str = Named.action_name(m, act)
+        if is_edge && is_stutter_step(edge_stutters, i) {
+            out.push("  ${i + 1}. ${from_disp} -- ${act_name} ~> stutter (stayed at ${from_disp})\n")
+        } else {
+            match Model.step(m, cur, act) {
+                .Some(next) => {
+                    let next_disp: str = trace_node_label(next, mut seen_s, mut seen_base, mut seen_lbl)
+                    out.push("  ${i + 1}. ${from_disp} -- ${act_name} --> ${next_disp}\n")
+                    cur = next
+                },
+                .None => {
+                    if is_edge && i + 1 < stem.len() {
+                        out.push("  ${i + 1}. ${from_disp} -- ${act_name} -x refused (stayed at ${from_disp})\n")
+                    } else {
+                        out.push("  ${i + 1}. ${from_disp} -- ${act_name} -x refused\n")
+                        break
+                    }
+                },
+            }
+        }
+    }
+    if matched_exact && (witness is Witness.Trace { .. }) && id.kind == FailureKind.Deadlock {
+        let cur_disp: str = trace_node_label(cur, mut seen_s, mut seen_base, mut seen_lbl)
+        out.push("  deadlock at ${cur_disp}\n")
+    }
+    if cycle.len() > 0 {
+        let cur_disp: str = trace_node_label(cur, mut seen_s, mut seen_base, mut seen_lbl)
+        if matched_exact {
+            out.push("  >>> LOOP START ${cur_disp} <<<\n")
+        } else {
+            out.push("  (unverified cycle steps from ${cur_disp})\n")
+        }
+        for i in 0..cycle.len() {
+            let act: A = cycle[i]
+            let from_disp: str = trace_node_label(cur, mut seen_s, mut seen_base, mut seen_lbl)
+            let act_name: str = Named.action_name(m, act)
+            match Model.step(m, cur, act) {
+                .Some(next) => {
+                    let next_disp: str = trace_node_label(next, mut seen_s, mut seen_base, mut seen_lbl)
+                    out.push("  ${stem.len() + i + 1}. ${from_disp} -- ${act_name} --> ${next_disp}\n")
+                    cur = next
+                },
+                .None => {
+                    out.push("  ${stem.len() + i + 1}. ${from_disp} -- ${act_name} -x refused\n")
+                    break
+                },
+            }
+        }
+    }
+    out
+}
+
+/// Formats any `Proof<A>` (including `Witness.Trace`, `Edge`, `Lasso`, and `Tape`) against `s`
+/// using `S`'s `@derive(verify.Statechart)`, preserving `Bounded`, `Sampled`, and `Unknown`
+/// honesty.
+pub fn Spec.format_proof<M: Model<S, A> + Named<A>, S: Clone + Eq + Statechart, A: Clone, C>(
+    s: Spec<M, S, A, C>,
+    suite: str,
+    proof: Proof<A>,
+    max_steps: Option<u64>,
+) -> str {
+    if format_non_violated(suite, proof) is .Some(summary) { return summary }
+    let Proof.Violated { id, witness, detail, .. } = proof else { return "" }
+    match witness {
+        Witness.Tape { witness: tw } => format_tape_witness<M, S, A>(s.model, max_steps, id, detail, tw),
+        Witness.Trace { steps, .. } => render_witness_trace<M, S, A>(s.model, id, witness, detail, steps, [], []),
+        Witness.Edge { steps, stutters, .. } => render_witness_trace<M, S, A>(s.model, id, witness, detail, steps, [], stutters),
+        Witness.Lasso { stem, cycle, .. } => render_witness_trace<M, S, A>(s.model, id, witness, detail, stem, cycle, []),
+    }
+}
+
+/// Formats a tape-backed `Proof<B>` (such as `Proof<StepFrame>` from `campaign` or `simulate`)
+/// against `s` using `S`'s `@derive(verify.Statechart)`, printing `trial_seed` and
+/// `campaign_seed` separately and omitting the replay token on empty suites or drift.
+pub fn Spec.format_tape<M: Model<S, A> + Named<A>, S: Clone + Statechart, A: Clone, C, B>(
+    s: Spec<M, S, A, C>,
+    suite: str,
+    proof: Proof<B>,
+    max_steps: Option<u64>,
+) -> str {
+    if format_non_violated(suite, proof) is .Some(summary) { return summary }
+    let Proof.Violated { id, witness, detail, .. } = proof else { return "" }
+    if witness is Witness.Tape { witness: tw } {
+        format_tape_witness<M, S, A>(s.model, max_steps, id, detail, tw)
+    } else {
+        "FAIL ${id.text()}: ${detail}\n"
+    }
+}

@@ -1,0 +1,28 @@
+/// `@derive(rivet.Event)`: gives an event struct its wire name.
+namespace rivet
+
+/// A value the actor can broadcast.
+@deriver(derive_event, attrs: EventAttrs, outputs: ["default"])
+pub trait Event {
+    fn event_name() -> str
+}
+
+/// `@rivet.Event(name: "newMessage")` overrides the wire name, which is the type's name in camelCase.
+pub struct EventAttrs { pub name: str = "" }
+
+pub fn derive_event(s: std.meta.Schema) -> std.meta.DerivePlan {
+    try {
+        let named = std.meta.attr_str(std.meta.def_attrs(s, s.target), "name", "")?
+        let name = if named == "" { camel(std.meta.def_info(s, s.target).name) } else { named }
+        let b = std.meta.builder(s)
+        let body = quote { $name.clone() }
+        let self_type = std.meta.named_ty(mut b, s.target)
+        std.meta.items(b, [std.meta.Item.Impl {
+            trait_def: s.trait_def,
+            self_type,
+            fns: [std.meta.ImplFn { name: "event_name", overflow: .Default, body }],
+        }])
+    } catch {
+        std.meta.Refused { field, reason } => std.meta.DerivePlan.Refuse { field, reason },
+    }
+}

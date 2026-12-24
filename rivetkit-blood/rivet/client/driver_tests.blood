@@ -1,0 +1,791 @@
+/// Tests of the driver against a fake Engine, on a simulated network with a simulated clock: a wait of
+/// 30 seconds takes no time. The test plays both sides in turn, so every run is the same.
+namespace rivet
+
+// --- The fake Engine ---
+
+priv const PORT: u16 = 7000
+
+priv bundle Simulated = {
+    std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom,
+    std.sys.TlsRoots.Empty, http.LiteralLookup, std.tasks.PoolTasks,
+}
+
+priv fn fake_gateway() -> Gateway {
+    Gateway { endpoint: "http://127.0.0.1:$PORT", namespace_name: "default", token: "", pool: "default" }
+}
+
+priv fn start_engine() -> std.os.Fd needs { std.sys.Net } {
+    let address = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(std.sim.SIMNET_LOOPBACK), PORT)
+    must(try std.sys.Net.listen(address, std.sys.ListenOptions {}))
+}
+
+/// Stops the test on an error. Sockets have to be closed on every path, so `?` does not work here.
+priv fn must<T: ?Discard, E>(move result: Result<T, E>) -> T {
+    match move result {
+        .Ok(value) => move value,
+        .Err(_) => stop_test<T>(),
+    }
+}
+
+/// An `assert` for helpers, which may not leave with an open socket.
+priv fn must_be(text: str, wanted: str) { assert text == wanted }
+
+/// Never returns. It calls itself only to have a type.
+priv fn stop_test<T: ?Discard>() -> T {
+    assert false
+    stop_test<T>()
+}
+
+priv fn nobody_connects(listener: std.os.Fd) -> bool needs { std.sys.Net } {
+    match move (try std.sys.Net.accept_nonblocking(listener)) {
+        .Ok(peer) => {
+            std.sys.Net.close_quiet(move peer)
+            false
+        },
+        .Err(_) => true,
+    }
+}
+
+/// Takes the next connection and answers its WebSocket handshake.
+priv fn accept_upgrade(listener: std.os.Fd, connection: Connection, mut driver: Driver) -> std.os.Fd needs { Web } {
+    run_turns(connection, mut driver)
+    let peer = must(try std.sys.Net.accept_nonblocking(listener))
+    run_turns(connection, mut driver)
+    let request = text_of(received(peer))
+    let key = ""
+    for line in request.split("\r\n") {
+        if std.text.lower(line).starts_with("sec-websocket-key:") { key = line["sec-websocket-key:".len()..line.len()].clone() }
+    }
+    write_all(peer, bytes_of("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${http.websocket_accept_key(key)}\r\nSec-WebSocket-Protocol: rivet\r\n\r\n"))
+    peer
+}
+
+/// The same, and then lets the actor accept the connection.
+priv fn accept_connection(listener: std.os.Fd, connection: Connection, mut driver: Driver) -> std.os.Fd needs { Web } {
+    let peer = accept_upgrade(listener, connection, mut driver)
+    send_frame(peer, 1, bytes_of("{\"body\":{\"tag\":\"Init\",\"val\":{\"actorId\":\"a\",\"connectionId\":\"c\"}}}"))
+    run_turns(connection, mut driver)
+    peer
+}
+
+priv fn send_frame(peer: std.os.Fd, opcode: u8, payload: Vec<u8>) needs { std.sys.Net } {
+    write_all(peer, http.ws_encode_frame(true, opcode, payload, .None).into_vec())
+}
+
+priv fn write_all(peer: std.os.Fd, bytes: Vec<u8>) needs { std.sys.Net } {
+    assert (try std.sys.Net.send(peer, bytes)) is .Ok(_)
+}
+
+/// Everything the client sent since the last look.
+priv fn received(peer: std.os.Fd) -> Vec<u8> needs { std.sys.Net } {
+    let bytes = std.bytes.Bytes.new()
+    while (try std.sys.Net.recv_upto(peer, mut bytes, 65_536)) is .Ok(count) && count > 0 {}
+    bytes.into_vec()
+}
+
+/// The frames among it, as `opcode payload`. The close code is written as a number.
+priv fn received_frames(peer: std.os.Fd) -> Vec<str> needs { std.sys.Net } {
+    let bytes = received(peer)
+    let frames: Vec<str> = []
+    let at: u64 = 0
+    while http.ws_decode_frame(bytes.view_of()[at..bytes.len()], 1_000_000) is .Frame { frame, consumed } {
+        at += consumed
+        assert frame.masked
+        frames.push(if frame.opcode == 8 && frame.payload.len() >= 2 {
+            "8 ${frame.payload[0].to_u64() * 256 + frame.payload[1].to_u64()} ${text_of(frame.payload.view_of()[2..frame.payload.len()].to_vec())}"
+        } else { "${frame.opcode} ${text_of(frame.payload)}" })
+    }
+    assert at == bytes.len()
+    frames
+}
+
+// --- The client side ---
+
+/// Enough turns to do all that can be done now.
+priv fn run_turns(connection: Connection, mut driver: Driver) needs { Web } {
+    for _ in 0..8 { take_turn(connection, mut driver, std.sys.Clock.now() + 1_000_000) }
+}
+
+priv fn take_driver(connection: Connection) -> Driver {
+    must(connection.state.with_mutex() { mut state: State => state.next_turn.try_recv() })
+}
+
+/// A call as `Connection.request` makes it, without the wait.
+priv struct TestCall { answers: std.sync.Channel<Result<str, Error>>, items: std.sync.Receiver<Result<str, Error>> }
+
+priv fn start_call(connection: Connection, id: u64, action: str) -> TestCall {
+    let answers = std.sync.Channel.new<Result<str, Error>>(1)
+    let items = receiver_of(answers)
+    connection.state.with_mutex() { mut state: State =>
+        state.calls.push_linear(PendingCall { id, message: .Some(.Text(action_message(id, action, []))), reply: answers.sink() })
+    }
+    TestCall { answers: move answers, items: move items }
+}
+
+/// The result or the error code, `waiting` before there is one.
+priv fn end_test_call(move call: TestCall) -> str {
+    let TestCall { answers, items } = move call
+    let result = items.try_recv().ok()
+    std.sync.Receiver.release(move items)
+    std.sync.Channel.release(move answers)
+    match result {
+        .Some(.Ok(json)) => json.clone(),
+        .Some(.Err(error)) => "${error.group}.${error.code}",
+        .None => "waiting",
+    }
+}
+
+priv fn wait_seconds(seconds: u64) needs { std.sys.Clock } { std.time.sleep(std.time.seconds(seconds.to_i64())) }
+
+priv fn close_test(move connection: Connection, move driver: Driver) needs { Web } {
+    stop_driving(connection, move driver)
+    release_connection(move connection)
+}
+
+// --- Tests ---
+
+test "without a server it tries again after 1, 2, 4, 8, 16, 30 and 30 seconds" {
+    provide { Simulated } {
+        let connection = must(try new_connection(fake_gateway(), ActorRef.new("probe", "x")))
+        let driver = take_driver(connection)
+        let attempts: Vec<u64> = []
+        let failures: u64 = 0
+        for _ in 0..200 {
+            take_turn(connection, mut driver, NEVER)
+            if driver.failures > failures {
+                failures = driver.failures
+                attempts.push(std.sys.Clock.now() / SECOND)
+            }
+            if attempts.len() == 8 { break }
+        }
+        assert attempts == [0, 1, 3, 7, 15, 31, 61, 91]
+        assert state_of_connection(connection) == .Connecting
+        close_test(move connection, move driver)
+    }
+}
+
+test "after a reconnect it asks for its events again, but not for unwanted ones" {
+    provide { Simulated } {
+        let listener = start_engine()
+        let connection = must(try new_connection(fake_gateway(), ActorRef.new("probe", "x")))
+        let said = must(try subscribe_over_connection(connection, .Event("said")))
+        let counted = must(try subscribe_over_connection(connection, .Event("counted")))
+        let driver = take_driver(connection)
+        let first = accept_connection(listener, connection, mut driver)
+        assert state_of_connection(connection) == .Open
+        assert received_frames(first) == ["1 ${subscribe_message("said", true)}", "1 ${subscribe_message("counted", true)}"]
+
+        stop_driving(connection, move driver)
+        unsubscribe_over_connection(connection, counted)
+        driver = take_driver(connection)
+        assert received_frames(first) == ["1 ${subscribe_message("counted", false)}"]
+
+        // It was open for more than a second, so the next attempt comes at once.
+        wait_seconds(2)
+        std.sys.Net.close_quiet(move first)
+        let lost_at = std.sys.Clock.now()
+        let second = accept_connection(listener, connection, mut driver)
+        assert std.sys.Clock.now() - lost_at < SECOND
+        assert received_frames(second) == ["1 ${subscribe_message("said", true)}"]
+        send_frame(second, 1, bytes_of("{\"body\":{\"tag\":\"Event\",\"val\":{\"name\":\"said\",\"args\":[{\"text\":\"hi\"}]}}}"))
+        run_turns(connection, mut driver)
+        stop_driving(connection, move driver)
+        assert next_connection_event(connection, said) is .Some(.Event(args)) && args == ["{\"text\":\"hi\"}"]
+        assert next_connection_event(connection, counted).is_none()
+
+        release_connection(move connection)
+        std.sys.Net.close_quiet(move second)
+        std.sys.Net.close_quiet(move listener)
+    }
+}
+
+test "a lost connection fails the calls that were sent and keeps the others" {
+    provide { Simulated } {
+        let listener = start_engine()
+        let connection = must(try new_connection(fake_gateway(), ActorRef.new("probe", "x")))
+        let driver = take_driver(connection)
+        let first = accept_connection(listener, connection, mut driver)
+        let answered = start_call(connection, 1, "one")
+        let sent = start_call(connection, 2, "two")
+        run_turns(connection, mut driver)
+        assert received_frames(first) == ["1 ${action_message(1, "one", [])}", "1 ${action_message(2, "two", [])}"]
+        send_frame(first, 1, bytes_of("{\"body\":{\"tag\":\"ActionResponse\",\"val\":{\"id\":1,\"output\":5}}}"))
+        run_turns(connection, mut driver)
+        assert end_test_call(move answered) == "5"
+
+        std.sys.Net.close_quiet(move first)
+        run_turns(connection, mut driver)
+        assert end_test_call(move sent) == "client.connection_lost"
+        assert state_of_connection(connection) == .Connecting
+
+        // The connection was open for less than a second, so this waits for the first retry.
+        let later = start_call(connection, 3, "three")
+        wait_seconds(1)
+        let second = accept_connection(listener, connection, mut driver)
+        assert received_frames(second) == ["1 ${action_message(3, "three", [])}"]
+        assert end_test_call(move later) == "waiting"
+
+        close_test(move connection, move driver)
+        std.sys.Net.close_quiet(move second)
+        std.sys.Net.close_quiet(move listener)
+    }
+}
+
+test "a quiet connection gets a ping, and is given up when no answer comes" {
+    provide { Simulated } {
+        let listener = start_engine()
+        let connection = must(try new_connection(fake_gateway(), ActorRef.new("probe", "x")))
+        let driver = take_driver(connection)
+        let peer = accept_connection(listener, connection, mut driver)
+        let opened = std.sys.Clock.now()
+        while received_frames(peer) != ["9 "] { take_turn(connection, mut driver, NEVER) }
+        assert (std.sys.Clock.now() - opened) / SECOND <= 20
+        send_frame(peer, 10, [])
+        for _ in 0..4 { take_turn(connection, mut driver, std.sys.Clock.now() + 30 * SECOND) }
+        assert received_frames(peer) == ["9 "]
+        assert state_of_connection(connection) == .Connecting
+
+        close_test(move connection, move driver)
+        std.sys.Net.close_quiet(move peer)
+        std.sys.Net.close_quiet(move listener)
+    }
+}
+
+test "a closed socket is told so, with the code" {
+    provide { Simulated } {
+        let listener = start_engine()
+        let connection = must(try new_raw_connection(fake_gateway(), ActorRef.new("probe", "x"), "/chat"))
+        let driver = take_driver(connection)
+        let peer = accept_upgrade(listener, connection, mut driver)
+        run_turns(connection, mut driver)
+        assert state_of_connection(connection) == .Open
+        connection.state.with_mutex() { mut state: State => state.goodbye = SocketClose { code: 3_001, reason: "done" } }
+        stop_driving(connection, move driver)
+        close_connection(connection)
+        assert received_frames(peer) == ["8 3001 done"]
+        assert state_of_connection(connection) == .Closed
+
+        release_connection(move connection)
+        std.sys.Net.close_quiet(move peer)
+        std.sys.Net.close_quiet(move listener)
+    }
+}
+
+test "a lost raw WebSocket keeps its messages and does not connect again" {
+    provide { Simulated } {
+        let listener = start_engine()
+        let connection = must(try new_raw_connection(fake_gateway(), ActorRef.new("probe", "x"), "/chat"))
+        let driver = take_driver(connection)
+        let peer = accept_upgrade(listener, connection, mut driver)
+        send_frame(peer, 1, bytes_of("last words"))
+        run_turns(connection, mut driver)
+        std.sys.Net.close_quiet(move peer)
+        run_turns(connection, mut driver)
+        stop_driving(connection, move driver)
+        assert next_connection_event(connection, MESSAGES) is .Some(.Message(.Text(text))) && text == "last words"
+        assert next_connection_event(connection, MESSAGES).is_none()
+        assert connection.state.with_mutex({ mut state: State => state.closed.clone() }) == .Some(SocketClose { code: 1_006, reason: "" })
+        assert (try send_over_connection(connection, ActorRef.new("probe", "x"), .Text("late"))) is .Err(_)
+        assert nobody_connects(listener)
+
+        release_connection(move connection)
+        std.sys.Net.close_quiet(move listener)
+    }
+}
+
+// --- Refused subscriptions ---
+
+/// Asks for an event, and lets the actor close the connection with `reason`. With `confirmed`, the actor
+/// answers a later call first. Returns the error that ended the connection, or `again` if the client
+/// connects again.
+priv fn close_after_asking(reason: str, confirmed: bool) -> str needs { Web } {
+    let listener = start_engine()
+    let connection = must(try new_connection(fake_gateway(), ActorRef.new("probe", "x")))
+    let driver = take_driver(connection)
+    let peer = accept_connection(listener, connection, mut driver)
+    stop_driving(connection, move driver)
+    let _ = must(try subscribe_over_connection(connection, .Event("said")))
+    driver = take_driver(connection)
+    if confirmed {
+        let id = connection.state.with_mutex() { mut state: State =>
+            state.next_id += 1
+            state.next_id - 1
+        }
+        let call = start_call(connection, id, "one")
+        run_turns(connection, mut driver)
+        send_frame(peer, 1, bytes_of("{\"body\":{\"tag\":\"ActionResponse\",\"val\":{\"id\":$id,\"output\":5}}}"))
+        run_turns(connection, mut driver)
+        must_be(end_test_call(move call), "5")
+    }
+    let waiting = start_call(connection, 1_000, "two")
+    run_turns(connection, mut driver)
+    let close: Vec<u8> = [3, 243]
+    close.push_bytes(bytes_of(reason))
+    send_frame(peer, 8, close)
+    run_turns(connection, mut driver)
+    let ended = connection.state.with_mutex() { mut state: State => state.end.clone() }
+    let call = end_test_call(move waiting)
+    let result = if ended is .Some(error) { "${error.group}.${error.code}" } else { "again" }
+    must_be(call, if ended is .Some(_) { result.clone() } else { "client.connection_lost" })
+    close_test(move connection, move driver)
+    std.sys.Net.close_quiet(move peer)
+    std.sys.Net.close_quiet(move listener)
+    result
+}
+
+test "a refused subscription ends the connection with the actor's error" {
+    provide { Simulated } { assert close_after_asking("user.not_allowed", false) == "user.not_allowed" }
+    provide { Simulated } { assert close_after_asking("billing.unpaid#ray", false) == "billing.unpaid" }
+}
+
+test "other closes after a subscription do not end it" {
+    provide { Simulated } { assert close_after_asking("guard.websocket_closed", false) == "again" }
+    // The actor accepted the subscription, so this is about something else.
+    provide { Simulated } { assert close_after_asking("billing.unpaid", true) == "again" }
+}
+
+test "a missing actor ends the connection unless the client may create it" {
+    for (actor, ends) in [(ActorRef.new("probe", "x"), false), (ActorRef.new("probe", "x").existing(), true), (ActorRef.with_id("probe", "abc"), true)] {
+        assert is_missing(actor, Error.new("actor", "not_found", "")) == ends
+    }
+}
+
+// --- Several streams ---
+
+test "every stream gets every event, and the actor is told when the last one ends" {
+    provide { Simulated } {
+        let listener = start_engine()
+        let connection = must(try new_connection(fake_gateway(), ActorRef.new("probe", "x")))
+        let one = must(try subscribe_over_connection(connection, .Event("said")))
+        let two = must(try subscribe_over_connection(connection, .Event("said")))
+        let driver = take_driver(connection)
+        let peer = accept_connection(listener, connection, mut driver)
+        assert received_frames(peer) == ["1 ${subscribe_message("said", true)}"]
+        // One more than fits. Only the stream that is not read misses it.
+        for i in 0..MAX_UNREAD + 1 {
+            send_frame(peer, 1, bytes_of("{\"body\":{\"tag\":\"Event\",\"val\":{\"name\":\"said\",\"args\":[$i,true]}}}"))
+            take_turn(connection, mut driver, std.sys.Clock.now() + 1_000_000)
+            stop_driving(connection, move driver)
+            assert next_connection_event(connection, one) is .Some(.Event(args)) && args == ["$i", "true"]
+            driver = take_driver(connection)
+        }
+        stop_driving(connection, move driver)
+        assert dropped_from_connection(connection, one) == 0 && dropped_from_connection(connection, two) == 1
+        assert next_connection_event(connection, two) is .Some(.Event(args)) && args == ["0", "true"]
+
+        unsubscribe_over_connection(connection, one)
+        assert received_frames(peer).is_empty()
+        assert next_connection_event(connection, one).is_none()
+        unsubscribe_over_connection(connection, two)
+        assert received_frames(peer) == ["1 ${subscribe_message("said", false)}"]
+
+        release_connection(move connection)
+        std.sys.Net.close_quiet(move peer)
+        std.sys.Net.close_quiet(move listener)
+    }
+}
+
+test "a stream of changes sees the connection open, get lost, come back and end" {
+    provide { Simulated } {
+        let listener = start_engine()
+        let connection = must(try new_connection(fake_gateway(), ActorRef.new("probe", "x")))
+        let changes = must(try subscribe_over_connection(connection, .Changes))
+        let driver = take_driver(connection)
+        let first = accept_connection(listener, connection, mut driver)
+        assert connection.state.with_mutex({ mut state: State => state.actor_id.clone() }) == .Some("a")
+        // Changes are the client's own business.
+        assert received_frames(first).is_empty()
+        std.sys.Net.close_quiet(move first)
+        run_turns(connection, mut driver)
+        wait_seconds(1)
+        let second = accept_connection(listener, connection, mut driver)
+        stop_driving(connection, move driver)
+        close_connection(connection)
+        for wanted in [ConnectionState.Open, .Connecting, .Open, .Closed] {
+            assert next_connection_event(connection, changes) is .Some(.Change(state)) && state == wanted
+        }
+        assert next_connection_event(connection, changes).is_none()
+        // The connection is over, so this returns.
+        drive_connection(connection)
+
+        release_connection(move connection)
+        std.sys.Net.close_quiet(move second)
+        std.sys.Net.close_quiet(move listener)
+    }
+}
+
+// --- Limits and load ---
+
+test "an overloaded Engine is asked again after a second" {
+    provide { Simulated } {
+        let listener = start_engine()
+        let connection = must(try new_connection(fake_gateway(), ActorRef.new("probe", "x")))
+        let driver = take_driver(connection)
+        run_turns(connection, mut driver)
+        let peer = must(try std.sys.Net.accept_nonblocking(listener))
+        run_turns(connection, mut driver)
+        let body = "{\"group\":\"guard\",\"code\":\"service_unavailable\",\"message\":\"busy\",\"metadata\":{\"retry_after_ms\":50}}"
+        write_all(peer, bytes_of("HTTP/1.1 503 Service Unavailable\r\nRetry-After: 1\r\nContent-Length: ${body.len()}\r\n\r\n$body"))
+        run_turns(connection, mut driver)
+        assert state_of_connection(connection) == .Connecting && driver.failures == 1
+        assert nobody_connects(listener)
+        wait_seconds(1)
+        let second = accept_connection(listener, connection, mut driver)
+        assert state_of_connection(connection) == .Open
+
+        close_test(move connection, move driver)
+        std.sys.Net.close_quiet(move peer)
+        std.sys.Net.close_quiet(move second)
+        std.sys.Net.close_quiet(move listener)
+    }
+}
+
+test "a call over a connection ends at its time limit" {
+    provide { Simulated } {
+        let listener = start_engine()
+        let connection = must(try new_connection(fake_gateway(), ActorRef.new("probe", "x")))
+        let driver = take_driver(connection)
+        let peer = accept_connection(listener, connection, mut driver)
+        stop_driving(connection, move driver)
+        let started = std.sys.Clock.now()
+        let late = try call_over_connection(connection, ActorRef.new("probe", "x").with_time_limit(5_000), "nap", [])
+        assert late is .Err(error) && error.group == "client" && error.code == "timed_out"
+        assert (std.sys.Clock.now() - started) / SECOND == 5
+        assert state_of_connection(connection) == .Open
+
+        release_connection(move connection)
+        std.sys.Net.close_quiet(move peer)
+        std.sys.Net.close_quiet(move listener)
+    }
+}
+
+test "a call over a connection sends each argument" {
+    provide { Simulated } {
+        let listener = start_engine()
+        let connection = must(try new_connection(fake_gateway(), ActorRef.new("probe", "x")))
+        let driver = take_driver(connection)
+        let peer = accept_connection(listener, connection, mut driver)
+        stop_driving(connection, move driver)
+        let caller = ActorRef.new("probe", "x").with_time_limit(1_000)
+        let args: Vec<str> = []
+        for list in ["[]", "[1]", "[1,\"two\"]", "[1,\"two\",{\"three\":3}]"] {
+            if list != "[]" { args.push((["1", "\"two\"", "{\"three\":3}"])[args.len()].clone()) }
+            let _ = received(peer)
+            let _ = try call_over_connection(connection, caller, "add", args)
+            let sent = std.text.join(received_frames(peer), "\n")
+            must_be(sent[sent.len() - "\"name\":\"add\",\"args\":$list}}}".len()..sent.len()].clone(), "\"name\":\"add\",\"args\":$list}}}")
+        }
+        release_connection(move connection)
+        std.sys.Net.close_quiet(move peer)
+        std.sys.Net.close_quiet(move listener)
+    }
+}
+
+test "an argument that is not one JSON value is refused before anything is sent" {
+    provide { Simulated } {
+        let open = no_connections()
+        // There is no connection 5, so a call that got further fails in another way.
+        let on_connection = ActorRef { connection: 5, ..ActorRef.new("probe", "x") }
+        for actor in [ActorRef.new("probe", "x").with_time_limit(1_000), on_connection.clone()] {
+            for bad in ["1,2", "", "{", "1 2", "1],\"name\":\"other\",\"args\":[2"] {
+                let sent = try send_to(fake_gateway(), open, actor, "add", ["1", bad.clone()])
+                must_be(code_and_text(sent), "client.invalid_input add: argument 2 is not one JSON value")
+                must_be(code_and_text(try send_to(fake_gateway(), open, actor, "add", single_argument(bad))), "client.invalid_input add: argument 1 is not one JSON value")
+            }
+        }
+        must_be(code_and_text(try send_to(fake_gateway(), open, on_connection, "add", ["1", " [1, 2] ", "\"],\""])), "client.disconnected the connection was closed")
+        close_all(move open)
+    }
+}
+
+priv fn code_and_text(sent: Result<str, Error>) -> str {
+    match sent {
+        .Ok(json) => json.clone(),
+        .Err(error) => "${error.group}.${error.code} ${error.message}",
+    }
+}
+
+test "a limit that does not fit into the clock is none" {
+    provide { Simulated } {
+        let actor = ActorRef.new("probe", "x")
+        assert http_deadline(actor.with_time_limit(std.u64.MAX)) == NEVER && deadline_of(actor.with_time_limit(std.u64.MAX)) == NEVER
+        assert http_deadline(actor.with_time_limit(0)) == NEVER && ms_until(NEVER) == 0
+        assert http_deadline(actor.with_time_limit(LONGEST_LIMIT_MS)) != NEVER
+        assert ms_until(deadline_of(actor.with_time_limit(500))) == 500 && ms_until(0) == 1
+        // A connection notices a dead network itself.
+        assert deadline_of(actor) == NEVER && ms_until(http_deadline(actor)) == 300_000
+    }
+}
+
+test "the time limit counts while the secure connection is made" {
+    provide { Simulated } {
+        let listener = start_engine()
+        let started = std.sys.Clock.now()
+        let answer = try open_body(Gateway { endpoint: "https://127.0.0.1:$PORT", ..fake_gateway() }, ActorRef.new("probe", "x"), Request.get("/quiet"), deadline_after(2_000))
+        let took = (std.sys.Clock.now() - started) / SECOND
+        let code = match move answer {
+            .Ok((_, body)) => {
+                release_body(move body)
+                "ok"
+            },
+            .Err(error) => error.code.clone(),
+        }
+        std.sys.Net.close_quiet(move listener)
+        assert code == "timed_out"
+        assert took == 2
+    }
+}
+
+test "a request without an answer ends after five minutes, or at its own limit" {
+    for (actor, seconds) in [(ActorRef.new("probe", "x"), 300u64), (ActorRef.new("probe", "x").with_time_limit(2_000), 2u64)] {
+        provide { Simulated } {
+            let listener = start_engine()
+            let started = std.sys.Clock.now()
+            let answer = try open_body(fake_gateway(), actor, Request.get("/quiet"), http_deadline(actor))
+            let took = (std.sys.Clock.now() - started) / SECOND
+            let code = match move answer {
+                .Ok((_, body)) => {
+                    release_body(move body)
+                    "ok"
+                },
+                .Err(error) => error.code.clone(),
+            }
+            std.sys.Net.close_quiet(move listener)
+            assert code == "timed_out" && took == seconds
+        }
+    }
+}
+
+// --- Raw WebSockets ---
+
+test "a slow handshake does not count as silence afterwards" {
+    provide { Simulated } {
+        let listener = start_engine()
+        let connection = must(try new_raw_connection(fake_gateway(), ActorRef.new("probe", "x"), "/chat"))
+        let driver = take_driver(connection)
+        run_turns(connection, mut driver)
+        wait_seconds(50)
+        let peer = accept_upgrade(listener, connection, mut driver)
+        run_turns(connection, mut driver)
+        assert state_of_connection(connection) == .Open
+        assert received_frames(peer).is_empty()
+        close_test(move connection, move driver)
+        std.sys.Net.close_quiet(move peer)
+        std.sys.Net.close_quiet(move listener)
+    }
+}
+
+test "a handshake has a minute and a megabyte, however it arrives" {
+    for offers in [true, false] {
+        let protocols: Vec<str> = if offers { ["chat"] } else { [] }
+        for (piece, pause, least, most) in [("x", 20u64, 59u64, 81u64), ("x".repeat(60_000), 0u64, 0u64, 1u64)] {
+            provide { Simulated } {
+                let listener = start_engine()
+                let connection = must(try new_raw_connection(fake_gateway(), ActorRef { subprotocols: protocols.clone(), ..ActorRef.new("probe", "x") }, "/chat"))
+                let driver = take_driver(connection)
+                run_turns(connection, mut driver)
+                let peer = must(try std.sys.Net.accept_nonblocking(listener))
+                run_turns(connection, mut driver)
+                let started = std.sys.Clock.now()
+                write_all(peer, bytes_of("HTTP/1.1 101 Switching Protocols\r\nX-Long: "))
+                let pieces: u64 = 0
+                while !is_closing(connection) && pieces < 40 {
+                    let _ = try std.sys.Net.send(peer, bytes_of(piece))
+                    pieces += 1
+                    if pause > 0 { wait_seconds(pause) }
+                    run_turns(connection, mut driver)
+                }
+                let took = (std.sys.Clock.now() - started) / SECOND
+                assert is_closing(connection)
+                assert took >= least && took <= most
+                close_test(move connection, move driver)
+                std.sys.Net.close_quiet(move peer)
+                std.sys.Net.close_quiet(move listener)
+            }
+        }
+    }
+}
+
+test "a raw WebSocket that cannot send any more still delivers what arrived" {
+    provide { Simulated } {
+        let listener = start_engine()
+        let connection = must(try new_raw_connection(fake_gateway(), ActorRef.new("probe", "x"), "/chat"))
+        let driver = take_driver(connection)
+        let peer = accept_upgrade(listener, connection, mut driver)
+        run_turns(connection, mut driver)
+        // One more than fits into the queue, so the last ones wait in the link.
+        for i in 0..MAX_UNREAD + 5 { send_frame(peer, 1, bytes_of("$i")) }
+        run_turns(connection, mut driver)
+        assert has_unread(driver.links[0])
+
+        std.sys.Net.close_quiet(move peer)
+        let late = start_call(connection, 1, "late")
+        for _ in 0..4 { run_turns(connection, mut driver) }
+        assert end_test_call(move late) == "client.connection_lost"
+        stop_driving(connection, move driver)
+        for i in 0..MAX_UNREAD + 5 {
+            assert next_connection_event(connection, MESSAGES) is .Some(.Message(.Text(text))) && text == "$i"
+        }
+        assert next_connection_event(connection, MESSAGES).is_none()
+        release_connection(move connection)
+        std.sys.Net.close_quiet(move listener)
+    }
+}
+
+// --- The table ---
+
+test "a connection that ended leaves the table, and its end can still be asked for" {
+    provide { Simulated } {
+        let listener = start_engine()
+        let open = no_connections()
+        let connection = must(try new_raw_connection(fake_gateway(), ActorRef.new("probe", "x"), "/chat"))
+        let driver = take_driver(connection)
+        let peer = accept_upgrade(listener, connection, mut driver)
+        run_turns(connection, mut driver)
+        send_frame(peer, 1, bytes_of("last words"))
+        let close: Vec<u8> = [15, 160]
+        close.push_bytes(bytes_of("bye"))
+        send_frame(peer, 8, close)
+        run_turns(connection, mut driver)
+        stop_driving(connection, move driver)
+        let actor = ActorRef { connection: add_open(open, .Connection { connection: move connection }), ..ActorRef.new("probe", "x") }
+
+        assert close_of(open, actor) == .Some(SocketClose { code: 4_000, reason: "bye" })
+        // The message is not read yet.
+        assert count_open(open) == 1
+        assert message_from(open, actor) == .Some(.Text("last words"))
+        assert count_open(open) == 0
+        assert message_from(open, actor).is_none()
+        assert close_of(open, actor) == .Some(SocketClose { code: 4_000, reason: "bye" })
+        assert (try send_message_to(open, actor, .Text("late"))) is .Err(_)
+        assert state_of(open, actor) == .Closed
+
+        for i in 0..MAX_ENDED + 10 { remember_end(open, 1_000_000_000 + i, Ended { error: disconnected() }) }
+        assert open.ended.with_mutex({ mut ended: Map<u64, Ended> => ended.len() }) == MAX_ENDED
+        close_all(move open)
+        std.sys.Net.close_quiet(move peer)
+        std.sys.Net.close_quiet(move listener)
+    }
+}
+
+test "after our own disconnect there is no error and no actor, also for a task that kept it alive" {
+    provide { Simulated } {
+        let listener = start_engine()
+        let open = no_connections()
+        let connection = must(try new_connection(fake_gateway(), ActorRef.new("probe", "x")))
+        let driver = take_driver(connection)
+        let peer = accept_connection(listener, connection, mut driver)
+        let runner = share_connection(connection)
+        let actor = ActorRef { connection: add_open(open, .Connection { connection: move connection }), ..ActorRef.new("probe", "x") }
+        assert actor_id_of(open, actor) == .Some("a")
+
+        // The runner drives, so it is the one to notice.
+        close_open(open, actor.connection)
+        take_turn(runner, mut driver, NEVER)
+        stop_driving(runner, move driver)
+        done_with(open, actor.connection, move runner)
+        assert reason_of(open, actor).is_none()
+        assert actor_id_of(open, actor).is_none()
+        assert state_of(open, actor) == .Closed
+
+        close_all(move open)
+        std.sys.Net.close_quiet(move peer)
+        std.sys.Net.close_quiet(move listener)
+    }
+}
+
+priv fn count_open(open: OpenConnections) -> u64 { open.table.with_mutex() { mut entries: Vec<TableEntry> => entries.len() } }
+
+// --- Streamed responses ---
+
+/// A response with `head`, read as far as the head. The peer can send the body then.
+priv fn begin_response(listener: std.os.Fd, head: str) -> (Exchange, std.os.Fd, Response) needs { Web } {
+    let poll = must(try std.sys.Poll.open())
+    let exchange = Exchange { poll: move poll, transport: .Gone }
+    let address = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(std.sim.SIMNET_LOOPBACK), PORT)
+    must(try connect_exchange(mut exchange, address, NEVER))
+    let peer = must(try std.sys.Net.accept_nonblocking(listener))
+    let url = must(try http.ws_parse_url("ws://127.0.0.1:$PORT/gateway/probe/request/a?b=1"))
+    let sent = Request { headers: [("X-Test", "abc"), ("Host", "elsewhere")], ..Request.post("/a?b=1", "hello") }
+    let request = must(try request_bytes(Gateway { token: "t", ..fake_gateway() }, ActorRef.new("probe", "x"), sent, url))
+    must(try send_all(mut exchange, request, NEVER))
+    must_be(text_of(received(peer)), "POST /gateway/probe/request/a?b=1 HTTP/1.1\r\nhost: 127.0.0.1:$PORT\r\nconnection: close\r\nx-rivet-token: t\r\ncontent-length: 5\r\nX-Test: abc\r\n\r\nhello")
+    write_all(peer, bytes_of(head))
+    let response = must(try read_head(mut exchange, false, NEVER))
+    (move exchange, move peer, response)
+}
+
+priv fn body_of(move exchange: Exchange) -> BodyStream needs { Web } {
+    let waker = must(try exchange.poll.waker(CALLER))
+    let idle = Vec.new_linear<Exchange>()
+    idle.push_linear(move exchange)
+    BodyStream { state: std.sync.Shared.new_mutex<BodyState>(BodyState { idle: move idle }), waker: move waker }
+}
+
+/// The next piece as text, `end`, or the error code.
+priv fn piece_of(body: BodyStream) -> str needs { Web } {
+    let piece = try read_body(body)
+    match piece {
+        .Ok(.Some(piece)) => text_of(piece),
+        .Ok(.None) => "end",
+        .Err(error) => error.code.clone(),
+    }
+}
+
+test "chunks are read as they arrive, wherever they are cut" {
+    provide { Simulated } {
+        let listener = start_engine()
+        let (exchange, peer, response) = begin_response(listener, "HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 OK\r\nX-Probe: yes\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhel")
+        assert response.status == 200 && response.header("x-probe") == .Some("yes")
+        let body = body_of(move exchange)
+        assert piece_of(body) == "hel"
+        write_all(peer, bytes_of("lo\r\n1"))
+        assert piece_of(body) == "lo"
+        write_all(peer, bytes_of("0\r\n0123456789abcdef\r\n0\r\n\r\n"))
+        assert piece_of(body) == "0123456789abcdef"
+        assert piece_of(body) == "end"
+        release_body(move body)
+        std.sys.Net.close_quiet(move peer)
+        std.sys.Net.close_quiet(move listener)
+    }
+}
+
+test "a body that is cut off is an error, and one without a length is not" {
+    for (head, ending) in [
+        ("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n4\r\nhalf\r\n", "connection_lost"),
+        ("HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\nhalf", "connection_lost"),
+        ("HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nhalf", "end"),
+        ("HTTP/1.1 200 OK\r\n\r\nhalf", "end"),
+    ] {
+        provide { Simulated } {
+            let listener = start_engine()
+            let (exchange, peer, _) = begin_response(listener, head)
+            let body = body_of(move exchange)
+            assert piece_of(body) == "half"
+            std.sys.Net.close_quiet(move peer)
+            assert piece_of(body) == ending
+            close_body(body)
+            assert piece_of(body) == "end"
+            release_body(move body)
+            std.sys.Net.close_quiet(move listener)
+        }
+    }
+}
+
+test "a response that broke off keeps failing after it left the table" {
+    provide { Simulated } {
+        let listener = start_engine()
+        let open = no_connections()
+        let (exchange, peer, _) = begin_response(listener, "HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\n")
+        let id = add_open(open, .Body { body: body_of(move exchange) })
+        std.sys.Net.close_quiet(move peer)
+        for _ in 0..2 {
+            let piece = try next_piece_from(open, id)
+            assert piece is .Err(error) && error.code == "connection_lost"
+            assert count_open(open) == 0
+        }
+        close_all(move open)
+        std.sys.Net.close_quiet(move listener)
+    }
+}

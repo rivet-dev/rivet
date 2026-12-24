@@ -1,0 +1,341 @@
+/// The services backed by the running actor. Each acts on the actor whose event this thread handles.
+namespace rivet
+
+// --- SQL ---
+
+pub layer Sql.Live: Sql needs { Abi, Running } {
+    fn run(query: Query) -> str fails { Error } {
+        let rows = run_statement(query)?
+        rows_to_json(mut rows)
+    }
+    fn write(query: Query) -> Written fails { Error } {
+        let result = run_statement(query)?
+        let _ = rows_to_json(mut result)
+        let rows = result.num()
+        let inserted = result.num() != 0
+        let id = result.num().cast_signed()
+        Written { rows, last_id: if inserted { .Some(id) } else { .None } }
+    }
+    fn script(text: str) fails { Error } {
+        let transaction = Running.transaction(Abi.current_call())
+        let _ = if transaction != 0 { request_on(transaction, .TxScript, [.Text(text.clone())])? }
+        else { request(.Script, [.Text(text.clone())])? }
+    }
+    fn begin() fails { Error } { begin_transaction(0)? }
+    fn begin_within(timeout_ms: u64) fails { Error } { begin_transaction(timeout_ms)? }
+    fn commit() fails { Error } {
+        let _ = request_on(Running.transaction(Abi.current_call()), .TxCommit, [])?
+        end_transaction()
+    }
+    fn rollback() {
+        let _ = try request_on(Running.transaction(Abi.current_call()), .TxRollback, [])
+        end_transaction()
+    }
+}
+
+priv fn run_statement(query: Query) -> Fields needs { Abi, Running } fails { Error } {
+    let args: Vec<Field> = [.Text(query.statement()), .Num(query.values().len())]
+    for value in query.values() { push_param(mut args, value)? }
+    let transaction = Running.transaction(Abi.current_call())
+    if transaction != 0 { request_on(transaction, .TxSql, args)? } else { request(.Sql, args)? }
+}
+
+/// With a limit of 0 Rivet's own applies.
+priv fn begin_transaction(timeout_ms: u64) needs { Abi, Running } fails { Error } {
+    outside_transaction("start another transaction")?
+    let call = Abi.current_call()
+    // The name groups the transactions of one action in Rivet's SQL profile.
+    let begun = request(.TxBegin, [.Num(timeout_ms), .Text(Running.call_name(call))])?
+    Running.set_transaction(call, begun.num())
+}
+
+priv fn push_param(mut args: Vec<Field>, value: Param) fails { Error } {
+    match value {
+        .Null => args.push(.Num(0)),
+        .Int(n) => {
+            args.push(.Num(1))
+            args.push(.Num(n.cast_unsigned()))
+        },
+        .TooLarge(n) => fail Error.new("sql", "integer_too_large", "$n does not fit: SQLite integers end at 9223372036854775807"),
+        .Real(x) => {
+            args.push(.Num(2))
+            args.push(.Num(std.f64.to_bits(x)))
+        },
+        .Text(text) => {
+            args.push(.Num(3))
+            args.push(.Text(text.clone()))
+        },
+        .Blob(bytes) => {
+            args.push(.Num(4))
+            args.push(.Bytes(bytes.clone()))
+        },
+    }
+}
+
+/// Joins column names with row values, so a row reads as one JSON object.
+priv fn rows_to_json(mut rows: Fields) -> str {
+    let columns: Vec<str> = []
+    for _ in 0..rows.num() { columns.push(rows.text()) }
+    let out = std.bytes.Bytes.new()
+    out.push_str("[")
+    for r in 0..rows.num() {
+        out.push_str(if r > 0 { ",{" } else { "{" })
+        for c in 0..columns.len() {
+            if c > 0 { out.push_str(",") }
+            std.json.push_str(mut out, columns[c])
+            out.push_str(":")
+            push_json(mut out, read_cell(mut rows))
+        }
+        out.push_str("}")
+    }
+    out.push_str("]")
+    out.to_str() ?? "[]"
+}
+
+priv fn read_cell(mut rows: Fields) -> cbor.Value {
+    match rows.num() {
+        1 => cbor.Value.from_i64(rows.num().cast_signed()),
+        2 => .Float(std.f64.from_bits(rows.num())),
+        3 => .Text(rows.text()),
+        4 => .Bytes(rows.bytes()),
+        _ => .Null,
+    }
+}
+
+priv fn end_transaction() needs { Abi, Running } {
+    let call = Abi.current_call()
+    let _ = try request_on(Running.transaction(call), .TxRelease, [])
+    Running.set_transaction(call, 0)
+}
+
+/// Work that needs the database outside the open transaction would wait for it forever.
+priv fn outside_transaction(what: str) needs { Abi, Running } fails { Error } {
+    if Running.transaction(Abi.current_call()) != 0 {
+        fail Error.new("sql", "transaction_open", "end the transaction before you $what")
+    }
+}
+
+// --- Clients ---
+
+pub layer Events.Live: Events needs { Abi } {
+    fn send(name: str, json: str) fails { Error } {
+        let _ = request(.Broadcast, [.Text(name.clone()), .Bytes(encode_args(name, json)?)])?
+    }
+    fn send_args(name: str, args: Vec<str>) fails { Error } {
+        let _ = request(.Broadcast, [.Text(name.clone()), .Bytes(encode_all_args(name, args)?)])?
+    }
+}
+
+pub layer Connections.Live: Connections needs { Abi, Running } {
+    fn list() -> Vec<Conn> fails { Error } {
+        let clients: Vec<Conn> = []
+        for one in decode_json<Vec<ConnectionId>>(request(.ConnList, [])?)? {
+            // A client that has left since is not in the list.
+            let .Ok(params) = try request(.ConnParams, [.Text(one.id.clone())]) else { continue }
+            clients.push(Conn.new(one.id, to_json(decode_cbor(params.bytes()))))
+        }
+        clients
+    }
+    fn current() -> Option<Conn> fails { Error } {
+        let .Some(caller) = Running.caller(Abi.current_call()) else { return .None }
+        .Some(Conn.new(caller.id, caller.params_json))
+    }
+    fn send(id: str, name: str, json: str) fails { Error } {
+        let _ = request(.ConnSend, [.Text(id.clone()), .Text(name.clone()), .Bytes(encode_args(name, json)?)])?
+    }
+    fn disconnect(id: str, reason: str) fails { Error } {
+        let _ = request(.ConnDisconnect, [.Text(id.clone()), .Text(reason.clone())])?
+    }
+}
+
+@derive(std.Json)
+priv struct ConnectionId { id: str }
+
+/// A result that the library writes as JSON.
+priv fn decode_json<T: std.Json>(move result: Fields) -> T fails { Error } {
+    std.json.decode<T>(first_text(move result)) catch {
+        std.json.Bad { .. } => fail Error.new("rivet", "bad_reply", "the Rivet library returned an unexpected shape"),
+    }
+}
+
+pub layer Sockets.Live: Sockets needs { Abi, Running } {
+    fn list() -> Vec<Socket> { [Socket { id } for id in Running.sockets(Abi.current_actor())] }
+    fn send(id: u64, data: SocketData) fails { Error } {
+        let _ = match data {
+            .Text(text) => request_on(id, .WsSend, [.Num(0), .Text(text.clone())])?,
+            .Binary(bytes) => request_on(id, .WsSend, [.Num(1), .Bytes(bytes.clone())])?,
+        }
+    }
+    fn close(id: u64, code: u16, reason: str) fails { Error } {
+        let _ = request_on(id, .WsClose, [.Num(code.to_u64()), .Text(reason.clone())])?
+    }
+}
+
+// --- Schedule ---
+
+pub layer Schedule.Live: Schedule needs { Abi, Running } {
+    fn add(when: When, action: str, json: str) -> str fails { Error } { plan_call(when, action, move encode_args(action, json)?)? }
+    fn add_args(when: When, action: str, args: Vec<str>) -> str fails { Error } {
+        plan_call(when, action, move encode_all_args(action, args)?)?
+    }
+    fn list() -> Vec<Scheduled> fails { Error } {
+        let calls: Vec<OneTimeCall> = decode_json(request(.ScheduleList, [])?)?
+        [scheduled(call) for call in calls]
+    }
+    fn find(id: str) -> Option<Scheduled> fails { Error } {
+        let call: Option<OneTimeCall> = decode_json(request(.ScheduleGet, [.Text(id.clone())])?)?
+        if call is .Some(one) { .Some(scheduled(one)) } else { .None }
+    }
+    fn cancel(id: str) -> bool fails { Error } {
+        outside_transaction("cancel a call")?
+        first_num(request(.ScheduleCancel, [.Text(id.clone())])?) != 0
+    }
+    fn repeating() -> Vec<Repeating> fails { Error } {
+        let jobs: Vec<RepeatingCall> = decode_json(request(.CronList, [])?)?
+        [repeating_of(job) for job in jobs]
+    }
+    fn find_repeating(name: str) -> Option<Repeating> fails { Error } {
+        let job: Option<RepeatingCall> = decode_json(request(.CronGet, [.Text(name.clone())])?)?
+        if job is .Some(one) { .Some(repeating_of(one)) } else { .None }
+    }
+    fn history(name: str, limit: u64) -> Vec<PastRun> fails { Error } {
+        // Rivet refuses a limit above 1,000.
+        let most = std.num.min(limit, 1_000)
+        let runs: Vec<Fire> = decode_json(request(.CronHistory, [.Text(name.clone()), .Num(most)])?)?
+        [PastRun {
+            action: run.action.clone()
+            planned_at: run.scheduled_at
+            started_at: run.fired_at
+            ended_at: run.finished_at
+            result: run.result.clone()
+            error: if run.error is .Some(error) { .Some(Error.new(error.group, error.code, error.message)) } else { .None }
+        } for run in runs]
+    }
+    fn stop(name: str) -> bool fails { Error } {
+        outside_transaction("stop a repeating call")?
+        first_num(request(.CronDelete, [.Text(name.clone())])?) != 0
+    }
+}
+
+priv fn plan_call(when: When, action: str, move args: Vec<u8>) -> str needs { Abi, Running } fails { Error } {
+    outside_transaction("schedule a call")?
+    match when {
+        .After { ms } => first_text(request(.ScheduleAfter, [.Num(ms), .Text(action.clone()), .Bytes(args)])?),
+        .At { ms } => first_text(request(.ScheduleAt, [.Num(ms.cast_unsigned()), .Text(action.clone()), .Bytes(args)])?),
+        .Now => {
+            let _ = request(.Background, [.Text(action.clone()), .Bytes(args)])?
+            ""
+        },
+        .Every { name, ms, keep } => {
+            let _ = request(.CronEvery, [
+                .Text(name.clone()), .Num(ms), .Text(action.clone()), .Bytes(args), .Num(kept(keep)),
+            ])?
+            name.clone()
+        },
+        .Cron { name, expression, timezone, keep } => {
+            let _ = request(.CronSet, [
+                .Text(name.clone()), .Text(expression.clone()), .Text(timezone.clone()),
+                .Text(action.clone()), .Bytes(args), .Num(kept(keep)),
+            ])?
+            name.clone()
+        },
+    }
+}
+
+/// 0 leaves it to Rivet.
+priv fn kept(keep: Option<u64>) -> u64 { if keep is .Some(count) { std.num.min(count, 1_000_000) + 1 } else { 0 } }
+
+@derive(std.Json)
+priv struct OneTimeCall {
+    id: str
+    action: str
+    args: str
+    @std.Json(rename: "runAt") run_at: i64
+}
+
+priv fn scheduled(call: OneTimeCall) -> Scheduled {
+    Scheduled { id: call.id.clone(), action: call.action.clone(), run_at: call.run_at, args: planned_args(call.args) }
+}
+
+@derive(std.Json)
+priv struct RepeatingCall {
+    name: str
+    action: str
+    args: str
+    expression: Option<str>
+    timezone: Option<str>
+    @std.Json(rename: "intervalMs") interval_ms: Option<i64>
+    @std.Json(rename: "nextRunAt") next_run_at: i64
+    @std.Json(rename: "lastRunAt") last_run_at: Option<i64>
+}
+
+priv fn repeating_of(job: RepeatingCall) -> Repeating {
+    Repeating {
+        name: job.name.clone()
+        action: job.action.clone()
+        rule: if job.expression is .Some(rule) { rule.clone() } else { "every ${job.interval_ms ?? 0} ms" }
+        timezone: if job.timezone is .Some(zone) { zone.clone() } else { "" }
+        next_run_at: job.next_run_at
+        last_run_at: job.last_run_at
+        args: planned_args(job.args)
+    }
+}
+
+/// One run of a repeating call.
+@derive(std.Json)
+priv struct Fire {
+    action: str
+    @std.Json(rename: "scheduledAt") scheduled_at: i64
+    @std.Json(rename: "firedAt") fired_at: i64
+    @std.Json(rename: "finishedAt") finished_at: Option<i64>
+    result: str
+    error: Option<FireError>
+}
+
+@derive(std.Json)
+priv struct FireError { group: str, code: str, message: str }
+
+// --- The actor itself ---
+
+pub layer Context.Live: Context needs { Abi, Running } {
+    fn info() -> Info fails { Error } {
+        let .Some(info) = Running.info(Abi.current_actor()) else {
+            fail Error.new("actor", "not_running", "there is no running actor on this thread")
+        }
+        info
+    }
+    fn is_new() -> bool { Running.is_new(Abi.current_actor()) }
+    fn request() -> Option<Request> { Running.request(Abi.current_call()) }
+    fn engine() -> EngineInfo fails { Error } {
+        let gateway = gateway_of_actor()?
+        EngineInfo {
+            endpoint: gateway.endpoint.clone(), namespace_name: gateway.namespace_name.clone()
+            pool: gateway.pool.clone(), token: gateway.token.clone()
+        }
+    }
+    fn stop_with_error(message: str) fails { Error } { let _ = request(.Crash, [.Text(message.clone())])? }
+    fn sleep() fails { Error } { let _ = request(.Sleep, [])? }
+    fn destroy() fails { Error } { let _ = request(.Destroy, [])? }
+    fn keep_awake() -> u64 fails { Error } { first_num(request(.KeepAwake, [])?) }
+    fn allow_sleep(hold: u64) { let _ = try request_on(hold, .AllowSleep, []) }
+    fn cancelled() -> bool { Abi.cancelled() }
+
+    fn open_stream(status: u16, headers: Vec<(str, str)>) -> u64 fails { Error } {
+        let call = Abi.current_call()
+        if Running.stream(call) != 0 { fail Error.new("http", "already_answered", "this request already has a response") }
+        check_headers(headers)?
+        let stream = first_num(request(.StreamOpen, head_fields(status, headers))?)
+        Running.set_stream(call, stream)
+        stream
+    }
+    fn write_stream(stream: u64, data: Vec<u8>) fails { Error } {
+        let _ = request_on(stream, .StreamWrite, [.Bytes(data.clone())])?
+    }
+}
+
+/// Everything `serve` and the actor services run on. Provide it once, in `main`.
+pub bundle Live = {
+    Abi, Running.Live, Internet,
+    Sql.Live, Events.Live, Connections.Live, Schedule.Live, Actors.Live, Context.Live, Sockets.Live,
+    App.Empty, std.tasks.PoolTasks, std.sys.Clock.Live, std.sys.SystemStdio,
+}

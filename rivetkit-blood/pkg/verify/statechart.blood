@@ -1,0 +1,282 @@
+/// `@derive(verify.Statechart)`: compile-time statechart projection (`std.meta` + `quote`).
+///
+/// Sibling files hold Mermaid rendering (`mermaid.blood`), the random-walk `ModelJudge`
+/// (`model_judge.blood`), and `bt1_` / witness trace formatting (`trace.blood`).
+namespace verify
+
+/// Whether a declared statechart node is plain, initial (`[*] --> S`), terminal (`S --> [*]`), or both.
+@derive(Eq, Copy)
+pub enum ChartMark { Plain, Initial, Terminal, InitialTerminal }
+
+/// One control state declared on a `@derive(verify.Statechart)` enum or struct.
+@derive(Eq)
+pub struct ChartNode {
+    pub id: str,
+    pub label: str,
+    pub mark: ChartMark,
+    pub targets: Vec<str>,
+    pub via: str,
+}
+
+/// Optional attributes accepted by `@verify.Statechart(...)` on enum variants and struct fields.
+pub struct StatechartAttrs {
+    pub label: str = "",
+    pub initial: bool = false,
+    pub terminal: bool = false,
+    pub phase: bool = false,
+    pub to: str = "",
+    pub via: str = "",
+}
+
+@deriver(
+    verify.derive_statechart,
+    attrs: verify.StatechartAttrs,
+    uses: [
+        verify.ChartMark,
+        verify.ChartNode,
+        verify.internal.chart_node,
+        verify.internal.chart_push_nested,
+        verify.internal.chart_struct_id,
+        std.Option,
+        std.Show,
+        std.Vec,
+    ],
+)
+pub trait Statechart {
+    /// Declared control-state nodes in source declaration order.
+    fn chart_nodes() -> Vec<ChartNode>;
+    /// Mermaid state identifier for `s`.
+    fn chart_id(s: Self) -> str from {};
+    /// Formatted payload fields of `s` (`"gen=1, frames=2"`), or `""` when fieldless (default: `""`).
+    fn chart_detail(_s: Self) -> str from {} { "" }
+}
+
+priv fn chart_split_targets(csv: str) -> Vec<str> {
+    if csv.trim() == "" { return [] }
+    let out: Vec<str> = []
+    for part in std.text.split(csv, ",") {
+        let t: str = part.trim()
+        if t != "" { out.push(t) }
+    }
+    out
+}
+
+priv fn sc_bad_shape() -> std.meta.Refused {
+    std.meta.Refused { field: "", reason: "Statechart expects `chart_nodes`, `chart_id`, and `chart_detail`" }
+}
+
+priv fn check_statechart_str_ty(s: std.meta.Schema) -> std.meta.Ty fails { std.meta.Refused } {
+    let fns: Vec<std.meta.FnSig> = std.meta.trait_fns(s)?
+    if fns.len() != 3 { fail sc_bad_shape() }
+    let saw_nodes: bool = false
+    let saw_detail: bool = false
+    let id_ty: Option<std.meta.Ty> = Option.None
+    for f in fns {
+        if f.name == "chart_nodes" {
+            if saw_nodes { fail sc_bad_shape() }
+            saw_nodes = true
+        } else if f.name == "chart_id" {
+            if id_ty is Option.Some { fail sc_bad_shape() }
+            id_ty = Option.Some(f.return_type)
+        } else if f.name == "chart_detail" {
+            if saw_detail { fail sc_bad_shape() }
+            saw_detail = true
+        } else {
+            fail sc_bad_shape()
+        }
+    }
+    let Option.Some { value: ty } = id_ty else { fail sc_bad_shape() }
+    if !std.meta.is_str(s, ty) {
+        fail std.meta.Refused { field: "", reason: "Statechart `chart_id` must return `str`" }
+    }
+    ty
+}
+
+priv fn sc_pick_phase_field(s: std.meta.Schema, fields: Vec<std.meta.Field>) -> Option<u64> fails { std.meta.Refused } {
+    let marked: Option<u64> = Option.None
+    let auto_hit: Option<u64> = Option.None
+    let auto_count: u64 = 0
+    for i in 0..fields.len() {
+        let f: std.meta.Field = fields[i]
+        let has_sc: bool = std.meta.has_impl(s, f.ty)
+        if std.meta.attr_bool(f.attrs, "phase")? {
+            if marked is Option.Some {
+                // `Refused.field` owns a copy of borrowed field name.
+                fail std.meta.Refused { field: f.name.clone(), reason: "at most one field may set `@verify.Statechart(phase: true)`" }
+            }
+            if !has_sc {
+                // `Refused.field` owns a copy of borrowed field name.
+                fail std.meta.Refused { field: f.name.clone(), reason: "`@verify.Statechart(phase: true)` requires a field type deriving `verify.Statechart`" }
+            }
+            marked = Option.Some(i)
+        }
+        if has_sc {
+            auto_count += 1
+            auto_hit = Option.Some(i)
+        }
+    }
+    if marked is Option.Some { marked }
+    else if auto_count == 1 { auto_hit }
+    else { Option.None }
+}
+
+/// A struct contributes a single case, named for the type. Only enums need match arms.
+@derive(Copy)
+priv enum ChartShape {
+    Variants,
+    Record { phase: Option<u64> },
+}
+
+priv fn sc_cases(s: std.meta.Schema) -> (ChartShape, Vec<std.meta.Variant>) fails { std.meta.Refused } {
+    let info = std.meta.def_info(s, s.target)
+    match info.shape {
+        .Enum { variants, .. } => {
+            if variants.len() == 0 {
+                fail std.meta.Refused { field: "", reason: "Statechart expects an enum with at least one variant" }
+            }
+            (ChartShape.Variants, variants)
+        },
+        .Struct { fields, .. } => {
+            let phase = sc_pick_phase_field(s, fields)?;
+            (ChartShape.Record { phase }, [std.meta.Variant { name: info.name, fields, attrs: [] }])
+        },
+        _ => fail std.meta.Refused { field: "", reason: "only non-linear structs and enums derive Statechart" },
+    }
+}
+
+priv fn sc_methods(nodes: std.meta.Expr, id: std.meta.Expr, detail: std.meta.Expr) -> Vec<std.meta.ImplFn> {
+    [
+        std.meta.ImplFn { name: "chart_nodes", overflow: std.meta.OverflowMode.Default, body: nodes },
+        std.meta.ImplFn { name: "chart_id", overflow: std.meta.OverflowMode.Default, body: id },
+        std.meta.ImplFn { name: "chart_detail", overflow: std.meta.OverflowMode.Default, body: detail },
+    ]
+}
+
+priv fn sc_projection(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refused } {
+    std.meta.check_target_non_linear(s)?
+    let str_ty = check_statechart_str_ty(s)?
+    let mark_ty = std.meta.declared_use(s, "verify.ChartMark")?
+    let opt_ty = std.meta.declared_use(s, "std.Option")?
+    let node = std.meta.declared_use(s, "verify.internal.chart_node")?
+    let nested = std.meta.declared_use(s, "verify.internal.chart_push_nested")?
+    let struct_id = std.meta.declared_use(s, "verify.internal.chart_struct_id")?
+    let show = std.meta.declared_use(s, "std.Show")?
+    let (shape, cases) = sc_cases(s)?
+    let b = std.meta.builder(s)
+    let tr = s.trait_def
+    let x = std.meta.param(mut b, 0)
+    let nodes: Vec<std.meta.Expr> = []
+    let ids: Vec<std.meta.MatchArm> = []
+    let details: Vec<std.meta.MatchArm> = []
+    let phase: Option<u64> = match shape {
+        .Record { phase } => phase,
+        .Variants => Option.None,
+    }
+    for v in cases {
+        let detail = if phase is .Some(i) {
+            quote { $tr.chart_detail($x.$(v.fields[i].name)) }
+        } else {
+            quote { "" }
+        }
+        // A quoted local is hygienic. Thread the owned string through each field's template
+        // so the next append needs neither a clone nor a generator-chosen local name.
+        let payload: Vec<std.meta.Field> = []
+        let first = true
+        for i in 0..v.fields.len() {
+            let f: std.meta.Field = v.fields[i]
+            if phase == Option.Some(i) || std.meta.ty_node(s, f.ty) is .Unit { continue }
+            let value = match shape {
+                .Variants => {
+                    // Only the variant pattern owns a list of its non-unit bindings.
+                    payload.push(f.clone())
+                    std.meta.local(mut b, "d_".concat(f.name))
+                },
+                .Record { .. } => quote { $x.$(f.name) },
+            }
+            let prefix = if first { "${f.name}=" } else { ", ${f.name}=" }
+            if first && phase is .Some {
+                detail = quote {
+                    let out: $(str_ty) = $detail;
+                    if out != "" { $show.show(", ", mut out) }
+                    out
+                }
+            }
+            detail = if std.meta.has_impl(s, f.ty) {
+                quote {
+                    let out: $(str_ty) = $detail;
+                    $nested(mut out, $prefix, $tr.chart_id($value), $tr.chart_detail($value));
+                    out
+                }
+            } else {
+                quote {
+                    let out: $(str_ty) = $detail;
+                    $show.show($prefix, mut out);
+                    $show.show($value, mut out);
+                    out
+                }
+            }
+            first = false
+        }
+        if phase is .Some(i) {
+            let field = v.fields[i]
+            let ty = field.ty
+            let delegated = quote { $tr.chart_nodes::<$(ty)>() }
+            let id = quote { $tr.chart_id($x.$(field.name)) }
+            return std.meta.emit(b, sc_methods(delegated, id, detail))
+        }
+
+        let tag = quote { $(v.name) }
+        if shape is .Record { .. } {
+            let plain = std.meta.enum_unit(mut b, mark_ty, "Plain")
+            let none = quote { $(opt_ty).None {} }
+            let one = quote { [$(node)($tag, $tag, $plain, [], $none)] }
+            let id = quote { $(struct_id)($tag, $tr.chart_detail($x)) }
+            return std.meta.emit(b, sc_methods(one, id, detail))
+        }
+        let raw = std.meta.attr_str(v.attrs, "label", "")?
+        let label = if raw == "" { tag } else { quote { $raw } }
+        let initial = std.meta.attr_bool(v.attrs, "initial")?
+        let terminal = std.meta.attr_bool(v.attrs, "terminal")?
+        let mark_name: str = if initial && terminal {
+            "InitialTerminal"
+        } else if initial {
+            "Initial"
+        } else if terminal {
+            "Terminal"
+        } else {
+            "Plain"
+        }
+        let mark = std.meta.enum_unit(mut b, mark_ty, mark_name)
+        let to_csv = std.meta.attr_str(v.attrs, "to", "")?
+        let target_exprs: Vec<std.meta.Expr> = []
+        for t in chart_split_targets(to_csv) {
+            target_exprs.push(quote { $t })
+        }
+        let targets = quote { [..$target_exprs] }
+        let via_raw = std.meta.attr_str(v.attrs, "via", "")?
+        let via = if via_raw == "" {
+            quote { $(opt_ty).None {} }
+        } else {
+            quote { $(opt_ty).Some { value: $via_raw } }
+        }
+        nodes.push(quote { $(node)($tag, $label, $mark, $targets, $via) })
+        let id_pat = std.meta.variant_bind_pat(mut b, s.target, v.name, "i_", [])
+        ids.push(std.meta.arm(mut b, id_pat, tag))
+        let det_pat = std.meta.variant_bind_pat(mut b, s.target, v.name, "d_", payload)
+        details.push(std.meta.arm(mut b, det_pat, detail))
+    }
+    let all_nodes = quote { [..$nodes] }
+    let id = quote { match $x { ..$ids } }
+    let detail = quote { match $x { ..$details } }
+    std.meta.emit(b, sc_methods(all_nodes, id, detail))
+}
+
+/// Deriver for `@derive(verify.Statechart)`: emits `chart_nodes`, `chart_id`, and `chart_detail`.
+@budget(max_steps: 500000)
+pub fn derive_statechart(s: std.meta.Schema) -> std.meta.DerivePlan {
+    try {
+        sc_projection(s)?
+    } catch {
+        std.meta.Refused { field, reason } => std.meta.DerivePlan.Refuse { field, reason },
+    }
+}

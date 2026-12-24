@@ -1,0 +1,7 @@
+/// The program: it hosts the counter.
+namespace counter
+
+pub fn main() -> u8 {
+    // Register the actors, then connect this process to Rivet and serve them.
+    provide { rivet.Live, CounterLive, Counter.Host(config()) } { rivet.serve() }
+}

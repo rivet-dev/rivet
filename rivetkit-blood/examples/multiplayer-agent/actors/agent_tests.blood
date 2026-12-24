@@ -1,0 +1,194 @@
+/// Whole turns with a scripted model. No network and no key.
+namespace multiplayer_agent
+
+// --- Stand-ins ---
+
+/// The `turns` table, kept in a list.
+layer Memory: rivet.Sql {
+    let rows: std.sync.Shared<std.sync.Mutex<Vec<Row>>> = std.sync.Shared.new_mutex<Vec<Row>>([])
+
+    fn run(query: rivet.Query) -> str fails { rivet.Error } {
+        if query.statement().starts_with("INSERT") {
+            let .Text(role) = query.values()[0] else { return "[]" }
+            let .Text(content) = query.values()[1] else { return "[]" }
+
+            return rows.with_mutex(|mut all: Vec<Row>| -> str {
+                let row = Row { id: all.len() + 1, role: role.clone(), content: content.clone() }
+                let added: Vec<Row> = [row.clone()]
+                all.push(move row)
+                std.json.encode(added)
+            })
+        }
+        let last_only = query.statement().contains("LIMIT 1")
+        rows.with_mutex(|mut all: Vec<Row>| -> str {
+            let picked: Vec<Row> = []
+            for row in all {
+                if last_only { picked.clear() }
+                picked.push(row.clone())
+            }
+            std.json.encode(picked)
+        })
+    }
+}
+
+layer OnlyTurnAdded: rivet.Events {
+    fn send(name: str, json: str) fails { rivet.Error } {
+        if name != "turnAdded" { fail rivet.Error.new("test", "unexpected_event", name) }
+    }
+}
+
+service Orders { fn calls() -> Vec<str>; }
+
+/// An order that is already in transit. It remembers what it was asked.
+layer InTransit: rivet.Actors, Orders {
+    let seen: std.sync.Shared<std.sync.Mutex<Vec<str>>> = std.sync.Shared.new_mutex<Vec<str>>([])
+
+    fn send(actor: rivet.ActorRef, action: str, json: str) -> str fails { rivet.Error } {
+        seen.with_mutex(|mut all: Vec<str>| { all.push("${actor.name}/${actor.key[0]}/$action") })
+        fail rivet.Error.user("not_allowed", "an order that is in transit cannot be cancelled")
+    }
+
+    fn calls() -> Vec<str> { seen.with_mutex(|mut all: Vec<str>| -> Vec<str> { all.clone() }) }
+}
+
+// --- Script ---
+
+const ASKS_TO_CANCEL: str = """
+    [
+        {"type": "thinking", "thinking": "", "signature": "s"},
+        {
+            "type": "tool_use",
+            "id": "toolu_1",
+            "name": "cancel_order",
+            "input": {"order_id": "order-1"}
+        }
+    ]
+    """
+
+const EXPLAINS: str = """
+    [{"type": "text", "text": "It is already on its way."}]
+    """
+
+priv fn script() -> Vec<llm.Answer> {
+    [
+        llm.Answer { stop_reason: "tool_use", content: ASKS_TO_CANCEL.clone() },
+        llm.Answer { stop_reason: "end_turn", content: EXPLAINS.clone() },
+    ]
+}
+
+// --- Tests ---
+
+test "a refused tool call goes back to the model, which explains it" {
+    provide {
+        Memory, OnlyTurnAdded, InTransit, llm.Scripted(script()), tools.OrderToolsLive, AgentLive,
+    } {
+        let reply = Agent.send_message(SendMessage { sender: "Ada", text: "Cancel it" })?
+        assert reply.text == "It is already on its way."
+        assert Orders.calls() == ["order/order-1/cancel"]
+
+        let stored = turns()?
+        assert [row.role.clone() for row in stored] == ["user", "assistant", "user", "assistant"]
+        assert stored[1].content == ASKS_TO_CANCEL
+
+        let results = llm.visible(stored[2].content)?
+        assert results.len() == 1
+        assert results[0].tool_use_id == "toolu_1"
+        assert results[0].is_error == .Some(true)
+        assert results[0].content.contains("user.not_allowed")
+    }
+}
+
+test "a turn that was cut off by a crash is closed before the next one" {
+    provide {
+        Memory, OnlyTurnAdded, InTransit, llm.Scripted(script()), tools.OrderToolsLive, AgentLive,
+    } {
+        insert("user", llm.text_content("Cancel it"))?
+        insert("assistant", ASKS_TO_CANCEL)?
+        let _ = Agent.send_message(SendMessage { sender: "Ada", text: "Are you there?" })?
+
+        let stored = turns()?
+        let roles = [row.role.clone() for row in stored]
+        assert roles == ["user", "assistant", "user", "user", "assistant"]
+        assert stored[2].content.contains("interrupted")
+        assert Orders.calls().is_empty()
+    }
+}
+
+test "when the model is unavailable the caller learns the status" {
+    provide {
+        Memory, OnlyTurnAdded, InTransit, llm.Scripted([]), tools.OrderToolsLive, AgentLive,
+    } {
+        let reason = try {
+            let _ = Agent.send_message(SendMessage { sender: "Ada", text: "Hello" })?
+            ""
+        } catch {
+            llm.LlmUnavailable { reason, .. } => reason,
+            _ => ?,
+        }
+        assert reason == "script_ended"
+    }
+}
+
+// --- Tools ---
+
+test "the model is offered three tools" {
+    let offered = [
+        "place_order: Places an order for one item. The customer has 30 seconds to pay.",
+        "get_order: Looks up an order: its item, its phase and its tracking code.",
+        "cancel_order: Cancels an order. A paid order is refunded.",
+    ]
+    let all = tools.OrderTools.all()
+    assert ["${tool.name}: ${tool.description}" for tool in all] == offered
+
+    // `call_id` is not in the schema
+    assert all[0].input_schema == schema_with("item")
+    assert all[1].input_schema == schema_with("order_id")
+    assert all[2].input_schema == schema_with("order_id")
+}
+
+priv fn schema_with(field: str) -> str {
+    let properties = "{\"$field\":{\"type\":\"string\"}}"
+    "{\"type\":\"object\",\"properties\":$properties,\"required\":[\"$field\"]}"
+}
+
+test "a new order is named after the tool call" {
+    provide { InTransit, tools.OrderToolsLive } {
+        let call = llm.Block {
+            kind: "tool_use"
+            id: "toolu_01ABCDEF"
+            name: "place_order"
+            input: "{\"item\":\"lamp\"}"
+        }
+        let _ = tools.OrderTools.run(call)
+        assert Orders.calls() == ["order/order-abcdef/place"]
+
+        let unknown = tools.OrderTools.run(llm.Block { kind: "tool_use", id: "t", name: "fly" })
+        assert unknown.is_error
+        assert unknown.content == "user.unknown_tool: there is no tool named fly"
+    }
+}
+
+// --- On the wire ---
+
+/// What a caller of `agent` gets back: the reply's JSON, or the error.
+priv fn wire(action: str, json: str) -> str needs { rivet.App } {
+    try {
+        rivet.App.handle(rivet.Call.new("agent", action, json))?.text()
+    } catch {
+        rivet.Error { group, code, message } => "$group.$code: $message",
+    }
+}
+
+test "the wire names and error codes the page uses" {
+    provide {
+        Memory, OnlyTurnAdded, InTransit, llm.Scripted([]),
+        tools.OrderToolsLive, AgentLive, rivet.App.Empty, Agent.Host(config()),
+    } {
+        let failed = wire("sendMessage", "{\"sender\":\"Ada\",\"text\":\"Hello\"}")
+        assert failed == "user.llm_unavailable: the model did not answer (status 0, script_ended)"
+
+        let history = wire("getHistory", "null")
+        assert history.starts_with("[{\"id\":1,\"role\":\"user\",\"blocks\":[")
+        assert history.contains("{\"type\":\"text\",\"text\":\"Ada: Hello\"}")
+    }
+}

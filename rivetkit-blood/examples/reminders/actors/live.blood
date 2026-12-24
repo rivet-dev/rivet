@@ -1,0 +1,71 @@
+/// The implementation: each reminder is a row in SQLite and one scheduled call.
+namespace reminders
+
+// --- Actor Implementation ---
+
+pub layer RemindersLive: Reminders needs { rivet.Sql, rivet.Schedule, std.sys.Clock } {
+    fn remind(input: Remind) -> Reminder fails { EmptyText, rivet.Error } {
+        if input.text.trim().is_empty() { fail EmptyText {} }
+
+        let delay_ms = input.in_seconds.to_u64() * 1_000
+        let due_at = rivet.now_ms() + delay_ms.to_i64()
+
+        // Save to this actor's own SQLite database: https://rivet.dev/docs/actors/sqlite
+        let reminder: Reminder = rivet.sql"""
+            INSERT INTO reminders (text, due_at) VALUES (${input.text}, $due_at)
+            RETURNING id, text, due_at, fired_at
+            """.one()?
+
+        // Run `fire` later, even across restarts: https://rivet.dev/docs/actors/schedule
+        let call_id = Reminders.after(delay_ms).fire(Fire { id: reminder.id })?
+        rivet.sql"UPDATE reminders SET call_id = $call_id WHERE id = ${reminder.id}".exec()?
+
+        reminder
+    }
+
+    fn list() -> Vec<Reminder> fails { rivet.Error } {
+        rivet.sql"SELECT id, text, due_at, fired_at FROM reminders ORDER BY due_at".all()?
+    }
+
+    fn cancel(input: Cancel) fails { NothingToCancel, rivet.Error } {
+        let waiting: Vec<Waiting> = rivet.sql"""
+            DELETE FROM reminders WHERE id = ${input.id} AND fired_at IS NULL RETURNING call_id
+            """.all()?
+        if waiting.is_empty() { fail NothingToCancel { id: input.id } }
+
+        for call in waiting { let _ = rivet.Schedule.cancel(call.call_id)? }
+    }
+
+    /// Scheduled by `remind`. It wakes the actor if the actor slept.
+    fn fire(input: Fire) fails { rivet.Error } {
+        let now = rivet.now_ms()
+        rivet.sql"UPDATE reminders SET fired_at = $now WHERE id = ${input.id}".exec()?
+    }
+}
+
+// --- Storage ---
+
+/// The scheduled call behind a reminder.
+@derive(std.Json)
+priv struct Waiting { call_id: str }
+
+// --- Settings ---
+
+pub fn config() -> rivet.Config {
+    rivet.Config {
+        // Sleeps when idle, wakes on the next call: https://rivet.dev/docs/actors/lifecycle
+        sleep_after_ms: 3_000
+        // This statement runs each time the actor starts.
+        migrations: [
+            rivet.sql"""
+            CREATE TABLE IF NOT EXISTS reminders (
+                id INTEGER PRIMARY KEY,
+                text TEXT NOT NULL,
+                due_at INTEGER NOT NULL,
+                fired_at INTEGER,
+                call_id TEXT NOT NULL DEFAULT ''
+            )
+            """,
+        ]
+    }
+}

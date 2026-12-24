@@ -1,0 +1,568 @@
+/// Property-based testing on one `std.Tape`.
+///
+/// Each trial seeds a fresh `std.Tape` (SplitMix64 via `std.tape.fresh`) and runs the caller's
+/// single closure `|mut std.Tape| -> bool`. The first false answer replays on `StrictReplay` and
+/// shrinks through `verify.ShrinkCursor` in ShortLex order (marked element spans, ddmin chunks,
+/// zero, halve, swap, scan) until reaching the smallest tape that still fails or exhausting
+/// `shrink_replays`.
+///
+/// Saved `bt1_` tokens replay strictly via `TrialOptions.replay` (single-token mode, ignoring
+/// `trials` and `regress`) or `TrialOptions.regress` (replayed strictly before fresh `trials`).
+/// Both `verify.check` / `verify.property` and `verify.check_compare` / `verify.compare` share
+/// the single closure-free `PbtRunner` / `PbtTrials` state machine.
+namespace verify
+
+/// Options for stateless property (`verify.check`, `verify.property`) and differential
+/// (`verify.check_compare`, `verify.compare`) drivers.
+///
+/// - `seed == 0` derives a deterministic non-zero seed via FNV-1a from the resolved suite name
+///   (call-site `file:line` derivation awaits `std.Site` / `@caller` in `std`).
+/// - `name == ""` defaults to `"property"` (or `"compare"` for differential checks) so emitted
+///   `bt1_` replay tokens carry a non-empty suite and round-trip via `replay:`.
+/// - Non-empty `replay` runs only that `bt1_` token strictly, ignoring `trials` and `regress`.
+/// - Empty `replay` runs every token in `regress` strictly first, then `trials` fresh trials.
+pub struct TrialOptions {
+    pub seed: u64 = 0u64,
+    pub trials: u64 = 100u64,
+    pub shrink_replays: u64 = 256u64,
+    pub replay: str = "",
+    pub regress: Vec<str> = [],
+    pub name: str = "",
+}
+
+/// Pure property-test driver: runs `body` according to `options` and returns `Proof<()>`.
+///
+/// - When `options.replay` is non-empty, replays only that `bt1_` token strictly (ignoring
+///   `trials` and `regress`): `.Sampled { accepted: 1, rejected: 0, masked: 0 }` on pass,
+///   `.Violated` on failure, or `.Unknown` (`.InvalidSpec`, `.DriftedReplay`, or `.AllRejected`).
+/// - Otherwise replays every token in `options.regress` strictly first (stopping on the first
+///   `.Violated` or `.Unknown`), then runs `options.trials` fresh trials and shrinks the first
+///   failure. Returns `.Unknown(.AllRejected)` when all attempts were rejected, or
+///   `.Unknown(.NoTrials)` when total accepted trials is `0` with no rejections.
+///
+/// `std.Tape.show` notes are captured on a single final strict replay of a failing witness
+/// (with `t.tracing == false` during normal trials and shrinking) and appended to
+/// `Proof.Violated.detail` before `; seed`; empty or drifting replays leave `detail` unchanged.
+///
+/// Marked `@inline` with no `from {}` ceiling so trailing blocks can capture caller locals cleanly
+/// under `block_expand` without duplicating the trial/shrink driver.
+@inline
+pub fn check(
+    options: TrialOptions,
+    body: |mut std.Tape| -> bool,
+) -> Proof<()> {
+    let suite: str = resolve_trial_suite(options.name, "property")
+    let resolved_seed: u64 = resolve_trial_seed(options.seed, suite)
+    let driver: PbtCheckDriver = pbt_check_new(resolved_seed, options.trials, options.shrink_replays, options.replay.len() > 0u64)
+    loop {
+        let .Some(t) = pbt_check_next(mut driver, options) else { break () }
+        let held: bool = body(mut t)
+        pbt_check_record(mut driver, t, held)
+    }
+    pbt_check_finish(suite, resolved_seed, options.trials, move driver)
+}
+
+/// Fail-by-default property-test shell: runs `body` according to `options` (capturing
+/// `std.Tape.show` notes on a single final strict replay of a failing witness, with
+/// `t.tracing == false` during normal trials and shrinking, appended to `Proof.Violated.detail`
+/// before `; seed`) and calls `Proof.assert_ok` on the resulting `Proof<()>`.
+@inline
+pub fn property(
+    options: TrialOptions,
+    body: |mut std.Tape| -> bool,
+) needs { std.test.Asserts } {
+    let suite: str = resolve_trial_suite(options.name, "property")
+    let resolved_seed: u64 = resolve_trial_seed(options.seed, suite)
+    let driver: PbtCheckDriver = pbt_check_new(resolved_seed, options.trials, options.shrink_replays, options.replay.len() > 0u64)
+    loop {
+        let .Some(t) = pbt_check_next(mut driver, options) else { break () }
+        let held: bool = body(mut t)
+        pbt_check_record(mut driver, t, held)
+    }
+    pbt_check_finish(suite, resolved_seed, options.trials, move driver).assert_ok()
+}
+
+// ---------------------------------------------------------------------------
+// Shared trial loop, strict replay, and formatting helpers (also used by compare.blood)
+// ---------------------------------------------------------------------------
+
+/// Resolves an explicit suite name or falls back to `fallback` when empty.
+priv fn resolve_trial_suite(name: str, fallback: str) -> str {
+    // Borrows `name` and `fallback`; caller stores the owned suite string in witness metadata.
+    if name.len() == 0u64 { fallback.clone() } else { name.clone() }
+}
+
+/// Resolves a campaign seed: non-zero values pass through; `0` hashes `suite` with FNV-1a and
+/// maps a zero digest to `1` so the effective seed is deterministic and non-zero.
+priv fn resolve_trial_seed(seed: u64, suite: str) -> u64 {
+    if seed != 0u64 { return seed }
+    let h: u64 = std.hash.fnv1a(suite)
+    if h == 0u64 { 1u64 } else { h }
+}
+
+/// Formats `; seed <seed>` plus `; replay <tok>` when `token` is non-empty.
+priv fn format_seed_tail(seed: u64, token: Option<str>) -> str {
+    match token {
+        .Some(tok) if tok.len() > 0u64 => "; seed ${seed}; replay ${tok}",
+        _ => "; seed ${seed}",
+    }
+}
+
+@derive(Copy)
+priv enum PbtCheckPhase { Running, Tracing, Done }
+
+/// Closure-free wrapper around `PbtRunner` for `verify.check` and `verify.property`: runs trials
+/// and shrinking in place with tracing disabled, then emits at most one tracing strict-replay tape
+/// on a failing witness so `@inline` callers invoke `body` from a single site (`block_expand`).
+priv struct PbtCheckDriver {
+    priv runner: PbtRunner,
+    priv phase: PbtCheckPhase,
+    priv trace_limit: u64,
+    priv trace_suffix: str,
+}
+
+priv fn pbt_check_new(seed: u64, trials: u64, shrink_replays: u64, has_replay: bool) -> PbtCheckDriver {
+    PbtCheckDriver {
+        runner: pbt_runner_new(seed, trials, shrink_replays, has_replay),
+        phase: PbtCheckPhase.Running,
+        trace_limit: 0u64,
+        trace_suffix: "",
+    }
+}
+
+priv fn pbt_check_next(mut d: PbtCheckDriver, options: TrialOptions) -> Option<std.Tape> {
+    if !(d.phase is PbtCheckPhase.Running) { return .None }
+    if pbt_runner_next(mut d.runner, options) is .Some(t) { return .Some(t) }
+    match pbt_trace_tape_for_runner(d.runner) {
+        .Some((t, limit)) => {
+            d.phase = PbtCheckPhase.Tracing
+            d.trace_limit = limit;
+            .Some(t)
+        },
+        .None => {
+            d.phase = PbtCheckPhase.Done;
+            .None
+        },
+    }
+}
+
+priv fn pbt_check_record(mut d: PbtCheckDriver, t: std.Tape, held: bool) {
+    match d.phase {
+        PbtCheckPhase.Running => pbt_runner_record(mut d.runner, t, held),
+        PbtCheckPhase.Tracing => {
+            d.trace_suffix = pbt_format_trace_notes(t, d.trace_limit, held)
+            d.phase = PbtCheckPhase.Done
+        },
+        PbtCheckPhase.Done => (),
+    }
+}
+
+priv fn pbt_check_finish(suite: str, resolved_seed: u64, configured_trials: u64, move d: PbtCheckDriver) -> Proof<()> {
+    pbt_outcome_to_proof(suite, resolved_seed, configured_trials, pbt_runner_finish(move d.runner), d.trace_suffix)
+}
+
+/// Builds a bounded strict-replay tape with tracing enabled for `draws`, paired with its length.
+priv fn pbt_make_trace_tape(draws: Vec<u64>) -> (std.Tape, u64) {
+    let limit: u64 = draws.len()
+    let t: std.Tape = strict_replay_bounded(draws, limit)
+    t.set_tracing(true);
+    (t, limit)
+}
+
+/// Builds the single final tracing strict-replay tape once `PbtRunner` stops on a failing witness
+/// (`Failed` or `ReplayedFail`), returning `.None` for `Held` or `Undecided` runs.
+priv fn pbt_trace_tape_for_runner(r: PbtRunner) -> Option<(std.Tape, u64)> {
+    match r.outcome {
+        .Some(PbtOutcome.ReplayedFail { draws, .. }) => .Some(pbt_make_trace_tape(draws)),
+        .Some(PbtOutcome.Failed { failure }) => .Some(pbt_make_trace_tape(failure.draws)),
+        .Some(PbtOutcome.Held { .. }) | .Some(PbtOutcome.Undecided { .. }) => .None,
+        .None => if r.trials.failed_at is .Some {
+            .Some(pbt_make_trace_tape(ShrinkCursor.best(r.trials.cursor).draws))
+        } else {
+            .None
+        },
+    }
+}
+
+/// Formats captured `std.Tape.show` notes from the final strict replay as `"; trace: k=v, ..."`,
+/// returning `""` when the replay passed, rejected, drifted, hit its draw limit, or recorded none.
+priv fn pbt_format_trace_notes(t: std.Tape, limit: u64, held: bool) -> str {
+    if held || t.rejected || t.draw_limit_triggered || strict_replay_drift(t, limit) is .Some {
+        return ""
+    }
+    let notes: [std.tape.Note] = t.trace()
+    if notes.len == 0u64 { return "" }
+    let out: str = "; trace: "
+    for i: u64 in 0..notes.len {
+        if i > 0u64 { out.push(", ") }
+        out.push(notes[i].name)
+        out.push_byte('=')
+        out.push(notes[i].value)
+    }
+    out
+}
+
+/// Converts a finished `PbtOutcome` into the `Proof<()>` returned by `verify.check`.
+priv fn pbt_outcome_to_proof(suite: str, resolved_seed: u64, configured_trials: u64, move outcome: PbtOutcome, trace_suffix: str) -> Proof<()> {
+    match outcome {
+        PbtOutcome.Held { accepted, rejected } => Proof.Sampled { accepted, rejected, masked: 0u64 },
+        PbtOutcome.Failed { failure } => {
+            let draws_after: u64 = failure.draws.len()
+            let token: Option<str> = replay_token_opt(suite, failure.trial_seed, failure.draws)
+            let rej: str = if failure.rejected > 0u64 { " (${failure.rejected} rejected)" } else { "" }
+            let tail: str = format_seed_tail(resolved_seed, token)
+            let budget: str = if failure.stopped { " [shrink budget ran out: not proven minimal]" } else { "" }
+            let detail: str = "property: ${suite} failed at trial ${failure.trial + 1u64} of ${configured_trials}${rej}: draws ${failure.draws} (${draws_after} draws, ${failure.replays} shrink replays)${budget}${trace_suffix}${tail}"
+            let id: FailureId = FailureId.in_suite(suite, "property", FailureKind.Custom("falsified"))
+            let witness: TapeWitness = make_tape_witness(
+                WitnessOrigin.Trial {
+                    attempt: failure.trial,
+                    trial_seed: failure.trial_seed,
+                    campaign_seed: resolved_seed,
+                    rejected_before: failure.rejected,
+                    draws: failure.draws,
+                    token,
+                    steps: .None,
+                },
+                ShrinkReport {
+                    draws_before: failure.found,
+                    draws_after,
+                    replays: failure.replays,
+                    stopped: failure.stopped,
+                },
+                0u64,
+                .None,
+                TapeProtocol.Custom,
+            )
+            Proof.Violated { id, detail, witness: Witness.Tape { witness }, secondary: [] }
+        },
+        PbtOutcome.ReplayedFail { suite: rp_suite, seed: rp_seed, draws, index, from_regress } => {
+            let draws_len: u64 = draws.len()
+            let token: Option<str> = replay_token_opt(rp_suite, rp_seed, draws)
+            let prefix: str = if rp_suite.len() == 0u64 { "" } else { "${rp_suite} " }
+            let label: str = if from_regress { "regress[${index}]" } else { "replay" }
+            let tail: str = format_seed_tail(rp_seed, token)
+            let detail: str = "property: ${prefix}failed on ${label}: draws ${draws} (${draws_len} draws)${trace_suffix}${tail}"
+            let id: FailureId = FailureId.in_suite(rp_suite, "property", FailureKind.Custom("falsified"))
+            let witness: TapeWitness = make_tape_witness(
+                WitnessOrigin.Trial {
+                    attempt: index,
+                    trial_seed: rp_seed,
+                    campaign_seed: rp_seed,
+                    rejected_before: 0u64,
+                    draws,
+                    token,
+                    steps: .None,
+                },
+                ShrinkReport {
+                    draws_before: draws_len,
+                    draws_after: draws_len,
+                    replays: 0u64,
+                    stopped: false,
+                },
+                0u64,
+                .None,
+                TapeProtocol.Custom,
+            )
+            Proof.Violated { id, detail, witness: Witness.Tape { witness }, secondary: [] }
+        },
+        PbtOutcome.Undecided { reason, detail } => Proof.Unknown { reason, detail: "property: ${detail}" },
+    }
+}
+
+/// The first failing fresh trial, shrunk to its smallest failing tape.
+priv struct PbtFailure {
+    priv trial: u64,
+    priv trial_seed: u64,
+    priv rejected: u64,
+    priv found: u64,
+    priv draws: Vec<u64>,
+    priv replays: u64,
+    priv stopped: bool,
+}
+
+/// Outcome of the fresh-trial search loop.
+priv enum PbtSearch {
+    Held { trials: u64, rejected: u64 },
+    Found { failure: PbtFailure },
+}
+
+/// Unified outcome of replay, regression list, and fresh-trial execution.
+priv enum PbtOutcome {
+    Held { accepted: u64, rejected: u64 },
+    Failed { failure: PbtFailure },
+    ReplayedFail { suite: str, seed: u64, draws: Vec<u64>, index: u64, from_regress: bool },
+    Undecided { reason: UnknownReason, detail: str },
+}
+
+@derive(Copy)
+priv enum PbtPhase { Trials, Shrink, Done }
+
+/// Closure-free campaign state pulled one tape at a time: fresh trials, then shrink candidates.
+priv struct PbtTrials {
+    priv seed: u64,
+    priv trials: u64,
+    priv shrink_replays: u64,
+    priv phase: PbtPhase,
+    priv started: u64,
+    priv ran: u64,
+    priv rejected: u64,
+    priv failed_at: Option<u64>,
+    priv found: u64,
+    priv cursor: ShrinkCursor,
+    priv cand: Vec<u64>,
+    priv fixes: u64,
+    priv extended: bool,
+    priv retry: bool,
+}
+
+priv fn pbt_trials_new(seed: u64, trials: u64, shrink_replays: u64) -> PbtTrials {
+    PbtTrials {
+        seed,
+        trials,
+        shrink_replays,
+        phase: PbtPhase.Trials,
+        started: 0u64,
+        ran: 0u64,
+        rejected: 0u64,
+        failed_at: .None,
+        found: 0u64,
+        cursor: ShrinkCursor.new(std.Tape.replaying_strict([]), 0u64),
+        cand: [],
+        fixes: 0u64,
+        extended: false,
+        retry: false,
+    }
+}
+
+priv fn pbt_trials_next(mut c: PbtTrials) -> Option<std.Tape> {
+    match c.phase {
+        PbtPhase.Trials => {
+            if c.started == c.trials {
+                c.phase = PbtPhase.Done
+                return .None
+            }
+            let t: std.Tape = std.tape.fresh(c.seed.wrapping_add(c.started))
+            c.started = c.started + 1u64;
+            .Some(t)
+        },
+        PbtPhase.Shrink => {
+            if !c.retry {
+                let .Some(cand) = ShrinkCursor.next_candidate(mut c.cursor) else {
+                    c.phase = PbtPhase.Done
+                    return .None
+                }
+                c.cand = cand.draws
+                c.fixes = 0u64
+                c.extended = false
+            }
+            c.retry = false
+            let best_len: u64 = ShrinkCursor.best(c.cursor).draws.len()
+            let t: std.Tape = strict_replay_bounded(c.cand, best_len);
+            .Some(t)
+        },
+        PbtPhase.Done => .None,
+    }
+}
+
+priv fn pbt_trials_record(mut c: PbtTrials, t: std.Tape, held: bool) {
+    match c.phase {
+        PbtPhase.Trials => {
+            if t.rejected {
+                c.rejected = c.rejected + 1u64
+            } else {
+                c.ran = c.ran + 1u64
+                if !held {
+                    let found: Vec<u64> = t.used_draws()
+                    c.failed_at = .Some(if c.started > 0u64 { c.started - 1u64 } else { 0u64 })
+                    c.found = found.len()
+                    let initial: std.Tape = std.Tape.replaying_strict(found)
+                    initial.spans = t.spans.clone()
+                    c.cursor = ShrinkCursor.new(initial, c.shrink_replays)
+                    c.phase = PbtPhase.Shrink
+                }
+            }
+        },
+        PbtPhase.Shrink => {
+            let best_len: u64 = ShrinkCursor.best(c.cursor).draws.len()
+            if t.rejected || t.draw_limit_triggered || held || t.at > best_len {
+                ShrinkCursor.record_reject(mut c.cursor)
+            } else if t.bad is .Some(drift) {
+                if repair_drift(mut c.cursor, drift, mut c.cand, t.draws, mut c.fixes, mut c.extended) {
+                    c.retry = true
+                } else {
+                    ShrinkCursor.record_reject(mut c.cursor)
+                }
+            } else {
+                let acc: std.Tape = std.Tape.replaying_strict(t.used_draws())
+                // `record_tape` takes ownership of `acc` while `t` is borrowed from the caller.
+                acc.spans = t.spans.clone()
+                let _kept: bool = ShrinkCursor.record_tape(mut c.cursor, acc)
+            }
+        },
+        PbtPhase.Done => (),
+    }
+}
+
+priv fn pbt_trials_finish(c: PbtTrials) -> PbtSearch {
+    let .Some(trial) = c.failed_at else {
+        return PbtSearch.Held { trials: c.ran, rejected: c.rejected }
+    }
+    let stats: ShrinkStats = ShrinkCursor.stats(c.cursor)
+    PbtSearch.Found {
+        failure: PbtFailure {
+            trial,
+            trial_seed: c.seed.wrapping_add(trial),
+            rejected: c.rejected,
+            found: c.found,
+            draws: cursor_best_draws(c.cursor),
+            replays: stats.steps,
+            stopped: stats.exhausted,
+        },
+    }
+}
+
+@derive(Copy)
+priv enum PbtRunnerStage { SingleReplay, Regress, Fresh, Done }
+
+/// Closure-free driver uniting `replay`, `regress`, and fresh `trials` without cloning `options`.
+priv struct PbtRunner {
+    priv stage: PbtRunnerStage,
+    priv regress_idx: u64,
+    priv regress_ok: u64,
+    priv active_suite: str,
+    priv active_seed: u64,
+    priv active_limit: u64,
+    priv active_index: u64,
+    priv trials: PbtTrials,
+    priv outcome: Option<PbtOutcome>,
+}
+
+priv fn pbt_runner_new(seed: u64, trials: u64, shrink_replays: u64, has_replay: bool) -> PbtRunner {
+    PbtRunner {
+        stage: if has_replay { PbtRunnerStage.SingleReplay } else { PbtRunnerStage.Regress },
+        regress_idx: 0u64,
+        regress_ok: 0u64,
+        active_suite: "",
+        active_seed: 0u64,
+        active_limit: 0u64,
+        active_index: 0u64,
+        trials: pbt_trials_new(seed, trials, shrink_replays),
+        outcome: .None,
+    }
+}
+
+priv fn pbt_prepare_replay(mut r: PbtRunner, token: str, label: str, index: u64) -> Option<std.Tape> {
+    if token.len() == 0u64 {
+        r.outcome = .Some(PbtOutcome.Undecided { reason: UnknownReason.InvalidSpec, detail: "${label}: empty replay token" })
+        r.stage = PbtRunnerStage.Done
+        return .None
+    }
+    let rp: std.tape.Replay = try { std.tape.decode_token(token)? } catch {
+        std.Malformed { at } => {
+            r.outcome = .Some(PbtOutcome.Undecided { reason: UnknownReason.InvalidSpec, detail: "${label}: malformed bt1 token at byte ${at}" })
+            r.stage = PbtRunnerStage.Done
+            return .None
+        },
+        std.Overflow { .. } => {
+            r.outcome = .Some(PbtOutcome.Undecided { reason: UnknownReason.InvalidSpec, detail: "${label}: overflow decoding bt1 token" })
+            r.stage = PbtRunnerStage.Done
+            return .None
+        },
+    }
+    let limit: u64 = rp.draws.len()
+    r.active_suite = rp.suite
+    r.active_seed = rp.seed
+    r.active_limit = limit
+    r.active_index = index
+    let t: std.Tape = strict_replay_bounded(rp.draws, limit);
+    .Some(t)
+}
+
+priv fn pbt_runner_next(mut r: PbtRunner, options: TrialOptions) -> Option<std.Tape> {
+    match r.stage {
+        PbtRunnerStage.SingleReplay => pbt_prepare_replay(mut r, options.replay, "replay", 0u64),
+        PbtRunnerStage.Regress => {
+            if r.regress_idx >= options.regress.len() {
+                r.stage = PbtRunnerStage.Fresh
+                return pbt_trials_next(mut r.trials)
+            }
+            let idx: u64 = r.regress_idx
+            r.regress_idx = idx + 1u64
+            pbt_prepare_replay(mut r, options.regress[idx], "regress[${idx}]", idx)
+        },
+        PbtRunnerStage.Fresh => pbt_trials_next(mut r.trials),
+        PbtRunnerStage.Done => .None,
+    }
+}
+
+priv fn pbt_record_replay(mut r: PbtRunner, t: std.Tape, held: bool, from_regress: bool) {
+    let label: str = if from_regress { "regress[${r.active_index}]" } else { "replay" }
+    if strict_replay_drift(t, r.active_limit) is .Some(why) {
+        r.outcome = .Some(PbtOutcome.Undecided { reason: UnknownReason.DriftedReplay, detail: "${label}: ${why}" })
+        r.stage = PbtRunnerStage.Done
+    } else if t.rejected {
+        r.outcome = .Some(PbtOutcome.Undecided { reason: UnknownReason.AllRejected, detail: "${label}: the tape rejects its own witness" })
+        r.stage = PbtRunnerStage.Done
+    } else if held {
+        if from_regress {
+            r.regress_ok = r.regress_ok + 1u64
+        } else {
+            r.outcome = .Some(PbtOutcome.Held { accepted: 1u64, rejected: 0u64 })
+            r.stage = PbtRunnerStage.Done
+        }
+    } else {
+        let suite: str = std.mem.replace<str>(mut r.active_suite, "")
+        r.outcome = .Some(PbtOutcome.ReplayedFail {
+            suite,
+            seed: r.active_seed,
+            draws: t.used_draws(),
+            index: r.active_index,
+            from_regress,
+        })
+        r.stage = PbtRunnerStage.Done
+    }
+}
+
+/// Whether a two-phase caller (such as `verify.check_compare`) should skip invoking its judge
+/// after generating the input from `t`, because `pbt_runner_record` will ignore `held` (rejected
+/// trial, drifted strict `replay`/`regress` tape, or over-budget shrink candidate).
+priv fn pbt_runner_skip_judge(r: PbtRunner, t: std.Tape) -> bool {
+    if t.rejected { return true }
+    match r.stage {
+        PbtRunnerStage.SingleReplay | PbtRunnerStage.Regress => strict_replay_drift(t, r.active_limit) is .Some,
+        PbtRunnerStage.Fresh => match r.trials.phase {
+            PbtPhase.Shrink => t.draw_limit_triggered || t.at > ShrinkCursor.best(r.trials.cursor).draws.len(),
+            PbtPhase.Trials | PbtPhase.Done => false,
+        },
+        PbtRunnerStage.Done => true,
+    }
+}
+
+priv fn pbt_runner_record(mut r: PbtRunner, t: std.Tape, held: bool) {
+    match r.stage {
+        PbtRunnerStage.SingleReplay => pbt_record_replay(mut r, t, held, false),
+        PbtRunnerStage.Regress => pbt_record_replay(mut r, t, held, true),
+        PbtRunnerStage.Fresh => pbt_trials_record(mut r.trials, t, held),
+        PbtRunnerStage.Done => (),
+    }
+}
+
+priv fn pbt_runner_finish(move r: PbtRunner) -> PbtOutcome {
+    if r.outcome is .Some(out) { return out }
+    match pbt_trials_finish(r.trials) {
+        PbtSearch.Held { trials, rejected } => {
+            let accepted: u64 = r.regress_ok.saturating_add(trials)
+            if accepted == 0u64 {
+                if rejected > 0u64 {
+                    PbtOutcome.Undecided { reason: UnknownReason.AllRejected, detail: "all ${rejected} trials were rejected (0 accepted), so nothing was sampled" }
+                } else {
+                    PbtOutcome.Undecided { reason: UnknownReason.NoTrials, detail: "0 trials configured, so nothing was sampled" }
+                }
+            } else {
+                PbtOutcome.Held { accepted, rejected }
+            }
+        },
+        PbtSearch.Found { failure } => PbtOutcome.Failed { failure },
+    }
+}

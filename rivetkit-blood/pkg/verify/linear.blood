@@ -1,0 +1,1129 @@
+namespace verify
+
+/// Linearizability: whether concurrent calls could have run one at a time, in an order real time
+/// and per-client program order allow, against the walks' own `Model`: an action carries its
+/// answer, so `Model.step` refusing it is the spec. Wing and Gong's search with Lowe's memo over
+/// coupled key components (`coupled_components`): independent keys stay singletons and are checked
+/// separately, while keys linked by per-client program order not implied by strict real time are
+/// checked jointly as state tuples. Supports Porcupine `:info` indeterminate calls (crashed or
+/// timed-out calls that may take effect at any point at or after `invoke_t`, or not at all).
+/// One call in a concurrent history: its client, when it was invoked, when it returned (`.Some(t)`
+/// for a completed call, `.None` for a Jepsen/Porcupine `:info` indeterminate call), its key, and
+/// its action and answer.
+@derive(Copy)
+pub struct Call<A> {
+    pub client: u16,
+    pub invoke_t: u64,
+    pub return_t: Option<u64>,
+    pub key: u64,
+    pub op: A,
+}
+
+/// Constructs a completed call that invoked at `invoke_t` and returned at `return_t`.
+pub fn Call.completed<A>(client: u16, invoke_t: u64, return_t: u64, key: u64, move op: A) -> Call<A> {
+    Call<A> { client, invoke_t, return_t: Option.Some(return_t), key, op }
+}
+
+/// Constructs a Porcupine `:info` indeterminate call that invoked at `invoke_t` and crashed or
+/// timed out without a definitive return: it may linearize at any time `>= invoke_t` or not at all.
+pub fn Call.indeterminate<A>(client: u16, invoke_t: u64, key: u64, move op: A) -> Call<A> {
+    Call<A> { client, invoke_t, return_t: Option.None, key, op }
+}
+
+/// Default suite name stamped when `LinearOptions.name` is empty (call-site `file:line` naming
+/// awaits `std.Site` / `@caller` in `std`).
+priv const DEFAULT_LINEAR_SUITE: str = "linearizable"
+
+/// Options for `Spec.linearizable` and `Spec.try_linearizable`.
+///
+/// - `max_configs`: `(state, linearized calls)` configurations a search may enter before
+///   returning `Proof.Unknown { reason: .BudgetExceeded, .. }`.
+/// - `shrink_replays`: replays a shrink may spend minimizing a failing history.
+/// - `name`: suite name stamped onto failure ids, details, and `bt1_` replay tokens. When empty,
+///   defaults to `"linearizable"` so emitted tokens carry a non-empty suite and round-trip via
+///   `replay:` (call-site `file:line` derivation awaits `std.Site` / `@caller` in `std`).
+/// - `replay`: when non-empty, strictly replays only this saved `bt1_` token instead of running
+///   the full linearizability search.
+pub struct LinearOptions {
+    pub max_configs: u64 = 1_000_000u64,
+    pub shrink_replays: u64 = 512u64,
+    pub name: str = "",
+    pub replay: str = "",
+}
+
+/// What one search decided: a linearization exists, none does, or the bound ran out first.
+@derive(Copy)
+priv enum Decide { Yes, No, Over }
+
+/// A sort key: an event's time, 0 to invoke or 1 to return, and its node; or a key/client grouping.
+@derive(Eq, Ord, Copy)
+priv struct SortKey { priv t: u64, priv ret: u64, priv node: u64 }
+
+/// Timestamp on a linearization timeline: finite `At(t)` or `Open` for an optional or
+/// indeterminate call's return, sorting strictly past every finite `u64` timestamp.
+@derive(Eq, Ord, Copy)
+priv enum EventTime { At(u64), Open }
+
+/// A timeline sort key: event time (open returns strictly last), 0 to invoke or 1 to return, node.
+@derive(Eq, Ord, Copy)
+priv struct EventKey { priv t: EventTime, priv ret: u64, priv node: u64 }
+
+/// Per-client program-order tables built by `build_client_order`.
+priv struct ClientOrder {
+    priv prev_req: buf<Option<u64>>,
+    priv cli_id: buf<u64>,
+    priv cli_ord: buf<u64>,
+    priv n_clients: u64,
+}
+
+/// Every `(state, linearized calls)` a search entered, flat as `1 + w` words in `keys` behind open
+/// slots holding entry number plus one. The search's own set is one buffer flipped in place, never cloned.
+priv struct Memo { priv w: u64, priv keys: Vec<u64>, priv slots: buf<u64>, priv mask: u64, priv len: u64 }
+
+@inline
+priv fn memo_mix(h: u64, w: u64) -> u64 {
+    std.hash.wymix(h ^ 0xa076_1d64_78bd_642fu64, w ^ 0xe703_7ed1_a0b4_28dbu64)
+}
+
+priv fn memo_hash(keys: Vec<u64>, off: u64, w: u64) -> u64 {
+    let h: u64 = 0x8ebc_6af0_9c88_c6e3u64
+    for i: u64 in 0..w + 1 { h = memo_mix(h, keys[off + i]) }
+    std.hash.wymix(h, w + 1)
+}
+
+priv fn memo_hash_live(sid: u64, bits: buf<u64>, w: u64) -> u64 {
+    let h: u64 = memo_mix(0x8ebc_6af0_9c88_c6e3u64, sid)
+    for i: u64 in 0..w { h = memo_mix(h, bits.get(i)) }
+    std.hash.wymix(h, w + 1)
+}
+
+priv fn memo_free(slots: buf<u64>, mask: u64, h: u64) -> u64 {
+    loop (at: u64 = h & mask) { if slots.get(at) == 0 { break at } else { continue((at + 1) & mask) } }
+}
+
+/// Enters `(sid, bits)`, probing before writing or growing: true when the search was never here.
+priv fn memo_add(mut mm: Memo, sid: u64, bits: buf<u64>) -> bool {
+    let w: u64 = mm.w
+    let stride: u64 = w + 1
+    let h: u64 = memo_hash_live(sid, bits, w)
+    let slot: u64 = loop (at: u64 = h & mm.mask) {
+        let e: u64 = mm.slots.get(at)
+        if e == 0 { break at }
+        let base: u64 = (e - 1) * stride
+        if mm.keys[base] == sid {
+            let same: bool = true
+            for i: u64 in 0..w {
+                if mm.keys[base + 1 + i] != bits.get(i) { same = false; break }
+            }
+            if same { return false }
+        }
+        continue((at + 1) & mm.mask)
+    }
+    mm.keys.push(sid)
+    for i: u64 in 0..w { mm.keys.push(bits.get(i)) }
+    let entry: u64 = mm.len + 1
+    mm.len = entry
+    if entry * 8 > (mm.mask + 1) * 7 {
+        let cap: u64 = (mm.mask + 1) * 2
+        let fresh: buf<u64> = std.buf.filled<u64>(cap, 0)
+        for e: u64 in 0..entry {
+            let at: u64 = memo_free(fresh, cap - 1, memo_hash(mm.keys, e * stride, w))
+            fresh.set(at, e + 1)
+        }
+        mm.slots = fresh
+        mm.mask = cap - 1
+    } else {
+        mm.slots.set(slot, entry)
+    }
+    true
+}
+
+/// The timeline, a circular list over `2n + 1` nodes: call `j` invokes at `2j` and returns at `2j + 1`,
+/// `2n` is the head. Linearizing unlinks two nodes in two stores each; backtracking relinks in reverse.
+priv struct Timeline { priv next: buf<u64>, priv prev: buf<u64> }
+
+priv fn unlink(mut tl: Timeline, x: u64) {
+    tl.next.set(tl.prev.get(x), tl.next.get(x))
+    tl.prev.set(tl.next.get(x), tl.prev.get(x))
+}
+
+priv fn relink(mut tl: Timeline, x: u64) {
+    tl.next.set(tl.prev.get(x), x)
+    tl.prev.set(tl.next.get(x), x)
+}
+
+/// A call linearized on the search's stack, the state it left, its client's previous highest
+/// linearized call ordinal (`ord + 1`, or `0` before its first call), and the previous time horizon.
+@derive(Copy)
+priv struct Frame { priv j: u64, priv from: u64, priv prev_hi: u64, priv prev_t: u64 }
+
+priv fn intern_state<S: std.Clone + std.Eq + std.Hash>(mut states: Vec<S>, mut ix: std.Map<S, u64>, move s: S) -> u64 {
+    match ix.get_cloned(s) {
+        .Some(value) => value,
+        .None => {
+            let id: u64 = states.len()
+            // Both the intern map key and `states` table own a copy of `s`.
+            ix.insert(s.clone(), id)
+            states.push(s)
+            id
+        },
+    }
+}
+
+/// Per-client program-order tables for `sub`, ordered per client by `(invoke_t, history index)`:
+/// - `prev_req[j]` is the nearest earlier required call of the same client, or `.None`.
+/// - `cli_id[j]` maps call `j` to a dense client index `0..n_clients`.
+/// - `cli_ord[j]` is call `j`'s 0-based position within its client's program order.
+/// Together with `cli_hi[cid]` (largest `cli_ord[q] + 1` currently linearized for `cid`), call `j`
+/// may linearize iff its `prev_req[j]` is already linearized AND `cli_hi[cid] <= cli_ord[j]` (so
+/// an optional or indeterminate skipped call can never linearize *after* a later call of the same
+/// client, even when calls were logged in completion order or timestamps tie).
+priv fn build_client_order<A>(calls: Vec<Call<A>>, sub: Vec<u64>, req: buf<bool>) -> ClientOrder {
+    let n: u64 = sub.len()
+    let by_cli: Vec<SortKey> = std.Vec.with_capacity<SortKey>(n)
+    for j: u64 in 0..n {
+        let c: Call<A> = calls[sub[j]]
+        by_cli.push(SortKey { t: c.client.to_u64(), ret: c.invoke_t, node: j })
+    }
+    by_cli.sort()
+    let prev_req: buf<Option<u64>> = std.buf.filled<Option<u64>>(n, .None)
+    let cli_id: buf<u64> = std.buf.filled<u64>(n, 0)
+    let cli_ord: buf<u64> = std.buf.filled<u64>(n, 0)
+    let c_count: u64 = 0
+    let ord: u64 = 0
+    let last_req: Option<u64> = .None
+    for i: u64 in 0..n {
+        let j: u64 = by_cli[i].node
+        if i == 0 || by_cli[i].t != by_cli[i - 1].t {
+            if i > 0 { c_count = c_count + 1 }
+            ord = 0
+            last_req = .None
+        }
+        cli_id.set(j, c_count)
+        cli_ord.set(j, ord)
+        prev_req.set(j, last_req)
+        ord = ord + 1
+        if req.get(j) { last_req = .Some(j) }
+    }
+    ClientOrder { prev_req, cli_id, cli_ord, n_clients: if n == 0 { 0 } else { c_count + 1 } }
+}
+
+/// Whether the calls `sub` names linearize from some initial state, respecting both real-time
+/// intervals and per-client program order (even on tied timestamps such as `[T, T]` -> `[T, T]`).
+/// Each configuration entered is counted in `spent` against `max_configs`. A call not in `need`
+/// OR indeterminate (`return_t is .None`, `:info`) is optional: its return is `EventTime.Open`, may
+/// take effect at any point at or after `invoke_t` or never take effect, and if linearized must
+/// still respect real-time and client order.
+priv struct TupleKey { priv ids: Vec<u64> }
+
+impl std.Eq for TupleKey {
+    fn eq(a: TupleKey, b: TupleKey) -> bool {
+        if a.ids.len() != b.ids.len() { return false }
+        for i: u64 in 0..a.ids.len() { if a.ids[i] != b.ids[i] { return false } }
+        true
+    }
+}
+
+impl std.Hash for TupleKey {
+    @overflow(wrap)
+    fn hash(v: TupleKey) -> u64 {
+        let h: u64 = 0xcbf2_9ce4_8422_2325u64 ^ v.ids.len()
+        for i: u64 in 0..v.ids.len() {
+            h = (h ^ v.ids[i]) * 0x0000_0100_0000_01b3u64
+        }
+        h
+    }
+}
+
+/// Advances a base-`r` odometer of length `k` in lexicographic order; returns `false` on wrap.
+priv fn advance_odometer(mut odom: buf<u64>, k: u64, r: u64) -> bool {
+    loop (pos: u64 = k) {
+        if pos == 0u64 { break false }
+        let i: u64 = pos - 1u64
+        let next: u64 = odom.get(i) + 1u64
+        if next < r {
+            odom.set(i, next)
+            break true
+        }
+        odom.set(i, 0u64)
+        continue(i)
+    }
+}
+
+priv fn decide_in<M: Model<S, A>, S: std.Clone + std.Eq + std.Hash, A: std.Clone>(m: M, calls: Vec<Call<A>>, sub: Vec<u64>, comp_keys: Vec<u64>, need: buf<bool>, max_configs: u64, mut spent: u64) -> Decide {
+    let coupled: bool = comp_keys.len() > 1u64
+    let k_keys: u64 = comp_keys.len()
+    let n: u64 = sub.len()
+    for j: u64 in 0..n {
+        let c: Call<A> = calls[sub[j]]
+        if c.return_t is .Some(rt) && rt < c.invoke_t { return Decide.No }
+    }
+    let head: u64 = 2 * n
+    let evs: Vec<EventKey> = std.Vec.with_capacity<EventKey>(head)
+    let req: buf<bool> = std.buf.filled<bool>(n, false)
+    let must: u64 = 0
+    for j: u64 in 0..n {
+        let c: Call<A> = calls[sub[j]]
+        let (is_req, ret_ev): (bool, EventTime) = match c.return_t {
+            .Some(rt) if need.get(j) => (true, EventTime.At(rt)),
+            _ => (false, EventTime.Open),
+        }
+        req.set(j, is_req)
+        evs.push(EventKey { t: EventTime.At(c.invoke_t), ret: 0, node: 2 * j })
+        evs.push(EventKey { t: ret_ev, ret: 1, node: 2 * j + 1 })
+        if is_req { must = must + 1 }
+    }
+    evs.sort()
+    let order: ClientOrder = build_client_order(calls, sub, req)
+    let cli_hi: buf<u64> = std.buf.filled<u64>(order.n_clients, 0)
+    let tl: Timeline = Timeline { next: std.buf.filled<u64>(head + 1, head), prev: std.buf.filled<u64>(head + 1, head) }
+    for i: u64 in 0..head {
+        let x: u64 = evs[i].node
+        let before: u64 = if i == 0 { head } else { evs[i - 1].node }
+        tl.next.set(before, x)
+        tl.prev.set(x, before)
+        tl.next.set(x, head)
+        tl.prev.set(head, x)
+    }
+    let call_slot: buf<u64> = std.buf.filled<u64>(if coupled { n } else { 0u64 }, 0u64)
+    if coupled {
+        for j: u64 in 0..n { call_slot.set(j, lower_bound(comp_keys, calls[sub[j]].key)) }
+    }
+    let inits: Vec<S> = []
+    Model.init(m, mut inits)
+    let states: Vec<S> = std.Vec.with_capacity<S>(64)
+    let state_ix: std.Map<S, u64> = std.Map.with_capacity<S, u64>(64)
+    let base_ids: Vec<u64> = []
+    inits.reverse()
+    while inits.len() > 0 {
+        let init_s: S = try { inits.pop()? } catch { std.NotFound {} => break }
+        let prev_n: u64 = states.len()
+        let sid: u64 = intern_state(mut states, mut state_ix, init_s)
+        if sid == prev_n { base_ids.push(sid) }
+    }
+    let r: u64 = base_ids.len()
+    if r == 0u64 { return Decide.No }
+    if must == 0u64 { return Decide.Yes }
+    let tuples: Vec<TupleKey> = []
+    let tuple_ix: std.Map<TupleKey, u64> = std.Map.new<TupleKey, u64>()
+    let opt_idx: Vec<u64> = []
+    for j: u64 in 0..n { if !req.get(j) { opt_idx.push(j) } }
+    let memo: Memo = Memo { w: (n + 63) / 64, keys: [], slots: std.buf.filled<u64>(64, 0), mask: 63, len: 0 }
+    let bits: buf<u64> = std.buf.filled<u64>(memo.w, 0)
+    let mkey: buf<u64> = std.buf.filled<u64>(memo.w, 0)
+    let stack: Vec<Frame> = std.Vec.with_capacity<Frame>(n)
+    let odom: buf<u64> = std.buf.filled<u64>(if coupled { k_keys } else { 0u64 }, 0u64)
+    let has_coupled: bool = coupled
+    let roots_tried: u64 = 0u64
+    let base_pos: u64 = 0u64
+    let over: bool = false
+    let res: Decide = loop {
+        if coupled {
+            if !has_coupled { break Decide.No }
+            if roots_tried >= max_configs {
+                over = true
+                break Decide.Over
+            }
+        } else if base_pos >= r {
+            break Decide.No
+        }
+        let root: u64 = if coupled {
+            let ids: Vec<u64> = std.Vec.with_capacity<u64>(k_keys)
+            for s: u64 in 0..k_keys { ids.push(base_ids[odom.get(s)]) }
+            roots_tried = roots_tried + 1u64
+            has_coupled = advance_odometer(mut odom, k_keys, r)
+            intern_state(mut tuples, mut tuple_ix, TupleKey { ids })
+        } else {
+            let id: u64 = base_ids[base_pos]
+            base_pos = base_pos + 1u64
+            id
+        }
+        let one: Decide = loop (e: u64 = tl.next.get(head), cur: u64 = root, left: u64 = must, cur_t: u64 = 0) {
+            if left == 0 { break Decide.Yes }
+            if e != head && e % 2 == 0 {
+                let j: u64 = e / 2
+                let cj: Call<A> = calls[sub[j]]
+                let cid: u64 = order.cli_id.get(j)
+                let cord: u64 = order.cli_ord.get(j)
+                let time_ok: bool = match cj.return_t { .None => true, .Some(rt) => rt >= cur_t }
+                let prev_ok: bool = match order.prev_req.get(j) {
+                    .None => true,
+                    .Some(pr) => (bits.get(pr / 64) & (1u64 << (pr % 64))) != 0,
+                }
+                let order_ok: bool = time_ok && prev_ok && cli_hi.get(cid) <= cord
+                if !order_ok {
+                    continue(tl.next.get(e), cur, left, cur_t)
+                } else {
+                    let word: u64 = 1u64 << (j % 64)
+                    let slot_idx: u64 = if coupled { call_slot.get(j) } else { 0u64 }
+                    let cur_s_id: u64 = if coupled { tuples[cur].ids[slot_idx] } else { cur }
+                    let to: Option<u64> = match (Model.step(m, states[cur_s_id], cj.op)) {
+                        .Some(value) => {
+                            let sid: u64 = intern_state(mut states, mut state_ix, value)
+                            let id: u64 = if coupled {
+                                if sid == cur_s_id {
+                                    cur
+                                } else {
+                                    let nt: Vec<u64> = tuples[cur].ids.clone()
+                                    nt[slot_idx] = sid
+                                    intern_state(mut tuples, mut tuple_ix, TupleKey { ids: nt })
+                                }
+                            } else {
+                                sid
+                            }
+                            if !req.get(j) && id == cur {
+                                // Strictly dominated: an optional call that leaves state unchanged
+                                // never reduces `left` and only tightens `cli_hi` / `cur_t`.
+                                Option<u64>.None
+                            } else {
+                                bits.set(j / 64, bits.get(j / 64) | word)
+                                if spent >= max_configs { over = true }
+                                let entered: bool = if over {
+                                    false
+                                } else if opt_idx.len() == 0 {
+                                    memo_add(mut memo, id, bits)
+                                } else {
+                                    let next_t: u64 = if cj.invoke_t > cur_t { cj.invoke_t } else { cur_t }
+                                    let next_hi: u64 = cord + 1
+                                    for wi: u64 in 0..memo.w { mkey.set(wi, bits.get(wi)) }
+                                    for oi: u64 in 0..opt_idx.len() {
+                                        let q: u64 = opt_idx[oi]
+                                        let cq: Call<A> = calls[sub[q]]
+                                        let qcid: u64 = order.cli_id.get(q)
+                                        let qhi: u64 = if qcid == cid { next_hi } else { cli_hi.get(qcid) }
+                                        if (cq.return_t is .Some(rt) && rt < next_t) || qhi > order.cli_ord.get(q) {
+                                            mkey.set(q / 64, mkey.get(q / 64) | (1u64 << (q % 64)))
+                                        }
+                                    }
+                                    memo_add(mut memo, id, mkey)
+                                }
+                                if entered {
+                                    spent = spent + 1
+                                    Option.Some { value: id }
+                                } else {
+                                    bits.set(j / 64, bits.get(j / 64) & ~word)
+                                    Option<u64>.None
+                                }
+                            }
+                        },
+                        .None => Option<u64>.None,
+                    }
+                    if over { break Decide.Over }
+                    if to is .Some(value) {
+                        let old_hi: u64 = cli_hi.get(cid)
+                        let next_t: u64 = if cj.invoke_t > cur_t { cj.invoke_t } else { cur_t }
+                        cli_hi.set(cid, cord + 1)
+                        stack.push(Frame { j: j, from: cur, prev_hi: old_hi, prev_t: cur_t })
+                        unlink(mut tl, e)
+                        unlink(mut tl, e + 1)
+                        continue(tl.next.get(head), value, if req.get(j) { left - 1 } else { left }, next_t)
+                    } else { continue(tl.next.get(e), cur, left, cur_t) }
+                }
+            } else {
+                if stack.len() == 0 { break Decide.No }
+                let top: u64 = stack.len() - 1
+                let j: u64 = stack[top].j
+                let from: u64 = stack[top].from
+                let old_hi: u64 = stack[top].prev_hi
+                let old_t: u64 = stack[top].prev_t
+                stack.truncate(top)
+                cli_hi.set(order.cli_id.get(j), old_hi)
+                relink(mut tl, 2 * j + 1)
+                relink(mut tl, 2 * j)
+                bits.set(j / 64, bits.get(j / 64) & ~(1u64 << (j % 64)))
+                continue(tl.next.get(2 * j), from, if req.get(j) { left + 1 } else { left }, old_t)
+            }
+        }
+        if one is Decide.No { continue() } else { break one }
+    }
+    if res is Decide.No && over { Decide.Over } else { res }
+}
+
+priv struct KeyComp { priv keys: Vec<u64>, priv calls: Vec<u64> }
+
+priv fn uf_find(mut par: buf<u64>, x: u64) -> u64 {
+    let r: u64 = x
+    while par.get(r) != r { r = par.get(r) }
+    let c: u64 = x
+    while par.get(c) != r {
+        let nx: u64 = par.get(c)
+        par.set(c, r)
+        c = nx
+    }
+    r
+}
+
+priv fn uf_union(mut par: buf<u64>, a: u64, b: u64) {
+    let ra: u64 = uf_find(mut par, a)
+    let rb: u64 = uf_find(mut par, b)
+    if ra < rb { par.set(rb, ra) } else if rb < ra { par.set(ra, rb) }
+}
+
+/// Groups keys connected by per-client program order edges not already implied by strict real time
+/// (`a.return_t is .Some(rt) && rt < b.invoke_t`). Independent keys stay singletons.
+priv fn coupled_components<A>(calls: Vec<Call<A>>) -> (Vec<KeyComp>, u64) {
+    let parts: Vec<Vec<u64>> = partitions(calls)
+    let np: u64 = parts.len()
+    let keys: Vec<u64> = std.Vec.with_capacity<u64>(np)
+    for p: u64 in 0..np { keys.push(calls[parts[p][0]].key) }
+    if np <= 1u64 {
+        let out: Vec<KeyComp> = []
+        for p: u64 in 0..np { out.push(KeyComp { keys: [keys[p]], calls: parts[p].clone() }) }
+        return (out, np)
+    }
+    let par: buf<u64> = std.buf.filled<u64>(np, 0u64)
+    for p: u64 in 0..np { par.set(p, p) }
+    let n: u64 = calls.len()
+    let by_cli: Vec<SortKey> = std.Vec.with_capacity<SortKey>(n)
+    for i: u64 in 0..n {
+        by_cli.push(SortKey { t: calls[i].client.to_u64(), ret: calls[i].invoke_t, node: i })
+    }
+    by_cli.sort()
+    // Calls per client are ordered by nondecreasing invoke_t, so all calls still open at
+    // invoke_t already belong to one connected interval component with max return active_ret.
+    let active_part: Option<u64> = .None
+    let active_ret: Option<u64> = .None
+    for i: u64 in 0..n {
+        if i > 0u64 && by_cli[i].t != by_cli[i - 1u64].t {
+            active_part = .None
+            active_ret = .None
+        }
+        let idx: u64 = by_cli[i].node
+        let c: Call<A> = calls[idx]
+        let p: u64 = lower_bound(keys, c.key)
+        let eff_ret: Option<u64> = c.return_t
+        let covers: bool = match active_ret { .None => true, .Some(rt) => rt >= c.invoke_t }
+        match active_part {
+            .Some(ap) if covers => {
+                if ap != p { uf_union(mut par, p, ap) }
+                active_ret = match (active_ret, eff_ret) {
+                    (.Some(a), .Some(b)) => .Some(std.num.max<u64>(a, b)),
+                    _ => .None,
+                }
+            },
+            _ => {
+                active_part = .Some(p)
+                active_ret = eff_ret
+            },
+        }
+    }
+    let root_to_comp: buf<Option<u64>> = std.buf.filled<Option<u64>>(np, .None)
+    let comps: Vec<KeyComp> = []
+    for p: u64 in 0..np {
+        let r: u64 = uf_find(mut par, p)
+        match root_to_comp.get(r) {
+            .None => {
+                root_to_comp.set(r, .Some(comps.len()))
+                comps.push(KeyComp { keys: [keys[p]], calls: parts[p].clone() })
+            },
+            .Some(ci) => {
+                comps[ci].keys.push(keys[p])
+                for j: u64 in 0..parts[p].len() { comps[ci].calls.push(parts[p][j]) }
+            },
+        }
+    }
+    for comp in mut comps {
+        if comp.keys.len() > 1u64 { comp.calls.sort() }
+    }
+    (comps, np)
+}
+
+priv fn format_key_list(keys: Vec<u64>) -> str {
+    let s: str = ""
+    for i: u64 in 0..keys.len() {
+        if i > 0u64 { s.push(",") }
+        s.push("${keys[i]}")
+    }
+    s
+}
+
+/// The calls on each key, in key order, each key's calls in history order.
+priv fn partitions<A>(calls: Vec<Call<A>>) -> Vec<Vec<u64>> {
+    let order: Vec<SortKey> = std.Vec.with_capacity<SortKey>(calls.len())
+    for i: u64 in 0..calls.len() { order.push(SortKey { t: calls[i].key, ret: 0, node: i }) }
+    order.sort()
+    let parts: Vec<Vec<u64>> = []
+    for i: u64 in 0..order.len() {
+        if i == 0 || order[i].t != order[i - 1].t { parts.push([]) }
+        parts[parts.len() - 1].push(order[i].node)
+    }
+    parts
+}
+
+/// The earliest return time by which the completed calls returned can no longer linearize, the
+/// rest (and all `:info` indeterminate calls) remaining optional.
+priv fn frontier<M: Model<S, A>, S: std.Clone + std.Eq + std.Hash, A: std.Clone>(m: M, calls: Vec<Call<A>>, sub: Vec<u64>, comp_keys: Vec<u64>, max_configs: u64) -> u64 {
+    let ts: Vec<u64> = []
+    for j: u64 in 0..sub.len() {
+        let c: Call<A> = calls[sub[j]]
+        if c.return_t is .Some(rt) { ts.push(rt) }
+    }
+    if ts.len() == 0 { return 0 }
+    ts.sort()
+    ts.dedup()
+    let need: buf<bool> = std.buf.filled<bool>(sub.len(), false)
+    loop (lo: u64 = 0, hi: u64 = ts.len() - 1) {
+        if lo >= hi { break ts[hi] }
+        let mid: u64 = lo + (hi - lo) / 2
+        for j: u64 in 0..sub.len() {
+            let c: Call<A> = calls[sub[j]]
+            need.set(j, c.return_t is .Some(rt) && rt <= ts[mid])
+        }
+        let spent: u64 = 0
+        if decide_in<M, S, A>(m, calls, sub, comp_keys, need, max_configs, mut spent) is Decide.No { continue(lo, mid) } else { continue(mid + 1, hi) }
+    }
+}
+
+/// One key's calls shrunk on a tape: the completed calls drawn must take effect, the rest (and any
+/// `:info` indeterminate calls) may, and the trial fails as `history linearizability` when none
+/// linearizes. A dropped call turns optional, not absent, so a shrink ends at calls that truly
+/// conflict, never at a pair whose calls between were deleted.
+priv struct HistoryJudge<M, S, A> { priv name: str, priv m: M, priv calls: Vec<Call<A>>, priv sub: Vec<u64>, priv max_configs: u64, priv s: Option<S>, priv comp_keys: Vec<u64> = [] }
+
+/// The judge over the calls on `key`; its tape draws positions among them, in history order.
+priv fn history_judge_of<M, S, A>(name: str, move m: M, move calls: Vec<Call<A>>, key: u64, max_configs: u64) -> HistoryJudge<M, S, A> {
+    let sub: Vec<u64> = []
+    for i: u64 in 0..calls.len() { if calls[i].key == key { sub.push(i) } }
+    // Helper borrows `name`; `HistoryJudge` owns its suite name.
+    HistoryJudge<M, S, A> { name: name.clone(), m, calls, sub, max_configs, s: Option.None, comp_keys: [] }
+}
+
+/// The judge over the coupled-key component of `calls` containing `key`, recomputed with the same
+/// partitioning as `Spec.try_linearizable`. Falls back to `history_judge_of` when `key` is
+/// isolated or absent.
+priv fn history_judge_of_coupled<M, S, A>(name: str, move m: M, move calls: Vec<Call<A>>, key: u64, max_configs: u64) -> HistoryJudge<M, S, A> {
+    let log: Vec<Call<A>> = calls
+    let (comps, _n_keys): (Vec<KeyComp>, u64) = coupled_components(log)
+    let hit: Option<u64> = Option<u64>.None
+    for ci: u64 in 0..comps.len() {
+        let pos: u64 = lower_bound(comps[ci].keys, key)
+        if pos < comps[ci].keys.len() && comps[ci].keys[pos] == key {
+            if comps[ci].keys.len() > 1u64 { hit = Option.Some { value: ci } }
+            break
+        }
+    }
+    if hit is .Some(ci) {
+        let comp: KeyComp = try { comps.swap_remove(ci)? } catch {
+            std.NotFound {} => KeyComp { keys: [], calls: [] },
+        }
+        if comp.keys.len() > 1u64 {
+            let sub: Vec<u64> = comp.calls
+            let ckeys: Vec<u64> = comp.keys
+            return history_judge_coupled<M, S, A>(name, move m, log, move sub, move ckeys, max_configs)
+        }
+    }
+    history_judge_of<M, S, A>(name, move m, log, key, max_configs)
+}
+
+priv fn history_judge_coupled<M, S, A>(name: str, move m: M, move calls: Vec<Call<A>>, move sub: Vec<u64>, move comp_keys: Vec<u64>, max_configs: u64) -> HistoryJudge<M, S, A> {
+    // Helper borrows `name`; `HistoryJudge` owns its suite name.
+    HistoryJudge<M, S, A> { name: name.clone(), m, calls, sub, max_configs, s: Option.None, comp_keys }
+}
+
+priv fn malformed_return_t<A>(c: Call<A>) -> Option<u64> {
+    match c.return_t {
+        .Some(rt) if rt < c.invoke_t => .Some(rt),
+        _ => .None,
+    }
+}
+
+priv fn malformed_call_hit(name: str, idx: u64, invoke_t: u64, return_t: u64) -> FailureHit {
+    FailureHit {
+        at: 0u64,
+        id: FailureId.in_suite(name, "history", FailureKind.HistoryMalformed),
+        detail: "${name}: malformed call ${idx} has return_t (${return_t}) < invoke_t (${invoke_t})",
+    }
+}
+
+priv fn model_has_init<M: Model<S, A>, S, A>(m: M) -> bool {
+    let init_check: Vec<S> = []
+    Model.init(m, mut init_check)
+    init_check.len() > 0u64
+}
+
+impl<M: Model<S, A>, S: std.Clone + std.Eq + std.Hash, A: std.Clone> Judge for HistoryJudge<M, S, A> {
+    fn run(j: Self, mut tr: Trial) -> Check {
+        trial_set_protocol(mut tr, TapeProtocol.History)
+        // Share malformed-call and rootless-model prechecks with `linearizable` before any vacuous
+        // pass (`sub.len() == 0` or `planned == 0`) or `decide_in` call.
+        for s_i: u64 in 0..j.sub.len() {
+            let ci: u64 = j.sub[s_i]
+            if malformed_return_t<A>(j.calls[ci]) is .Some(rt) {
+                let bad: FailureHit = malformed_call_hit(j.name, ci, j.calls[ci].invoke_t, rt)
+                return Check.Fail { op: bad.id.op, kind: bad.id.kind, detail: bad.detail }
+            }
+        }
+        if !model_has_init<M, S, A>(j.m) {
+            return Check.Fail {
+                op: "model",
+                kind: FailureKind.InitNone,
+                detail: "${j.name}: Model.init produced no initial state",
+            }
+        }
+        if j.sub.len() == 0 {
+            return Check.Pass
+        }
+        let need: buf<bool> = std.buf.filled<bool>(j.sub.len(), false)
+        for _s: u64 in 0..tr.planned() {
+            if trial_draw_limit_hit(mut tr) {
+                return Check.Reject
+            }
+            let start: u64 = tr.cursor()
+            let idx: u64 = tr.pick(j.sub.len())
+            if trial_has_drift(tr) {
+                // Stop before `decide_in` so strict-replay substitution of `0` never reaches `Model.step`.
+                return Check.Reject
+            }
+            if j.calls[j.sub[idx]].return_t is .Some(_) { need.set(idx, true) }
+            tr.record_span(start, tr.cursor(), "call")
+        }
+        let spent: u64 = 0
+        if tr.planned() == 0 {
+            Check.Pass
+        } else {
+            match (decide_in<M, S, A>(j.m, j.calls, j.sub, j.comp_keys, need, j.max_configs, mut spent)) {
+                Decide.Yes => Check.Pass,
+                Decide.No => Check.Fail {
+                    op: "history",
+                    kind: FailureKind.Linearizability,
+                    detail: "${j.name}: the calls drawn cannot all take effect",
+                },
+                Decide.Over => {
+                    // Budget exhaustion is inconclusive: reject the tape so sweeps never count it
+                    // as passing evidence and shrinking never adopts it.
+                    tr.reject()
+                    Check.Reject
+                },
+            }
+        }
+    }
+}
+
+/// Index where `x` sits in the sorted distinct vector `xs` (lower bound).
+priv fn lower_bound(xs: Vec<u64>, x: u64) -> u64 {
+    loop (lo: u64 = 0, hi: u64 = xs.len()) {
+        if lo >= hi { break lo }
+        let mid: u64 = lo + (hi - lo) / 2
+        if xs[mid] < x { continue(mid + 1, hi) } else { continue(lo, mid) }
+    }
+}
+
+priv struct SwimCall { priv invoke_t: u64, priv return_t: u64, priv label: str }
+
+priv struct SwimLane { priv label: str, priv calls: Vec<SwimCall> }
+
+priv const SWIM_MAX_TICKS: u64 = 240;
+priv const SWIM_MAX_BAR: u64 = 64;
+/// Minimum gutter width before `|` (keeps `c0  |` / `c99 |` / `t   |` compact for 1- and 2-digit ids).
+priv const SWIM_MIN_PREFIX: u64 = 4;
+
+priv fn swim_tick(base: u64, step: u64, t: u64) -> u64 {
+    if t <= base { 0 } else { std.num.min<u64>(SWIM_MAX_TICKS, (t - base) / step) }
+}
+
+/// Escapes ASCII control characters (C0, DEL) and C1 controls (`U+0080..=U+009F`) as `\xHH`
+/// so a swimlane label stays on one terminal line and cannot emit raw escape sequences.
+priv fn swim_safe_label(raw: str) -> str {
+    let out: str = ""
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    while i < raw.len {
+        let c: u8 = raw.byte(i)
+        if c < 0x20u8 || c == 0x7fu8 {
+            if i > start { out.push(raw[start..i]) }
+            out.push("\\x")
+            std.text.push_hex_u64(mut out, c.to_u64(), 2u64)
+            i = i + 1u64
+            start = i
+        } else if c == 0xc2u8 && i + 1u64 < raw.len {
+            let b1: u8 = raw.byte(i + 1u64)
+            if b1 >= 0x80u8 && b1 <= 0x9fu8 {
+                if i > start { out.push(raw[start..i]) }
+                out.push("\\x")
+                std.text.push_hex_u64(mut out, b1.to_u64(), 2u64)
+                i = i + 2u64
+                start = i
+            } else {
+                i = i + 1u64
+            }
+        } else {
+            i = i + 1u64
+        }
+    }
+    // Borrows `raw`; return an owned copy when no byte needed escaping.
+    if start == 0u64 { return raw.clone() }
+    if start < raw.len { out.push(raw[start..raw.len]) }
+    out
+}
+
+/// One lane per client, calls in invoke order as `[== label ==]` bars on a bounded tick axis
+/// (escaping control characters and sizing bars by terminal display columns). Each lane carries
+/// its own client label, padded to the widest label on the board, so the bars, the tick axis and
+/// the frontier caret all share one `|` column.
+priv fn render_swimlane(lanes: Vec<SwimLane>, frontier: Option<u64>, raw_t: u64) -> str {
+    let lane_labels: Vec<str> = std.Vec.with_capacity<str>(lanes.len())
+    let lane_ws: Vec<u64> = std.Vec.with_capacity<u64>(lanes.len())
+    let prefix_w: u64 = SWIM_MIN_PREFIX
+    let lo: Option<u64> = .None
+    let hi: u64 = 0
+    for lane in lanes {
+        let ll: str = swim_safe_label(lane.label)
+        let lw: u64 = std.text.str_width(ll)
+        prefix_w = std.num.max<u64>(prefix_w, lw + 1)
+        lane_labels.push(ll)
+        lane_ws.push(lw)
+        for c in lane.calls {
+            lo = match lo { .None => .Some(c.invoke_t), .Some(cur_lo) => .Some(std.num.min<u64>(cur_lo, c.invoke_t)) }
+            if c.return_t > hi { hi = c.return_t }
+        }
+    }
+    let base: u64 = lo ?? 0
+    let spread: u64 = if hi > base { hi - base } else { 1 }
+    let step: u64 = std.num.max<u64>(1, spread / SWIM_MAX_TICKS + if spread % SWIM_MAX_TICKS == 0 { 0 } else { 1 })
+    let call_labels: Vec<str> = []
+    let call_ws: Vec<u64> = []
+    let last: u64 = 0
+    let w: u64 = 1
+    for lane in lanes {
+        for c in lane.calls {
+            let cl: str = swim_safe_label(c.label)
+            let cw: u64 = std.text.str_width(cl)
+            call_labels.push(cl)
+            call_ws.push(cw)
+            let from: u64 = swim_tick(base, step, c.invoke_t)
+            let to: u64 = swim_tick(base, step, c.return_t)
+            let span: u64 = if to > from { to - from } else { 1 }
+            if to > last { last = to }
+            let want: u64 = std.num.min<u64>(SWIM_MAX_BAR, (cw + 6 + span) / span)
+            if want > w { w = want }
+        }
+    }
+    let out: str = ""
+    let li: u64 = 0u64
+    let ci: u64 = 0u64
+    for lane in lanes {
+        out.push("${lane_labels[li]}${std.text.repeat(" ", prefix_w - lane_ws[li])}|")
+        let col: u64 = 0
+        for c in lane.calls {
+            let cl_w: u64 = call_ws[ci]
+            let from: u64 = swim_tick(base, step, c.invoke_t)
+            let to: u64 = swim_tick(base, step, c.return_t)
+            let at: u64 = if from * w > col { from * w } else { col }
+            let span: u64 = if to > from { to - from } else { 0 }
+            let width: u64 = if span * w + 1 > cl_w + 8 { span * w + 1 } else { cl_w + 8 }
+            let fill: u64 = width - cl_w - 4
+            out.push("${std.text.repeat(" ", at - col)}[${std.text.repeat("=", fill / 2)} ${call_labels[ci]} ${std.text.repeat("=", fill - fill / 2)}]")
+            col = at + width
+            ci = ci + 1u64
+        }
+        out.push("\n")
+        li = li + 1u64
+    }
+    out.push("t${std.text.repeat(" ", prefix_w - 1)}|")
+    let col: u64 = 0
+    for t: u64 in 0..last / 5 + 1 {
+        let tick: str = "${t * 5}"
+        if t * 5 * w >= col {
+            out.push("${std.text.repeat(" ", t * 5 * w - col)}${tick}")
+            col = t * 5 * w + tick.len
+        }
+    }
+    out.push("\n")
+    if frontier is .Some(value) { out.push("${std.text.repeat(" ", prefix_w + 1 + swim_tick(base, step, value) * w)}^ impossible at t=${raw_t}\n") }
+    out
+}
+
+/// The calls of `sub` returned by `t` (plus any `:info` indeterminate calls invoked at or before
+/// `t`) as one lane per client, compacted across distinct client ids.
+priv fn swimlane_of<M: Named<A>, A: std.Clone>(m: M, calls: Vec<Call<A>>, sub: Vec<u64>, t: u64) -> str {
+    let ts: Vec<u64> = []
+    let order: Vec<SortKey> = []
+    let ids: Vec<u64> = []
+    for j: u64 in 0..sub.len() {
+        let i: u64 = sub[j]
+        let c: Call<A> = calls[i]
+        let eff_ret_opt: Option<u64> = match c.return_t {
+            .None => if c.invoke_t <= t { .Some(t) } else { .None },
+            .Some(rt) => if rt <= t { .Some(rt) } else { .None },
+        }
+        if eff_ret_opt is .Some(eff_ret) {
+            ts.push(c.invoke_t)
+            ts.push(eff_ret)
+            order.push(SortKey { t: c.invoke_t, ret: 0, node: i })
+            ids.push(c.client.to_u64())
+        }
+    }
+    ts.sort()
+    ts.dedup()
+    order.sort()
+    ids.sort()
+    ids.dedup()
+    let lanes: Vec<SwimLane> = [SwimLane { label: "c${id}", calls: [] } for id in ids]
+    for k: u64 in 0..order.len() {
+        let i: u64 = order[k].node
+        let c: Call<A> = calls[i]
+        let base_label: str = Named.action_name(m, c.op)
+        let (eff_ret, label): (u64, str) = match c.return_t {
+            .None => (t, "${base_label} :info"),
+            .Some(rt) => (rt, base_label),
+        }
+        lanes[lower_bound(ids, c.client.to_u64())].calls.push(SwimCall { invoke_t: lower_bound(ts, c.invoke_t), return_t: lower_bound(ts, eff_ret), label })
+    }
+    render_swimlane(lanes, Option<u64>.Some { value: lower_bound(ts, t) }, t)
+}
+
+priv fn resolve_linear_suite(name: str) -> str {
+    // Borrows `name`; caller stores the owned suite label across failure ids and replay tokens.
+    if name.len() == 0u64 { DEFAULT_LINEAR_SUITE.clone() } else { name.clone() }
+}
+
+priv fn precheck_history<M: Model<S, A>, S, A>(name: str, m: M, mut log: Vec<Call<A>>) -> Option<Proof<Call<A>>> {
+    for i: u64 in 0..log.len() {
+        if malformed_return_t<A>(log[i]) is .Some(rt) {
+            let hit: FailureHit = malformed_call_hit(name, i, log[i].invoke_t, rt)
+            let bad_c: Call<A> = try { log.swap_remove(i)? } catch {
+                std.NotFound {} => return .Some(Proof.Unknown { reason: UnknownReason.Internal, detail: "${name}: the malformed-call scan lost call ${i} from a log it had already indexed" }),
+            }
+            return .Some(Proof.Violated {
+                id: hit.id,
+                witness: Witness.Trace { steps: [bad_c] },
+                detail: hit.detail,
+                secondary: [],
+            })
+        }
+    }
+    if !model_has_init<M, S, A>(m) {
+        return .Some(init_none_violated<Call<A>>(name))
+    }
+    .None
+}
+
+priv fn replay_linearizable_in<M: Model<S, A>, S: std.Clone + std.Eq + std.Hash, A: std.Clone>(
+    move m: M,
+    move calls: Vec<Call<A>>,
+    options: LinearOptions,
+) -> Proof<Call<A>> {
+    let rp: std.tape.Replay = try { std.tape.decode_token(options.replay)? } catch {
+        std.Malformed { at } => {
+            let label: str = resolve_linear_suite(options.name)
+            return Proof.Unknown { reason: UnknownReason.InvalidSpec, detail: "${label}: malformed bt1 token at byte ${at}" }
+        },
+        std.Overflow { .. } => {
+            let label: str = resolve_linear_suite(options.name)
+            return Proof.Unknown { reason: UnknownReason.InvalidSpec, detail: "${label}: overflow decoding bt1 token" }
+        },
+    }
+    let suite: str = if options.name.len() > 0u64 {
+        options.name.clone()
+    } else if rp.suite.len() > 0u64 {
+        rp.suite.clone()
+    } else {
+        DEFAULT_LINEAR_SUITE.clone()
+    }
+    let limit: u64 = rp.draws.len()
+    if limit == 0u64 {
+        return Proof.Unknown { reason: UnknownReason.InvalidSpec, detail: "${suite}: replay token has no draws" }
+    }
+    if options.name.len() > 0u64 && rp.suite != options.name {
+        return Proof.Unknown {
+            reason: UnknownReason.DriftedReplay,
+            detail: "${options.name}: replay token suite '${rp.suite}' does not match '${options.name}'",
+        }
+    }
+    let planned: u64 = rp.draws[0]
+    if planned != limit - 1u64 {
+        return Proof.Unknown {
+            reason: UnknownReason.DriftedReplay,
+            detail: "${suite}: replay token declares ${planned} calls but carries ${limit - 1u64} draw(s)",
+        }
+    }
+    let log: Vec<Call<A>> = calls
+    if precheck_history<M, S, A>(suite, m, mut log) is .Some(fail_proof) {
+        return fail_proof
+    }
+    let judge: HistoryJudge<M, S, A> = history_judge_of_coupled<M, S, A>(suite, move m, log, rp.seed, options.max_configs)
+    for k: u64 in 1u64..limit {
+        if rp.draws[k] >= judge.sub.len() {
+            return Proof.Unknown {
+                reason: UnknownReason.DriftedReplay,
+                detail: "${suite}: replay draw ${k} (${rp.draws[k]}) is out of range for ${judge.sub.len()} call(s)",
+            }
+        }
+    }
+    let tr: Trial = trial_replaying_strict(rp.draws, planned)
+    trial_set_draw_limit(mut tr, strict_draw_ceiling(limit))
+    let chk: Check = Judge.run(judge, mut tr)
+    let limit_hit: bool = tr.draw_limit_triggered
+    let outcome: TrialOutcome = trial_finish(mut tr, suite, chk)
+    match outcome {
+        TrialOutcome.TapeError => Proof.Unknown { reason: UnknownReason.Internal, detail: TAPE_MISSING_DETAIL.clone() },
+        TrialOutcome.Passed { tape, .. } => {
+            if limit_hit {
+                return Proof.Unknown { reason: UnknownReason.DriftedReplay, detail: "${suite}: ${strict_draw_limit_msg(limit)}" }
+            }
+            if strict_replay_drift(tape, limit) is .Some(why) {
+                return Proof.Unknown { reason: UnknownReason.DriftedReplay, detail: "${suite}: ${why}" }
+            }
+            Proof.Sampled { accepted: 1u64, rejected: 0u64, masked: 0u64 }
+        },
+        TrialOutcome.Rejected { tape, .. } => {
+            if limit_hit {
+                return Proof.Unknown { reason: UnknownReason.DriftedReplay, detail: "${suite}: ${strict_draw_limit_msg(limit)}" }
+            }
+            if strict_replay_drift(tape, limit) is .Some(why) {
+                return Proof.Unknown { reason: UnknownReason.DriftedReplay, detail: "${suite}: ${why}" }
+            }
+            Proof.Unknown { reason: UnknownReason.BudgetExceeded, detail: "${suite}: replay passed ${options.max_configs} configurations before deciding" }
+        },
+        TrialOutcome.Failed { tape, hit, .. } => {
+            if limit_hit {
+                return Proof.Unknown { reason: UnknownReason.DriftedReplay, detail: "${suite}: ${strict_draw_limit_msg(limit)}" }
+            }
+            if strict_replay_drift(tape, limit) is .Some(why) {
+                return Proof.Unknown { reason: UnknownReason.DriftedReplay, detail: "${suite}: ${why}" }
+            }
+            let used: Vec<u64> = tape.used_draws()
+            let draws_len: u64 = used.len()
+            let token: Option<str> = replay_token_opt(suite, rp.seed, used)
+            let witness: TapeWitness = make_tape_witness(
+                WitnessOrigin.Trial {
+                    attempt: 0u64,
+                    trial_seed: rp.seed,
+                    campaign_seed: rp.seed,
+                    rejected_before: 0u64,
+                    draws: used,
+                    token,
+                    steps: Option.Some(planned),
+                },
+                ShrinkReport { draws_before: draws_len, draws_after: draws_len, replays: 0u64, stopped: false },
+                0u64,
+                Option.None,
+                TapeProtocol.History,
+            )
+            Proof.Violated { id: hit.id, detail: hit.detail, witness: Witness.Tape { witness }, secondary: [] }
+        },
+    }
+}
+
+priv fn try_linearizable_in<M: Model<S, A> + Named<A>, S: std.Clone + std.Eq + std.Hash, A: std.Clone>(
+    move m: M,
+    move calls: Vec<Call<A>>,
+    options: LinearOptions,
+) -> Proof<Call<A>> {
+    if options.replay.len() > 0u64 {
+        return replay_linearizable_in<M, S, A>(move m, move calls, options)
+    }
+    let name: str = resolve_linear_suite(options.name)
+    let log: Vec<Call<A>> = calls
+    if precheck_history<M, S, A>(name, m, mut log) is .Some(fail_proof) {
+        return fail_proof
+    }
+    let (comps, n_keys): (Vec<KeyComp>, u64) = coupled_components(log)
+    let spent: u64 = 0
+    let over: bool = false
+    let bad: Option<u64> = loop (p: u64 = 0) {
+        if p >= comps.len() { break Option<u64>.None }
+        let need: buf<bool> = std.buf.filled<bool>(comps[p].calls.len(), false)
+        for j: u64 in 0..comps[p].calls.len() {
+            need.set(j, log[comps[p].calls[j]].return_t is .Some(_))
+        }
+        let used: u64 = 0
+        let d: Decide = decide_in<M, S, A>(m, log, comps[p].calls, comps[p].keys, need, options.max_configs, mut used)
+        spent = spent + used
+        if d is Decide.No { break Option<u64>.Some { value: p } }
+        if d is Decide.Over { over = true }
+        continue(p + 1)
+    }
+    match (bad) {
+        .None => if over {
+            Proof.Unknown { reason: UnknownReason.BudgetExceeded, detail: "${name}: a search passed ${options.max_configs} configurations before deciding" }
+        } else {
+            Proof.Proved { stats: ProofStats.Linear { calls: log.len(), configs: spent, keys: std.arena.narrow_u32(n_keys) } }
+        },
+        .Some(value) => {
+            let comp: KeyComp = try { comps.swap_remove(value)? } catch {
+                std.NotFound {} => return Proof.Unknown { reason: UnknownReason.Internal, detail: "${name}: a partition that failed to linearize vanished from the partition list" },
+            }
+            let sub: Vec<u64> = comp.calls
+            let ckeys: Vec<u64> = comp.keys
+            if sub.len() == 0u64 {
+                return Proof.Unknown { reason: UnknownReason.Internal, detail: "${name}: partition ${value} failed to linearize with no call to name, so no counterexample is proved" }
+            }
+            let key: u64 = if ckeys.len() > 0u64 { ckeys[0] } else { log[sub[0]].key }
+            let is_multi: bool = ckeys.len() > 1u64
+            let key_label: str = if is_multi { format_key_list(ckeys) } else { "" }
+            let t: u64 = frontier<M, S, A>(m, log, sub, ckeys, options.max_configs)
+            let lanes: str = swimlane_of<M, A>(m, log, sub, t)
+            let picks: Vec<u64> = []
+            for p: u64 in 0..sub.len() {
+                let c: Call<A> = log[sub[p]]
+                if c.return_t is .Some(rt) && rt <= t { picks.push(p) }
+            }
+            let draws: Vec<u64> = [picks.len()]
+            draws.append_copy(picks)
+            let id: FailureId = FailureId.in_suite(name, "history", FailureKind.Linearizability)
+            let judge: HistoryJudge<M, S, A> = if is_multi {
+                history_judge_coupled<M, S, A>(name, move m, log, move sub, move ckeys, options.max_configs)
+            } else {
+                history_judge_of<M, S, A>(name, move m, log, key, options.max_configs)
+            }
+            if picks.len() == 0u64 {
+                return Proof.Unknown { reason: UnknownReason.Internal, detail: "${name}: partition ${value} failed to linearize with no completed calls to shrink" }
+            }
+            let found: Shrunk = shrink<HistoryJudge<M, S, A>>(judge, id, picks.len(), options.shrink_replays, draws)
+            let conflict_calls: u64 = if found.frames.len() > 0 { found.frames.len() } else { picks.len() }
+            let detail: str = if is_multi {
+                "${name} keys ${key_label}: no linearization by t=${t}; ${conflict_calls} calls conflict"
+            } else {
+                "${name} key ${key}: no linearization by t=${t}; ${conflict_calls} calls conflict"
+            }
+            let full_detail: str = "${detail}\n${lanes}"
+            let token: Option<str> = replay_token_opt(name, key, found.draws)
+            let draws_after: u64 = found.draws.len()
+            let witness: TapeWitness = make_tape_witness(
+                WitnessOrigin.Trial { attempt: 0u64, trial_seed: key, campaign_seed: key, rejected_before: 0u64, draws: found.draws, token, steps: Option.Some(conflict_calls) },
+                ShrinkReport { draws_before: picks.len() + 1u64, draws_after, replays: found.replays, stopped: found.stopped },
+                0u64,
+                Option.None,
+                TapeProtocol.History,
+            )
+            Proof.Violated { id, detail: full_detail, witness: Witness.Tape { witness }, secondary: found.secondary }
+        },
+    }
+}
+
+/// Checks whether `calls` linearize against the exact spec `s`, returning the pure `Proof`.
+///
+/// Partitioned into closed-interval coupled key components, enforcing real-time order and
+/// per-client program order (ordered per client by `invoke_t`, breaking ties by input index
+/// `i < j`). Indeterminate calls (`return_t is .None`, `:info`) may linearize at any time
+/// `>= invoke_t` or not at all. Rejects malformed completed calls (`return_t < invoke_t`) and
+/// rootless models as `Proof.Violated`. When `options.replay` is non-empty, strictly replays only
+/// that saved `bt1_` token (`Proof.Sampled` on pass, `Proof.Violated` on failure, `Proof.Unknown`
+/// on invalid token, drift, or budget exhaustion). Requires `Exact<M, S>` (folded specs are rejected at compile
+/// time).
+pub fn Spec.try_linearizable<M: Model<S, A> + Named<A>, S: std.Clone + std.Eq + std.Hash, A: std.Clone>(
+    move s: Spec<M, S, A, Exact<M, S>>,
+    move calls: Vec<Call<A>>,
+    options: LinearOptions,
+) -> Proof<Call<A>> {
+    try_linearizable_in<M, S, A>(move s.model, move calls, options)
+}
+
+/// Fail-by-default shell over `Spec.try_linearizable`.
+///
+/// Requires `Proof.Proved` for a full check, or `Proof.Sampled` when `options.replay` is
+/// non-empty, failing the calling test otherwise with the rendered witness and replay token.
+pub fn Spec.linearizable<M: Model<S, A> + Named<A>, S: std.Clone + std.Eq + std.Hash, A: std.Clone>(
+    move s: Spec<M, S, A, Exact<M, S>>,
+    move calls: Vec<Call<A>>,
+    options: LinearOptions,
+) needs { std.test.Asserts } {
+    let replaying: bool = options.replay.len() > 0u64
+    let proof: Proof<Call<A>> = try_linearizable_in<M, S, A>(move s.model, move calls, options)
+    if replaying && proof is Proof.Sampled { .. } {
+        assert true
+    } else {
+        proof.assert_proved()
+    }
+}

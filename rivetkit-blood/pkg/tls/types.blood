@@ -1,0 +1,1096 @@
+/// EARLY PRE-ALPHA and UNAUDITED. Do not use in production.
+/// APIs will change.
+///
+/// TLS 1.3 (RFC 8446) and X.509 path validation (RFC 5280) for Blood, sans-I/O. This file is the
+/// vocabulary the package's other files share: code points, failures, configuration and the
+/// shells a caller holds. Nothing here hashes, encrypts or touches a socket, and a code point is
+/// written once, in the one `match` that owns it.
+namespace tls
+
+/// The SHA-2 a suite runs its transcript and key schedule on (RFC 8446 §B.4), and a signature
+/// its digest.
+@derive(Eq, Show, Copy)
+pub enum HashAlg { Sha256, Sha384, Sha512 }
+
+/// Digest bytes (FIPS 180-4 §1).
+pub fn HashAlg.len(h: HashAlg) -> u64 {
+    match h {
+        HashAlg.Sha256 => 32
+        HashAlg.Sha384 => 48
+        HashAlg.Sha512 => 64
+    }
+}
+
+/// Message block bytes, which HMAC pads its key to (RFC 2104 §2).
+pub fn HashAlg.block_len(h: HashAlg) -> u64 {
+    match h {
+        HashAlg.Sha256 => 64
+        HashAlg.Sha384 => 128
+        HashAlg.Sha512 => 128
+    }
+}
+
+/// The longest digest: the size of a buffer that holds any suite's secret.
+pub const HASH_MAX_LEN: u64 = 64
+
+/// A suite's record protection (RFC 8446 §5.2). Each takes a 12-byte nonce and adds a 16-byte tag.
+@derive(Eq, Show, Copy)
+pub enum AeadAlg { Aes128Gcm, Aes256Gcm, ChaCha20Poly1305 }
+
+pub fn AeadAlg.key_len(a: AeadAlg) -> u64 {
+    match a {
+        AeadAlg.Aes128Gcm => 16
+        AeadAlg.Aes256Gcm => 32
+        AeadAlg.ChaCha20Poly1305 => 32
+    }
+}
+
+pub const AEAD_NONCE_LEN: u64 = 12
+pub const AEAD_TAG_LEN: u64 = 16
+
+/// Every ClientHello offers the three RFC 8446 §B.4 suites, including mandatory AES-128-GCM (§9.1).
+@derive(Eq, Show, Copy)
+pub enum CipherSuite { Aes128GcmSha256, Aes256GcmSha384, ChaCha20Poly1305Sha256 }
+
+/// The suites in the order ClientHello offers them.
+pub const SUITES: [CipherSuite; 3] = [CipherSuite.Aes128GcmSha256, CipherSuite.Aes256GcmSha384, CipherSuite.ChaCha20Poly1305Sha256]
+
+pub fn CipherSuite.code(s: CipherSuite) -> u16 {
+    match s {
+        CipherSuite.Aes128GcmSha256 => 0x1301
+        CipherSuite.Aes256GcmSha384 => 0x1302
+        CipherSuite.ChaCha20Poly1305Sha256 => 0x1303
+    }
+}
+
+pub fn CipherSuite.hash(s: CipherSuite) -> HashAlg {
+    match s {
+        CipherSuite.Aes128GcmSha256 => HashAlg.Sha256
+        CipherSuite.Aes256GcmSha384 => HashAlg.Sha384
+        CipherSuite.ChaCha20Poly1305Sha256 => HashAlg.Sha256
+    }
+}
+
+pub fn CipherSuite.aead(s: CipherSuite) -> AeadAlg {
+    match s {
+        CipherSuite.Aes128GcmSha256 => AeadAlg.Aes128Gcm
+        CipherSuite.Aes256GcmSha384 => AeadAlg.Aes256Gcm
+        CipherSuite.ChaCha20Poly1305Sha256 => AeadAlg.ChaCha20Poly1305
+    }
+}
+
+pub fn CipherSuite.from_code(code: u16) -> Option<CipherSuite> {
+    for s in SUITES { if s.code() == code { return .Some(s) } }
+    .None
+}
+
+/// A key-exchange group (RFC 8446 §4.2.7). `X25519MLKEM768` (0x11ec) joins here with its module:
+/// nothing may assume a share is at most 65 bytes (its is 1,216). `Secp384r1` is exposed for
+/// standalone `p384_shared` / `BadKeyShare` and is not yet listed in `GROUPS` or negotiated by the
+/// handshake.
+@derive(Eq, Show, Copy)
+pub enum Group { X25519, Secp256r1, Secp384r1 }
+
+/// The groups in the order `supported_groups` lists them. ClientHello carries a share for the
+/// first only; a server that wants another says so with HelloRetryRequest (§4.1.4).
+pub const GROUPS: [Group; 2] = [Group.X25519, Group.Secp256r1]
+
+pub fn Group.code(g: Group) -> u16 {
+    match g {
+        Group.X25519 => 0x001d
+        Group.Secp256r1 => 0x0017
+        Group.Secp384r1 => 0x0018
+    }
+}
+
+/// Bytes of a KeyShareEntry's `key_exchange` (§4.2.8.2): a u-coordinate, or an uncompressed point.
+pub fn Group.share_len(g: Group) -> u64 {
+    match g {
+        Group.X25519 => 32
+        Group.Secp256r1 => 65
+        Group.Secp384r1 => 97
+    }
+}
+
+/// Decodes a wire code point for an offered group in `GROUPS` (so `0x0018` stays `.None`).
+pub fn Group.from_code(code: u16) -> Option<Group> {
+    for g in GROUPS { if g.code() == code { return .Some(g) } }
+    .None
+}
+
+/// How a signature was made: its padding or curve family, and its digest (RFC 5280 §4.1.1.2,
+/// RFC 8446 §4.2.3).
+@derive(Eq, Show, Copy)
+pub enum SigAlg {
+    /// RSASSA-PKCS1-v1_5 (RFC 8017 §8.2): certificates only, never a handshake.
+    RsaPkcs1 { hash: HashAlg }
+    /// RSASSA-PSS (RFC 8017 §8.1) with MGF1 over `hash` and a salt as long as the digest.
+    RsaPss { hash: HashAlg }
+    /// ECDSA (FIPS 186-5 §6) over the key's own curve.
+    Ecdsa { hash: HashAlg }
+    /// Ed25519 (RFC 8032 §5.1), which hashes for itself.
+    Ed25519
+    /// sha1WithRSAEncryption (RFC 3279 §2). Only a trust anchor's own signature names one, and
+    /// RFC 5280 §6.1 never verifies that, so no path uses it: a leaf or an intermediate signed
+    /// with it is refused where it is parsed.
+    RsaPkcs1Sha1
+    /// ecdsa-with-SHA1 (RFC 3279 §2), a trust anchor's own signature alone, as `RsaPkcs1Sha1`.
+    EcdsaSha1
+}
+
+/// A signature scheme CertificateVerify may use (RFC 8446 §4.2.3, §4.4.3). RSASSA-PKCS1-v1_5 and
+/// SHA-1 are not variants, so a handshake signature made with one has no value to be checked
+/// under: `from_code` answers `None` and the handshake refuses it (`Rule.BadSignatureScheme`).
+@derive(Eq, Show, Copy)
+pub enum SigScheme {
+    EcdsaP256Sha256
+    EcdsaP384Sha384
+    Ed25519
+    RsaPssRsaeSha256
+    RsaPssRsaeSha384
+    RsaPssRsaeSha512
+    RsaPssPssSha256
+    RsaPssPssSha384
+    RsaPssPssSha512
+}
+
+/// The schemes in the order `signature_algorithms` offers them.
+pub const SIG_SCHEMES: [SigScheme; 9] = [
+    SigScheme.EcdsaP256Sha256, SigScheme.EcdsaP384Sha384, SigScheme.Ed25519,
+    SigScheme.RsaPssRsaeSha256, SigScheme.RsaPssRsaeSha384, SigScheme.RsaPssRsaeSha512,
+    SigScheme.RsaPssPssSha256, SigScheme.RsaPssPssSha384, SigScheme.RsaPssPssSha512,
+]
+
+/// `rsa_pkcs1_sha256`, `_sha384`, `_sha512`: offered after `SIG_SCHEMES` because a certificate
+/// may still be signed with them (RFC 8446 §4.2.3), never accepted in CertificateVerify.
+pub const SIG_CERT_ONLY: [u16; 3] = [0x0401, 0x0501, 0x0601]
+
+pub fn SigScheme.code(s: SigScheme) -> u16 {
+    match s {
+        SigScheme.EcdsaP256Sha256 => 0x0403
+        SigScheme.EcdsaP384Sha384 => 0x0503
+        SigScheme.Ed25519 => 0x0807
+        SigScheme.RsaPssRsaeSha256 => 0x0804
+        SigScheme.RsaPssRsaeSha384 => 0x0805
+        SigScheme.RsaPssRsaeSha512 => 0x0806
+        SigScheme.RsaPssPssSha256 => 0x0809
+        SigScheme.RsaPssPssSha384 => 0x080a
+        SigScheme.RsaPssPssSha512 => 0x080b
+    }
+}
+
+pub fn SigScheme.from_code(code: u16) -> Option<SigScheme> {
+    for s in SIG_SCHEMES { if s.code() == code { return .Some(s) } }
+    .None
+}
+
+/// The signature a scheme stands for.
+pub fn SigScheme.alg(s: SigScheme) -> SigAlg {
+    match s {
+        SigScheme.EcdsaP256Sha256 => SigAlg.Ecdsa { hash: HashAlg.Sha256 }
+        SigScheme.EcdsaP384Sha384 => SigAlg.Ecdsa { hash: HashAlg.Sha384 }
+        SigScheme.Ed25519 => SigAlg.Ed25519
+        SigScheme.RsaPssRsaeSha256 => SigAlg.RsaPss { hash: HashAlg.Sha256 }
+        SigScheme.RsaPssRsaeSha384 => SigAlg.RsaPss { hash: HashAlg.Sha384 }
+        SigScheme.RsaPssRsaeSha512 => SigAlg.RsaPss { hash: HashAlg.Sha512 }
+        SigScheme.RsaPssPssSha256 => SigAlg.RsaPss { hash: HashAlg.Sha256 }
+        SigScheme.RsaPssPssSha384 => SigAlg.RsaPss { hash: HashAlg.Sha384 }
+        SigScheme.RsaPssPssSha512 => SigAlg.RsaPss { hash: HashAlg.Sha512 }
+    }
+}
+
+/// Whether a key of this kind may sign under the scheme (RFC 8446 §4.2.3): an ECDSA scheme names
+/// its curve, `rsa_pss_rsae_*` takes an `rsaEncryption` key and `rsa_pss_pss_*` an
+/// `id-RSASSA-PSS` one.
+pub fn SigScheme.takes(s: SigScheme, key: PublicKey) -> bool {
+    match s {
+        SigScheme.EcdsaP256Sha256 => key is PublicKey.P256
+        SigScheme.EcdsaP384Sha384 => key is PublicKey.P384
+        SigScheme.Ed25519 => key is PublicKey.Ed25519
+        SigScheme.RsaPssRsaeSha256 => key is PublicKey.Rsa { form: RsaForm.Rsae, .. }
+        SigScheme.RsaPssRsaeSha384 => key is PublicKey.Rsa { form: RsaForm.Rsae, .. }
+        SigScheme.RsaPssRsaeSha512 => key is PublicKey.Rsa { form: RsaForm.Rsae, .. }
+        SigScheme.RsaPssPssSha256 => key is PublicKey.Rsa { form: RsaForm.Pss, .. } || key is PublicKey.Rsa { form: RsaForm.PssFixed { hash: HashAlg.Sha256 }, .. }
+        SigScheme.RsaPssPssSha384 => key is PublicKey.Rsa { form: RsaForm.Pss, .. } || key is PublicKey.Rsa { form: RsaForm.PssFixed { hash: HashAlg.Sha384 }, .. }
+        SigScheme.RsaPssPssSha512 => key is PublicKey.Rsa { form: RsaForm.Pss, .. } || key is PublicKey.Rsa { form: RsaForm.PssFixed { hash: HashAlg.Sha512 }, .. }
+    }
+}
+
+/// Which OID an RSA key was published under: `rsaEncryption`, unrestricted `id-RSASSA-PSS`, or
+/// `id-RSASSA-PSS` parameterized to one hash (RFC 4055 §1.2, §3.1).
+@derive(Eq, Show, Copy)
+pub enum RsaForm { Rsae, Pss, PssFixed { hash: HashAlg } }
+
+/// A subject public key (RFC 5280 §4.1.2.7), each part a range of the DER it was read from.
+@derive(Copy)
+pub enum PublicKey {
+    /// Modulus and public exponent as big-endian magnitudes with no leading zero byte.
+    Rsa { n: std.bytes.Span, e: std.bytes.Span, form: RsaForm }
+    /// `id-ecPublicKey` on secp256r1: the 65-byte uncompressed point (SEC 1 §2.3.3).
+    P256 { point: std.bytes.Span }
+    /// `id-ecPublicKey` on secp384r1: the 97-byte uncompressed point.
+    P384 { point: std.bytes.Span }
+    /// `id-Ed25519`: the 32-byte key (RFC 8410 §4).
+    Ed25519 { key: std.bytes.Span }
+}
+
+/// RFC 8446 §6: the alerts this implementation sends. A peer's alert is kept as the byte it
+/// sent (`Error.Alert`), since a peer may send any.
+@derive(Eq, Show, Copy)
+pub enum Alert {
+    CloseNotify
+    UnexpectedMessage
+    BadRecordMac
+    RecordOverflow
+    BadCertificate
+    UnsupportedCertificate
+    CertificateExpired
+    IllegalParameter
+    UnknownCa
+    DecodeError
+    DecryptError
+    ProtocolVersion
+    InternalError
+    HandshakeFailure
+    InsufficientSecurity
+    CertificateRequired
+    UnrecognizedName
+    NoApplicationProtocol
+    MissingExtension
+    UnsupportedExtension
+}
+
+pub fn Alert.code(a: Alert) -> u8 {
+    match a {
+        Alert.CloseNotify => 0
+        Alert.UnexpectedMessage => 10
+        Alert.BadRecordMac => 20
+        Alert.RecordOverflow => 22
+        Alert.BadCertificate => 42
+        Alert.UnsupportedCertificate => 43
+        Alert.CertificateExpired => 45
+        Alert.IllegalParameter => 47
+        Alert.UnknownCa => 48
+        Alert.DecodeError => 50
+        Alert.DecryptError => 51
+        Alert.ProtocolVersion => 70
+        Alert.InternalError => 80
+        Alert.HandshakeFailure => 40
+        Alert.InsufficientSecurity => 71
+        Alert.CertificateRequired => 116
+        Alert.UnrecognizedName => 112
+        Alert.NoApplicationProtocol => 120
+        Alert.MissingExtension => 109
+        Alert.UnsupportedExtension => 110
+    }
+}
+
+/// `user_canceled` (§6.1): the one alert besides `close_notify` that is not an error. At warning
+/// level it is ignored, as every TLS 1.3 stack does, since `close_notify` follows it; sent as
+/// fatal it ends the connection like any fatal alert (§6.2).
+priv const ALERT_USER_CANCELED: u8 = 90
+
+/// What the connection was waiting for when it failed.
+@derive(Eq, Show, Copy)
+pub enum Phase { ClientHello, ServerHello, EncryptedExtensions, Certificate, CertificateVerify, Finished, Connected }
+
+/// A rule of RFC 8446 the peer broke. `Rule.alert` is the alert it is refused with (§6.2).
+@derive(Eq, Show, Copy)
+pub enum Rule {
+    /// §5.1, §5.4: a record that is not TLS 1.3's: an unknown content type, an empty handshake or
+    /// alert fragment, or a protected record whose cleartext is all zeros.
+    BadRecord
+    /// §5.1, §5.2: a fragment over 2^14 bytes, or a protected record over 2^14 + 256.
+    RecordOverflow
+    /// §5.2: the AEAD refused the record.
+    BadRecordMac
+    /// §5.3, §5.5: the record sequence number would wrap or reached the per-key read limit.
+    SeqOverflow
+    /// §4: a handshake message this state does not take.
+    UnexpectedMessage
+    /// §5.1: a handshake message that straddles a key change.
+    KeyBoundary
+    /// §6.2: a message that does not parse: a length that overruns, bytes left over.
+    Decode
+    /// §6.2: a field that parses and is not allowed: a suite or group never offered, a session
+    /// id that is not the echo, a compression method, an ALPN protocol never offered, a
+    /// HelloRetryRequest that changes nothing (§4.1.4), the `DOWNGRD` sentinel in a ServerHello's
+    /// random (§4.1.3), a supported_versions that selects anything but TLS 1.3 (§4.2.1), an
+    /// extension type twice in one block (§4.2), an alert level that is neither 1 nor 2 (§6).
+    IllegalParameter
+    /// §D.1: the server selected no version with supported_versions, which is TLS 1.2 or below,
+    /// never spoken here.
+    VersionDowngrade
+    /// §4.2: an extension never asked for, or in a message it may not appear in.
+    UnsupportedExtension
+    /// §9.2: a mandatory extension is absent.
+    MissingExtension
+    /// RFC 6066 §3: no configured identity matches the requested name or fallback.
+    UnrecognizedName
+    /// RFC 7301 §3.2: ALPN was offered and no protocol overlaps.
+    NoApplicationProtocol
+    /// §4.2.1, §4.2.3, §4.2.7: no suite, signature scheme or group both peers support.
+    NoCommonSuite
+    NoCommonSignature
+    NoCommonGroup
+    /// §4.1.4: a second HelloRetryRequest.
+    SecondHelloRetry
+    /// §4.2.8: a key share of the wrong length, off its curve, at infinity, or whose X25519
+    /// result is all zero.
+    BadKeyShare
+    /// §4.2.11: a pre-shared key or early data selected; neither is ever offered.
+    UnsupportedPsk
+    /// §4.4.3: CertificateVerify under a scheme that was not offered, may not sign a handshake,
+    /// or does not fit the leaf's key.
+    BadSignatureScheme
+    /// §4.4.3: the CertificateVerify signature does not verify.
+    BadCertificateVerify
+    /// §4.4.4: Finished does not match the transcript.
+    BadFinished
+    /// The Certificate message is over 64 KiB, which is refused before anything in it is parsed.
+    ChainTooLarge
+    /// §4.1.2, §4.6.2: renegotiation or post-handshake authentication, neither of which exists here.
+    Renegotiation
+    /// §5: a `change_cipher_spec` that is not the single byte 0x01, or one outside the handshake.
+    BadChangeCipherSpec
+    /// §6.2: an internal failure unrelated to the peer (such as an RSA-CRT signing fault check).
+    InternalError
+}
+
+pub fn Rule.alert(r: Rule) -> Alert {
+    match r {
+        Rule.BadRecord => Alert.UnexpectedMessage
+        Rule.RecordOverflow => Alert.RecordOverflow
+        Rule.BadRecordMac => Alert.BadRecordMac
+        Rule.SeqOverflow => Alert.InternalError
+        Rule.UnexpectedMessage => Alert.UnexpectedMessage
+        Rule.KeyBoundary => Alert.UnexpectedMessage
+        Rule.Decode => Alert.DecodeError
+        Rule.IllegalParameter => Alert.IllegalParameter
+        Rule.VersionDowngrade => Alert.ProtocolVersion
+        Rule.UnrecognizedName => Alert.UnrecognizedName
+        Rule.NoApplicationProtocol => Alert.NoApplicationProtocol
+        Rule.NoCommonSuite | Rule.NoCommonSignature | Rule.NoCommonGroup => Alert.HandshakeFailure
+        Rule.UnsupportedExtension => Alert.UnsupportedExtension
+        Rule.MissingExtension => Alert.MissingExtension
+        Rule.SecondHelloRetry => Alert.UnexpectedMessage
+        Rule.BadKeyShare => Alert.IllegalParameter
+        Rule.UnsupportedPsk => Alert.IllegalParameter
+        Rule.BadSignatureScheme => Alert.IllegalParameter
+        Rule.BadCertificateVerify => Alert.DecryptError
+        Rule.BadFinished => Alert.DecryptError
+        Rule.ChainTooLarge => Alert.BadCertificate
+        Rule.Renegotiation => Alert.UnexpectedMessage
+        Rule.BadChangeCipherSpec => Alert.UnexpectedMessage
+        Rule.InternalError => Alert.InternalError
+    }
+}
+
+/// Why a certificate path was refused (RFC 5280 §6, in the webpki profile: SAN only, never CN).
+@derive(Eq, Show, Copy)
+pub enum CertError {
+    /// Not canonical DER, or not the grammar of RFC 5280 §4.1.
+    BadEncoding
+    /// Not an X.509 v3 certificate.
+    NotVersion3
+    /// A key this package does not verify with: an unknown algorithm or curve, a point off its
+    /// curve, an RSA modulus outside 2048..=8192 bits, an RSA exponent that is even or under 65537.
+    UnsupportedKey
+    /// A signature algorithm this package does not verify, one that does not fit the issuer's
+    /// key, or one whose two copies in the certificate disagree.
+    UnsupportedSignature
+    /// The issuer's key does not verify the signature.
+    BadSignature
+    /// `now` is before notBefore.
+    NotYetValid
+    /// `now` is after notAfter.
+    Expired
+    /// No path reaches a trust anchor.
+    UnknownIssuer
+    /// An issuer whose basicConstraints does not say `cA`.
+    NotCa
+    /// The leaf says `cA`.
+    CaAsLeaf
+    /// More intermediates under an issuer or trust anchor than its pathLenConstraint allows,
+    /// self-issued ones not counted (RFC 5280 §6.1.2(k), §6.1.4(l)).
+    PathLenExceeded
+    /// More than 8 certificates below the anchor, the leaf included.
+    ChainTooDeep
+    /// keyUsage is present and lacks keyCertSign (an issuer), or lacks digitalSignature or asserts
+    /// keyCertSign (the leaf, which does not say cA: RFC 5280 §4.2.1.3).
+    KeyUsage
+    /// extKeyUsage is present and does not name serverAuth.
+    ExtendedKeyUsage
+    /// A critical extension this package does not process (RFC 5280 §4.2).
+    UnknownCriticalExtension
+    /// No subjectAltName covers the name the client asked for.
+    NameMismatch
+    /// A name the path's nameConstraints exclude or do not permit, or one of a constrained form
+    /// this package does not compare.
+    NameConstraints
+    /// More than 1,024 name-against-subtree comparisons (CVE-2023-0464, CVE-2024-0567).
+    ConstraintBudget
+    /// More than `X509_SIGNATURE_BUDGET` (32) signature checks while searching for a path.
+    SignatureBudget
+}
+
+pub fn CertError.alert(e: CertError) -> Alert {
+    match e {
+        CertError.BadEncoding => Alert.BadCertificate
+        CertError.NotVersion3 => Alert.UnsupportedCertificate
+        CertError.UnsupportedKey => Alert.UnsupportedCertificate
+        CertError.UnsupportedSignature => Alert.UnsupportedCertificate
+        CertError.BadSignature => Alert.BadCertificate
+        CertError.NotYetValid => Alert.CertificateExpired
+        CertError.Expired => Alert.CertificateExpired
+        CertError.UnknownIssuer => Alert.UnknownCa
+        CertError.NotCa => Alert.BadCertificate
+        CertError.CaAsLeaf => Alert.BadCertificate
+        CertError.PathLenExceeded => Alert.BadCertificate
+        CertError.ChainTooDeep => Alert.BadCertificate
+        CertError.KeyUsage => Alert.BadCertificate
+        CertError.ExtendedKeyUsage => Alert.BadCertificate
+        CertError.UnknownCriticalExtension => Alert.UnsupportedCertificate
+        CertError.NameMismatch => Alert.BadCertificate
+        CertError.NameConstraints => Alert.BadCertificate
+        CertError.ConstraintBudget => Alert.BadCertificate
+        CertError.SignatureBudget => Alert.BadCertificate
+    }
+}
+
+/// Everything a connection can fail with. A closed set: a caller matches every case.
+@derive(Eq, Show)
+pub enum Error {
+    /// The peer's certificate path was refused at `depth` certificates above the leaf.
+    Cert { fault: CertError, depth: u8 }
+    /// The peer sent a fatal alert.
+    Alert { code: u8, at: Phase }
+    /// The peer broke a rule of the protocol.
+    Protocol { rule: Rule, at: Phase }
+    /// The transport ended with no `close_notify`: the stream may have been cut (RFC 8446 §6.1).
+    /// The engine never sees the transport, so the caller that does raises this, with
+    /// `TlsHandshake.abort()` naming the phase or `Phase.Connected` for a session.
+    Truncated { at: Phase }
+    Io { fault: std.sys.IoError }
+}
+
+/// The alert a failure is answered with, or `None` when there is nobody to tell.
+pub fn Error.alert(e: Error) -> Option<Alert> {
+    match e {
+        Error.Cert { fault, .. } => Option.Some(fault.alert())
+        Error.Protocol { rule, .. } => Option.Some(rule.alert())
+        Error.Alert { .. } => Option.None
+        Error.Truncated { .. } => Option.None
+        Error.Io { .. } => Option.None
+    }
+}
+
+/// The failures the layers under the handshake raise. Each is the payload of one `Error`
+/// case without the `Phase`, which only the handshake knows and adds.
+/// An AEAD refused a ciphertext: the tag did not match, and nothing was written.
+@derive(Eq, Show, Copy)
+pub struct BadTag {}
+
+/// A peer's key share was refused (`Rule.BadKeyShare`).
+@derive(Eq, Show, Copy)
+pub struct BadKeyShare { pub group: Group }
+
+/// A signature does not verify under the key it was checked with.
+@derive(Eq, Show, Copy)
+pub struct BadSignature {}
+
+/// DER that is not canonical, at byte `at` of the buffer it was read from.
+@derive(Eq, Show, Copy)
+pub struct BadDer { pub at: u64 }
+
+/// A certificate path was refused, `depth` certificates above the leaf.
+@derive(Eq, Show, Copy)
+pub struct CertRejected { pub fault: CertError, pub depth: u8 }
+
+/// The record layer met a broken rule.
+@derive(Eq, Show, Copy)
+pub struct RuleBroken { pub rule: Rule }
+
+/// A host that is neither a DNS name nor an IP literal.
+@derive(Eq, Show, Copy)
+pub struct BadServerName {}
+
+/// RFC 8446 §5.1 ContentType.
+@derive(Eq, Show, Copy)
+pub enum RecordKind { ChangeCipherSpec, Alert, Handshake, ApplicationData }
+
+pub fn RecordKind.code(k: RecordKind) -> u8 {
+    match k {
+        RecordKind.ChangeCipherSpec => 20
+        RecordKind.Alert => 21
+        RecordKind.Handshake => 22
+        RecordKind.ApplicationData => 23
+    }
+}
+
+@inline
+pub fn RecordKind.from_code(code: u8) -> Option<RecordKind> {
+    match code {
+        20 => Option.Some(RecordKind.ChangeCipherSpec)
+        21 => Option.Some(RecordKind.Alert)
+        22 => Option.Some(RecordKind.Handshake)
+        23 => Option.Some(RecordKind.ApplicationData)
+        _ => Option.None
+    }
+}
+
+/// Who the client means to reach (RFC 9525 §3). Built by `ServerName.parse` (x509.blood).
+@derive(Eq, Show)
+pub enum ServerName {
+    /// A DNS name in lowercase ASCII (A-labels), no trailing dot: sent as SNI (RFC 6066 §3) and
+    /// matched against `dNSName` subject alternative names.
+    Dns { name: str }
+    /// An IPv4 literal, big-endian: never sent as SNI, matched against a 4-byte `iPAddress`.
+    Ip4 { addr: u32 }
+    /// An IPv6 literal as its two big-endian halves, matched against a 16-byte `iPAddress`.
+    Ip6 { hi: u64, lo: u64 }
+}
+
+/// A server signing key, linear and never implicitly cloned. Its fields are `priv` so callers
+/// cannot inspect raw key bytes or forge an unvalidated key, and `WipeGuard` forces `wipe` (or,
+/// internally/in harnesses, `zeroize` + `tls.internal.disarm_server_key`) on every path.
+/// `secret` is one caller-owned buffer, so wipe reaches the real slot rather than an
+/// enum-payload copy.
+@derive(Eq, Show, Copy)
+pub enum ServerKeyKind { Ed25519, P256, P384, Rsa }
+
+pub struct ServerKey { priv guard: WipeGuard, priv kind: ServerKeyKind, priv secret: std.bytes.Bytes }
+
+impl std.Show for ServerKey {
+    fn show(x: Self, mut s: str) { s.push("<REDACTED>") }
+}
+
+pub fn ServerKey.ed25519(seed: [u8; 32]) -> ServerKey { ServerKey { guard: WipeGuard.new(), kind: ServerKeyKind.Ed25519, secret: std.bytes.Bytes.from_vec(std.slice.to_vec(seed)) } }
+
+pub fn ServerKey.p256(scalar: [u8; 32]) -> ServerKey fails { ServerConfigError } {
+    if !p256_scalar_valid(scalar) { fail ServerConfigError.UnsupportedKey }
+    ServerKey { guard: WipeGuard.new(), kind: ServerKeyKind.P256, secret: std.bytes.Bytes.from_vec(std.slice.to_vec(scalar)) }
+}
+
+pub fn ServerKey.p384(scalar: [u8; 48]) -> ServerKey fails { ServerConfigError } {
+    if !p384_scalar_valid(scalar) { fail ServerConfigError.UnsupportedKey }
+    ServerKey { guard: WipeGuard.new(), kind: ServerKeyKind.P384, secret: std.bytes.Bytes.from_vec(std.slice.to_vec(scalar)) }
+}
+
+priv fn rsa_push_slot(mut out: std.bytes.Bytes, value: [u8], k: u64) {
+    for _ in value.len..k { out.push_byte(0) }
+    out.push_bytes(value)
+}
+
+/// Builds an RSA private key from its two-prime CRT components after validating every size and
+/// congruence. The components live concatenated in `secret`, which `wipe` zeroes in one pass.
+pub fn ServerKey.rsa(n: [u8], e: [u8], d: [u8], p: [u8], q: [u8], dp: [u8], dq: [u8], q_inv: [u8]) -> ServerKey fails { ServerConfigError } {
+    let mont_cache = std.bytes.Bytes.new()
+    defer mont_cache.zeroize()
+    if !rsa_private_validate(n, e, d, p, q, dp, dq, q_inv, mut mont_cache) { fail ServerConfigError.UnsupportedKey }
+    let k: u64 = n.len
+    let secret = std.bytes.Bytes.with_capacity(rsa_secret_len(k))
+    secret.push_byte(((k >> 8) & 0xff).to_u8())
+    secret.push_byte((k & 0xff).to_u8())
+    secret.push_bytes(n)
+    for _: u64 in e.len..8 { secret.push_byte(0) }
+    secret.push_bytes(e)
+    rsa_push_slot(mut secret, d, k)
+    rsa_push_slot(mut secret, p, k)
+    rsa_push_slot(mut secret, q, k)
+    rsa_push_slot(mut secret, dp, k)
+    rsa_push_slot(mut secret, dq, k)
+    rsa_push_slot(mut secret, q_inv, k)
+    secret.push_bytes(mont_cache.view_of())
+    ServerKey { guard: WipeGuard.new(), kind: ServerKeyKind.Rsa, secret }
+}
+
+pub fn ServerKey.kind(k: ServerKey) -> ServerKeyKind { k.kind }
+
+pub fn ServerKey.duplicate(k: ServerKey) -> ServerKey { ServerKey { guard: WipeGuard.new(), kind: k.kind, secret: k.secret.clone() } }
+
+/// Zeroes `k`'s private key buffer in place while keeping its linear `WipeGuard` armed.
+pub fn ServerKey.zeroize(mut k: ServerKey) { zeroize_buffer(mut k.secret) }
+
+/// Consumes `k`'s linear `WipeGuard` after in-place zeroization.
+priv fn ServerKey.disarm(move k: ServerKey) {
+    let ServerKey { guard, .. } = k
+    tls.internal.disarm_wipe_guard(move guard)
+}
+
+/// Internal/harness-only: disarms `ServerKey`'s linear guard without zeroizing.
+/// External callers must call [[ServerKey.wipe]] instead.
+@inline(always)
+pub fn tls.internal.disarm_server_key(move k: ServerKey) { k.disarm() }
+
+/// Zeroes `k`'s private key buffer in place before consuming its linear `WipeGuard`.
+pub fn ServerKey.wipe(move k: ServerKey) {
+    k.zeroize()
+    k.disarm()
+}
+
+/// Consumes a P-256 `ServerKey`, returning its validated 32-byte scalar inside a linear
+/// `Secret32` and wiping `k`'s backing buffer on every path (including failure).
+pub fn ServerKey.into_p256_secret(move k: ServerKey) -> Secret32 fails { ServerConfigError } {
+    if !(k.kind is ServerKeyKind.P256) || k.secret.len() != 32 {
+        k.wipe()
+        fail ServerConfigError.UnsupportedKey
+    }
+    let scalar: [u8; 32] = [0; 32]
+    copy_array_exact(mut scalar, k.secret.view_of())
+    k.wipe()
+    let out = Secret32.from_array(scalar)
+    zeroize_bytes(mut scalar)
+    out
+}
+
+pub fn ServerKey.scheme(k: ServerKey) -> SigScheme {
+    match k.kind {
+        ServerKeyKind.Ed25519 => SigScheme.Ed25519
+        ServerKeyKind.P256 => SigScheme.EcdsaP256Sha256
+        ServerKeyKind.P384 => SigScheme.EcdsaP384Sha384
+        ServerKeyKind.Rsa => SigScheme.RsaPssRsaeSha256
+    }
+}
+
+pub fn ServerKey.matches(k: ServerKey, key: PublicKey, key_src: [u8]) -> bool {
+    if !x509_key_in_bounds(key, key_src.len) { return false }
+    match k.kind {
+        ServerKeyKind.Ed25519 => {
+            let secret: [u8] = k.secret.view_of()
+            if secret.len != 32 { return false }
+            let PublicKey.Ed25519 { key: point } = key else { return false }
+            std.crypto.ct_eq(std.crypto.ed25519_public_slice(secret), span_bytes(key_src, point))
+        }
+        ServerKeyKind.P256 => {
+            if k.secret.len() != 32 { return false }
+            let bytes: [u8; 32] = [0; 32]
+            copy_array_exact(mut bytes, k.secret.view_of())
+            defer zeroize_bytes(mut bytes)
+            let PublicKey.P256 { point } = key else { return false }
+            if !p256_scalar_valid(bytes) { return false }
+            let public: [u8; 65] = [0; 65]
+            p256_public_into(bytes, mut public)
+            let same: bool = std.crypto.ct_eq(public, span_bytes(key_src, point))
+            zeroize_bytes(mut public)
+            same
+        }
+        ServerKeyKind.P384 => {
+            if k.secret.len() != 48 { return false }
+            let bytes: [u8; 48] = [0; 48]
+            copy_array_exact(mut bytes, k.secret.view_of())
+            defer zeroize_bytes(mut bytes)
+            let PublicKey.P384 { point } = key else { return false }
+            if !p384_scalar_valid(bytes) { return false }
+            let public: [u8; 97] = [0; 97]
+            p384_public_into(bytes, mut public)
+            let same: bool = std.crypto.ct_eq(public, span_bytes(key_src, point))
+            zeroize_bytes(mut public)
+            same
+        }
+        ServerKeyKind.Rsa => {
+            let secret: [u8] = k.secret.view_of()
+            if !rsa_secret_wellformed(secret) { return false }
+            let PublicKey.Rsa { n, e, form: RsaForm.Rsae } = key else { return false }
+            std.crypto.ct_eq(rsa_secret_n(secret), span_bytes(key_src, n)) && std.crypto.ct_eq(rsa_secret_e(secret), span_bytes(key_src, e))
+        }
+    }
+}
+
+/// Signs `msg` using `k`'s default scheme. Ed25519 and ECDSA are deterministic (RFC 8032 /
+/// RFC 6979); for RSA, derives a deterministic key-bound 32-byte salt PRK from `k`'s private
+/// key material via HKDF-Extract rather than using an all-zero seed. Callers with fresh
+/// cryptographic randomness should prefer `ServerKey.sign_seeded`.
+pub fn ServerKey.sign(k: ServerKey, msg: [u8]) -> Vec<u8> fails { BadSignature } {
+    let seed: [u8; 32] = [0; 32]
+    defer zeroize_bytes(mut seed)
+    if k.kind is ServerKeyKind.Rsa {
+        hkdf_extract(HashAlg.Sha256, "blood tls rsa pss sign seed", k.secret.view_of(), mut seed)
+    }
+    ServerKey.sign_scheme(k, k.scheme(), msg, seed)?
+}
+
+pub fn ServerKey.sign_seeded(k: ServerKey, msg: [u8], seed: [u8; 32]) -> Vec<u8> fails { BadSignature } {
+    ServerKey.sign_scheme(k, k.scheme(), msg, seed)?
+}
+
+priv fn sign_scheme_fits(kind: ServerKeyKind, scheme: SigScheme) -> bool {
+    match scheme {
+        SigScheme.Ed25519 => kind is ServerKeyKind.Ed25519
+        SigScheme.EcdsaP256Sha256 => kind is ServerKeyKind.P256
+        SigScheme.EcdsaP384Sha384 => kind is ServerKeyKind.P384
+        SigScheme.RsaPssRsaeSha256 => kind is ServerKeyKind.Rsa
+        SigScheme.RsaPssRsaeSha384 => kind is ServerKeyKind.Rsa
+        SigScheme.RsaPssRsaeSha512 => kind is ServerKeyKind.Rsa
+        _ => false
+    }
+}
+
+priv fn sign_rsa_hash(scheme: SigScheme) -> HashAlg {
+    match scheme {
+        SigScheme.RsaPssRsaeSha384 => HashAlg.Sha384
+        SigScheme.RsaPssRsaeSha512 => HashAlg.Sha512
+        _ => HashAlg.Sha256
+    }
+}
+
+/// Appends the raw signature for `(kind, secret, scheme)` over `msg` directly into `out`.
+/// Ed25519, P-256, and P-384 write straight into `out` without an intermediate `Vec<u8>`;
+/// RSA-PSS still delegates to `rsa_pss_sign_message_secret`.
+priv fn sign_scheme_raw_into(kind: ServerKeyKind, secret: [u8], scheme: SigScheme, msg: [u8], seed: [u8; 32], mut out: std.bytes.Bytes) fails { BadSignature } {
+    if !sign_scheme_fits(kind, scheme) { fail BadSignature {} }
+    match kind {
+        ServerKeyKind.Ed25519 => {
+            if secret.len != 32 { fail BadSignature {} }
+            out.push_bytes(std.crypto.ed25519_sign_slice(secret, msg))
+        }
+        ServerKeyKind.P256 => {
+            if secret.len != 32 { fail BadSignature {} }
+            let bytes: [u8; 32] = [0; 32]
+            copy_array_exact(mut bytes, secret)
+            defer zeroize_bytes(mut bytes)
+            let digest: [u8; 32] = [0; 32]
+            hash_into(HashAlg.Sha256, msg, mut digest)
+            ecdsa_p256_sign_into(bytes, digest, mut out)
+            zeroize_bytes(mut digest)
+        }
+        ServerKeyKind.P384 => {
+            if secret.len != 48 { fail BadSignature {} }
+            let bytes: [u8; 48] = [0; 48]
+            copy_array_exact(mut bytes, secret)
+            defer zeroize_bytes(mut bytes)
+            let digest: [u8; 48] = [0; 48]
+            hash_into(HashAlg.Sha384, msg, mut digest)
+            ecdsa_p384_sign_into(bytes, digest, mut out)
+            zeroize_bytes(mut digest)
+        }
+        ServerKeyKind.Rsa => {
+            let sig: Vec<u8> = rsa_pss_sign_message_secret(secret, sign_rsa_hash(scheme), msg, seed)?
+            out.push_bytes(sig.view_of())
+        }
+    }
+}
+
+priv fn sign_scheme_raw(kind: ServerKeyKind, secret: [u8], scheme: SigScheme, msg: [u8], seed: [u8; 32]) -> Vec<u8> fails { BadSignature } {
+    if kind is ServerKeyKind.Rsa {
+        if !sign_scheme_fits(kind, scheme) { fail BadSignature {} }
+        return rsa_pss_sign_message_secret(secret, sign_rsa_hash(scheme), msg, seed)?
+    }
+    let cap: u64 = match kind {
+        ServerKeyKind.Ed25519 => 64
+        ServerKeyKind.P256 => 72
+        _ => 104
+    }
+    let out = std.bytes.Bytes.with_capacity(cap)
+    sign_scheme_raw_into(kind, secret, scheme, msg, seed, mut out)?
+    out.into_vec()
+}
+
+pub fn ServerKey.sign_scheme(k: ServerKey, scheme: SigScheme, msg: [u8], seed: [u8; 32]) -> Vec<u8> fails { BadSignature } {
+    sign_scheme_raw(k.kind, k.secret.view_of(), scheme, msg, seed)?
+}
+pub struct ServerIdentity {
+    pub chain: Vec<Vec<u8>>
+    pub key: ServerKey
+    /// DNS names and leading-*. wildcards covered by this identity, used before fallback.
+    pub names: Vec<str> = []
+}
+
+pub struct ServerConfig {
+    pub identities: Vec<ServerIdentity>
+    /// Identity served when SNI is absent; for an unmatched name, absence is unrecognized_name.
+    pub fallback: Option<u64> = .None
+    /// ALPN protocols in server-preference order; empty sends no extension.
+    pub alpn: Vec<str> = []
+    /// Empty means SUITES in server-preference order; a non-empty list restricts negotiation.
+    pub suites: Vec<CipherSuite> = []
+    /// Empty means GROUPS in server-preference order; one non-default group can require HRR.
+    pub groups: Vec<Group> = []
+}
+
+@derive(Eq, Show, Copy)
+pub enum ServerConfigError {
+    EmptyChain
+    ChainTooLarge
+    BadPem
+    EncryptedKey
+    UnsupportedKey
+    KeyMismatch
+    BadChain { fault: CertError, depth: u8 }
+    BadFallback
+    BadName
+}
+
+/// Wipes and consumes this identity's linear private key.
+pub fn ServerIdentity.wipe(move id: ServerIdentity) {
+    let ServerIdentity { key, .. } = id
+    key.wipe()
+}
+
+/// Wipes and consumes every identity's linear private key in `cfg`.
+pub fn ServerConfig.wipe(move cfg: ServerConfig) {
+    let ServerConfig { identities, .. } = cfg
+    for identity in move identities { identity.wipe() }
+}
+
+/// Shareable inner key held inside `std.sync.Shared<SharedServerConfig>`.
+/// `ServerKey` embeds `linear struct WipeGuard`, which Blood's crossing rules treat as
+/// `Portable` and `!Shareable`, so `TlsServer.from_config` moves validated keys here once by
+/// disarming `WipeGuard`. The `Shared` handle itself stays `linear`, and `srv_release_config`
+/// wipes every `secret` in `Shared.release_with` when the last reference drops.
+priv struct SharedServerKey { priv kind: ServerKeyKind, priv secret: std.bytes.Bytes }
+
+priv struct SharedServerIdentity { priv chain: Vec<Vec<u8>>, priv key: SharedServerKey, priv names: Vec<str> }
+
+priv struct SharedServerConfig {
+    priv identities: Vec<SharedServerIdentity>
+    priv fallback: Option<u64>
+    priv alpn: Vec<str>
+    priv suites: Vec<CipherSuite>
+    priv groups: Vec<Group>
+}
+
+priv fn srv_share_key(move k: ServerKey) -> SharedServerKey {
+    let ServerKey { guard, kind, secret } = k
+    tls.internal.disarm_wipe_guard(move guard)
+    SharedServerKey { kind, secret }
+}
+
+priv fn srv_wipe_shared_key(move k: SharedServerKey) {
+    zeroize_buffer(mut k.secret)
+}
+
+priv fn srv_share_config(move cfg: ServerConfig) -> SharedServerConfig {
+    let ServerConfig { identities, fallback, alpn, suites, groups } = cfg
+    let shared: Vec<SharedServerIdentity> = []
+    for identity in move identities {
+        let ServerIdentity { chain, key, names } = identity
+        shared.push(SharedServerIdentity { chain, key: srv_share_key(move key), names })
+    }
+    SharedServerConfig { identities: shared, fallback, alpn, suites, groups }
+}
+
+priv fn srv_wipe_shared_config(move cfg: SharedServerConfig) {
+    let SharedServerConfig { identities, .. } = cfg
+    for identity in move identities {
+        let SharedServerIdentity { key, .. } = identity
+        srv_wipe_shared_key(move key)
+    }
+}
+
+/// A listener-owned configuration, shared across in-flight handshakes without cloning its keys.
+pub linear struct TlsServer { priv cfg: std.sync.Shared<SharedServerConfig> }
+
+/// A server handshake in progress (RFC 8446 §A.2).
+pub linear struct ServerHandshake { priv state: ServerHandshakeState }
+
+priv struct ServerRetry {
+    priv suite: CipherSuite
+    priv group: Group
+    priv prefix: Vec<u8>
+    priv fingerprint: Vec<u8>
+    priv psk_fingerprint: Vec<u8>
+}
+
+priv struct ServerHello {
+    priv cfg: std.sync.Shared<SharedServerConfig>
+    priv seed: [u8; 32]
+    priv inbox: std.bytes.Bytes
+    priv retry: Option<ServerRetry>
+    priv early_data: bool
+    priv early_left: u64
+    priv idle: u8
+}
+
+priv struct ServerFlight {
+    priv suite: CipherSuite
+    priv group: Group
+    priv transcript: Sha2
+    priv read: HalfConn
+    priv client_hs_secret: [u8; 48]
+    priv read_secret: [u8; 48]
+    priv write_secret: [u8; 48]
+    priv alpn: Option<str>
+    priv early_data: bool
+    priv early_left: u64
+    priv inbox: std.bytes.Bytes
+    priv idle: u8
+}
+
+/// The server handshake (RFC 8446 §A.2), one variant per message it waits for. Linear like the
+/// client's `HandshakeState`, so a `match` hands a variant's payload over to the one transition,
+/// or the one `ServerHandshake.abort` arm, that consumes and wipes it.
+priv linear enum ServerHandshakeState {
+    WaitClientHello { hello: ServerHello }
+    /// The server Finished is out: writes already use application keys, reads still use the
+    /// client's handshake key until its Finished verifies (RFC 8446 §A.2).
+    WaitClientFinished { flight: ServerFlight }
+}
+
+/// What one server step left the caller holding.
+pub enum ServerProgress {
+    NeedMore { hs: ServerHandshake }
+    Established { session: Session, peer: ServerPeer }
+}
+
+/// What an accepted ClientHello established. Servers validate no client certificate here.
+@derive(Eq, Show)
+pub struct ServerPeer {
+    pub suite: CipherSuite
+    pub group: Group
+    pub alpn: Option<str>
+}
+
+/// What a client asks of one connection.
+pub struct ClientConfig {
+    pub server_name: ServerName
+    /// The anchors the server's certificate path must end at.
+    pub roots: TrustStore
+    /// ALPN protocol names (RFC 7301) offered, most preferred first; none sends no extension.
+    pub alpn: Vec<str> = []
+    /// Signature schemes offered in `signature_algorithms`, most preferred first; empty offers
+    /// `SIG_SCHEMES` in order.
+    pub sig_schemes: Vec<SigScheme> = []
+}
+
+/// A certificate the verifier trusts outright (RFC 5280 §6.1.1 d): its name and key end a path.
+pub struct TrustAnchor {
+    pub der: Vec<u8>
+    /// `der` parsed: every range in it is a range of `der`.
+    pub cert: Cert
+}
+
+/// The anchors a path may end at, how many `CERTIFICATE` blocks `TrustStore.from_pem` skipped
+/// because `Cert.parse_anchor` refused them, the precomputed SHA-256 chain digest over the
+/// accepted anchors in insertion order, the sorted SHA-256 digests of the DER the OS distrusts
+/// (refused anywhere on a path), and the fingerprint folding both. A plain value: tests hand the
+/// verifier their own, so nothing that verifies needs a service.
+pub struct TrustStore { priv anchors: Vec<TrustAnchor>, priv skipped: u64 = 0, priv digest: [u8; 32], priv denied: Vec<[u8; 32]> = [], priv fp: [u8; 32] }
+
+/// What a finished handshake proved.
+@derive(Eq, Show)
+pub struct PeerInfo {
+    pub suite: CipherSuite
+    pub group: Group
+    pub scheme: SigScheme
+    /// The protocol the server chose among `ClientConfig.alpn`, when it chose one.
+    pub alpn: Option<str>
+    /// Certificates in the validated path, leaf to the one an anchor signed.
+    pub chain_len: u8
+    /// The leaf's notAfter, in Unix seconds.
+    pub not_after: i64
+}
+
+/// 32 secret bytes: an (EC)DHE shared secret on its way into the key schedule. Linear, so it is
+/// wiped by the one thing that consumes it and cannot be copied, printed or packed on the way.
+pub linear struct Secret32 { priv bytes: [u8; 32] }
+
+impl std.Show for Secret32 {
+    fn show(x: Self, mut s: str) { s.push("<REDACTED>") }
+}
+
+pub fn Secret32.from_array(bytes: [u8; 32]) -> Secret32 { Secret32 { bytes } }
+
+/// The bytes, for the primitive that must compute on them. The copy is the caller's to wipe.
+pub fn Secret32.expose(s: Secret32) -> [u8; 32] { s.bytes }
+
+/// Zeroes the 32-byte secret array in place.
+pub fn Secret32.zeroize(mut s: Secret32) {
+    zeroize_bytes(mut s.bytes)
+}
+
+/// Zeroes `s` in place before disarming the linear handle.
+///
+/// Compiler boundary: `CallStage.OwnedValue` (`compiler/llvm/llvm_calls.blood`) passes a
+/// movable `ParamConvention.Move` aggregate directly without copying when
+/// `can_move_owned_arg_direct` holds (`ParamAbi.AggregateByMovePtr` with unique operand
+/// identity, backed by its own `ScratchAlloca` or an unguarded, non-borrowed, non-`needs_zero`,
+/// interior-mut-free, disjoint `BorrowedPtr` slot), and still stages a copy of `owns_buf`
+/// arguments otherwise; cross-unit non-leaf borrows (`decoded_nocapture`) force a copy on a
+/// later move, and matching an enum by move copies the payload. When holding a local secret
+/// after a borrow (or inside an `owns_buf` / enum wrapper), zeroize in place before moving to
+/// consume the handle.
+pub fn Secret32.wipe(move s: Secret32) {
+    s.zeroize()
+    let Secret32 { bytes: _ } = s
+}
+
+/// 48 secret bytes: a P-384 ECDH shared secret. Linear, so it is wiped by the one thing that
+/// consumes it and cannot be copied, printed or packed on the way.
+pub linear struct Secret48 { priv bytes: [u8; 48] }
+
+impl std.Show for Secret48 {
+    fn show(x: Self, mut s: str) { s.push("<REDACTED>") }
+}
+
+pub fn Secret48.from_array(bytes: [u8; 48]) -> Secret48 { Secret48 { bytes } }
+
+/// The bytes, for the primitive that must compute on them. The copy is the caller's to wipe.
+pub fn Secret48.expose(s: Secret48) -> [u8; 48] { s.bytes }
+
+/// Zeroes the 48-byte secret array in place.
+pub fn Secret48.zeroize(mut s: Secret48) {
+    zeroize_bytes(mut s.bytes)
+}
+
+/// Zeroes `s` in place before disarming the linear handle (see `Secret32.wipe` for the compiler
+/// boundary on zeroizing in place before moving after a borrow).
+pub fn Secret48.wipe(move s: Secret48) {
+    s.zeroize()
+    let Secret48 { bytes: _ } = s
+}
+
+/// Proof a session is open. Only `Session.close_notify` and `Session.abort` take one apart,
+/// so a session cannot be dropped with its keys live or its peer unable to tell a close from a cut.
+priv linear struct SessionGuard { priv live: u8 }
+
+/// An established connection: `seal` and `open` exist only on this, which only a finished
+/// handshake makes. The linear guard sits beside plain state, so `seal` and `open` change the
+/// state in place with no heap allocation.
+pub struct Session { priv guard: SessionGuard, priv state: TrafficState }
+
+/// A handshake in progress: it ends in `step` answering `Established`, in a failed `step`, or in
+/// `abort`. Linear, so dropping or copying one is refused.
+pub linear struct TlsHandshake { priv state: HandshakeState }
+
+/// The client handshake (RFC 8446 §A.1), one variant per message it waits for, each holding only
+/// what that wait needs. Linear, so a `match` hands a variant's payload over to the one
+/// transition that consumes it (handshake.blood, where the payload types live).
+priv linear enum HandshakeState {
+    /// Nothing sent: the next `step` writes ClientHello.
+    Start { plan: HelloPlan }
+    /// ClientHello is out, in the clear (§4.1.2).
+    WaitServerHello { sent: HelloSent }
+    /// ServerHello fixed the suite and the handshake keys (§4.1.3); the rest arrives protected.
+    WaitEncryptedExtensions { flight: Flight }
+    /// §4.3.2, §4.4.2: Certificate, or one CertificateRequest before it.
+    WaitCertificate { flight: Flight }
+    /// The path verified; CertificateVerify must be signed by its leaf (§4.4.3).
+    WaitCertificateVerify { flight: Flight, leaf: Leaf }
+    /// §4.4.4: the server's Finished, which the client's answers.
+    WaitFinished { flight: Flight, leaf: Leaf }
+}
+
+/// What one `TlsHandshake.step` left the caller holding. Structurally linear via `TlsHandshake`
+/// and `Session`, so external callers can match variants without breaking linear sealing.
+pub enum Progress {
+    /// Send what `step` appended to `tx`, read more into `rx`, and step again.
+    NeedMore { hs: TlsHandshake }
+    /// Finished both ways and the peer's certificate path verified.
+    Established { session: Session, peer: PeerInfo }
+}
+
+/// What one `Session.open` did with the front of its receive buffer.
+@derive(Eq, Show, Copy)
+pub enum Opened {
+    /// No whole record has arrived: read more.
+    NeedMore
+    /// One record of application data was appended to `plain` (possibly none of it: an empty
+    /// record is legal, §5.1).
+    Data
+    /// A record was absorbed and nothing came out: a NewSessionTicket dropped, a KeyUpdate
+    /// applied, part of a message that spans records, `user_canceled` at warning level.
+    Handled
+    /// The peer's `close_notify`: nothing follows. Answer with `close_notify`.
+    PeerClosed
+}

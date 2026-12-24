@@ -1,0 +1,99 @@
+/// One person talking to a shared agent: `blood run multiplayer_agent.client -- Ada [room]`.
+namespace multiplayer_agent.client
+
+pub fn main() -> u8 needs { std.sys.Env } {
+    let name = std.sys.Env.arg(0) ?? ""
+    let room = std.sys.Env.arg(1) ?? "lobby"
+
+    provide { rivet.Network, rivet.Client(rivet.Gateway.from_env()) } {
+        if name.is_empty() {
+            multiplayer_agent.print("usage: blood run multiplayer_agent.client -- <name> [room]")
+            return 1
+        }
+        try {
+            // Stay connected to the actor: https://rivet.dev/docs/actors/connections
+            let live = multiplayer_agent.Agent.at(room).connect()?
+
+            // Listen before reading the history, so no turn falls in between.
+            let turns = live.actor.events<multiplayer_agent.Entry>()?
+            let notices = live.actor.events<multiplayer_agent.Reply>()?
+
+            let last_seen: u64 = 0
+            for turn in live.get_history()? {
+                multiplayer_agent.show(turn, "")
+                last_seen = turn.id
+            }
+            multiplayer_agent.print("talking to the agent in $room as $name")
+
+            // Send and receive at the same time, until the input ends
+            race {
+                multiplayer_agent.send_lines(live, name),
+                multiplayer_agent.show_turns(turns, name, last_seen),
+                multiplayer_agent.show_notices(notices),
+            }
+            0
+        } catch {
+            rivet.Error { group, code, message } => {
+                multiplayer_agent.print("$group.$code: $message")
+                1
+            },
+        }
+    }
+}
+
+// --- Send ---
+
+fn multiplayer_agent.send_lines(live: multiplayer_agent.Agent.Client, name: str)
+    needs { rivet.Actors, std.sys.Stdio }
+{
+    let input = std.io.StdinLineReader.new(std.io.Options.default())
+    while (try input.next_line()).ok() is .Some(.Some(text)) {
+        try {
+            // Call the actor from outside, with the same typed client an actor uses.
+            let message = multiplayer_agent.SendMessage { sender: name.clone(), text }
+            let _ = live.send_message(message)?
+        } catch {
+            rivet.Error { group, code, message } => {
+                multiplayer_agent.print("$group.$code: $message")
+            },
+        }
+    }
+}
+
+// --- Receive ---
+
+/// Prints each turn as the agent broadcasts it: https://rivet.dev/docs/actors/events
+fn multiplayer_agent.show_turns(
+    turns: rivet.EventStream<multiplayer_agent.Entry>, name: str, last_seen: u64,
+) needs { rivet.Actors, std.sys.Stdio } {
+    while turns.next() is .Some(turn) {
+        if turn.id > last_seen { multiplayer_agent.show(turn, name) }
+    }
+}
+
+fn multiplayer_agent.show_notices(notices: rivet.EventStream<multiplayer_agent.Reply>)
+    needs { rivet.Actors, std.sys.Stdio }
+{
+    while notices.next() is .Some(notice) { multiplayer_agent.print("agent: ${notice.text}") }
+}
+
+/// Prints one turn, except what `name` typed.
+fn multiplayer_agent.show(turn: multiplayer_agent.Entry, name: str) needs { std.sys.Stdio } {
+    for block in turn.blocks {
+        if block.kind == "tool_use" {
+            multiplayer_agent.print("agent calls ${block.name} ${block.input}")
+        }
+        if block.kind == "text" && turn.role == "assistant" {
+            multiplayer_agent.print("agent: ${block.text}")
+        }
+        if block.kind == "text" && turn.role == "user" && !block.text.starts_with("$name: ") {
+            multiplayer_agent.print(block.text)
+        }
+    }
+}
+
+// --- Print ---
+
+fn multiplayer_agent.print(line: str) needs { std.sys.Stdio } {
+    let _ = try std.sys.Stdio.write_out("$line\n")
+}

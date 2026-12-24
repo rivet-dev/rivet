@@ -1,0 +1,354 @@
+/// EARLY PRE-ALPHA and UNAUDITED. Do not use in production.
+/// APIs will change.
+///
+/// Generation-stamped slot-table concurrency and wire/stream/box teardown helpers for
+/// `native_tls.blood`.
+namespace http.tls;
+
+priv fn native_tls_state_new() -> NativeTlsState {
+    NativeTlsState { cap: http.TlsIssuer.next(), slots: [], free_list: [] }
+}
+
+priv fn native_tls_cap(store: std.sync.Shared<std.sync.Mutex<NativeTlsState>>) -> http.TlsMintCap {
+    std.sync.Shared.with_mutex<NativeTlsState, http.TlsMintCap>(store, |mut st: NativeTlsState| -> http.TlsMintCap { st.cap })
+}
+
+priv fn next_slot_gen(gen: u32) -> u32 {
+    if gen == std.u32.MAX { 1u32 } else { gen + 1u32 }
+}
+
+priv fn free_slot_locked(mut st: NativeTlsState, slot: u32, gen: u32) {
+    let idx: u64 = slot.to_u64()
+    let cleared: NativeSlot = NativeSlot {
+        state: SlotState.Free,
+        gen: next_slot_gen(gen),
+        box_raw: 0u64,
+    }
+    st.slots.set(idx, move cleared) ?? ()
+    st.free_list.push(slot)
+}
+
+priv fn acquire_slot_locked(mut st: NativeTlsState, issuer: u64, slot: u32, gen: u32) -> SlotAcquire {
+    if issuer == 0u64 || issuer != st.cap.id() {
+        return SlotAcquire.ForeignIssuer
+    }
+    let idx: u64 = slot.to_u64()
+    if idx >= st.slots.len() || st.slots[idx].gen != gen {
+        return SlotAcquire.InvalidSlot
+    }
+    let state: SlotState = st.slots[idx].state
+    let box_raw: u64 = st.slots[idx].box_raw
+    match state {
+        SlotState.Open => {
+            let leased: NativeSlot = NativeSlot { state: SlotState.Leased, gen, box_raw }
+            st.slots.set(idx, move leased) ?? ()
+            SlotAcquire.Acquired { box_raw }
+        },
+        SlotState.Leased => SlotAcquire.Busy,
+        SlotState.Free | SlotState.Closing => SlotAcquire.InvalidSlot,
+    }
+}
+
+priv fn acquire_slot(
+    store: std.sync.Shared<std.sync.Mutex<NativeTlsState>>,
+    issuer: u64,
+    slot: u32,
+    gen: u32,
+) -> SlotAcquire {
+    std.sync.Shared.with_mutex<NativeTlsState, SlotAcquire>(store, |mut st: NativeTlsState| -> SlotAcquire {
+        acquire_slot_locked(mut st, issuer, slot, gen)
+    })
+}
+
+/// Releases an active lease on `(issuer, slot, gen)`. Returns `true` when `close` arrived while
+/// the slot was leased; in that case the slot has already been freed with a bumped generation and
+/// returned to `free_list`, so the caller must retire the `std.hot` box outside the mutex.
+priv fn release_slot_locked(mut st: NativeTlsState, issuer: u64, slot: u32, gen: u32) -> bool {
+    if issuer == 0u64 || issuer != st.cap.id() {
+        return false
+    }
+    let idx: u64 = slot.to_u64()
+    if idx >= st.slots.len() || st.slots[idx].gen != gen {
+        return false
+    }
+    let state: SlotState = st.slots[idx].state
+    let box_raw: u64 = st.slots[idx].box_raw
+    match state {
+        SlotState.Leased => {
+            let reopened: NativeSlot = NativeSlot { state: SlotState.Open, gen, box_raw }
+            st.slots.set(idx, move reopened) ?? ()
+            false
+        },
+        SlotState.Closing => {
+            free_slot_locked(mut st, slot, gen)
+            true
+        },
+        SlotState.Free | SlotState.Open => false,
+    }
+}
+
+priv fn release_slot(
+    store: std.sync.Shared<std.sync.Mutex<NativeTlsState>>,
+    issuer: u64,
+    slot: u32,
+    gen: u32,
+) -> bool {
+    std.sync.Shared.with_mutex<NativeTlsState, bool>(store, |mut st: NativeTlsState| -> bool {
+        release_slot_locked(mut st, issuer, slot, gen)
+    })
+}
+
+priv fn alloc_slot_locked(mut st: NativeTlsState, box_raw: u64) -> SlotAlloc {
+    let reused: Option<u32> = if st.free_list.len() > 0u64 {
+        try {
+            Option.Some(st.free_list.pop()?)
+        } catch {
+            NotFound {} => Option.None,
+        }
+    } else {
+        Option.None
+    }
+    match reused {
+        .Some(slot_u32) => {
+            let idx: u64 = slot_u32.to_u64()
+            let gen: u32 = st.slots[idx].gen
+            let entry: NativeSlot = NativeSlot { state: SlotState.Open, gen, box_raw }
+            st.slots.set(idx, move entry) ?? ()
+            SlotAlloc.Assigned { cap: st.cap, slot: slot_u32, gen }
+        },
+        .None => {
+            let idx: u64 = st.slots.len()
+            if idx >= std.u32.MAX.to_u64() {
+                return SlotAlloc.Full
+            }
+            let slot_u32: u32 = idx.to_u32()
+            let gen: u32 = 1u32
+            let entry: NativeSlot = NativeSlot { state: SlotState.Open, gen, box_raw }
+            st.slots.push(move entry)
+            SlotAlloc.Assigned { cap: st.cap, slot: slot_u32, gen }
+        },
+    }
+}
+
+priv fn alloc_slot(
+    store: std.sync.Shared<std.sync.Mutex<NativeTlsState>>,
+    box_raw: u64,
+) -> SlotAlloc {
+    std.sync.Shared.with_mutex<NativeTlsState, SlotAlloc>(
+        store,
+        |mut st: NativeTlsState| -> SlotAlloc { alloc_slot_locked(mut st, box_raw) },
+    )
+}
+
+priv fn close_slot_locked(mut st: NativeTlsState, issuer: u64, slot: u32, gen: u32) -> SlotClose {
+    if issuer == 0u64 || issuer != st.cap.id() {
+        return SlotClose.Ignored
+    }
+    let idx: u64 = slot.to_u64()
+    if idx >= st.slots.len() || st.slots[idx].gen != gen {
+        return SlotClose.Ignored
+    }
+    let state: SlotState = st.slots[idx].state
+    let box_raw: u64 = st.slots[idx].box_raw
+    match state {
+        SlotState.Open => {
+            free_slot_locked(mut st, slot, gen)
+            SlotClose.RetireNow { box_raw }
+        },
+        SlotState.Leased => {
+            let closing: NativeSlot = NativeSlot { state: SlotState.Closing, gen, box_raw }
+            st.slots.set(idx, move closing) ?? ()
+            SlotClose.Deferred
+        },
+        SlotState.Free | SlotState.Closing => SlotClose.Ignored,
+    }
+}
+
+priv fn close_slot(
+    store: std.sync.Shared<std.sync.Mutex<NativeTlsState>>,
+    issuer: u64,
+    slot: u32,
+    gen: u32,
+) -> SlotClose {
+    std.sync.Shared.with_mutex<NativeTlsState, SlotClose>(store, |mut st: NativeTlsState| -> SlotClose {
+        close_slot_locked(mut st, issuer, slot, gen)
+    })
+}
+
+priv fn slot_is_closing_locked(st: NativeTlsState, issuer: u64, slot: u32, gen: u32) -> bool {
+    if issuer == 0u64 || issuer != st.cap.id() {
+        return true
+    }
+    let idx: u64 = slot.to_u64()
+    if idx >= st.slots.len() || st.slots[idx].gen != gen {
+        return true
+    }
+    let state: SlotState = st.slots[idx].state
+    match state {
+        SlotState.Leased => false,
+        SlotState.Free | SlotState.Open | SlotState.Closing => true,
+    }
+}
+
+/// Returns `true` when `(issuer, slot, gen)` is no longer actively `Leased` (out of range,
+/// issuer or generation mismatch, `Closing`, `Open`, or `Free`).
+priv fn slot_is_closing(
+    store: std.sync.Shared<std.sync.Mutex<NativeTlsState>>,
+    issuer: u64,
+    slot: u32,
+    gen: u32,
+) -> bool {
+    std.sync.Shared.with_mutex<NativeTlsState, bool>(store, |mut st: NativeTlsState| -> bool {
+        slot_is_closing_locked(st, issuer, slot, gen)
+    })
+}
+
+priv fn close_poll(mut poll: std.sys.Poller) needs { std.sys.Poll } {
+    std.sys.Poll.close(mut poll) ?? ()
+}
+
+/// Drops buffered ciphertext and hands the linear descriptor back to the caller without calling
+/// `std.sys.Net.close`, preserving `http.Tls.connect`'s ownership contract on failure.
+priv fn release_wire(move wire: tls.io.Wire) {
+    let fd = wire.into_fd()
+    let _ = std.os.into_raw(move fd)
+}
+
+priv fn close_wire(move wire: tls.io.Wire) needs { std.sys.Net } {
+    wire.close()
+}
+
+priv fn release_stream(move stream: tls.io.Stream) {
+    let fd = stream.into_fd()
+    let _ = std.os.into_raw(move fd)
+}
+
+priv fn close_flushing_stream(move stream: tls.io.Stream) needs { std.sys.Net } {
+    stream.close()
+}
+
+priv fn release_entry_without_closing(move entry: NativeStream) needs { std.sys.Poll } {
+    let NativeStream { stream, plain, poll, events: _ } = move entry
+    close_poll(mut poll)
+    plain.zeroize()
+    release_stream(move stream)
+}
+
+priv fn release_conn_without_closing(move conn: NativeConn) needs { std.sys.Poll } {
+    match conn {
+        NativeConn.Handshaking { hs, wire, server_name: _, poll, events: _, deadline_ns: _ } => {
+            let _ = hs.abort()
+            close_poll(mut poll)
+            release_wire(move wire)
+        },
+        NativeConn.Flushing { stream, alpn: _, server_name: _, poll, events: _, deadline_ns: _ } => {
+            close_poll(mut poll)
+            release_stream(move stream)
+        },
+        NativeConn.Open { entry, server_name: _, alpn: _ } => release_entry_without_closing(move entry),
+        NativeConn.Failed { fd } => {
+            let _ = std.os.into_raw(move fd)
+            ()
+        },
+    }
+}
+
+priv fn reclaim_box_without_closing(box_raw: u64) needs { std.sys.Poll } {
+    match std.hot.try_box_ticket<NativeConn>(box_raw, STREAM_KEY) {
+        .Claimed(ticket) => {
+            let (lease, conn): (std.hot.BoxLease<NativeConn>, NativeConn) =
+                std.hot.box_open<NativeConn>(move ticket)
+            std.hot.box_retire_wipe<NativeConn>(move lease)
+            release_conn_without_closing(move conn)
+        },
+        .Busy | .Invalid => (),
+    }
+}
+
+/// Closes the poller first, wipes unread decrypted plaintext, and calls
+/// `tls.io.Stream.shutdown_write().close()` (best-effort `close_notify`, session wipe, and socket close).
+priv fn close_entry(move entry: NativeStream) needs { std.sys.Net, std.sys.Poll } {
+    let NativeStream { stream, plain, poll, events: _ } = move entry
+    close_poll(mut poll)
+    plain.zeroize()
+    let _ = stream.shutdown_write().close()
+}
+
+priv fn close_conn(move conn: NativeConn) needs { std.sys.Net, std.sys.Poll } {
+    match conn {
+        NativeConn.Handshaking { hs, wire, server_name: _, poll, events: _, deadline_ns: _ } => {
+            let _ = hs.abort()
+            close_poll(mut poll)
+            close_wire(move wire)
+        },
+        NativeConn.Flushing { stream, alpn: _, server_name: _, poll, events: _, deadline_ns: _ } => {
+            close_poll(mut poll)
+            close_flushing_stream(move stream)
+        },
+        NativeConn.Open { entry, server_name: _, alpn: _ } => close_entry(move entry),
+        NativeConn.Failed { fd } => std.sys.Net.close(move fd) ?? (),
+    }
+}
+
+/// Claims and retires `box_raw` if it is currently idle, closing the underlying connection
+/// outside any slot-table mutex. Returns `false` only when `std.hot` reports the box is `Busy`
+/// under an active lease holder; `0`, `.Claimed`, and `.Invalid` all return `true` so callers know
+/// no idle box remains behind the handle.
+priv fn retire_box_checked(box_raw: u64) -> bool needs { std.sys.Net, std.sys.Poll } {
+    if box_raw == 0u64 {
+        return true
+    }
+    match std.hot.try_box_ticket<NativeConn>(box_raw, STREAM_KEY) {
+        .Claimed(ticket) => {
+            let (lease, conn): (std.hot.BoxLease<NativeConn>, NativeConn) =
+                std.hot.box_open<NativeConn>(move ticket)
+            std.hot.box_retire_wipe<NativeConn>(move lease)
+            close_conn(move conn)
+            true
+        },
+        .Busy => false,
+        .Invalid => true,
+    }
+}
+
+priv fn retire_box(box_raw: u64) needs { std.sys.Net, std.sys.Poll } {
+    let _ = retire_box_checked(box_raw)
+}
+
+/// Collects leftover `Open` and `Closing` slots for teardown while leaving `Free` and `Leased`
+/// slots untouched. `Open` slots are freed immediately with a bumped generation; `Closing` slots
+/// remain `Closing` until the caller confirms their `std.hot` box is not `Busy`, so an active
+/// lease holder finishing later still observes `Closing` and retires the box itself.
+priv fn drain_slots_locked(mut st: NativeTlsState) -> (u64, Vec<u64>, Vec<(u32, u32, u64)>) {
+    let open_boxes: Vec<u64> = []
+    let closing_slots: Vec<(u32, u32, u64)> = []
+    for i in 0..st.slots.len() {
+        let slot_u32: u32 = i.to_u32()
+        let gen: u32 = st.slots[i].gen
+        let box_raw: u64 = st.slots[i].box_raw
+        match st.slots[i].state {
+            SlotState.Open => {
+                free_slot_locked(mut st, slot_u32, gen)
+                open_boxes.push(box_raw)
+            },
+            SlotState.Closing => closing_slots.push((slot_u32, gen, box_raw)),
+            SlotState.Free | SlotState.Leased => (),
+        }
+    }
+    (st.cap.id(), open_boxes, closing_slots)
+}
+
+/// Releases a slot lease after the `std.hot` box has been restored (or failed to claim).
+/// Callers must call `std.hot.box_restore` before calling this so no subsequent acquirer or
+/// closer can observe `Open` while the `std.hot` slot is still `BUSY`.
+priv fn finish_slot_lease(
+    store: std.sync.Shared<std.sync.Mutex<NativeTlsState>>,
+    issuer: u64,
+    slot: u32,
+    gen: u32,
+    box_raw: u64,
+) needs { std.sys.Net, std.sys.Poll } {
+    if release_slot(store, issuer, slot, gen) {
+        retire_box(box_raw)
+    }
+}

@@ -1,0 +1,380 @@
+/// EARLY PRE-ALPHA and UNAUDITED. Do not use in production.
+/// APIs will change.
+///
+/// RSA signature verification (RFC 8017): RSASSA-PSS for handshakes and certificates,
+/// RSASSA-PKCS1-v1_5 for certificates only. Public-key operations on public data, so nothing
+/// here needs constant time; it needs bounds. Numbers arrive as the big-endian magnitudes DER
+/// carries and are worked on as `[u64]` limbs in fixed stack buffers (up to RSA-8192), in Montgomery form
+/// (`std.u64.mul_wide`). Tests: rsa_tests.blood (Wycheproof; Python `pow` for `rsa_modpow`).
+namespace tls
+
+priv const RSA_MIN_BITS: u64 = 2048
+priv const RSA_MAX_BITS: u64 = 8192
+priv const RSA_MAX_BYTES: u64 = RSA_MAX_BITS / 8
+
+/// The least public exponent taken on peer keys, F4 = 2^16 + 1, the least taken on trusted
+/// legacy root anchors (3, e.g. Starfield/GoDaddy Class 2 and NetLock Arany), and the bit cap.
+priv const RSA_MIN_E: u64 = 65537
+priv const RSA_ANCHOR_MIN_E: u64 = 3
+priv const RSA_E_MAX_BITS: u64 = 33
+
+/// Whether (n, e) is a peer key this package verifies with: both without a leading zero byte, `n`
+/// odd and `RSA_MIN_BITS..=RSA_MAX_BITS` bits, `e` odd and 65537 <= e < 2^33. The bounds are
+/// what keeps a hostile certificate from buying seconds of CPU (CVE-2023-29409).
+pub fn rsa_key_ok(n: [u8], e: [u8]) -> bool { rsa_modulus_ok(n) && rsa_exponent(e) is Option.Some }
+
+/// Whether (n, e) is a trust-anchor RSA key: same 2048..=8192-bit odd modulus bound, with odd
+/// public exponent `3 <= e < 2^33` for legacy OS trust-store roots.
+priv fn rsa_anchor_key_ok(n: [u8], e: [u8]) -> bool {
+    rsa_modulus_ok(n) && rsa_exponent_min(e, RSA_ANCHOR_MIN_E) is Option.Some
+}
+
+/// Whether `(n, e)` is an acceptable X.509 certificate RSA key: meets `rsa_key_ok` (or
+/// `rsa_anchor_key_ok` for `anchor`) and has a modulus bit length divisible by 8 (CABF §6.1.5).
+priv fn rsa_cert_key_ok(n: [u8], e: [u8], anchor: bool) -> bool {
+    let base: bool = if anchor { rsa_anchor_key_ok(n, e) } else { rsa_key_ok(n, e) }
+    base && (rsa_bits(n) & 7) == 0
+}
+
+/// Computes the 2-by-1 normalized reciprocal `floor((2^128 - 1) / d1) - 2^64` for a public
+/// `d1 >= 2^63` without emitting any hardware integer-division instruction (so `pkg/tls` stays
+/// clean under `ctgrind`'s zero-`div`/`idiv`/`udiv`/`sdiv` disassembly gate).
+@overflow(wrap)
+priv fn rsa_pub_recip(d1: u64) -> u64 requires (d1 >> 63) == 1 {
+    // (2^128 - 1) - d1 * 2^64 = (2^64 - 1 - d1) * 2^64 + (2^64 - 1); initial `rem < d1`.
+    let rem: u64 = 0xffff_ffff_ffff_ffffu64 ^ d1
+    let v: u64 = 0
+    for _: u64 in 0..64 {
+        let top: u64 = rem >> 63
+        let sh: u64 = (rem << 1) | 1
+        let ge: bool = top != 0 || sh >= d1
+        rem = if ge { sh - d1 } else { sh }
+        v = (v << 1) | (if ge { 1u64 } else { 0u64 })
+    }
+    v
+}
+
+/// Variable-time remainder step on a `(k + 1)`-limb public window `u[0..k + 1]` modulo a
+/// normalized `k`-limb public divisor `d[0..k]` (`d1 = d[k - 1] >= 2^63`, `u[k] <= d1`,
+/// `v = rsa_pub_recip(d1)`). Leaves `u[0..k] = u mod d < d` and `u[k] = 0`.
+@inline @overflow(wrap)
+priv fn rsa_pub_rem_step(mut u: [u64], d: [u64], k: u64, d1: u64, v: u64)
+    requires u.len == k + 1 && d.len == k && k >= 1 && d[k - 1] == d1 && (d1 >> 63) == 1 && u[k] <= d1 {
+    let u2: u64 = u[k]
+    let u1: u64 = u[k - 1]
+    let q: u64 = if u2 == d1 {
+        0xffff_ffff_ffff_ffffu64
+    } else {
+        let p = std.u64.mul_wide(v, u2)
+        let (_, c) = mont_adc2(p.lo, u1, 0)
+        // u2 < d1 implies u2 * (v + B) + u1 <= B^2 - 2 < B^2, so p.hi + u2 + c fits in u64.
+        p.hi + u2 + c
+    }
+    if q != 0 {
+        let borrow: u64 = 0
+        for i in 0..k {
+            let prod = std.u64.mul_wide(q, d[i])
+            let (sub_lo, c1) = mont_adc2(prod.lo, borrow, 0)
+            let (diff, b1) = mont_sbb2(u[i], sub_lo, 0)
+            u[i] = diff
+            // q * d[i] + borrow <= (B - 1)^2 + (B - 1) = B * (B - 1), so prod.hi + c1 + b1 <= B - 1.
+            borrow = prod.hi + c1 + b1
+        }
+        let (top_d, top_b) = mont_sbb2(u[k], borrow, 0)
+        u[k] = top_d
+        // `q` overestimates the true quotient by at most 2; add `d` back until borrow clears.
+        let b: u64 = top_b
+        while b != 0 {
+            let c: u64 = 0
+            for i in 0..k {
+                let (sum, nc) = mont_adc2(u[i], d[i], c)
+                u[i] = sum
+                c = nc
+            }
+            let (nt, nb) = mont_adc2(u[k], c, 0)
+            u[k] = nt
+            b = b - nb
+        }
+    }
+    // `q` underestimates the true quotient by at most 2; subtract `d` until `u < d`.
+    while u[k] != 0 || !mont_less(u[0..k], d[0..k], k) {
+        let bw: u64 = 0
+        for i in 0..k {
+            let (diff, nb) = mont_sbb2(u[i], d[i], bw)
+            u[i] = diff
+            bw = nb
+        }
+        u[k] = u[k] - bw
+    }
+}
+
+/// Converts public `x[0..k]` into Montgomery form `x * 2^(64 * k) mod m` directly via normalized
+/// word-by-word reduction in the caller's existing `d[0..k]` and `w[0..2 * k + 1]` scratch buffers
+/// (`O(k^2)`, avoiding computing `R^2 mod m` and saving `word`/`rr` stack buffers). Public data only.
+priv fn rsa_pub_to_mont(mut x: [u64], m: [u64], k: u64, mut d: [u64], mut w: [u64])
+    requires x.len >= k && m.len >= k && d.len >= k && w.len > 2 * k && k >= 1 && m[k - 1] != 0 {
+    let s: u64 = m[k - 1].leading_zeros()
+    for i in 0..k { w[i] = 0 }
+    if s == 0 {
+        for i in 0..k { d[i] = m[i]; w[k + i] = x[i] }
+        w[2 * k] = 0
+    } else {
+        let r: u64 = 64 - s
+        w[2 * k] = x[k - 1] >> r
+        for step in 0..k {
+            let i: u64 = k - 1 - step
+            let m_lo: u64 = if i > 0 { m[i - 1] >> r } else { 0 }
+            let x_lo: u64 = if i > 0 { x[i - 1] >> r } else { 0 }
+            d[i] = (m[i] << s) | m_lo
+            w[k + i] = (x[i] << s) | x_lo
+        }
+    }
+    let d1: u64 = d[k - 1]
+    let v: u64 = rsa_pub_recip(d1)
+    // Reduce top `k + 1` limbs once when `x >= m` (w[2 * k] < 2^s <= 2^63 <= d1 always).
+    if w[2 * k] != 0 || !mont_less(w[k..2 * k], d[0..k], k) {
+        rsa_pub_rem_step(mut w[k..2 * k + 1], d[0..k], k, d1, v)
+    }
+    for step in 0..k {
+        let j: u64 = k - 1 - step
+        rsa_pub_rem_step(mut w[j..j + k + 1], d[0..k], k, d1, v)
+    }
+    if s == 0 {
+        for i in 0..k { x[i] = w[i] }
+    } else {
+        let r: u64 = 64 - s
+        for i in 0..k { x[i] = (w[i] >> s) | (w[i + 1] << r) }
+    }
+}
+
+@inline
+priv fn rsa_modpow_work(
+    base: [u8], exp: u64, n: [u8], k: u64,
+    mut m: [u64], mut x: [u64], mut acc: [u64], mut w: [u64],
+    mut out: [u8],
+) requires base.len == n.len && n.len >= 1 && n[0] != 0 && k == (n.len + 7) / 8 && m.len >= k && x.len >= k && acc.len >= k && w.len > 2 * k && out.len >= n.len && exp > 0 {
+    mont_load_be(mut m[0..k], n)
+    mont_load_be(mut x[0..k], base)
+    let n0inv: u64 = mont_n0inv(m[0])
+    rsa_pub_to_mont(mut x, m, k, mut acc, mut w)
+    rsa_mont_pow(mut acc[0..k], x[0..k], exp, m[0..k], n0inv, mut w)
+    mont_reduce_one(mut w[0..k + 1], acc[0..k], m[0..k], k, n0inv)
+    mont_reduce(mut x[0..k], w[0..k + 1], m[0..k], k)
+    mont_store_be_slice(x[0..k], mut out[0..n.len])
+}
+
+@cold
+priv fn rsa_modpow_into_wide(base: [u8], exp: u64, n: [u8], mut out: [u8])
+    requires base.len == n.len && n.len >= 1 && n[0] != 0 && n.len <= RSA_MAX_BYTES && out.len >= n.len && exp > 0 {
+    let k: u64 = (n.len + 7) / 8
+    let m: [u64; 128] = [0; 128]; let x: [u64; 128] = [0; 128]
+    let acc: [u64; 128] = [0; 128]; let w: [u64; 257] = [0; 257]
+    rsa_modpow_work(base, exp, n, k, mut m, mut x, mut acc, mut w, mut out)
+}
+
+/// Writes `base^exp mod n` into `out[0..n.len]` using stack buffers sized to the modulus (no heap/arena allocation).
+priv fn rsa_modpow_into(base: [u8], exp: u64, n: [u8], mut out: [u8])
+    requires base.len == n.len && n.len >= 1 && n[0] != 0 && n.len <= RSA_MAX_BYTES && out.len >= n.len && exp > 0 {
+    let k: u64 = (n.len + 7) / 8
+    if k <= 32 {
+        let m: [u64; 32] = [0; 32]; let x: [u64; 32] = [0; 32]
+        let acc: [u64; 32] = [0; 32]; let w: [u64; 65] = [0; 65]
+        rsa_modpow_work(base, exp, n, k, mut m, mut x, mut acc, mut w, mut out)
+    } else if k <= 64 {
+        let m: [u64; 64] = [0; 64]; let x: [u64; 64] = [0; 64]
+        let acc: [u64; 64] = [0; 64]; let w: [u64; 129] = [0; 129]
+        rsa_modpow_work(base, exp, n, k, mut m, mut x, mut acc, mut w, mut out)
+    } else {
+        rsa_modpow_into_wide(base, exp, n, mut out)
+    }
+}
+
+priv fn rsa_modpow_exp(base: [u8], exp: u64, n: [u8], mut out: std.bytes.Bytes)
+    requires base.len == n.len && n.len >= 1 && n[0] != 0 && n.len <= RSA_MAX_BYTES && exp > 0 {
+    let buf: [u8; 1024] = [0; 1024]
+    rsa_modpow_into(base, exp, n, mut buf)
+    out.push_bytes(buf[0..n.len])
+}
+
+/// Appends base^e mod n as `n.len` big-endian bytes, for a key `rsa_key_ok` accepts and a
+/// `base` of `n.len` bytes below `n`. Variable-time in `base` (public-key operations only);
+/// signing paths validating unverified output use `rsa_ct_pub_modpow_into` instead.
+pub fn rsa_modpow(base: [u8], e: [u8], n: [u8], mut out: std.bytes.Bytes) requires base.len == n.len {
+    rsa_contract(rsa_modulus_ok(n))
+    if rsa_exponent(e) is Option.Some(exp) {
+        rsa_modpow_exp(base, exp, n, mut out)
+    } else {
+        rsa_contract(false)
+    }
+}
+
+/// RSASSA-PKCS1-v1_5 verification (RFC 8017 §8.2.2) of `sig` over a message whose `hash` digest
+/// is `digest`. The expected encoding EM = 0x00 0x01 FF..FF 0x00 DigestInfo (§9.2) is built and
+/// compared whole; the decrypted block is never parsed, so no padding variant is accepted
+/// (Bleichenbacher 2006). Refused: a key `rsa_key_ok` refuses, a `sig` whose length is not
+/// `n.len`, and a `sig` not below `n`.
+pub fn rsa_pkcs1_verify(n: [u8], e: [u8], hash: HashAlg, digest: [u8], sig: [u8]) fails { BadSignature }
+    requires digest.len == hash.len() {
+    rsa_pkcs1_verify_min(n, e, RSA_MIN_E, hash, digest, sig)?
+}
+
+priv fn rsa_pkcs1_verify_min(n: [u8], e: [u8], min_e: u64, hash: HashAlg, digest: [u8], sig: [u8]) fails { BadSignature }
+    requires digest.len == hash.len() {
+    let em_buf: [u8; 1024] = [0; 1024]
+    rsa_vp1_into(n, e, min_e, sig, mut em_buf)?
+    // EMSA-PKCS1-v1_5-ENCODE (§9.2): T is the DigestInfo, and PS at least eight bytes of 0xff.
+    let info: [u8; 19] = rsa_digest_info(hash)
+    let t_len: u64 = info.len + digest.len
+    if n.len < t_len + 11 { fail BadSignature {} }
+    let t_at: u64 = n.len - t_len
+    let want: [u8; 1024] = [0xff; 1024]
+    want[0] = 0x00
+    want[1] = 0x01
+    want[t_at - 1] = 0x00
+    for i in 0..info.len { want[t_at + i] = info[i] }
+    for i in 0..digest.len { want[t_at + info.len + i] = digest[i] }
+    if !std.crypto.ct_eq_fixed(em_buf[0..n.len], want[0..n.len]) { fail BadSignature {} }
+}
+
+/// RSASSA-PSS verification (RFC 8017 §8.1.2, §9.1.2) with MGF1 over `hash` and a salt as long
+/// as the digest, the only parameters TLS 1.3 allows (RFC 8446 §4.2.3). Refused as
+/// `rsa_pkcs1_verify` refuses, and for a wrong trailer 0xbc, nonzero leftmost bits, a padding
+/// string that is not zeros then 0x01, or a hash that does not match.
+pub fn rsa_pss_verify(n: [u8], e: [u8], hash: HashAlg, digest: [u8], sig: [u8]) fails { BadSignature }
+    requires digest.len == hash.len() {
+    rsa_pss_verify_min(n, e, RSA_MIN_E, hash, digest, sig)?
+}
+
+priv fn rsa_pss_verify_min(n: [u8], e: [u8], min_e: u64, hash: HashAlg, digest: [u8], sig: [u8]) fails { BadSignature }
+    requires digest.len == hash.len() {
+    let rep: [u8; 1024] = [0; 1024]
+    rsa_vp1_into(n, e, min_e, sig, mut rep)?
+    // EM = I2OSP(m, emLen) for emBits = modBits - 1 (§8.1.2 step 2c).
+    let em_bits: u64 = rsa_bits(n) - 1
+    let em_len: u64 = (em_bits + 7) / 8
+    let m: [u8] = rep[0..n.len]
+    if em_len < n.len && m[0] != 0 { fail BadSignature {} }
+    let em: [u8] = m[n.len - em_len..n.len]
+    let h_len: u64 = hash.len()
+    if em_len < 2 * h_len + 2 || em[em_len - 1] != 0xbc { fail BadSignature {} }
+    let db_len: u64 = em_len - h_len - 1
+    let h: [u8] = em[db_len..db_len + h_len]
+    let low: u8 = 0xff >> (8 * em_len - em_bits).to_u8()
+    if em[0] & ~low != 0 { fail BadSignature {} }
+    // 7 to 9: DB = maskedDB xor MGF1(H, db_len) in hash-sized chunks (§B.2.1).
+    let db: [u8; 1024] = [0; 1024]
+    let block: [u8; 64] = [0; 64]
+    // `h_len <= 64` (SHA-256/384/512); copy `H` once and overwrite only the 4-byte counter.
+    let seed: [u8; 68] = [0; 68]
+    let _ = std.slice.copy_bytes(mut seed[0..h_len], h)
+    let ctr: u64 = 0
+    let off: u64 = 0
+    while off < db_len {
+        std.bytes.store_u32_be_slice(mut seed, h_len, (ctr & 0xffff_ffffu64).to_u32())
+        hash_into(hash, seed[0..h_len + 4], mut block[0..h_len])
+        let take: u64 = if db_len - off < h_len { db_len - off } else { h_len }
+        for j in 0..take { db[off + j] = em[off + j] ^ block[j] }
+        off += take
+        ctr += 1
+    }
+    db[0] = db[0] & low
+    let ps_len: u64 = db_len - h_len - 1
+    let ps: u8 = 0
+    for i in 0..ps_len { ps = ps | db[i] }
+    if ps != 0 || db[ps_len] != 0x01 { fail BadSignature {} }
+    // M' = 0x00*8 || mHash || salt (`8 + 2 * h_len <= 136`).
+    let m_prime: [u8; 136] = [0; 136]
+    let _ = std.slice.copy_bytes(mut m_prime[8..8 + h_len], digest)
+    let _ = std.slice.copy_bytes(mut m_prime[8 + h_len..8 + 2 * h_len], db[ps_len + 1..db_len])
+    hash_into(hash, m_prime[0..8 + 2 * h_len], mut block[0..h_len])
+    if !std.crypto.ct_eq_fixed(h, block[0..h_len]) { fail BadSignature {} }
+}
+
+/// Whether `n` is a modulus this package takes: no leading zero byte, odd, and
+/// `RSA_MIN_BITS..=RSA_MAX_BITS` bits. The length is bounded first, so no count can overflow.
+priv fn rsa_modulus_ok(n: [u8]) -> bool {
+    if n.len == 0 || n.len > (RSA_MAX_BITS + 7) / 8 || n[0] == 0 { return false }
+    let bits: u64 = rsa_bits(n)
+    n[n.len - 1] & 1 == 1 && bits >= RSA_MIN_BITS && bits <= RSA_MAX_BITS
+}
+
+/// `e` as a number when it is a public exponent at least `min_e`: no leading zero byte, odd,
+/// and `min_e` <= e < 2^`RSA_E_MAX_BITS`.
+priv fn rsa_exponent_min(e: [u8], min_e: u64) -> Option<u64> {
+    if e.len == 0 || e.len > (RSA_E_MAX_BITS + 7) / 8 || e[0] == 0 { return Option.None }
+    let v: u64 = be_uint(e, 0, e.len)
+    if v & 1 == 1 && v >= min_e && v >> RSA_E_MAX_BITS == 0 { Option.Some(v) } else { Option.None }
+}
+
+priv fn rsa_exponent(e: [u8]) -> Option<u64> { rsa_exponent_min(e, RSA_MIN_E) }
+
+/// The bit length of a big-endian magnitude that has no leading zero byte. Computes the leading
+/// zeros of `n[0]` branchlessly so SSE2-only `generic` builds without LZCNT never emit a
+/// zero-check branch around `bsr` on secret prime bytes when called across a shard boundary.
+@inline
+priv fn rsa_bits(n: [u8]) -> u64 requires n.len > 0 {
+    let b: u64 = n[0].to_u64()
+    let z4: u64 = std.crypto.ct_is_zero_u64(b & 0xf0u64)
+    let lz4: u64 = z4 << 2
+    let b4: u64 = std.crypto.ct_select_u64(z4, b, b >> 4)
+    let z2: u64 = std.crypto.ct_is_zero_u64(b4 & 0x0cu64)
+    let lz2: u64 = lz4 | (z2 << 1)
+    let b2: u64 = std.crypto.ct_select_u64(z2, b4, b4 >> 2)
+    let z1: u64 = std.crypto.ct_is_zero_u64(b2 & 0x02u64)
+    let lz1: u64 = lz2 | z1
+    let b1: u64 = std.crypto.ct_select_u64(z1, b2, b2 >> 1)
+    let lz: u64 = lz1.wrapping_add(std.crypto.ct_is_zero_u64(b1))
+    (8 * n.len).wrapping_sub(lz)
+}
+
+/// Whether a < b, for big-endian magnitudes of one length.
+priv fn rsa_below(a: [u8], b: [u8]) -> bool requires a.len == b.len {
+    for i in 0..a.len { if a[i] != b[i] { break a[i] < b[i] } } else { false }
+}
+
+/// Traps unless `held`: a caller broke `rsa_modpow`'s contract, a key `rsa_key_ok` accepts, and
+/// a power under any other key is never answered.
+priv fn rsa_contract(held: bool) requires held { () }
+
+/// RSAVP1 (RFC 8017 §5.2.2) behind the checks both schemes share: writes sig^e mod n into `em[0..n.len]` as
+/// `n.len` bytes, refusing a key `rsa_key_ok` refuses, a `sig` whose length is not `n.len`
+/// (§8.1.2 and §8.2.2, step 1) and a signature representative not below `n` (§5.2.2 step 1).
+priv fn rsa_vp1_into(n: [u8], e: [u8], min_e: u64, sig: [u8], mut em: [u8]) fails { BadSignature }
+    requires em.len >= RSA_MAX_BYTES {
+    if !rsa_modulus_ok(n) || sig.len != n.len { fail BadSignature {} }
+    let Option.Some(exp) = rsa_exponent_min(e, min_e) else { fail BadSignature {} }
+    if !rsa_below(sig, n) { fail BadSignature {} }
+    rsa_modpow_into(sig, exp, n, mut em)
+}
+
+/// The DER bytes of `DigestInfo` ahead of the digest (RFC 8017 §9.2 note 1): SEQUENCE {
+/// SEQUENCE { OID, NULL }, OCTET STRING }, with the NULL parameters present. They name the
+/// hash, so a digest of the right length under another hash is refused.
+priv const RSA_DIGEST_INFO_SHA256: [u8; 19] = [0x30, 0x31, 0x30, 0x0d, 0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x01, 0x05, 0x00, 0x04, 0x20]
+priv const RSA_DIGEST_INFO_SHA384: [u8; 19] = [0x30, 0x41, 0x30, 0x0d, 0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x02, 0x05, 0x00, 0x04, 0x30]
+priv const RSA_DIGEST_INFO_SHA512: [u8; 19] = [0x30, 0x51, 0x30, 0x0d, 0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x03, 0x05, 0x00, 0x04, 0x40]
+
+priv fn rsa_digest_info(hash: HashAlg) -> [u8; 19] {
+    match hash {
+        HashAlg.Sha256 => RSA_DIGEST_INFO_SHA256
+        HashAlg.Sha384 => RSA_DIGEST_INFO_SHA384
+        HashAlg.Sha512 => RSA_DIGEST_INFO_SHA512
+    }
+}
+
+/// acc = x^exp in Montgomery form, for an `x` below n in that form: squares and multiplies from
+/// the bit under the top one of `exp` down. `w` is scratch for `mont_sqr_raw` and `mont_mul_raw` (`w.len > 2 * n.len`).
+priv fn rsa_mont_pow(mut acc: [u64], x: [u64], exp: u64, n: [u64], n0inv: u64, mut w: [u64])
+    requires exp > 0 && w.len > 2 * n.len {
+    let k: u64 = n.len
+    for i in 0..k { acc[i] = x[i] }
+    let top: u64 = 63 - exp.leading_zeros()
+    for i in 0..top {
+        mont_sqr_raw(mut w, acc, n, k, n0inv)
+        mont_reduce(mut acc, w[k..2 * k + 1], n, k)
+        if (exp >> (top - 1 - i)) & 1 == 1 {
+            mont_mul_raw(mut w[0..k + 1], acc, x, n, k, n0inv)
+            mont_reduce(mut acc, w[0..k + 1], n, k)
+        }
+    }
+}

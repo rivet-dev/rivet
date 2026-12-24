@@ -1,0 +1,12 @@
+/// `cbor`: pure-Blood RFC 8949 Concise Binary Object Representation (CBOR) encoder, bounded
+/// decoder, deterministic encoder/validator, flat-arena tape DOM (`Doc`), owned `Value` tree,
+/// and incremental chunked `StreamDecoder`. No capabilities, no FFI, no `unsafe`.
+Package {
+    name: "cbor"
+    src: "."
+    caps: []
+    batches: [
+        Batch { name: "cbor", include: ["pkg/cbor/*.blood"], exclude: ["pkg/cbor/*_tests.blood"] }
+        Batch { name: "tests", marks: [.Test, .Leaf], include: ["pkg/cbor/*_tests.blood"] }
+    ]
+}

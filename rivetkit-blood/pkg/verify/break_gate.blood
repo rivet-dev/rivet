@@ -1,0 +1,192 @@
+/// Fail-first mutation checks ("a check you have never seen fail proves nothing").
+///
+/// Every verification spec should be run at least once against a deliberately broken mutant of
+/// its model or code under test: a mutant that leaves the spec `Proved`, `Bounded`, `Sampled` or
+/// `Unknown` survived, exposing a vacuous or incomplete invariant.
+namespace verify
+
+/// Which non-violated verdict a surviving mutant escaped with, worst last: proved, bounded,
+/// sampled, unknown. `Violated` cannot be represented here.
+@derive(std.Eq, std.Ord, Copy)
+pub enum SurvivedKind { Proved, Bounded, Sampled, Unknown }
+
+priv fn survived_kind_name(k: SurvivedKind) -> str {
+    match k {
+        SurvivedKind.Proved => "proved",
+        SurvivedKind.Bounded => "bounded",
+        SurvivedKind.Sampled => "sampled",
+        SurvivedKind.Unknown => "unknown",
+    }
+}
+
+impl std.Show for SurvivedKind {
+    fn show(k: SurvivedKind, mut out: str) {
+        out.push(survived_kind_name(k))
+    }
+}
+
+/// Optional filters pinning which `FailureId` `op` and/or typed `FailureKind` a mutant must trip.
+/// Pass `.{}` to accept any `Proof.Violated`, or trailing labeled args such as
+/// `op: .Some("state"), kind: .Some(.Deadlock)`.
+pub struct BreakOptions {
+    pub op: Option<str> = .None,
+    pub kind: Option<FailureKind> = .None,
+}
+
+/// What one fail-first mutation check decided: `Caught` with the `FailureId` and optional `bt1_`
+/// replay token when the mutant failed as required, `WrongFailure` when `breaks` caught a
+/// different failure than `options` asked for, or `Survived` when the spec did not violate at all.
+pub enum BreakVerdict {
+    Caught { mutant: str, id: FailureId, token: Option<str>, detail: str },
+    WrongFailure { mutant: str, id: FailureId, token: Option<str>, why: str },
+    Survived { mutant: str, kind: SurvivedKind, why: str },
+}
+
+/// Checks that `mutant` breaks the specification (`Proof.Violated`), optionally pinning `options.op`
+/// and/or typed `options.kind` so a mutant cannot pass by tripping an unrelated bug. Any other
+/// verdict — `Proved`, `Bounded`, `Sampled`, or `Unknown` — counts as `Survived`.
+pub fn breaks<A>(mutant: str, proof: Proof<A>, options: BreakOptions) -> BreakVerdict {
+    // Public API borrows `mutant` and `proof`; `BreakVerdict` owns its label/id/detail.
+    let owned_mutant: str = mutant.clone()
+    match proof {
+        Proof.Violated { id, witness, detail, .. } => {
+            let op_ok: bool = match options.op {
+                .None => true,
+                .Some(wo) => id.op == wo,
+            }
+            let kind_ok: bool = match options.kind {
+                .None => true,
+                .Some(wk) => id.kind == wk,
+            }
+            let token: Option<str> = witness_token(witness)
+            if op_ok && kind_ok {
+                BreakVerdict.Caught {
+                    mutant: owned_mutant,
+                    id: id.clone(),
+                    token,
+                    detail: detail.clone(),
+                }
+            } else {
+                let got_k: str = id.kind.text()
+                let want_o: str = match options.op {
+                    .None => "*",
+                    .Some(wo) => wo,
+                }
+                let want_k: str = match options.kind {
+                    .None => "*",
+                    .Some(wk) => wk.text(),
+                }
+                let why: str = "${owned_mutant} tripped ${id.op} ${got_k}, expected ${want_o} ${want_k}"
+                BreakVerdict.WrongFailure { mutant: owned_mutant, id: id.clone(), token, why }
+            }
+        },
+        Proof.Proved { stats } => {
+            let summary: str = match stats {
+                ProofStats.Graph { states, edges, .. } => "${states} states, ${edges} edges",
+                ProofStats.Linear { calls, configs, keys } => "${calls} calls, ${configs} configs, ${keys} keys",
+            }
+            BreakVerdict.Survived {
+                mutant: owned_mutant,
+                kind: SurvivedKind.Proved,
+                why: "${mutant} survived (proved ${summary}): a check you have never seen fail proves nothing",
+            }
+        },
+        Proof.Bounded { states, reason, .. } => BreakVerdict.Survived {
+            mutant: owned_mutant,
+            kind: SurvivedKind.Bounded,
+            why: "${mutant} survived (bounded at ${states} states: ${stop_name(reason)}): a check you have never seen fail proves nothing",
+        },
+        Proof.Sampled { accepted, rejected, .. } => BreakVerdict.Survived {
+            mutant: owned_mutant,
+            kind: SurvivedKind.Sampled,
+            why: "${mutant} survived (${accepted} accepted, ${rejected} rejected): a check you have never seen fail proves nothing",
+        },
+        Proof.Unknown { reason, detail } => BreakVerdict.Survived {
+            mutant: owned_mutant,
+            kind: SurvivedKind.Unknown,
+            why: "${mutant} undecided (${unknown_reason_name(reason)}: ${detail}): a check you have never seen fail proves nothing",
+        },
+    }
+}
+
+/// Folds a batch of fail-first checks: `Ok(count)` only when at least one mutant was checked and
+/// every single one was `Caught`; `Err(why)` on an empty list or at the first surviving or
+/// wrong-failure mutant.
+pub fn all_break(checks: Vec<BreakVerdict>) -> Result<u64, str> {
+    if checks.len() == 0u64 {
+        return .Err("no mutants checked: a check you have never seen fail proves nothing")
+    }
+    for i in 0u64..checks.len() {
+        match checks[i] {
+            BreakVerdict.Caught { .. } => (),
+            // Public API borrows `checks`; returned `Err` owns its message.
+            BreakVerdict.WrongFailure { why, .. } | BreakVerdict.Survived { why, .. } => return .Err(why.clone()),
+        }
+    }
+    Result.Ok(checks.len())
+}
+
+/// `s` as one copy-pasteable shell word (matching `blood.runner.sim_shell_arg`): unchanged when
+/// every byte is a plain token byte, else single-quoted via `std.os.shell_quote`.
+priv fn replay_shell_arg(s: str) -> str {
+    if s.len() == 0u64 { return "''" }
+    let sb: [u8] = s
+    for i in 0u64..sb.len() {
+        let b: u8 = sb[i]
+        let plain: bool = (b >= 48u8 && b <= 57u8) || (b >= 65u8 && b <= 90u8)
+            || (b >= 97u8 && b <= 122u8) || b == 95u8 || b == 46u8 || b == 45u8 || b == 47u8 || b == 58u8
+        if !plain { return std.os.shell_quote(s) }
+    }
+    s.clone()
+}
+
+/// Formats an already-decoded, non-empty-suite `bt1_` `token` as `${prefix}replay token: <word>\n`.
+priv fn format_valid_replay_line(prefix: str, token: str) -> str {
+    "${prefix}replay token: ${replay_shell_arg(token)}\n"
+}
+
+/// Formats `token` as `${prefix}replay token: <word>\n` when it decodes as a `bt1_` witness with
+/// a non-empty suite, or `Option.None` when empty, empty-suite, or malformed.
+///
+/// `pkg/verify` drivers execute on in-process `std.Tape` values under caller-chosen suite names,
+/// whereas `blood test --replay` requires a runner-emitted token whose suite matches an exact
+/// seeded test root (`<namespace>.<test title>`, or `<test title>` at top level) with draws read
+/// from the runner's own tape. Emit the token (shell-quoted via `std.os.shell_quote` when needed)
+/// instead of a CLI command that the test planner would reject.
+priv fn replay_token_line(prefix: str, token: str) -> Option<str> {
+    if token.len() == 0u64 { return Option.None }
+    let decoded: Option<std.tape.Replay> = try std.tape.decode_token(token)
+    match decoded {
+        .Some(rp) => if rp.suite.len() == 0u64 {
+            Option.None
+        } else {
+            Option.Some(format_valid_replay_line(prefix, token))
+        },
+        .None => Option.None,
+    }
+}
+
+/// Appends a `replay token:` line when `token` is a valid, non-empty-suite `bt1_` token.
+priv fn with_replay_line(move line: str, token: Option<str>) -> str {
+    match token {
+        .Some(tok) => match replay_token_line("  ", tok) {
+            .Some(rline) => "${line}${rline}",
+            .None => line,
+        },
+        .None => line,
+    }
+}
+
+/// One human-readable line (plus a `replay token:` line when a valid, non-empty-suite `bt1_` token
+/// is present; never prints `blood test --replay`).
+pub fn BreakVerdict.render(v: BreakVerdict) -> str {
+    match v {
+        BreakVerdict.Caught { mutant, id, token, detail } => {
+            with_replay_line("CAUGHT ${mutant} -> ${id.text()}: ${detail}\n", token)
+        },
+        BreakVerdict.WrongFailure { why, token, .. } => {
+            with_replay_line("WRONG_FAILURE ${why}\n", token)
+        },
+        BreakVerdict.Survived { why, .. } => "SURVIVED ${why}\n",
+    }
+}

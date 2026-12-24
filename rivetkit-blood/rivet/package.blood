@@ -1,0 +1,21 @@
+/// Rivet Actors for Blood. `native/` is the only part that talks to the C interface.
+Package {
+    name: "rivet"
+    deps: [
+        Dep { name: "cbor" }
+        Dep { name: "http", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "tls", caps: [.Fs] }
+        Dep { name: "tls.io", caps: [.Fs, .Net] }
+    ]
+    ffi: Ffi {
+        symbols: ["rivet_blood_*"]
+        common: Link {
+            c_sources: ["native/host.c"]
+            // The README copies the archive cargo builds (`-p rivetkit-ffi`) into `lib`. It becomes part
+            // of every program, so a program runs from any folder. A shared library there would win over
+            // the archive, and would only be found from some folders.
+            libs: ["rivetkit_ffi", "pthread", "m"]
+            lib_dirs: ["lib"]
+        }
+    }
+}

@@ -1,0 +1,175 @@
+/// The bytes under a WebSocket: a plain TCP socket, or TLS on top of one for `https://` endpoints.
+/// Nothing here waits. The one task that owns the socket asks again when it is ready.
+namespace rivet
+
+priv enum Transport {
+    Plain { socket: std.os.Fd }
+    /// TLS that is still being agreed on.
+    Agreeing { handshake: tls.io.Handshake }
+    Secure { stream: tls.io.Stream }
+    /// Already closed, after a failed handshake.
+    Gone
+}
+
+/// What a read found.
+priv enum Arrival { Bytes, Nothing, End }
+
+/// Fails if the connection was refused.
+priv fn finish_connect(transport: Transport) needs { std.sys.Net } fails { Broken } {
+    if transport is .Plain { socket } { std.sys.Net.connect_finish(socket) catch { error => fail broken("$error") } }
+}
+
+/// Puts TLS on top of a connected socket.
+priv fn add_tls(mut transport: Transport, settings: tls.ClientConfig, seed: [u8; 32]) needs { std.sys.Clock } {
+    let current = move transport
+    transport = match move current {
+        .Plain { socket } => .Agreeing { handshake: tls.io.Handshake.client_manual(settings, move socket, seed, std.sys.Clock.wall()) },
+        other => move other,
+    }
+}
+
+/// The certificate has to be valid for `host` and come from an authority the system trusts.
+priv fn tls_settings(host: str) -> tls.ClientConfig needs { std.sys.TlsRoots } fails { Error } {
+    let server_name = tls.ServerName.parse(host) catch { _ => fail Error.new("client", "invalid_endpoint", "$host is not a host name") }
+    let roots = tls.TrustStore.system() catch { error => fail Error.new("client", "tls_failed", "cannot read the system's certificates: $error") }
+    tls.ClientConfig { server_name, roots, alpn: ["http/1.1"] }
+}
+
+/// Goes on with the TLS handshake. Returns whether the transport can carry data.
+priv fn agree(mut transport: Transport) -> bool needs { std.sys.Net } fails { tls.Error } {
+    let current = move transport
+    match move current {
+        .Agreeing { handshake } => {
+            let advanced = try handshake.advance()
+            match move advanced {
+                .Ok(.Waiting { hs }) => {
+                    transport = .Agreeing { handshake: move hs }
+                    false
+                },
+                .Ok(.Open { stream }) => {
+                    transport = .Secure { stream: move stream }
+                    true
+                },
+                .Err(error) => {
+                    transport = .Gone
+                    fail error
+                },
+            }
+        },
+        other => {
+            transport = move other
+            true
+        },
+    }
+}
+
+/// Appends what the socket has now to `bytes`.
+priv fn read_transport(mut transport: Transport, mut bytes: std.bytes.Bytes) -> Arrival needs { std.sys.Net } fails { Broken } {
+    let current = move transport
+    match move current {
+        .Plain { socket } => {
+            let result = try std.sys.Net.recv_upto(socket, mut bytes, READ_SIZE)
+            transport = .Plain { socket: move socket }
+            match result {
+                .Ok(count) => if count == 0 { .End } else { .Bytes },
+                .Err(error) => if try_again(error) { .Nothing } else { fail broken("$error") },
+            }
+        },
+        .Secure { stream } => {
+            let (stream, flow) = stream.read(mut bytes)
+            transport = .Secure { stream: move stream }
+            match flow {
+                .Moved { .. } => .Bytes,
+                .Blocked => .Nothing,
+                .Ended => .End,
+                .Failed { error } => fail broken("$error"),
+            }
+        },
+        other => {
+            transport = move other
+            .Nothing
+        },
+    }
+}
+
+/// Returns how many bytes were taken. 0 means that the socket is full.
+priv fn write_transport(mut transport: Transport, bytes: [u8]) -> u64 needs { std.sys.Net } fails { Broken } {
+    let current = move transport
+    match move current {
+        .Plain { socket } => {
+            let result = try std.sys.Net.send_vectored2(socket, bytes, b"")
+            transport = .Plain { socket: move socket }
+            match result {
+                .Ok(count) => count,
+                .Err(error) => if try_again(error) { 0 } else { fail broken("$error") },
+            }
+        },
+        .Secure { stream } => {
+            let (stream, flow) = stream.write(bytes)
+            transport = .Secure { stream: move stream }
+            match flow {
+                .Moved { n } => n,
+                .Failed { error } => fail broken("$error"),
+                _ => 0,
+            }
+        },
+        other => {
+            transport = move other
+            0
+        },
+    }
+}
+
+/// TLS keeps encrypted bytes that the socket did not take. This tries them again.
+priv fn flush_transport(mut transport: Transport) needs { std.sys.Net } fails { Broken } {
+    if !(transport is .Secure { .. }) { return }
+    let current = move transport
+    match move current {
+        .Secure { stream } => {
+            let flushed = stream.flush()
+            transport = .Secure { stream: move stream }
+            if flushed is .Failed { error } { fail broken("$error") }
+        },
+        other => transport = move other,
+    }
+}
+
+/// Whether bytes wait inside the transport for a writable socket.
+priv fn is_writing(transport: Transport) -> bool {
+    match transport {
+        .Agreeing { handshake } => handshake.wants_write(),
+        .Secure { stream } => stream.wants_write(),
+        _ => false,
+    }
+}
+
+/// Changes what the poller watches the socket for.
+priv fn watch_transport(mut poll: std.sys.Poller, transport: Transport, interest: std.sys.Interest) needs { std.sys.Poll } fails { Broken } {
+    let changed = match transport {
+        .Plain { socket } => try std.sys.Poll.modify_fd(mut poll, socket.borrow(), SOCKET, interest),
+        .Agreeing { handshake } => try std.sys.Poll.modify_fd(mut poll, handshake.borrow_fd(), SOCKET, interest),
+        .Secure { stream } => try std.sys.Poll.modify_fd(mut poll, stream.borrow_fd(), SOCKET, interest),
+        .Gone => Result<(), std.sys.IoError>.Ok(()),
+    }
+    if changed is .Err(error) { fail broken("$error") }
+}
+
+priv fn unwatch_transport(mut poll: std.sys.Poller, transport: Transport) needs { std.sys.Poll } {
+    let _ = match transport {
+        .Plain { socket } => try std.sys.Poll.deregister_fd(mut poll, socket.borrow()),
+        .Agreeing { handshake } => try std.sys.Poll.deregister_fd(mut poll, handshake.borrow_fd()),
+        .Secure { stream } => try std.sys.Poll.deregister_fd(mut poll, stream.borrow_fd()),
+        // The system forgets a socket when it is closed.
+        .Gone => Result<(), std.sys.IoError>.Ok(()),
+    }
+}
+
+priv fn close_transport(move transport: Transport) needs { std.sys.Net } {
+    match move transport {
+        .Plain { socket } => { let _ = try std.sys.Net.close(move socket) },
+        .Agreeing { handshake } => handshake.close(),
+        // The WebSocket said goodbye already, so TLS only has to say that nothing was cut off.
+        .Secure { stream } => if stream.shutdown_write() is .Pending { closing } { closing.close() },
+        .Gone => {},
+    }
+}

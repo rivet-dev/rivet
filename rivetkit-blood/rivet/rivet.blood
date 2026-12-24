@@ -1,0 +1,220 @@
+/// Rivet Actors in Blood.
+///
+/// An actor is a service with `@derive(rivet.Actor)`. Its ops are the actions and their `fails` rows
+/// are the errors. A layer implements it over the services in [[Services]].
+/// A program provides that layer with the generated `Host` layer of each actor and calls `serve`.
+namespace rivet
+
+/// A structured error. The caller receives `group` and `code`, and the `message` of a
+/// [[Error.user]] error; Rivet keeps the messages of internal errors in the actor's own log.
+pub struct Error {
+    pub group: str
+    pub code: str
+    pub message: str
+    /// Details for the caller, as JSON text. Empty when there are none.
+    pub metadata: str = ""
+}
+
+pub fn Error.new(group: str, code: str, message: str) -> Error {
+    Error { group: group.clone(), code: code.clone(), message: message.clone() }
+}
+
+/// The error with details for the caller, as JSON text: `{"left":0}`. Like the message, they only reach
+/// the caller of a [[Error.user]] error.
+pub fn Error.with_metadata(move error: Error, json: str) -> Error {
+    error.metadata = json.clone()
+    error
+}
+
+/// A failure the caller is meant to read. Its group is `user`.
+pub fn Error.user(code: str, message: str) -> Error { Error.new("user", code, message) }
+
+/// A declared failure as the caller reads it: the code is the type's name, the message its `Show`. Its
+/// `fields`, each a name and its JSON, become the metadata.
+pub fn Error.from_failure<T: std.Show>(code: str, fields: Vec<(str, str)>, failure: T) -> Error {
+    let message: str = ""
+    std.Show.show(failure, mut message)
+    let error = Error.user(code, message)
+    if fields.is_empty() { return error }
+    let out = std.bytes.Bytes.new()
+    for i in 0..fields.len() {
+        out.push_str(if i == 0 { "{" } else { "," })
+        std.json.push_str(mut out, fields[i].0)
+        out.push_str(":")
+        out.push_str(fields[i].1)
+    }
+    out.push_str("}")
+    error.metadata = out.to_str() ?? ""
+    error
+}
+
+impl Show for Error {
+    fn show(error: Self, mut out: str) {
+        out.push("${error.group}.${error.code}: ${error.message}")
+    }
+}
+
+/// Settings of one actor type. `migrations` run in order each time an actor starts, so write them to be
+/// repeatable (`CREATE TABLE IF NOT EXISTS`). An action that runs longer than `action_timeout_ms`
+/// fails for its caller.
+///
+/// A setting that says "Usually" is 0 until it is set, which leaves it to Rivet.
+pub struct Config {
+    /// Each one can hold several statements.
+    pub migrations: Vec<Query> = []
+    pub sleep_after_ms: u64 = 30_000
+    pub action_timeout_ms: u64 = 60_000
+    /// Runs the actor's actions one after another, in the order they arrived. Without it several run at
+    /// once, and only a transaction keeps two SQL statements together. An action that calls its own
+    /// actor then waits for itself until the timeout.
+    pub one_at_a_time: bool = false
+
+    /// Keeps the actor awake until it is destroyed.
+    pub no_sleep: bool = false
+    /// How long `on_sleep`, `on_destroy` and running calls get to end when the actor stops. Usually 15 seconds.
+    pub sleep_grace_ms: u64 = 0
+
+    /// For `@rivet.on_create()`. Usually 5 seconds.
+    pub create_timeout_ms: u64 = 0
+    /// For `@rivet.on_wake()`. Usually 30 seconds.
+    pub wake_timeout_ms: u64 = 0
+    /// For `@rivet.on_before_connect()`. Usually 5 seconds.
+    pub before_connect_timeout_ms: u64 = 0
+    /// For `@rivet.on_connect()`. Usually 5 seconds.
+    pub connect_timeout_ms: u64 = 0
+    /// For `@rivet.on_request()`. Usually 60 seconds.
+    pub request_timeout_ms: u64 = 0
+
+    /// How often Rivet checks that a client is still there. Usually every 5 seconds.
+    pub liveness_interval_ms: u64 = 0
+    /// How long the client may take to answer that. Usually 2.5 seconds.
+    pub liveness_timeout_ms: u64 = 0
+
+    /// The largest message from a client. Usually 65536.
+    pub max_incoming_bytes: u64 = 0
+    /// The largest message to a client. Usually 1048576.
+    pub max_outgoing_bytes: u64 = 0
+    /// How many messages of one plain WebSocket wait for the actor. Usually 1024.
+    pub socket_inbox: u64 = 0
+    /// How many calls can be planned at once. Usually 1000.
+    pub max_schedules: u64 = 0
+
+    /// What the inspector shows for this actor type: an emoji, or the name of an icon.
+    pub icon: str = ""
+}
+
+/// One call to an action. `scheduled` is true when the actor's own schedule made it.
+pub struct Call {
+    pub actor: str
+    pub action: str
+    pub scheduled: bool
+    priv args: Vec<str>
+}
+
+/// Decodes the call's argument, or fails with `user.invalid_input`.
+pub fn Call.input<T: std.Json>(call: Call) -> T fails { Error } { call.argument(0)? }
+
+/// Decodes argument number `at`. One that is missing reads as `null`.
+pub fn Call.argument<T: std.Json>(call: Call, at: u64) -> T fails { Error } {
+    let json = if at < call.args.len() { call.args[at].clone() } else { "null" }
+    decode_from_any<T>(json) catch {
+        std.json.Bad { field, expected, .. } => {
+            if at > 0 && at >= call.args.len() {
+                fail bad_arguments("${call.action}: argument ${at + 1} is missing: expected $expected")
+            }
+            let place = if field is .Some(name) { "argument ${at + 1}, field `$name`" } else { "argument ${at + 1}" }
+            fail bad_arguments("${call.action}: $place: expected $expected")
+        },
+    }
+}
+
+/// Refuses a call with more arguments than the action takes.
+pub fn Call.takes(call: Call, count: u64) fails { Error } {
+    let given = call.args.len()
+    // A `null` at the end says nothing. TypeScript has one more form for it.
+    while given > count && plain_json(call.args[given - 1]) == "null" { given -= 1 }
+    let noun = if count == 1 { "argument" } else { "arguments" }
+    if given > count { fail bad_arguments("${call.action}: takes $count $noun, but got $given") }
+}
+
+/// In the group `user`, because Rivet hides the message of every other error from the caller. Its other
+/// SDKs use the group `actor` here, and their callers cannot read what was wrong.
+priv fn bad_arguments(problem: str) -> Error { Error.user("invalid_input", problem) }
+
+/// A call as it arrives from outside: wire names and JSON.
+pub fn Call.new(actor: str, action: str, json: str) -> Call {
+    Call { actor: actor.clone(), action: action.clone(), scheduled: false, args: [json.clone()] }
+}
+
+/// The same with several arguments, each as JSON.
+pub fn Call.with_args(actor: str, action: str, args: Vec<str>) -> Call {
+    Call { actor: actor.clone(), action: action.clone(), scheduled: false, args: args.clone() }
+}
+
+/// A call as the actor's own schedule makes it.
+pub fn Call.from_schedule(actor: str, action: str, json: str) -> Call {
+    Call { actor: actor.clone(), action: action.clone(), scheduled: true, args: [json.clone()] }
+}
+
+/// A lifecycle event as `serve` delivers it: `hook` is Rivet's name for it, such as `onConnect`.
+pub fn Call.from_hook(actor: str, hook: str, json: str) -> Call { Call.new(actor, hook, json) }
+
+/// The answer for a name the actor does not know.
+pub fn Call.unknown_action(call: Call) -> Error {
+    Error.new("actor", "action_not_found", "${call.actor} has no action named ${call.action}")
+}
+
+/// What an action returns to its caller.
+pub struct Reply { priv json: str }
+
+pub fn Reply.json<T: std.Json>(value: T) -> Reply { Reply { json: std.json.encode(value) } }
+
+pub fn Reply.none() -> Reply { Reply { json: "null" } }
+
+/// The JSON a caller would receive.
+pub fn Reply.text(reply: Reply) -> str { reply.json.clone() }
+
+/// One actor type the program hosts, and the lifecycle events it wants.
+pub struct Hosted {
+    pub name: str
+    pub config: Config
+    pub hooks: Vec<str>
+}
+
+/// `below` plus one more actor.
+pub fn Hosted.add(
+    move below: Vec<Hosted>, name: str, config: Config, hooks: Vec<str>,
+) -> Vec<Hosted> {
+    below.push(Hosted { name: name.clone(), config: config.clone(), hooks: hooks.clone() })
+    below
+}
+
+/// The actors of a program: one generated `Host` layer per actor, on top of `App.Empty`.
+pub shareable service App {
+    fn actors() -> Vec<Hosted>;
+    fn handle(call: Call) -> Reply fails { Error };
+    fn hook(call: Call) fails { Error };
+    fn request(name: str, request: Request) -> Response fails { Error };
+    fn socket(name: str, event: SocketEvent) fails { Error };
+}
+
+/// A program with no actors yet. `Live` includes it.
+pub layer App.Empty: App {
+    fn actors() -> Vec<Hosted> { [] }
+    fn handle(call: Call) -> Reply fails { Error } { fail no_actor(call.actor) }
+    fn hook(call: Call) fails { Error } {}
+    fn request(name: str, request: Request) -> Response fails { Error } { fail no_actor(name) }
+    fn socket(name: str, event: SocketEvent) fails { Error } {}
+}
+
+priv fn no_actor(name: str) -> Error {
+    Error.new("actor", "not_found", "this program has no actor named $name")
+}
+
+/// The current time in milliseconds since the Unix epoch.
+pub fn now_ms() -> i64 needs { std.sys.Clock } { std.sys.Clock.wall().ns / 1_000_000 }
+
+/// Every service an actor can use.
+pub bundle Services = {
+    Sql, Events, Connections, Schedule, Actors, Context, Sockets, std.sys.Clock,
+}

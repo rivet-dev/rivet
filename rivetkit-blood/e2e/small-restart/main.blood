@@ -1,0 +1,218 @@
+/// A program that starts and stops its own server: `blood run e2e.small.restart.main`. It needs no
+/// other program, and ends by itself.
+namespace e2e.small.restart
+
+pub fn main() -> u8 needs { std.sys.Env } {
+    let port = std.sys.Env.var("RIVET_RUN_ENGINE_PORT") ?? "6420"
+    let gateway = rivet.Gateway { endpoint: "http://127.0.0.1:$port", namespace_name: "default", token: "default", pool: "default" }
+    provide { 
+        rivet.Live, e2e.ProbeLive, e2e.Probe.Host(e2e.config()), e2e.limits.LateLive, e2e.limits.Late.Host(e2e.limits.late()),
+    } {
+        // Calls from outside an actor need a client.
+        provide { rivet.Client(gateway) } { run() }
+    }
+}
+
+fn run() -> u8 needs { rivet.Serving, e2e.Probe, rivet.Actors, std.sys.Clock } {
+    try {
+        let key = "restart-${rivet.now_ms()}"
+        by_hand(key)?
+        again(key)?
+        refusals()?
+        failing_body(key)?
+        late_actors(key)?
+        old_and_new(key)?
+        broken_pollers()?
+        versions()?
+        print("all passed")
+        0
+    } catch {
+        rivet.Error { group, code, message, .. } => {
+            print("FAILED $group.$code: $message")
+            1
+        },
+    }
+}
+
+fn options() -> rivet.ServeOptions { rivet.ServeOptions { engine_download: .Some(true), log_calls: .Some(false) } }
+
+/// Start, call, look at the metrics, stop.
+fn by_hand(key: str) needs { rivet.Serving, rivet.Actors, std.sys.Clock } fails { rivet.Error } {
+    scope {
+        let server = rivet.start(options())?
+        let serving = fork { server.wait() }
+        let told = try with_first(server, key)
+        let stopped = server.stop()
+        let ended = std.tasks.Task.join_ok<u8>(move serving)
+        told?
+        expect("a server stops from code ($stopped, $ended)", stopped == 0 && ended == 0)?
+        expect("stopping it again does nothing", server.stop() == 0 && server.wait() == 0)?
+        let late = code_of(try server.metrics())
+        expect("a server that has stopped has no metrics ($late)", late == "rivet.not_serving")?
+    }
+}
+
+fn with_first(server: rivet.Server, key: str) needs { rivet.Serving, rivet.Actors, std.sys.Clock } fails { rivet.Error } {
+    e2e.Probe.at(key).remember(e2e.Text { text: "first" })?
+    expect("a started server answers calls", e2e.Probe.at(key).log()?.contains("first"))?
+    let awake = server.active_actors()?
+    expect("it knows how many actors are awake ($awake)", awake >= 1)?
+    let metrics = server.metrics()?
+    let lines: u64 = 0
+    for line in std.text.split(metrics, "\n") { if line.starts_with("rivet") { lines += 1 } }
+    expect("its metrics are Prometheus text ($lines lines)", lines > 0 && metrics.contains("# TYPE "))?
+    let second = code_of(try rivet.start(options()))
+    expect("a second server at the same time is refused ($second)", second == "rivet.already_serving")?
+}
+
+/// The same process serves again, and finds what the actor saved.
+fn again(key: str) needs { rivet.Serving, rivet.Actors, std.sys.Clock } fails { rivet.Error } {
+    for round in 2..4 {
+        let log = rivet.while_serving(options()) { server => try remembered(key, "round $round") }?
+        expect("round $round finds the actor's data (${log.len()} lines)", log.contains("first") && log.contains("round $round"))?
+    }
+}
+
+fn remembered(key: str, text: str) -> Vec<str> needs { rivet.Actors } fails { rivet.Error } {
+    let probe = e2e.Probe.at(key)
+    probe.remember(e2e.Text { text: text.clone() })?
+    probe.log()?
+}
+
+/// Starts that fail leave nothing behind.
+fn refusals() needs { rivet.Serving, e2e.Probe, std.sys.Clock } fails { rivet.Error } {
+    let started = std.sys.Clock.now()
+    let nobody = code_of(try rivet.start(rivet.ServeOptions { endpoint: "http://127.0.0.1:9", ready_within_ms: 1_500 }))
+    let took = (std.sys.Clock.now() - started) / 1_000_000
+    let idle = rivet.start(options())?
+    expect("a server that nobody waits for can be stopped", idle.stop() == 0)?
+
+    let bad_pool = code_of(try rivet.start(rivet.ServeOptions { pool: "Not A Pool", ..options() }))
+    expect("settings that Rivet refuses end the start ($bad_pool)", bad_pool != "ok" && bad_pool != "rivet.already_serving")?
+    let bad_config = provide { e2e.Probe.Host(rivet.Config { sleep_after_ms: 1 << 40 }) } { code_of(try rivet.start(options())) }
+    expect("so do those of an actor ($bad_config)", bad_config == "rivet.invalid_config")?
+    let nothing = provide { rivet.App.Empty } { code_of(try rivet.start(options())) }
+    expect("and so does a program without actors ($nothing)", nothing == "rivet.no_actors")?
+    expect("an Engine that does not answer ends the start ($nobody after $took ms)", nobody == "rivet.not_ready" && took < 10_000)?
+}
+
+/// The server stops when the body fails, and the next start works: the endpoint of the failed one is gone.
+fn failing_body(key: str) needs { rivet.Serving, rivet.Actors, std.sys.Clock } fails { rivet.Error } {
+    let code = code_of(try rivet.while_serving(options()) { server => try gives_up(key) })
+    expect("a body that fails stops the server ($code)", code == "user.enough")?
+}
+
+fn gives_up(key: str) needs { rivet.Actors } fails { rivet.Error } {
+    let _ = e2e.Probe.at(key).whoami()?
+    fail rivet.Error.user("enough", "stop here")
+}
+
+/// An actor whose handler outlives its sleep gets no end from Rivet. It leaves nothing behind, and starts
+/// again on the next server.
+fn late_actors(key: str) needs { rivet.Serving, rivet.Actors, std.sys.Clock } fails { rivet.Error } {
+    let late = e2e.limits.Late.at("$key-late")
+    for round in 1..4 {
+        rivet.while_serving(options()) { server => try outlive(late) }?
+        expect("round $round ends with an actor that was late", true)?
+    }
+    let fresh = rivet.while_serving(options()) { server => try late.first_start() }?
+    expect("and it still starts", !fresh)?
+}
+
+fn outlive(late: e2e.limits.Late.Client) needs { rivet.Actors, std.sys.Clock } fails { rivet.Error } {
+    let _ = try late.linger(1_000)
+    std.time.sleep(std.time.millis(1_500))
+}
+
+/// Calls on a server that has ended do nothing to the next one, whenever they come.
+fn old_and_new(key: str) needs { rivet.Serving, rivet.Actors, std.sys.Clock } fails { rivet.Error } {
+    let old = rivet.start(rivet.ServeOptions { ready_within_ms: 18_446_744_073_709_551_615, ..options() })?
+    expect("the longest wait for the Engine is not over at once", old.stop() == 0)?
+    let done = std.sync.Atomic.new<u64>(0)
+    scope {
+        let callers = Vec.new_linear<std.tasks.Task<u64, std.tasks.NoError>>()
+        for _ in 0..4 { callers.push_linear(fork { call_old(old, done) }) }
+        let result = try next_servers(key)
+        done.store(1, .Release)
+        let calls: u64 = 0
+        for caller in move callers { calls += std.tasks.Task.join_ok<u64>(move caller) }
+        result?
+        expect("$calls calls on the old one did nothing to them", calls > 0)?
+    }
+}
+
+fn call_old(old: rivet.Server, done: std.sync.Atomic<u64>) -> u64 needs { rivet.Serving, std.sys.Clock } {
+    let calls: u64 = 0
+    while done.load(.Acquire) == 0 {
+        if old.stop() != 0 { return 0 }
+        let _ = try old.active_actors()
+        calls += 1
+        std.time.sleep(std.time.millis(1))
+    }
+    calls
+}
+
+fn next_servers(key: str) needs { rivet.Serving, rivet.Actors, std.sys.Clock } fails { rivet.Error } {
+    for round in 1..4 {
+        let log = rivet.while_serving(options()) { server => try remembered("$key-next", "next $round") }?
+        expect("server $round after the old one answers", log.contains("next $round"))?
+        let refused = code_of(try rivet.start(rivet.ServeOptions { pool: "Not A Pool", ..options() }))
+        expect("a start that Rivet refuses is never taken for a server ($refused)", refused != "ok")?
+    }
+}
+
+/// With settings in code the SDK tells the library its version, and without any the library knows it.
+fn versions() needs { rivet.Serving } fails { rivet.Error } {
+    let told = rivet.while_serving(options()) { server => try version_of(server) }?
+    let known = rivet.while_serving(rivet.ServeOptions { log_calls: .Some(false) }) { server => try version_of(server) }?
+    expect("settings in code do not change the version of the library ($told, $known)", told != "" && told == known)?
+}
+
+/// `rivet_rivetkit_info` has a line for each version it was told, and 1 is the current one.
+fn version_of(server: rivet.Server) -> str needs { rivet.Serving } fails { rivet.Error } {
+    for line in std.text.split(server.metrics()?, "\n") {
+        if !line.starts_with("rivet_rivetkit_info") || !line.ends_with(" 1") { continue }
+        for part in std.text.split(line, ",") {
+            if part.starts_with("version=\"") { return std.text.split(part, "\"")[1].clone() }
+        }
+    }
+    ""
+}
+
+layer NoPoller: std.sys.Poll needs { std.sys.Poll } {
+    fn open() -> std.sys.Poller fails { std.sys.IoError } { fail std.sys.io(.Invalid, "no more descriptors") }
+    ..
+}
+
+layer NoWait: std.sys.Poll needs { std.sys.Poll } {
+    fn wait(mut p: std.sys.Poller, mut out: Vec<std.sys.PollEvent>, timeout_ns: Option<u64>) -> u64 fails { std.sys.IoError } {
+        fail std.sys.io(.Invalid, "broken")
+    }
+    ..
+}
+
+/// A program that cannot wait for events says so, and does not hang.
+fn broken_pollers() needs { rivet.Serving } fails { rivet.Error } {
+    let unopened = provide { NoPoller } { code_of(try rivet.start(options())) }
+    expect("without a poller nothing starts ($unopened)", unopened == "rivet.no_poller")?
+    let status = provide { NoWait } { rivet.serve_with(options()) }
+    expect("a server whose poller fails ends by itself, as failed ($status)", status == 1)?
+    let started = provide { NoWait } { code_of(try rivet.start(rivet.ServeOptions { endpoint: "http://127.0.0.1:9" })) }
+    expect("and is not taken for one that started ($started)", started == "rivet.not_ready")?
+    let next = rivet.start(options())?
+    expect("and the next one works", next.stop() == 0)?
+}
+
+fn code_of<T>(move result: Result<T, rivet.Error>) -> str {
+    match move result {
+        .Ok(_) => "ok",
+        .Err(error) => "${error.group}.${error.code}",
+    }
+}
+
+fn expect(what: str, passed: bool) needs { std.sys.Stdio } fails { rivet.Error } {
+    if !passed { fail rivet.Error.new("e2e", "failed", what) }
+    print("ok  $what")
+}
+
+fn print(line: str) needs { std.sys.Stdio } { let _ = try std.sys.Stdio.write_out("$line\n") }

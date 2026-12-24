@@ -1,0 +1,918 @@
+namespace verify
+
+/// The thing under test, bound to the very same `Model`: it starts over at `reset`, applies one
+/// legal action, and reports the state it is in. Nothing of the model's transition logic is
+/// written twice: `Spec.try_conform` drives every reachable edge through `apply` and compares
+/// `observe` with the model's own next state, so code and model cannot drift apart.
+///
+/// `apply` produces no return value: suites that also verify per-step outputs store the latest
+/// output on the SUT and check it via `Spec.try_refine_out` / `Spec.refine_out`. Keep that output
+/// field out of `Sut.observe` and `Snapshot.save` identity and overwrite (or clear) it on every
+/// accepted `apply` so identical concrete realizations do not split by prior output and
+/// `check_out` cannot read a stale value.
+pub trait Sut<S, A> {
+    fn reset(mut sut: Self);
+    fn apply(mut sut: Self, a: A) fails { Refused };
+    fn observe(sut: Self) -> S from {};
+}
+
+/// The thing under test refused a step its model calls legal, or a conformance run could not
+/// replay one: the drift a suite reports.
+@derive(Copy)
+pub struct Refused {}
+
+/// Code under test that can stand still: `save` keeps where it is and `restore` puts it back, a copy
+/// of its state in memory or a handle to a sealed snapshot in a store.
+pub trait Snapshot<Snap> {
+    fn save(sut: Self) -> Snap from {};
+    fn restore(mut sut: Self, move snap: Snap);
+}
+
+/// Options for `Spec.conform` and `Spec.try_conform`.
+///
+/// - `name`: suite name stamped onto failure ids and verdict details. When empty, defaults to
+///   `"conform"` (call-site `file:line` derivation awaits `std.Site` / `@caller` in `std`).
+/// - `mode`: whether to stop at the first failure (`.FirstFailure`) or harvest every distinct
+///   failure id (`.HarvestAll`).
+pub struct ConformOptions {
+    pub name: str = "",
+    pub mode: SweepMode = SweepMode.FirstFailure,
+}
+
+/// Options for `Spec.refine`, `Spec.try_refine`, `Spec.refine_out`, and `Spec.try_refine_out`.
+///
+/// - `name`: suite name stamped onto failure ids and verdict details. When empty, defaults to
+///   `"refine"` (call-site `file:line` derivation awaits `std.Site` / `@caller` in `std`).
+/// - `max_stutter`: maximum accepted stuttering retries per legal edge where the projected state
+///   stays at the source state before progressing to the target state.
+/// - `mode`: whether to stop at the first failure (`.FirstFailure`) or harvest every distinct
+///   failure id (`.HarvestAll`).
+pub struct RefineOptions {
+    pub name: str = "",
+    pub max_stutter: u64 = 0u64,
+    pub mode: SweepMode = SweepMode.FirstFailure,
+}
+
+/// Why one step did not conform: refused a legal step, accepted an illegal step (`Model.step == None`),
+/// landed in a different state, or answered what the model does not expect.
+@derive(Copy)
+priv enum EdgeFault {
+    Refused,
+    Accepted,
+    Drift,
+    Output,
+}
+
+/// Max distinct concrete `(snap, obs)` realizations explored per abstract state before returning
+/// `Proof.Unknown` instead of claiming an exhaustive refinement proof.
+priv const MAX_CONCRETE_PER_STATE: u64 = 64u64;
+
+/// Which concrete-state cap stopped `refine_in`, if any.
+@derive(Copy)
+priv enum ConcreteCap {
+    None,
+    PerState,
+    Global,
+}
+
+/// The id one disagreeing step goes by: the action's name and how the code disagreed.
+priv fn edge_id<M: Named<A>, A>(name: str, m: M, a: A, bad: EdgeFault) -> FailureId {
+    let kind: FailureKind = match bad {
+        EdgeFault.Refused => FailureKind.ConformRefused,
+        EdgeFault.Accepted => FailureKind.ConformAccepted,
+        EdgeFault.Drift => FailureKind.ConformDrift,
+        EdgeFault.Output => FailureKind.ConformOutput,
+    }
+    FailureId.in_suite(name, Named.action_name(m, a), move kind)
+}
+
+/// Files one disagreeing step `a`, reached by `prefix` (with accepted stutter indices
+/// `prefix_stutters`): its id once, and when it is the first, the actions and stutter indices from
+/// the reset through it as the run's witness.
+priv fn file_fault<M: Named<A>, A: std.Clone>(name: str, m: M, move prefix: Vec<A>, move prefix_stutters: Vec<u64>, move a: A, bad: EdgeFault, mut ids: Vec<FailureId>, mut trace: Vec<A>, mut trace_stutters: Vec<u64>) {
+    let hit: FailureId = edge_id<M, A>(name, m, a, bad)
+    if ids.len() == 0u64 {
+        trace.append_move(move prefix)
+        trace.push(a)
+        trace_stutters.append_move(move prefix_stutters)
+    }
+    if !has_id(ids, hit) { ids.push(hit) }
+}
+
+/// Validates that every legal model edge from `g`'s states lands inside `g.seen` (via `csr_of`),
+/// returning `Proof.Unknown` before touching the SUT when a hole is found.
+priv fn closed_csr<M: Model<S, A>, S: std.Clone + std.Eq + std.Hash, A: std.Clone>(name: str, m: M, g: Space<S, A, Exact<M, S>>) -> Result<Csr<A>, Proof<A>> {
+    match (csr_of<M, Exact<M, S>, S, A, Exact<M, S>>(m, exact<M, S>(), g)) {
+        .Some(value) => .Ok(value),
+        .None => .Err(Proof.Unknown { reason: UnknownReason.IncompleteSpace, detail: "${name}: Model.init differs from the walk's roots or Model.step lands on a state the walk never recorded, so the edges out of it were not replayed and nothing is proved" }),
+    }
+}
+
+/// Why an exact conformance run cannot prove `g`, when it cannot: a walk that stopped early.
+/// Folded spaces are rejected at compile time by the `Exact<M, S>` mode parameter.
+priv fn uncovered<M, S, A>(name: str, g: Space<S, A, Exact<M, S>>) -> Option<Proof<A>> {
+    if !g.exhausted {
+        Option.Some { value: Proof.Unknown { reason: UnknownReason.IncompleteSpace, detail: "${name}: the walk stopped before every state was seen, so no edge was proved" } }
+    } else {
+        Option.None
+    }
+}
+
+/// The initial state the code's reset lands on, when the model starts there.
+priv fn home_of<M, S: std.Clone + std.Eq, A: std.Clone>(g: Space<S, A, Exact<M, S>>, here: S) -> Option<StateId> {
+    for i: u64 in 0..g.queue.len() {
+        let id: StateId = g.queue[i]
+        if g.arrivals.at(id) is Arrival.Root && std.Eq.eq(g.states.at(id), here) { break Option.Some { value: id } }
+    } else {
+        Option.None
+    }
+}
+
+/// A reset outside the model's initial states: a drift before the first step, with an empty trace.
+priv fn record_reset_id(name: str, mut ids: Vec<FailureId>) {
+    let hit: FailureId = FailureId.in_suite(name, "init", FailureKind.ConformReset)
+    if !has_id(ids, hit) { ids.push(hit) }
+}
+
+priv fn reset_drift<A>(name: str) -> Proof<A> {
+    Proof.Violated {
+        id: FailureId.in_suite(name, "init", FailureKind.ConformReset),
+        witness: Witness.Edge { steps: [] },
+        detail: "${name} and its code disagree on the initial state: the reset lands where the model never starts",
+        secondary: [],
+    }
+}
+
+/// Turns a non-empty `ids` list and its opening `trace` (plus accepted stutter indices) into
+/// `Proof.Violated`, failing closed as `Unknown` if the first id cannot be extracted.
+priv fn first_violated<A>(name: str, move ids: Vec<FailureId>, move trace: Vec<A>, move stutters: Vec<u64>, root_idx: Option<u64>) -> Proof<A> {
+    let rest: Vec<FailureId> = ids
+    // A run that met a disagreement must fail closed: a lost id can never turn into a proof.
+    let first: FailureId = try { rest.remove(0u64)? } catch {
+        std.NotFound {} => return Proof.Unknown { reason: UnknownReason.Internal, detail: "${name}: a conformance run filed a disagreement but lost its first id, so nothing is proved" },
+    }
+    let detail: str = "${name} and its code disagree on ${first.op}: ${first.kind.text()}"
+    let r_idx: Option<u64> = if first.kind == FailureKind.ConformReset { Option.None } else { root_idx }
+    Proof.Violated { detail, id: first, witness: Witness.Edge { steps: trace, stutters, root: r_idx }, secondary: rest }
+}
+
+/// A `Snapshot.restore` that failed to recover the saved SUT state. Retains any earlier witness
+/// and appends the distinct snapshot failure as secondary before stopping on the invalid snapshot.
+priv fn restore_violated<A>(name: str, move at_trace: Vec<A>, move at_stutters: Vec<u64>, move ids: Vec<FailureId>, move trace: Vec<A>, move stutters: Vec<u64>, root_idx: Option<u64>) -> Proof<A> {
+    let hit: FailureId = FailureId.in_suite(name, "snapshot", FailureKind.ConformRestore)
+    let rest: Vec<FailureId> = ids
+    if rest.len() == 0u64 {
+        return Proof.Violated {
+            id: hit,
+            witness: Witness.Edge { steps: at_trace, stutters: at_stutters, root: root_idx },
+            detail: "${name}: Snapshot.restore did not restore the saved SUT state",
+            secondary: [],
+        }
+    }
+    if !has_id(rest, hit) { rest.push(hit) }
+    first_violated<A>(name, move rest, move trace, move stutters, root_idx)
+}
+
+/// The verdict a conformance run ends on: the first disagreement, its witness and every other id
+/// it met; or every edge driven, a proof only when the model has the one initial state the reset
+/// reaches and concrete state exploration closed without hitting a cap.
+priv fn conform_verdict<M, S, A: std.Clone>(name: str, g: Space<S, A, Exact<M, S>>, move ids: Vec<FailureId>, move trace: Vec<A>, move stutters: Vec<u64>, root_idx: Option<u64>, states: u64, edges: u64, depth: u32, cap: ConcreteCap, max_concrete: u64) -> Proof<A> {
+    let roots: u64 = 0u64
+    for i: u64 in 0..g.queue.len() {
+        if g.arrivals.at(g.queue[i]) is Arrival.Root { roots = roots + 1u64 }
+    }
+    let rest: Vec<FailureId> = ids
+    if rest.len() > 0u64 {
+        first_violated<A>(name, move rest, move trace, move stutters, root_idx)
+    } else if roots > 1u64 {
+        Proof.Unknown { reason: UnknownReason.IncompleteSpace, detail: "${name}: the reset reaches one of ${roots} initial states, so the edges from the others were not replayed" }
+    } else if cap is ConcreteCap.PerState {
+        Proof.Unknown { reason: UnknownReason.BudgetExceeded, detail: "${name}: SUT reached more distinct concrete states than the per-state cap (${MAX_CONCRETE_PER_STATE}); refinement not proved" }
+    } else if cap is ConcreteCap.Global {
+        Proof.Unknown { reason: UnknownReason.BudgetExceeded, detail: "${name}: SUT reached more distinct concrete states than the total concrete-state cap (${max_concrete}); refinement not proved" }
+    } else {
+        Proof.Proved { stats: ProofStats.Graph { states: states, edges: edges, depth: depth, folded: 0, sccs: 0, fair: 0 } }
+    }
+}
+
+/// Whether the code takes `a`.
+priv fn applied<T: Sut<S, A>, S, A>(mut sut: T, a: A) -> bool {
+    try { Sut.apply(mut sut, a)?; true } catch { Refused { .. } => false }
+}
+
+/// Where a replayed edge stopped: `Reset` when a fresh reset lands outside the model's initial
+/// states, `OtherRoot` when it lands on a different legal initial state than `home` (incomplete
+/// coverage, not a violation), or `Step` at index `at` (`back.len()` being the edge's own action).
+@derive(Copy)
+priv enum ReplayMiss {
+    Reset,
+    OtherRoot,
+    Step { at: u64, bad: EdgeFault },
+}
+
+/// Reconstructs the shortest action sequence and post-state ids from `home` to `id` over the
+/// current model's `csr` BFS tree (never trusting `g.arrivals` from an earlier/swapped model).
+priv fn csr_prefix<A: std.Clone>(
+    home: StateId,
+    prev: buf<StateId>,
+    via_edge: buf<u64>,
+    csr: Csr<A>,
+    id: StateId,
+) -> (Vec<A>, Vec<StateId>) {
+    let back: Vec<A> = []
+    let back_states: Vec<StateId> = []
+    loop (cur: StateId = id) {
+        if cur.raw == home.raw { break () }
+        let ci: u64 = cur.raw.to_u64()
+        // Prefix owns each copied action while `csr.acts` stays borrowed.
+        back.push(csr.acts[via_edge.get(ci)].clone())
+        back_states.push(cur)
+        continue(prev.get(ci))
+    }
+    back.reverse()
+    back_states.reverse();
+    (back, back_states)
+}
+
+/// Resets `sut` and replays `back`, verifying the SUT starts at `home` and reaches each expected
+/// intermediate model state in `back_states` before a target action is evaluated.
+priv fn replay_prefix<M, T: Sut<S, A>, S: std.Clone + std.Eq, A: std.Clone>(
+    mut sut: T,
+    g: Space<S, A, Exact<M, S>>,
+    home: StateId,
+    back: Vec<A>,
+    back_states: Vec<StateId>,
+) -> Option<ReplayMiss> {
+    Sut.reset(mut sut)
+    let here: S = Sut.observe(sut)
+    if !std.Eq.eq(here, g.states.at(home)) {
+        if home_of<M, S, A>(g, here) is Option.Some { .. } {
+            return Option.Some { value: ReplayMiss.OtherRoot }
+        }
+        return Option.Some { value: ReplayMiss.Reset }
+    }
+    for k: u64 in 0..back.len() {
+        if !applied<T, S, A>(mut sut, back[k]) {
+            return Option.Some { value: ReplayMiss.Step { at: k, bad: EdgeFault.Refused } }
+        }
+        if !std.Eq.eq(Sut.observe(sut), g.states.at(back_states[k])) {
+            return Option.Some { value: ReplayMiss.Step { at: k, bad: EdgeFault.Drift } }
+        }
+    }
+    Option.None
+}
+
+/// Resets `sut`, replays `back` verifying every prefix state, and then takes `a`: verifies
+/// acceptance matches `expect_accepted` and `observe(sut) == want`.
+priv fn replay_after_prefix<M, T: Sut<S, A>, S: std.Clone + std.Eq, A: std.Clone>(
+    mut sut: T,
+    g: Space<S, A, Exact<M, S>>,
+    home: StateId,
+    back: Vec<A>,
+    back_states: Vec<StateId>,
+    a: A,
+    expect_accepted: bool,
+    want: S,
+) -> Option<ReplayMiss> {
+    if replay_prefix<M, T, S, A>(mut sut, g, home, back, back_states) is Option.Some { value: miss } {
+        return Option.Some { value: miss }
+    }
+    if applied<T, S, A>(mut sut, a) != expect_accepted {
+        let bad = if expect_accepted { EdgeFault.Refused } else { EdgeFault.Accepted }
+        Option.Some { value: ReplayMiss.Step { at: back.len(), bad } }
+    } else if std.Eq.eq(Sut.observe(sut), want) {
+        Option.None
+    } else {
+        Option.Some { value: ReplayMiss.Step { at: back.len(), bad: EdgeFault.Drift } }
+    }
+}
+
+/// Replays every reachable `(s, a, s')` edge of `g` (and any offered action with `Model.step == None`)
+/// against code that cannot save, each from a fresh reset along the state's own shortest prefix.
+/// Graph closure is validated before either mode drives the SUT: an edge landing outside the states
+/// the walk recorded is refused as `Proof.Unknown` (matching `refine_in`).
+priv fn conform_in<M: Model<S, A> + Named<A>, T: Sut<S, A>, S: std.Clone + std.Eq + std.Hash, A: std.Clone>(
+    name: str,
+    m: M,
+    g: Space<S, A, Exact<M, S>>,
+    mut sut: T,
+    mode: SweepMode,
+) -> Proof<A> {
+    match uncovered<M, S, A>(name, g) { .Some(value) => return value, .None => () }
+    // Prevalidate graph closure before touching the SUT so a hole returns `Unknown` with zero
+    // resets/applies and cannot be masked by `conform.reset` (matching `refine_in`).
+    // Rebuild shortest-path prefixes from `home` over `csr` so an obsolete arrival edge in `g`
+    // cannot blame a correct SUT; driving still calls `Model.actions` for offered illegal actions.
+    let csr: Csr<A> = match (closed_csr<M, S, A>(name, m, g)) { .Ok(value) => value, .Err(value) => return value }
+    Sut.reset(mut sut)
+    let home: StateId = match (home_of<M, S, A>(g, Sut.observe(sut))) {
+        .Some(value) => value,
+        .None => return reset_drift<A>(name),
+    }
+    let root_idx: Option<u64> = init_index_of<M, S, A>(m, g.states.at(home))
+    let n: u64 = g.states.len()
+    let seen_bfs: buf<u8> = std.buf.filled<u8>(n, 0u8)
+    let prev: buf<StateId> = std.buf.filled<StateId>(n, home)
+    let via_edge: buf<u64> = std.buf.filled<u64>(n, 0u64)
+    let bfs_depth: buf<u32> = std.buf.filled<u32>(n, 0u32)
+    let order: Vec<StateId> = [home]
+    seen_bfs.set(home.raw.to_u64(), 1u8)
+    let bfs_deepest: u32 = 0u32
+    let qh: u64 = 0u64
+    while qh < order.len() {
+        let u: StateId = order[qh]
+        qh = qh + 1u64
+        let nd: u32 = bfs_depth.get(u.raw.to_u64()) + 1u32
+        for e: u64 in out_start(csr, u)..out_stop(csr, u) {
+            let v: StateId = csr.dst.get(e)
+            let vi: u64 = v.raw.to_u64()
+            if seen_bfs.get(vi) == 0u8 {
+                seen_bfs.set(vi, 1u8)
+                prev.set(vi, u)
+                via_edge.set(vi, e)
+                bfs_depth.set(vi, nd)
+                if nd > bfs_deepest { bfs_deepest = nd }
+                order.push(v)
+            }
+        }
+    }
+    let harvest: bool = mode is SweepMode.HarvestAll
+    let saw_reset: bool = false
+    let saw_other_root: bool = false
+    let edges: u64 = 0u64
+    let out: Vec<A> = []
+    let ids: Vec<FailureId> = []
+    let trace: Vec<A> = []
+    let trace_stutters: Vec<u64> = []
+    for i: u64 in 0..order.len() {
+        let id: StateId = order[i]
+        if ids.len() == 0u64 || harvest {
+            let s: S = g.states.at(id)
+            let (back, back_states): (Vec<A>, Vec<StateId>) = csr_prefix<A>(home, prev, via_edge, csr, id)
+            out.clear()
+            Model.actions(m, s, mut out)
+            for k: u64 in 0..out.len() {
+                if ids.len() == 0u64 || harvest {
+                    let miss_opt: Option<ReplayMiss> = match (Model.step(m, s, out[k])) {
+                        .Some(value) => {
+                            edges = edges + 1u64
+                            replay_after_prefix<M, T, S, A>(mut sut, g, home, back, back_states, out[k], true, value)
+                        },
+                        .None => replay_after_prefix<M, T, S, A>(mut sut, g, home, back, back_states, out[k], false, s),
+                    }
+                    match miss_opt {
+                        .None => (),
+                        .Some(ReplayMiss.OtherRoot) => {
+                            saw_other_root = true
+                        },
+                        .Some(ReplayMiss.Reset) => {
+                            if !harvest && ids.len() == 0u64 { return reset_drift<A>(name) }
+                            if !saw_reset {
+                                saw_reset = true
+                                record_reset_id(name, mut ids)
+                            }
+                        },
+                        .Some(ReplayMiss.Step { at, bad }) => {
+                            let prefix: Vec<A> = if ids.len() == 0u64 { back.slice(0, at) } else { [] }
+                            // Fault witness owns the failing action while `back`/`out` remain borrowed.
+                            let a: A = if at < back.len() { back[at].clone() } else { out[k].clone() }
+                            file_fault<M, A>(name, m, prefix, [], a, bad, mut ids, mut trace, mut trace_stutters)
+                        },
+                    }
+                }
+            }
+        }
+    }
+    if ids.len() == 0u64 && saw_other_root {
+        return Proof.Unknown { reason: UnknownReason.IncompleteSpace, detail: "${name}: reset landed on another legal initial state during replay, so not every edge from the first initial state was replayed" }
+    }
+    let out_depth: u32 = bfs_deepest
+    conform_verdict<M, S, A>(name, g, ids, trace, trace_stutters, root_idx, order.len(), edges, out_depth, ConcreteCap.None, 0u64)
+}
+
+/// Records concrete realization `(snap, obs)` under abstract state `at` if unseen and within cap.
+/// Returns `Option.Some` with the existing or new node index, or `Option.None` when capped.
+priv fn record_concrete<A: std.Clone, I: std.Eq, Snap: std.Eq>(
+    at: StateId,
+    parent: u64,
+    a: A,
+    depth: u32,
+    stutter: bool,
+    move snap: Snap,
+    move obs: I,
+    max_concrete: u64,
+    mut nodes: Vec<ConcreteNode<A, I, Snap>>,
+    mut seen_nodes: Vec<Vec<u64>>,
+    mut deepest: u32,
+    mut cap: ConcreteCap,
+) -> Option<u64> {
+    let bi: u64 = at.raw.to_u64()
+    if find_concrete(nodes, seen_nodes[bi], snap, obs) is Option.Some { value: existing } {
+        return Option.Some { value: existing }
+    }
+    if seen_nodes[bi].len() >= MAX_CONCRETE_PER_STATE {
+        if cap is ConcreteCap.None { cap = ConcreteCap.PerState }
+        return Option.None
+    }
+    if nodes.len() >= max_concrete {
+        if cap is ConcreteCap.None { cap = ConcreteCap.Global }
+        return Option.None
+    }
+    let ni: u64 = nodes.len()
+    if depth > deepest { deepest = depth }
+    nodes.push(ConcreteNode<A, I, Snap> {
+        at,
+        parent,
+        // Concrete search tree owns its edge action from borrowed caller storage.
+        act: Option.Some { value: a.clone() },
+        depth,
+        snap,
+        obs,
+        restored_from_other: false,
+        stutter,
+    })
+    seen_nodes[bi].push(ni)
+    Option.Some { value: ni }
+}
+
+/// A failed legal-edge attempt together with the exact count of accepted stutter retries executed
+/// before the failing attempt, independent of concrete-node deduplication.
+@derive(Copy)
+priv struct EdgeMiss {
+    priv bad: EdgeFault,
+    priv stutters: u64,
+}
+
+@derive(Copy)
+priv enum RefineEdge {
+    Reached,
+    Miss { miss: EdgeMiss },
+    Capped,
+}
+
+/// Drives one legal edge `s -a-> want` on the code from where it stands, retrying stuttering steps
+/// (where `project(observe(sut)) == s`) up to `max_stutter` times and enqueueing every distinct
+/// intermediate stuttering realization under `s_id`. Stops immediately with `RefineEdge.Capped`
+/// when `record_concrete` refuses a new intermediate realization due to `cap`.
+priv fn refine_edge<T: Sut<I, A> + Snapshot<Snap>, S: std.Clone + std.Eq, A: std.Clone, I: std.Eq, Snap: std.Eq>(
+    mut sut: T,
+    s_id: StateId,
+    s: S,
+    a: A,
+    want: S,
+    max_stutter: u64,
+    max_concrete: u64,
+    mut cur_parent: u64,
+    mut cur_depth: u32,
+    mut nodes: Vec<ConcreteNode<A, I, Snap>>,
+    mut seen_nodes: Vec<Vec<u64>>,
+    mut deepest: u32,
+    mut cap: ConcreteCap,
+    project: |I| -> S from {},
+    check_out: |S, A, T| -> bool,
+) -> RefineEdge {
+    loop (tries: u64 = 0u64) {
+        if applied<T, I, A>(mut sut, a) {
+            let obs: I = Sut.observe(sut)
+            let at: S = project(obs)
+            if std.Eq.eq(at, want) {
+                if check_out(s, a, sut) {
+                    break RefineEdge.Reached
+                } else {
+                    break RefineEdge.Miss { miss: EdgeMiss { bad: EdgeFault.Output, stutters: tries } }
+                }
+            } else if tries < max_stutter && std.Eq.eq(at, s) {
+                let st_snap: Snap = Snapshot.save(sut)
+                let nd: u32 = cur_depth + 1u32
+                match record_concrete(s_id, cur_parent, a, nd, true, move st_snap, move obs, max_concrete, mut nodes, mut seen_nodes, mut deepest, mut cap) {
+                    Option.Some { value: ni } => {
+                        cur_parent = ni
+                        cur_depth = nodes[ni].depth
+                    },
+                    Option.None => {
+                        if cap is ConcreteCap.None { cap = ConcreteCap.Global }
+                        break RefineEdge.Capped
+                    },
+                }
+                continue(tries + 1u64)
+            } else {
+                break RefineEdge.Miss { miss: EdgeMiss { bad: EdgeFault.Drift, stutters: tries } }
+            }
+        } else {
+            break RefineEdge.Miss { miss: EdgeMiss { bad: EdgeFault.Refused, stutters: tries } }
+        }
+    }
+}
+
+/// One discovered concrete realization `(snap, obs)` projecting to abstract state `at`.
+@derive(Copy)
+priv struct ConcreteNode<A, I, Snap> {
+    priv at: StateId,
+    priv parent: u64,
+    priv act: Option<A>,
+    priv depth: u32,
+    priv snap: Snap,
+    priv obs: I,
+    priv restored_from_other: bool,
+    priv stutter: bool = false,
+}
+
+priv fn concrete_path<A: std.Clone, I, Snap>(nodes: Vec<ConcreteNode<A, I, Snap>>, node_idx: u64) -> (Vec<A>, Vec<u64>) {
+    let rev: Vec<A> = []
+    let rev_stut: Vec<bool> = []
+    loop (cur: u64 = node_idx) {
+        match (nodes[cur].act) {
+            .None => break (),
+            .Some(value) => {
+                // Reconstructs an owned trace from borrowed `nodes`.
+                rev.push(value.clone())
+                rev_stut.push(nodes[cur].stutter)
+                continue(nodes[cur].parent)
+            },
+        }
+    }
+    rev.reverse()
+    let n: u64 = rev_stut.len()
+    let stutters: Vec<u64> = []
+    for i: u64 in 0..n {
+        if rev_stut[n - 1u64 - i] { stutters.push(i) }
+    };
+    (rev, stutters)
+}
+
+/// All distinct actions returned by `Model.actions` across every state in `g` (both legal and
+/// refused).
+priv fn action_universe<M: Model<S, A>, S: std.Clone, A: std.Clone + std.Eq>(m: M, g: Space<S, A, Exact<M, S>>) -> Vec<A> {
+    let uni: Vec<A> = []
+    let offered: Vec<A> = []
+    for i: u64 in 0..g.states.len() {
+        offered.clear()
+        Model.actions(m, g.states.at(state_id(i)), mut offered)
+        offered.reverse()
+        while offered.len() > 0 {
+            let a: A = try { offered.pop()? } catch { std.NotFound {} => break }
+            let found: bool = for u: u64 in 0..uni.len() {
+                if std.Eq.eq(uni[u], a) { break true }
+            } else { false }
+            if !found { uni.push(a) }
+        }
+    }
+    uni
+}
+
+priv fn find_concrete<A, I: std.Eq, Snap: std.Eq>(nodes: Vec<ConcreteNode<A, I, Snap>>, bucket: Vec<u64>, snap: Snap, obs: I) -> Option<u64> {
+    for i: u64 in 0..bucket.len() {
+        let ni: u64 = bucket[i]
+        if std.Eq.eq(nodes[ni].snap, snap) && std.Eq.eq(nodes[ni].obs, obs) { return Option.Some { value: ni } }
+    }
+    Option.None
+}
+
+priv fn sut_at_node<T: Sut<I, A> + Snapshot<Snap>, A, I: std.Eq, Snap: std.Eq>(
+    sut: T,
+    nodes: Vec<ConcreteNode<A, I, Snap>>,
+    idx: u64,
+) -> bool {
+    std.Eq.eq(Sut.observe(sut), nodes[idx].obs) && std.Eq.eq(Snapshot.save(sut), nodes[idx].snap)
+}
+
+/// Restores `nodes[idx]` and verifies both `observe(sut)` and `Snapshot.save(sut)` match it.
+/// Records `restored_from_other` when the restore transitioned from a distinct concrete realization.
+priv fn restore_checked<T: Sut<I, A> + Snapshot<Snap>, A, I: std.Eq, Snap: std.Clone + std.Eq>(
+    mut sut: T,
+    mut nodes: Vec<ConcreteNode<A, I, Snap>>,
+    idx: u64,
+    mut any_restore: bool,
+) -> bool {
+    let was_other: bool = !nodes[idx].restored_from_other && !sut_at_node<T, A, I, Snap>(sut, nodes, idx)
+    any_restore = true
+    // `Snapshot.restore` consumes `snap`; `nodes[idx]` retains it for remaining edges.
+    Snapshot.restore(mut sut, nodes[idx].snap.clone())
+    if !sut_at_node<T, A, I, Snap>(sut, nodes, idx) { return false }
+    if was_other { nodes[idx].restored_from_other = true }
+    true
+}
+
+priv fn find_other_realization<A, I: std.Eq, Snap: std.Eq>(nodes: Vec<ConcreteNode<A, I, Snap>>, idx: u64) -> Option<u64> {
+    for j: u64 in 0..nodes.len() {
+        if j != idx && (!std.Eq.eq(nodes[j].obs, nodes[idx].obs) || !std.Eq.eq(nodes[j].snap, nodes[idx].snap)) {
+            return Option.Some { value: j }
+        }
+    }
+    Option.None
+}
+
+/// Exercises `Snapshot.restore` for every saved realization from a genuinely different reachable
+/// realization whenever at least two distinct realizations exist (so a no-op restore cannot pass
+/// on a single-edge or single-action graph), or once in place when only one realization exists.
+priv fn verify_restores<T: Sut<I, A> + Snapshot<Snap>, A, I: std.Eq, Snap: std.Clone + std.Eq>(
+    mut sut: T,
+    mut nodes: Vec<ConcreteNode<A, I, Snap>>,
+    mut any_restore: bool,
+) -> Option<u64> {
+    let first_other: Option<u64> = if nodes.len() > 1u64 {
+        find_other_realization(nodes, 0u64)
+    } else {
+        Option.None
+    }
+    for k: u64 in 0..nodes.len() {
+        if nodes[k].restored_from_other { continue }
+        if sut_at_node<T, A, I, Snap>(sut, nodes, k) {
+            let other_opt: Option<u64> = match first_other {
+                Option.None => Option.None,
+                Option.Some { value: p } => {
+                    if k == 0u64 {
+                        Option.Some { value: p }
+                    } else if !std.Eq.eq(nodes[0u64].obs, nodes[k].obs) || !std.Eq.eq(nodes[0u64].snap, nodes[k].snap) {
+                        Option.Some { value: 0u64 }
+                    } else {
+                        Option.Some { value: p }
+                    }
+                },
+            }
+            if other_opt is Option.Some { value: other } {
+                if !restore_checked<T, A, I, Snap>(mut sut, mut nodes, other, mut any_restore) {
+                    return Option.Some { value: other }
+                }
+            } else if any_restore {
+                continue
+            }
+        }
+        if !restore_checked<T, A, I, Snap>(mut sut, mut nodes, k, mut any_restore) {
+            return Option.Some { value: k }
+        }
+    }
+    Option.None
+}
+
+/// Checks that code refines its model, `Impl => Spec`, over every reachable **concrete** state
+/// `(Snapshot, observe)` via breadth-first exploration with one `reset`:
+/// - Every legal model edge `(s, a, s')` must be accepted (within `max_stutter` stuttering steps),
+///   project to `s'`, and satisfy `check_out(s, a, sut)`.
+/// - Every illegal action `a` in the model's discovered action alphabet (`Model.step(s, a) == None`)
+///   must fail with `verify.Refused` without mutating the projected state (`conform.accepted` if
+///   accepted, `conform.drift` if projected state changed); any hidden concrete state change on a
+///   refusal is queued and explored as a distinct realization.
+/// - Distinct concrete realizations that project to the same abstract state are all explored (up to
+///   `MAX_CONCRETE_PER_STATE` per abstract state and `max(16 * states, 4096)` total); hitting either
+///   cap returns `Proof.Unknown` naming which limit was hit, never a false `Proof.Proved`.
+/// - Verifies `Snapshot.restore` restores both `observe(sut)` and `Snapshot.save(sut)` cleanly
+///   (`conform.restore` on drift).
+priv fn refine_in<M: Model<S, A> + Named<A>, T: Sut<I, A> + Snapshot<Snap>, S: std.Clone + std.Eq + std.Hash, A: std.Clone + std.Eq, I: std.Clone + std.Eq, Snap: std.Clone + std.Eq>(
+    name: str,
+    m: M,
+    g: Space<S, A, Exact<M, S>>,
+    mut sut: T,
+    max_stutter: u64,
+    mode: SweepMode,
+    project: |I| -> S from {},
+    check_out: |S, A, T| -> bool,
+) -> Proof<A> {
+    match uncovered<M, S, A>(name, g) { .Some(value) => return value, .None => () }
+    // Prevalidate graph closure before touching the SUT so a hole returns `Unknown` with zero
+    // resets/saves/applies and cannot be masked by `conform.reset` (matching `conform_in`).
+    let csr: Csr<A> = match (closed_csr<M, S, A>(name, m, g)) { .Ok(value) => value, .Err(value) => return value }
+    Sut.reset(mut sut)
+    let obs0: I = Sut.observe(sut)
+    let snap0: Snap = Snapshot.save(sut)
+    let home: StateId = match (home_of<M, S, A>(g, project(obs0))) {
+        .Some(value) => value,
+        .None => return reset_drift<A>(name),
+    }
+    let root_idx: Option<u64> = init_index_of<M, S, A>(m, g.states.at(home))
+    let universe: Vec<A> = action_universe<M, S, A>(m, g)
+    let harvest: bool = mode is SweepMode.HarvestAll
+    let n_abs: u64 = g.states.len()
+    let max_concrete: u64 = std.num.max<u64>(n_abs * 16u64, 4096u64)
+    let seen_nodes: Vec<Vec<u64>> = []
+    for _i: u64 in 0..n_abs { seen_nodes.push([]) }
+    let nodes: Vec<ConcreteNode<A, I, Snap>> = [ConcreteNode<A, I, Snap> {
+        at: home,
+        parent: 0u64,
+        act: Option<A>.None,
+        depth: 0u32,
+        snap: snap0,
+        obs: obs0,
+        restored_from_other: false,
+    }]
+    seen_nodes[home.raw.to_u64()].push(0u64)
+    let ids: Vec<FailureId> = []
+    let trace: Vec<A> = []
+    let trace_stutters: Vec<u64> = []
+    let edges: u64 = 0u64
+    let deepest: u32 = 0u32
+    let cap: ConcreteCap = ConcreteCap.None
+    let any_restore: bool = false
+    let head: u64 = 0u64
+    while head < nodes.len() && (ids.len() == 0u64 || harvest) {
+        let s_id: StateId = nodes[head].at
+        let s: S = g.states.at(s_id)
+        let node_depth: u32 = nodes[head].depth
+        let dirty: bool = head > 0u64
+        for e: u64 in out_start(csr, s_id)..out_stop(csr, s_id) {
+            if ids.len() > 0u64 && !harvest { break }
+            if dirty && !restore_checked<T, A, I, Snap>(mut sut, mut nodes, head, mut any_restore) {
+                let (at_trace, at_stutters): (Vec<A>, Vec<u64>) = concrete_path(nodes, head)
+                return restore_violated<A>(name, at_trace, at_stutters, move ids, move trace, move trace_stutters, root_idx)
+            }
+            dirty = true
+            let w: StateId = csr.dst.get(e)
+            edges = edges + 1u64
+            let cur_parent: u64 = head
+            let cur_depth: u32 = node_depth
+            let record_post: bool = match (refine_edge<T, S, A, I, Snap>(mut sut, s_id, s, csr.acts[e], g.states.at(w), max_stutter, max_concrete, mut cur_parent, mut cur_depth, mut nodes, mut seen_nodes, mut deepest, mut cap, project, check_out)) {
+                RefineEdge.Miss { miss } => {
+                    // Build the witness from `head` plus this edge's exact retry count so
+                    // deduplicating a stutter onto an existing node never drops failing attempts.
+                    let (prefix, prefix_stutters): (Vec<A>, Vec<u64>) = concrete_path(nodes, head)
+                    for _st: u64 in 0..miss.stutters {
+                        prefix_stutters.push(prefix.len())
+                        // Fault witness owns every accepted stutter retry before the failing step.
+                        prefix.push(csr.acts[e].clone())
+                    }
+                    // Fault witness owns the failing action from borrowed `csr.acts`.
+                    file_fault<M, A>(name, m, prefix, prefix_stutters, csr.acts[e].clone(), miss.bad, mut ids, mut trace, mut trace_stutters)
+                    // An `Output` fault already matched `w` after projection; keep exploring it in `HarvestAll`.
+                    harvest && (miss.bad is EdgeFault.Output)
+                },
+                RefineEdge.Reached => true,
+                RefineEdge.Capped => false,
+            }
+            if record_post {
+                let next_obs: I = Sut.observe(sut)
+                let next_snap: Snap = Snapshot.save(sut)
+                let _ = record_concrete(w, cur_parent, csr.acts[e], cur_depth + 1u32, false, move next_snap, move next_obs, max_concrete, mut nodes, mut seen_nodes, mut deepest, mut cap)
+            }
+        }
+        for u: u64 in 0..universe.len() {
+            if ids.len() > 0u64 && !harvest { break }
+            if Model.step(m, s, universe[u]) is .None {
+                if dirty && !restore_checked<T, A, I, Snap>(mut sut, mut nodes, head, mut any_restore) {
+                    let (at_trace, at_stutters): (Vec<A>, Vec<u64>) = concrete_path(nodes, head)
+                    return restore_violated<A>(name, at_trace, at_stutters, move ids, move trace, move trace_stutters, root_idx)
+                }
+                dirty = true
+                let accepted: bool = applied<T, I, A>(mut sut, universe[u])
+                if accepted {
+                    let (prefix, prefix_stutters): (Vec<A>, Vec<u64>) = concrete_path(nodes, head)
+                    // Fault witness owns the action from borrowed `universe`.
+                    file_fault<M, A>(name, m, prefix, prefix_stutters, universe[u].clone(), EdgeFault.Accepted, mut ids, mut trace, mut trace_stutters)
+                } else {
+                    let after_obs: I = Sut.observe(sut)
+                    if !std.Eq.eq(project(after_obs), s) {
+                        let (prefix, prefix_stutters): (Vec<A>, Vec<u64>) = concrete_path(nodes, head)
+                        // Fault witness owns the action from borrowed `universe`.
+                        file_fault<M, A>(name, m, prefix, prefix_stutters, universe[u].clone(), EdgeFault.Drift, mut ids, mut trace, mut trace_stutters)
+                    } else {
+                        let after_snap: Snap = Snapshot.save(sut)
+                        let _ = record_concrete(s_id, head, universe[u], node_depth + 1u32, false, move after_snap, move after_obs, max_concrete, mut nodes, mut seen_nodes, mut deepest, mut cap)
+                    }
+                }
+            }
+        }
+        head = head + 1u64
+    }
+    if ids.len() == 0u64 || harvest {
+        if verify_restores<T, A, I, Snap>(mut sut, mut nodes, mut any_restore) is Option.Some { value: bad_idx } {
+            let (at_trace, at_stutters): (Vec<A>, Vec<u64>) = concrete_path(nodes, bad_idx)
+            return restore_violated<A>(name, at_trace, at_stutters, move ids, move trace, move trace_stutters, root_idx)
+        }
+    }
+    let out_depth: u32 = deepest
+    conform_verdict<M, S, A>(name, g, ids, trace, trace_stutters, root_idx, nodes.len(), edges, out_depth, cap, max_concrete)
+}
+
+/// Checks reset-based edge conformance of `sut` against the exact spec `s` over its already
+/// explored exact `Space` `g`, returning the pure `Proof<A>`.
+///
+/// Replays every reachable `(s, a, s')` edge (and any offered action with `Model.step == None`)
+/// from a fresh `Sut.reset` along its shortest `csr` prefix. Both `s` and `g` must carry
+/// `Exact<M, S>`, so folded specs/spaces and mismatched model types are rejected at compile time.
+/// Borrows `s` so non-`Copy` models remain reusable without cloning.
+///
+/// Outcomes: `Proof.Proved` when closed and single-rooted with every edge matching;
+/// `Proof.Violated` (`Witness.Edge`) on reset drift or an edge refusal/acceptance/drift;
+/// `Proof.Unknown` for `.IncompleteSpace` (unexhausted walk, root/edge mismatch, multiple roots,
+/// or reset landing on another legal root) or `.Internal`.
+pub fn Spec.try_conform<M: Model<S, A> + Named<A>, T: Sut<S, A>, S: std.Clone + std.Eq + std.Hash, A: std.Clone>(
+    s: Spec<M, S, A, Exact<M, S>>,
+    g: Space<S, A, Exact<M, S>>,
+    mut sut: T,
+    options: ConformOptions,
+) -> Proof<A> {
+    let suite: str = resolve_trial_suite(options.name, "conform")
+    conform_in<M, T, S, A>(suite, s.model, g, mut sut, options.mode)
+}
+
+/// Fail-by-default shell over `Spec.try_conform`, asserting `Proof.assert_proved()`.
+///
+/// Callers inspecting `ProofStats`, expecting `Violated` / `Unknown`, or feeding `verify.breaks`
+/// must call `Spec.try_conform`.
+pub fn Spec.conform<M: Model<S, A> + Named<A>, T: Sut<S, A>, S: std.Clone + std.Eq + std.Hash, A: std.Clone>(
+    s: Spec<M, S, A, Exact<M, S>>,
+    g: Space<S, A, Exact<M, S>>,
+    mut sut: T,
+    options: ConformOptions,
+) needs { std.test.Asserts } {
+    let suite: str = resolve_trial_suite(options.name, "conform")
+    conform_in<M, T, S, A>(suite, s.model, g, mut sut, options.mode).assert_proved()
+}
+
+/// Checks snapshot-backed refinement (`Impl => Spec`) of `sut` against the exact spec `s` over its
+/// exact `Space` `g` through the projection `project`, returning the pure `Proof<A>`.
+///
+/// Explores every reachable concrete `(Snapshot, observe)` realization via BFS with a single
+/// initial `Sut.reset`, checking legal edges (up to `options.max_stutter` stuttering retries),
+/// every illegal action in the model's discovered alphabet, and `Snapshot.restore` soundness. Does
+/// not check per-step SUT outputs; use `Spec.try_refine_out` to verify outputs after legal edges.
+/// Both `s` and `g` require `Exact<M, S>`, rejecting folded specs/spaces and mismatched models at
+/// compile time. Borrows `s` so non-`Copy` models remain reusable without cloning.
+///
+/// Outcomes: `Proof.Proved` when closed, single-rooted, within concrete-state caps, and every
+/// legal edge, illegal action, and restore matches;
+/// `Proof.Violated` (`Witness.Edge`) on reset drift, edge refusal/acceptance/drift, or restore
+/// failure; `Proof.Unknown` for `.IncompleteSpace`, `.BudgetExceeded` (per-state cap 64 or global
+/// cap `max(16 * states, 4096)`), or `.Internal`.
+pub fn Spec.try_refine<
+    M: Model<S, A> + Named<A>,
+    T: Sut<I, A> + Snapshot<Snap>,
+    S: std.Clone + std.Eq + std.Hash,
+    A: std.Clone + std.Eq,
+    I: std.Clone + std.Eq,
+    Snap: std.Clone + std.Eq,
+>(
+    s: Spec<M, S, A, Exact<M, S>>,
+    g: Space<S, A, Exact<M, S>>,
+    mut sut: T,
+    options: RefineOptions,
+    project: |I| -> S from {},
+) -> Proof<A> {
+    let suite: str = resolve_trial_suite(options.name, "refine")
+    refine_in<M, T, S, A, I, Snap>(suite, s.model, g, mut sut, options.max_stutter, options.mode, project, |_s: S, _a: A, _sut: T| -> bool { true })
+}
+
+/// Fail-by-default shell over `Spec.try_refine`, asserting `Proof.assert_proved()`.
+pub fn Spec.refine<
+    M: Model<S, A> + Named<A>,
+    T: Sut<I, A> + Snapshot<Snap>,
+    S: std.Clone + std.Eq + std.Hash,
+    A: std.Clone + std.Eq,
+    I: std.Clone + std.Eq,
+    Snap: std.Clone + std.Eq,
+>(
+    s: Spec<M, S, A, Exact<M, S>>,
+    g: Space<S, A, Exact<M, S>>,
+    mut sut: T,
+    options: RefineOptions,
+    project: |I| -> S from {},
+) needs { std.test.Asserts } {
+    let suite: str = resolve_trial_suite(options.name, "refine")
+    refine_in<M, T, S, A, I, Snap>(suite, s.model, g, mut sut, options.max_stutter, options.mode, project, |_s: S, _a: A, _sut: T| -> bool { true }).assert_proved()
+}
+
+/// Checks snapshot-backed refinement like `Spec.try_refine`, also calling `check_out(s, a, sut)`
+/// after each accepted legal edge `(s, a, want)` whose projected post-state equals `want`.
+///
+/// `check_out` is not invoked on refused steps or intermediate stuttering steps. Returning `false`
+/// files `FailureKind.ConformOutput` (while still exploring the post-state under `.HarvestAll`).
+/// Any output field read by `check_out` must be overwritten (or cleared) on every accepted
+/// `Sut.apply` and kept out of `Sut.observe` and `Snapshot.save` identity (so restoring a saved
+/// realization cannot leak a stale output or trigger `ConformRestore`).
+pub fn Spec.try_refine_out<
+    M: Model<S, A> + Named<A>,
+    T: Sut<I, A> + Snapshot<Snap>,
+    S: std.Clone + std.Eq + std.Hash,
+    A: std.Clone + std.Eq,
+    I: std.Clone + std.Eq,
+    Snap: std.Clone + std.Eq,
+>(
+    s: Spec<M, S, A, Exact<M, S>>,
+    g: Space<S, A, Exact<M, S>>,
+    mut sut: T,
+    options: RefineOptions,
+    project: |I| -> S from {},
+    check_out: |S, A, T| -> bool,
+) -> Proof<A> {
+    let suite: str = resolve_trial_suite(options.name, "refine")
+    refine_in<M, T, S, A, I, Snap>(suite, s.model, g, mut sut, options.max_stutter, options.mode, project, check_out)
+}
+
+/// Fail-by-default shell over `Spec.try_refine_out`, asserting `Proof.assert_proved()`.
+pub fn Spec.refine_out<
+    M: Model<S, A> + Named<A>,
+    T: Sut<I, A> + Snapshot<Snap>,
+    S: std.Clone + std.Eq + std.Hash,
+    A: std.Clone + std.Eq,
+    I: std.Clone + std.Eq,
+    Snap: std.Clone + std.Eq,
+>(
+    s: Spec<M, S, A, Exact<M, S>>,
+    g: Space<S, A, Exact<M, S>>,
+    mut sut: T,
+    options: RefineOptions,
+    project: |I| -> S from {},
+    check_out: |S, A, T| -> bool,
+) needs { std.test.Asserts } {
+    let suite: str = resolve_trial_suite(options.name, "refine")
+    refine_in<M, T, S, A, I, Snap>(suite, s.model, g, mut sut, options.max_stutter, options.mode, project, check_out).assert_proved()
+}

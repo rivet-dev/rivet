@@ -1,0 +1,125 @@
+/// The reminders with stand-in services and no Engine.
+namespace reminders
+
+// --- Stand-ins ---
+
+/// A table in memory that answers the actor's statements.
+layer Table(): rivet.Sql {
+    let saved: std.sync.Shared<std.sync.Mutex<Vec<Reminder>>> =
+        std.sync.Shared.new_mutex<Vec<Reminder>>([]);
+
+    fn run(query: rivet.Query) -> str fails { rivet.Error } {
+        std.sync.Shared.with_mutex<Vec<Reminder>, str>(saved, |mut rows: Vec<Reminder>| -> str {
+            answer(mut rows, query)
+        })
+    }
+}
+
+priv fn answer(mut rows: Vec<Reminder>, query: rivet.Query) -> str {
+    let values = query.values()
+    if query.statement().contains("SET call_id") { return "[]" }
+    if query.statement().contains("DELETE") {
+        let before = rows.len()
+        if values[0] is .Int(id) { rows.retain({ row => row.id != id || row.fired_at.is_some() }) }
+        return if rows.len() < before { "[{\"call_id\":\"call-1\"}]" } else { "[]" }
+    }
+    if query.statement().starts_with("UPDATE") {
+        if values[0] is .Int(now) && values[1] is .Int(id) {
+            for i in 0..rows.len() { if rows[i].id == id { rows[i].fired_at = .Some(now) } }
+        }
+        return "[]"
+    }
+    if values.len() == 2 && values[0] is .Text(text) && values[1] is .Int(due_at) {
+        let id = rows.len().to_i64() + 1
+        rows.push(Reminder { id, text: text.clone(), due_at, fired_at: .None })
+    }
+    std.json.encode(rows)
+}
+
+layer AnySchedule: rivet.Schedule {
+    fn add(when: rivet.When, action: str, json: str) -> str fails { rivet.Error } { "call-1" }
+    fn cancel(id: str) -> bool fails { rivet.Error } { id == "call-1" }
+}
+
+/// Fails with what it was asked to schedule, so a test can read it.
+layer ReportSchedule: rivet.Schedule {
+    fn add(when: rivet.When, action: str, json: str) -> str fails { rivet.Error } {
+        let delay_ms = if when is .After { ms } { ms } else { 0 }
+        fail rivet.Error.new("test", "scheduled", "$action $json in $delay_ms ms")
+    }
+}
+
+// --- Tests ---
+
+test "a reminder is saved, then marked when it fires" {
+    provide { Table(), AnySchedule, std.sys.Clock.Fixed, RemindersLive } {
+        let reminder = Reminders.remind(Remind { text: "stand up", in_seconds: 15 })?
+        assert reminder.text == "stand up" && reminder.due_at == 15_000
+        assert Reminders.list()?[0].fired_at.is_none()
+
+        Reminders.fire(Fire { id: reminder.id })?
+        assert Reminders.list()?[0].fired_at.is_some()
+    }
+}
+
+test "a reminder can be cancelled once" {
+    provide { Table(), AnySchedule, std.sys.Clock.Fixed, RemindersLive } {
+        let reminder = Reminders.remind(Remind { text: "stand up", in_seconds: 15 })?
+        Reminders.cancel(Cancel { id: reminder.id })?
+        assert Reminders.list()?.is_empty()
+
+        let nothing_left = try {
+            Reminders.cancel(Cancel { id: reminder.id })?
+            false
+        } catch {
+            NothingToCancel { .. } => true,
+            _ => ?,
+        }
+        assert nothing_left
+    }
+}
+
+/// What a caller of `reminders` gets back: the reply's JSON, or the error.
+priv fn wire(call: rivet.Call) -> str needs { rivet.App } {
+    try {
+        rivet.App.handle(call)?.text()
+    } catch {
+        rivet.Error { group, code, message } => "$group.$code: $message",
+    }
+}
+
+test "a reminder schedules its own `fire` with the right delay" {
+    provide {
+        Table(), ReportSchedule, std.sys.Clock.Fixed,
+        RemindersLive, rivet.App.Empty, Reminders.Host(config()),
+    } {
+        let input = "{\"text\":\"stand up\",\"in_seconds\":15}"
+        let scheduled = wire(rivet.Call.new("reminders", "remind", input))
+        assert scheduled == "test.scheduled: fire {\"id\":1} in 15000 ms"
+    }
+}
+
+test "an empty text is refused" {
+    provide {
+        Table(), AnySchedule, std.sys.Clock.Fixed,
+        RemindersLive, rivet.App.Empty, Reminders.Host(config()),
+    } {
+        let input = "{\"text\":\" \",\"in_seconds\":15}"
+        let refused = wire(rivet.Call.new("reminders", "remind", input))
+        assert refused == "user.empty_text: say what to remind you about"
+        assert Reminders.list()?.is_empty()
+    }
+}
+
+test "only the schedule can run `fire`" {
+    provide {
+        Table(), AnySchedule, std.sys.Clock.Fixed,
+        RemindersLive, rivet.App.Empty, Reminders.Host(config()),
+    } {
+        let outside = wire(rivet.Call.new("reminders", "fire", "{\"id\":1}"))
+        assert outside.starts_with("actor.action_not_found")
+
+        let scheduled = wire(rivet.Call.from_schedule("reminders", "fire", "{\"id\":1}"))
+        assert scheduled == "null"
+    }
+}

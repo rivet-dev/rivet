@@ -1,0 +1,116 @@
+/// Shared, thread-safe retry token bucket (`RetryBudget`).
+///
+/// A `RetryBudget` bounds retry spend across callers: it starts with a saturating balance of at
+/// most `capacity`, every retryable failure may spend an error-specific cost via
+/// [[RetryBudget.try_spend]], and every successful call refills by `reward` via
+/// [[RetryBudget.record_success]] without ever exceeding `capacity`. The balance lives inline in
+/// one `std.sync.Atomic<u64>`, so the bucket owns zero heap bytes and zero FDs and every borrow
+/// (including across `fork`, or through `std.sync.Shared.new(budget)` when escaping ownership is
+/// needed, just like `WaitFlag`, `Mutex`, and `Atomic`) observes the same linearizable balance.
+///
+/// `RetryBudget` is non-`Copy` (its private `Atomic<u64>` field keeps it so), `Discard`,
+/// `Portable`, and `Shareable` structurally. It owns no heap or descriptor, so a scope may drop
+/// one; [[RetryBudget.close]] consumes it explicitly into the underlying atomic.
+namespace schedule
+
+/// Shared, thread-safe saturating token bucket for retry spend and recovery.
+pub struct RetryBudget {
+    priv balance: std.sync.Atomic<u64>,
+    priv capacity: u64,
+    priv reward: u64,
+}
+
+/// Creates a budget with a full initial balance of `capacity` and `reward` tokens granted per
+/// successful call using zero heap allocations and zero FDs.
+@budget(max_heap_allocs: 0)
+pub fn RetryBudget.new(capacity: u64, reward: u64) -> RetryBudget {
+    RetryBudget.with_initial(capacity, capacity, reward)
+}
+
+/// Creates a budget with `initial` tokens clamped to `capacity` and `reward` tokens granted per
+/// successful call using zero heap allocations and zero FDs.
+@budget(max_heap_allocs: 0)
+pub fn RetryBudget.with_initial(capacity: u64, initial: u64, reward: u64) -> RetryBudget {
+    let start: u64 = std.num.min<u64>(initial, capacity)
+    RetryBudget {
+        balance: std.sync.Atomic.new<u64>(start),
+        capacity,
+        reward,
+    }
+}
+
+/// Consumes `b` and discards its remaining balance, matching [[std.sync.WaitFlag.close]].
+pub fn RetryBudget.close(move b: RetryBudget) {
+    let RetryBudget { balance, .. } = move b;
+    let _ = std.sync.Atomic.into_inner<u64>(move balance);
+}
+
+/// Configured maximum balance of `b`.
+@inline
+pub fn RetryBudget.capacity(b: RetryBudget) -> u64 { b.capacity }
+
+/// Configured tokens deposited by each [[RetryBudget.record_success]].
+@inline
+pub fn RetryBudget.reward(b: RetryBudget) -> u64 { b.reward }
+
+/// Current token balance of `b` (`Acquire` ordering).
+@inline
+@budget(max_heap_allocs: 0)
+pub fn RetryBudget.available(b: RetryBudget) -> u64 {
+    b.balance.load(std.sync.Ordering.Acquire)
+}
+
+/// Adds `amount` to `b`'s balance, saturating at `capacity`, and returns the new balance.
+@budget(max_heap_allocs: 0)
+pub fn RetryBudget.deposit(b: RetryBudget, amount: u64) -> u64 {
+    let capacity: u64 = b.capacity
+    loop (cur: u64 = b.balance.load(std.sync.Ordering.Acquire)) {
+        let next: u64 = std.num.min<u64>(capacity, std.u64.saturating_add(cur, amount))
+        if next == cur {
+            break cur
+        }
+        let (actual, won) = b.balance.compare_exchange(
+            cur,
+            next,
+            std.sync.Ordering.AcqRel,
+            std.sync.Ordering.Acquire,
+        )
+        if won {
+            break next
+        }
+        continue(actual)
+    }
+}
+
+/// Deposits `b`'s configured `reward`, saturating at `capacity`, and returns the new balance.
+@inline
+@budget(max_heap_allocs: 0)
+pub fn RetryBudget.record_success(b: RetryBudget) -> u64 {
+    b.deposit(b.reward)
+}
+
+/// Atomically spends `cost` tokens when `available >= cost`, returning `true` on success.
+///
+/// Returns `false` leaving the balance unchanged when fewer than `cost` tokens remain. Spending
+/// `0` tokens always returns `true` without touching the balance.
+@budget(max_heap_allocs: 0)
+pub fn RetryBudget.try_spend(b: RetryBudget, cost: u64) -> bool {
+    if cost == 0u64 {
+        return true
+    }
+    loop (cur: u64 = b.balance.load(std.sync.Ordering.Acquire)) {
+        if cur < cost {
+            break false
+        }
+        let (actual, won) = b.balance.compare_exchange(
+            cur,
+            cur - cost,
+            std.sync.Ordering.AcqRel,
+            std.sync.Ordering.Acquire,
+        )
+        if won {
+            break true
+        }
+        continue(actual)
+    }
+}

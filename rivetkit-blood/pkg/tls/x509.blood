@@ -1,0 +1,802 @@
+/// EARLY PRE-ALPHA and UNAUDITED. Do not use in production.
+/// APIs will change.
+///
+/// X.509 certificates and path validation (RFC 5280 §4, §6) in the webpki profile: names come
+/// from subjectAltName and never the common name, an unknown critical extension fails closed,
+/// and every search is bounded. It knows nothing of the handshake: it takes DER, a name, a time
+/// and anchors, and answers a verified leaf or the one reason not. Tests: x509_tests.blood.
+namespace tls;
+
+/// keyUsage (RFC 5280 §4.2.1.3), the two bits a path reads.
+@derive(Copy)
+pub struct KeyUsage { pub digital_signature: bool, pub key_cert_sign: bool }
+
+/// extKeyUsage (§4.2.1.12), the purposes a path reads. For leaves and intermediates,
+/// `any_eku` (`anyExtendedKeyUsage`) does not stand in for `server_auth`, as in OpenSSL and
+/// rustls-webpki; on a trust anchor with an EKU extension present, either `server_auth` or
+/// `any_eku` permits server authentication.
+@derive(Copy)
+pub struct Eku { pub server_auth: bool, pub client_auth: bool, pub any_eku: bool = false }
+
+/// One parsed certificate (§4.1): ranges of its DER, and the decoded fields the path rules read.
+@derive(Copy)
+pub struct Cert {
+    /// The whole TBSCertificate: the bytes its signature covers.
+    pub tbs: std.bytes.Span
+    /// signatureAlgorithm, which must equal the `signature` field inside the TBSCertificate
+    /// (§4.1.1.2). A SHA-1 one is named here only on a trust anchor, whose own signature no path
+    /// verifies.
+    pub sig_alg: SigAlg
+    /// signatureValue: the bytes of the BIT STRING, which has no unused bits.
+    pub signature: std.bytes.Span
+    /// The whole issuer Name. Names are compared byte for byte, as webpki does.
+    pub issuer: std.bytes.Span
+    pub subject: std.bytes.Span
+    /// Validity (§4.1.2.5), in Unix seconds, both ends inclusive.
+    pub not_before: i64
+    pub not_after: i64
+    /// The whole SubjectPublicKeyInfo.
+    pub spki: std.bytes.Span
+    pub key: PublicKey
+    /// basicConstraints (§4.2.1.9): `cA`, false when the extension is absent.
+    pub ca: bool
+    pub path_len: Option<u8>
+    /// `None` when the extension is absent, which restricts nothing.
+    pub key_usage: Option<KeyUsage>
+    pub eku: Option<Eku>
+    priv eku_critical: bool = false
+    /// The contents of the subjectAltName GeneralNames (§4.2.1.6).
+    pub san: Option<std.bytes.Span>
+    /// The contents of the NameConstraints SEQUENCE (§4.2.1.10).
+    pub name_constraints: Option<std.bytes.Span>
+}
+
+/// Parses one certificate, `der` being exactly its bytes. Every failure is at depth 0; a caller
+/// that knows the depth restates it. A SHA-1 signature is refused (`UnsupportedSignature`):
+/// `Cert.parse_anchor` is the one reader that takes one. In the order checked:
+/// `BadEncoding` for anything `DerReader` refuses, bytes left over, a grammar that is not
+/// §4.1's (a repeated extension, an empty extensions list, a BIT STRING signature with unused
+/// bits, an empty signature), or a profile rule the section that defines the field fixes (a
+/// keyUsage that is empty, over nine significant bits, not minimal, or has encipherOnly or
+/// decipherOnly without keyAgreement; a subject that is empty on a CA or without a critical
+/// subjectAltName; a peer leaf or intermediate with a non-empty subject and critical
+/// subjectAltName (webpki policy); a peer CA (`cA = TRUE`) with non-critical basicConstraints;
+/// a validity whose end precedes its start; an empty subjectAltName rfc822Name,
+/// dNSName or uniformResourceIdentifier; an Ed25519 signature of any length but 64 octets);
+/// `NotVersion3` unless version is 2, an absent version being 0; `UnsupportedSignature` for an algorithm that is not
+/// a `SigAlg` or whose two copies differ, where RSASSA-PSS is a `SigAlg` only with one hash for
+/// the digest and for MGF1, a salt as long as that digest and trailer field 1 (RFC 4055 §3.1);
+/// `UnsupportedKey` for a key that is not a `PublicKey`,
+/// that `rsa_key_ok` or `ec_point_valid` refuses, or an Ed25519 key that is not 32 bytes;
+/// `UnknownCriticalExtension` for a critical extension other than basicConstraints, keyUsage,
+/// extKeyUsage, subjectAltName and nameConstraints.
+pub fn Cert.parse(der: [u8]) -> Cert fails { CertRejected } { x509_parse(der, X509Role.Peer)? }
+
+/// Parses one certificate as a trust anchor (RFC 5280 §6.1.1 d): what `Cert.parse` takes, plus
+/// legacy trust-store accommodations permitted by RFC 5280 that never apply to peer certificates:
+/// a SHA-1 self-signature (§6.1 never verifies an anchor's own signature), a zero or negative
+/// canonical DER serial number (§4.1.2.2 note, e.g. EC-ACC; plus a local compatibility
+/// accommodation for serials over 20 octets), and an odd RSA public exponent `3 <= e < 2^33`
+/// on a 2048..=8192-bit modulus (e.g. Starfield/GoDaddy Class 2 and NetLock Arany). MD5 is still
+/// no `SigAlg`, and every leaf or intermediate still comes through strict `Cert.parse`.
+pub fn Cert.parse_anchor(der: [u8]) -> Cert fails { CertRejected } { x509_parse(der, X509Role.Anchor)? }
+
+/// Whether a certificate is being parsed as a peer/intermediate certificate or as a trust anchor.
+@derive(Copy)
+priv enum X509Role {
+    Peer
+    Anchor
+}
+
+/// The body of `Cert.parse` and `Cert.parse_anchor`, which differ in one thing: whether
+/// `x509_read` refuses a SHA-1 signature.
+priv fn x509_parse(der: [u8], role: X509Role) -> Cert fails { CertRejected } {
+    let read: X509Read = try { x509_read(der, role)? } catch { BadDer { .. } => fail CertRejected { fault: CertError.BadEncoding, depth: 0 } }
+    match read {
+        X509Read.Usable { cert } => cert
+        X509Read.Refused { fault, .. } => fail CertRejected { fault, depth: 0 }
+    }
+}
+
+/// Unix-second bounds of the `UTCTime` window (`1950-01-01T00:00:00Z` through
+/// `2049-12-31T23:59:59Z`): RFC 5280 §4.1.2.5 requires conforming CAs to encode validity dates
+/// in that range as `UTCTime` and dates outside it as `GeneralizedTime`. Enforced for
+/// `X509Role.Peer` only; `X509Role.Anchor` accepts either encoding so legacy trust roots such
+/// as Certum Trusted Network CA 2 (2011..2046 in `GeneralizedTime`) remain loadable.
+priv const X509_UTC_MIN_UNIX: i64 = -631152000
+priv const X509_GENERALIZED_MIN_UNIX: i64 = 2524608000
+
+priv fn x509_read_time(der: [u8], item: DerItem, role: X509Role) -> i64 fails { BadDer } {
+    let t: i64 = der_time(der, item)?
+    if role is X509Role.Peer && item.tag == DER_GENERALIZED_TIME && t >= X509_UTC_MIN_UNIX && t < X509_GENERALIZED_MIN_UNIX {
+        fail BadDer { at: item.whole.off.to_u64() }
+    }
+    t
+}
+
+/// Whether a signature is SHA-1, which every path refuses and only a trust anchor's own signature
+/// names (RFC 5280 §6.1 never verifies that one).
+priv fn x509_sha1(alg: SigAlg) -> bool {
+    alg is SigAlg.RsaPkcs1Sha1 || alg is SigAlg.EcdsaSha1
+}
+
+/// What `x509_read` makes of DER that has a certificate's grammar: one a path can use, or the
+/// first thing `Cert.parse` refuses it for, with the subject it is refused under.
+@derive(Copy)
+priv enum X509Read {
+    Usable { cert: Cert }
+    Refused { subject: std.bytes.Span, fault: CertError }
+}
+
+/// What an OBJECT IDENTIFIER this file reads names.
+@derive(Copy)
+priv enum X509Oid {
+    /// rsaEncryption (RFC 3279 §2.3.1).
+    RsaEncryption
+    /// id-RSASSA-PSS (RFC 4055 §1.2, §3.1): a key, and the signature it makes.
+    RsaPss
+    /// id-ecPublicKey (RFC 5480 §2.1.1), whose parameters name the curve.
+    EcPublicKey
+    NamedCurve { curve: Curve }
+    /// id-Ed25519 (RFC 8410 §3): a key, and the signature it makes.
+    Ed25519
+    /// sha256WithRSAEncryption and its kin (RFC 4055 §5).
+    Pkcs1 { hash: HashAlg }
+    /// ecdsa-with-SHA256 and its kin (RFC 5758 §3.2).
+    Ecdsa { hash: HashAlg }
+    /// sha1WithRSAEncryption and ecdsa-with-SHA1 (RFC 3279 §2), which name a trust anchor's own
+    /// signature alone. MD5 has no variant: nothing takes it, an anchor included.
+    Pkcs1Sha1
+    EcdsaSha1
+    /// id-sha256 and its kin, and id-mgf1, inside RSASSA-PSS-params (RFC 4055 §2.1, §2.2).
+    Hash { hash: HashAlg }
+    Mgf1
+    /// The extensions a path reads (RFC 5280 §4.2.1).
+    BasicConstraints
+    KeyUsage
+    ExtKeyUsage
+    SubjectAltName
+    NameConstraints
+    AuthorityInfoAccess
+    AuthorityKeyIdentifier
+    SubjectKeyIdentifier
+    /// id-kp-serverAuth, id-kp-clientAuth and anyExtendedKeyUsage (§4.2.1.12).
+    ServerAuth
+    ClientAuth
+    AnyExtendedKeyUsage
+}
+
+/// The context tags of TBSCertificate (§4.1): version and extensions are EXPLICIT, the unique
+/// identifiers IMPLICIT BIT STRINGs.
+priv const X509_VERSION: u8 = der_context(0, true)
+priv const X509_ISSUER_UID: u8 = der_context(1, false)
+priv const X509_SUBJECT_UID: u8 = der_context(2, false)
+priv const X509_EXTENSIONS: u8 = der_context(3, true)
+
+/// The alternatives of GeneralName (§4.2.1.6), IMPLICIT but for directoryName, whose Name is a
+/// CHOICE and so sits whole inside its tag.
+priv const X509_NAME_OTHER: u8 = der_context(0, true)
+priv const X509_NAME_RFC822: u8 = der_context(1, false)
+priv const X509_NAME_DNS: u8 = der_context(2, false)
+priv const X509_NAME_X400: u8 = der_context(3, true)
+priv const X509_NAME_DIRECTORY: u8 = der_context(4, true)
+priv const X509_NAME_EDI_PARTY: u8 = der_context(5, true)
+priv const X509_NAME_URI: u8 = der_context(6, false)
+priv const X509_NAME_IP: u8 = der_context(7, false)
+priv const X509_NAME_REGISTERED_ID: u8 = der_context(8, false)
+
+/// The two lists of NameConstraints (§4.2.1.10), each an IMPLICIT GeneralSubtrees.
+priv const X509_PERMITTED: u8 = der_context(0, true)
+priv const X509_EXCLUDED: u8 = der_context(1, true)
+
+/// The fields of RSASSA-PSS-params (RFC 4055 §3.1), each EXPLICIT.
+priv const X509_PSS_HASH: u8 = der_context(0, true)
+priv const X509_PSS_MGF: u8 = der_context(1, true)
+priv const X509_PSS_SALT: u8 = der_context(2, true)
+priv const X509_PSS_TRAILER: u8 = der_context(3, true)
+
+/// `.`, `*` and `:`, the bytes a name is taken apart at.
+priv const X509_DOT: u8 = 0x2e
+priv const X509_STAR: u8 = 0x2a
+priv const X509_COLON: u8 = 0x3a
+
+/// The OID whose contents are `body`, when this file reads it. Dispatched by length and
+/// little-endian 8-byte prefix. MD5 is absent; SHA-1's two OIDs are read only so a trust
+/// anchor's own signature can be named, and `x509_read` refuses them everywhere else.
+@inline
+priv fn x509_oid(body: [u8]) -> Option<X509Oid> {
+    match body.len {
+        3 => {
+            if body[0] == 0x55 && body[1] == 0x1d {
+                match body[2] {
+                    0x13 => .Some(X509Oid.BasicConstraints)
+                    0x0f => .Some(X509Oid.KeyUsage)
+                    0x25 => .Some(X509Oid.ExtKeyUsage)
+                    0x11 => .Some(X509Oid.SubjectAltName)
+                    0x1e => .Some(X509Oid.NameConstraints)
+                    0x23 => .Some(X509Oid.AuthorityKeyIdentifier)
+                    0x0e => .Some(X509Oid.SubjectKeyIdentifier)
+                    _ => .None
+                }
+            } else if body[0] == 0x2b && body[1] == 0x65 && body[2] == 0x70 {
+                .Some(X509Oid.Ed25519)
+            } else { .None }
+        }
+        4 => if body[0] == 0x55 && body[1] == 0x1d && body[2] == 0x25 && body[3] == 0x00 { .Some(X509Oid.AnyExtendedKeyUsage) } else { .None }
+        5 => if std.bytes.eq(body, [0x2b, 0x81, 0x04, 0x00, 0x22]) { .Some(X509Oid.NamedCurve { curve: Curve.P384 }) } else { .None }
+        7 => {
+            if std.bytes.eq(body, [0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01]) { .Some(X509Oid.EcPublicKey) }
+            else if std.bytes.eq(body, [0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x01]) { .Some(X509Oid.EcdsaSha1) }
+            else { .None }
+        }
+        8 => match std.bytes.load_u64_le(body, 0) {
+            0x0701033dce48862au64 => .Some(X509Oid.NamedCurve { curve: Curve.P256 })
+            0x0203043dce48862au64 => .Some(X509Oid.Ecdsa { hash: HashAlg.Sha256 })
+            0x0303043dce48862au64 => .Some(X509Oid.Ecdsa { hash: HashAlg.Sha384 })
+            0x0403043dce48862au64 => .Some(X509Oid.Ecdsa { hash: HashAlg.Sha512 })
+            0x010107050501062bu64 => .Some(X509Oid.AuthorityInfoAccess)
+            0x010307050501062bu64 => .Some(X509Oid.ServerAuth)
+            0x020307050501062bu64 => .Some(X509Oid.ClientAuth)
+            _ => .None
+        }
+        9 => match std.bytes.load_u64_le(body, 0) {
+            0x01010df78648862au64 => match body[8] {
+                0x01 => .Some(X509Oid.RsaEncryption)
+                0x05 => .Some(X509Oid.Pkcs1Sha1)
+                0x08 => .Some(X509Oid.Mgf1)
+                0x0a => .Some(X509Oid.RsaPss)
+                0x0b => .Some(X509Oid.Pkcs1 { hash: HashAlg.Sha256 })
+                0x0c => .Some(X509Oid.Pkcs1 { hash: HashAlg.Sha384 })
+                0x0d => .Some(X509Oid.Pkcs1 { hash: HashAlg.Sha512 })
+                _ => .None
+            }
+            0x0204036501488660u64 => match body[8] {
+                0x01 => .Some(X509Oid.Hash { hash: HashAlg.Sha256 })
+                0x02 => .Some(X509Oid.Hash { hash: HashAlg.Sha384 })
+                0x03 => .Some(X509Oid.Hash { hash: HashAlg.Sha512 })
+                _ => .None
+            }
+            _ => .None
+        }
+        _ => .None
+    }
+}
+
+/// Whether the next value in `r` has the identifier `tag`: how an OPTIONAL field is told from
+/// what follows it.
+@inline
+priv fn x509_next_is(r: DerReader, der: [u8], tag: u8) -> bool {
+    if r.peek(der) is .Some(next) { next == tag } else { false }
+}
+
+/// Reads all of one certificate (§4.1), then judges it in `Cert.parse`'s order, taking a SHA-1
+/// signature only when `role` is `X509Role.Anchor`. What is not DER or not the grammar fails
+/// `BadDer` wherever it sits, so a certificate refused for anything else was well formed
+/// throughout, its subject included.
+priv fn x509_read(der: [u8], role: X509Role) -> X509Read fails { BadDer } {
+    // A `DerReader` counts in 32 bits.
+    if der.len > 0xffffffff { fail BadDer { at: 0 } }
+    let top: DerReader = DerReader.new(der)
+    let whole: DerItem = top.expect(der, DER_SEQUENCE)?
+    top.finish()?
+    let outer: DerReader = top.enter(whole)?
+    let tbs_item: DerItem = outer.expect(der, DER_SEQUENCE)?
+    let outer_alg: X509SigAlg = x509_read_sig_alg(mut outer, der)?
+    let sig_item: DerItem = outer.expect(der, DER_BIT_STRING)?
+    let sig: DerBits = der_bits(der, sig_item)?
+    if sig.unused != 0 { fail BadDer { at: sig_item.whole.off.to_u64() } }
+    outer.finish()?
+
+    let tbs: DerReader = outer.enter(tbs_item)?
+    let version: u64 = 0
+    if x509_next_is(tbs, der, X509_VERSION) {
+        let wrap: DerItem = tbs.next(der)?
+        let inner: DerReader = tbs.enter(wrap)?
+        version = der_u64(der, inner.expect(der, DER_INTEGER)?)?
+        inner.finish()?
+    }
+    // serialNumber: peers must carry a positive DER INTEGER of at most 20 content octets
+    // (including any leading 0x00 sign pad, per RFC 5280 §4.1.2.2 / BoringSSL). Trust anchors
+    // accept zero and canonical negative DER INTEGERs (§4.1.2.2 legacy note, e.g. EC-ACC) and,
+    // as a local compatibility policy, serials over 20 octets.
+    let serial_item: DerItem = tbs.expect(der, DER_INTEGER)?
+    let serial: std.bytes.Span = match role {
+        X509Role.Peer => der_uint(der, serial_item)?
+        X509Role.Anchor => der_int(der, serial_item)?
+    }
+    if role is X509Role.Peer {
+        if serial.len == 1u32 && der[serial.off.to_u64()] == 0u8 {
+            fail BadDer { at: serial_item.whole.off.to_u64() }
+        }
+        if serial_item.body.len > 20u32 {
+            fail BadDer { at: serial_item.whole.off.to_u64() }
+        }
+    }
+    let tbs_alg: X509SigAlg = x509_read_sig_alg(mut tbs, der)?
+    let issuer: std.bytes.Span = x509_read_name(mut tbs, der, false)?
+    let validity: DerItem = tbs.expect(der, DER_SEQUENCE)?
+    let times: DerReader = tbs.enter(validity)?
+    let not_before: i64 = x509_read_time(der, times.next(der)?, role)?
+    let not_after: i64 = x509_read_time(der, times.next(der)?, role)?
+    times.finish()?
+    // The period runs from notBefore through notAfter (§4.1.2.5): its end cannot precede its
+    // start, which would leave the certificate valid at no time at all.
+    if not_after < not_before { fail BadDer { at: validity.whole.off.to_u64() } }
+    let subject: std.bytes.Span = x509_read_name(mut tbs, der, true)?
+    let spki: DerItem = tbs.expect(der, DER_SEQUENCE)?
+    let key_read: Option<PublicKey> = x509_read_key(tbs, der, spki, role)?
+    // issuerUniqueID and subjectUniqueID (§4.1.2.8): nothing reads them.
+    if x509_next_is(tbs, der, X509_ISSUER_UID) {
+        let _issuer_uid: DerBits = der_bits(der, tbs.next(der)?)?
+    }
+    if x509_next_is(tbs, der, X509_SUBJECT_UID) {
+        let _subject_uid: DerBits = der_bits(der, tbs.next(der)?)?
+    }
+    let exts = X509Exts {}
+    if x509_next_is(tbs, der, X509_EXTENSIONS) {
+        let wrap = tbs.next(der)?
+        x509_read_extensions(tbs, der, wrap, role, mut exts)?
+    }
+    tbs.finish()?
+
+    // §4.1.2.6 / §4.2.1.6 (webpki): a CA subject is never empty; an empty subject requires a
+    // critical subjectAltName, and a peer cert with a non-empty subject rejects critical SAN.
+    if sig.bytes.len == 0 || (subject.len == 2 && (exts.ca || !exts.san_critical)) || (role is X509Role.Peer && subject.len > 2 && exts.san_critical) {
+        return X509Read.Refused { subject, fault: CertError.BadEncoding }
+    }
+    if version != 2 { return X509Read.Refused { subject, fault: CertError.NotVersion3 } }
+    if role is X509Role.Anchor && exts.aki is .Some(aki_body) && std.bytes.eq(span_bytes(der, issuer), span_bytes(der, subject)) {
+        if !x509_root_aki_ok(der, aki_body, exts.ski)? { return X509Read.Refused { subject, fault: CertError.BadEncoding } }
+    }
+    let sig_alg: SigAlg = match tbs_alg.alg {
+        .Some(value) => value
+        .None => return X509Read.Refused { subject, fault: CertError.UnsupportedSignature }
+    }
+    if role is X509Role.Peer && x509_sha1(sig_alg) {
+        return X509Read.Refused { subject, fault: CertError.UnsupportedSignature }
+    }
+    // An Ed25519 signature has exactly 64 octets (RFC 8410 §4).
+    if sig_alg is SigAlg.Ed25519 && sig.bytes.len != 64 {
+        return X509Read.Refused { subject, fault: CertError.BadEncoding }
+    }
+    // The two copies are one algorithm when they are the same bytes, parameters and all.
+    if !std.bytes.eq(span_bytes(der, tbs_alg.whole), span_bytes(der, outer_alg.whole)) {
+        return X509Read.Refused { subject, fault: CertError.UnsupportedSignature }
+    }
+    let key: PublicKey = match key_read {
+        .Some(value) => value
+        .None => return X509Read.Refused { subject, fault: CertError.UnsupportedKey }
+    }
+    if exts.unknown_critical { return X509Read.Refused { subject, fault: CertError.UnknownCriticalExtension } }
+    X509Read.Usable { cert: Cert {
+        tbs: tbs_item.whole,
+        sig_alg,
+        signature: sig.bytes,
+        issuer,
+        subject,
+        not_before,
+        not_after,
+        spki: spki.whole,
+        key,
+        ca: exts.ca,
+        path_len: exts.path_len,
+        key_usage: exts.key_usage,
+        eku: exts.eku,
+        eku_critical: exts.eku_critical,
+        san: exts.san,
+        name_constraints: exts.name_constraints,
+    } }
+}
+/// Takes one Name (§4.1.2.4), a SEQUENCE of RelativeDistinguishedNames, each a non-empty SET
+/// of `AttributeTypeAndValue ::= SEQUENCE { type OID, value ANY }`, and answers the whole of
+/// it. When `allow_empty` is false (`issuer`, §4.1.2.4), an empty SEQUENCE (`30 00`) is refused.
+/// An empty subject is this reader's to accept: §4.1.2.6 is the certificate's rule, applied by
+/// `x509_read` once the extensions that decide it are known.
+/// Each SET is entered through a fresh cursor over `rdn.body` because a `directoryName` inside
+/// `nameConstraints` sits at depth 11 (one under `DER_MAX_DEPTH`) and RDN grammar is strictly
+/// two levels deep (`SET -> SEQUENCE { OID, ANY }`).
+priv fn x509_read_name(mut r: DerReader, der: [u8], allow_empty: bool) -> std.bytes.Span fails { BadDer } {
+    let name: DerItem = r.expect(der, DER_SEQUENCE)?
+    let rdns: DerReader = r.enter(name)?
+    if !allow_empty && rdns.done() { fail BadDer { at: name.whole.off.to_u64() } }
+    let fresh: DerReader = DerReader.new(der)
+    while !rdns.done() {
+        let rdn: DerItem = rdns.expect(der, DER_SET)?
+        if rdn.body.len == 0 { fail BadDer { at: rdn.whole.off.to_u64() } }
+        let atvs: DerReader = fresh.over(rdn.body)?
+        let previous: Option<std.bytes.Span> = .None
+        while !atvs.done() {
+            let atv = atvs.expect(der, DER_SEQUENCE)?
+            // X.690 §11.6: SET OF sorts the complete DER encodings lexicographically.
+            if previous is .Some(prev) {
+                let order = std.slice.cmp(span_bytes(der, prev), span_bytes(der, atv.whole))
+                if order is .Greater { fail BadDer { at: atv.whole.off.to_u64() } }
+            }
+            previous = .Some(atv.whole)
+            let fields: DerReader = atvs.enter(atv)?
+            let _oid: std.bytes.Span = der_oid(der, fields.expect(der, DER_OID)?)?
+            let val: DerItem = fields.next(der)?
+            x509_check_name_val(der, val)?
+            fields.finish()?
+        }
+    }
+    name.whole
+}
+
+/// Whether `b` holds an embedded NUL byte.
+priv fn x509_has_nul(b: [u8]) -> bool { std.bytes.find_byte(b, 0, b.len, 0u8) < b.len }
+
+/// BMPString and UniversalString encode one scalar per big-endian unit, not UTF-16
+/// surrogate pairs. Reject partial units, embedded NUL and non-scalar values.
+priv fn x509_wide_string(raw: [u8], width: u64) -> bool requires width == 2 || width == 4 {
+    if raw.len % width != 0 { return false }
+    for i in 0..raw.len / width {
+        let c = be_uint(raw, i * width, width)
+        if c == 0 || (c >= 0xd800 && c <= 0xdfff) || c > 0x10ffff { return false }
+    }
+    true
+}
+
+/// ASCII bitmasks for X.680 PrintableString (`A-Za-z0-9 '()+,-./:=?`).
+priv const X509_PRINTABLE_LO: u64 = 0xa7fffb8100000000u64
+priv const X509_PRINTABLE_HI: u64 = 0x7fffffe07fffffeu64
+
+/// X.680 restricted character repertoires. IA5String is checked separately.
+priv fn x509_restricted_string(raw: [u8], tag: u8) -> bool {
+    if tag == DER_PRINTABLE_STRING {
+        for i in 0..raw.len {
+            let b: u64 = raw[i].to_u64()
+            if b >= 128 { return false }
+            let ok: bool = if b < 64 { ((X509_PRINTABLE_LO >> b) & 1u64) != 0 } else { ((X509_PRINTABLE_HI >> (b - 64)) & 1u64) != 0 }
+            if !ok { return false }
+        }
+    } else if tag == DER_NUMERIC_STRING {
+        for i in 0..raw.len {
+            let b = raw[i]
+            if b != ' ' && !std.text.is_ascii_digit(b) { return false }
+        }
+    } else {
+        for i in 0..raw.len {
+            let b = raw[i]
+            if b < 0x20 || b > 0x7e { return false }
+        }
+    }
+    true
+}
+
+priv fn x509_check_name_val(der: [u8], val: DerItem) fails { BadDer } {
+    let raw: [u8] = span_bytes(der, val.body)
+    let bad: bool = if val.tag == DER_UTF8_STRING {
+        !std.bytes.is_valid_utf8(raw) || x509_has_nul(raw)
+    } else if val.tag == DER_IA5_STRING {
+        !std.bytes.is_ascii(raw) || x509_has_nul(raw)
+    } else if val.tag == DER_PRINTABLE_STRING || val.tag == DER_NUMERIC_STRING || val.tag == DER_VISIBLE_STRING {
+        !x509_restricted_string(raw, val.tag)
+    } else if val.tag == DER_TELETEX_STRING || val.tag == DER_GENERAL_STRING {
+        x509_has_nul(raw)
+    } else if val.tag == DER_BMP_STRING {
+        !x509_wide_string(raw, 2)
+    } else if val.tag == DER_UNIVERSAL_STRING {
+        !x509_wide_string(raw, 4)
+    } else {
+        false
+    }
+    if bad { fail BadDer { at: val.whole.off.to_u64() } }
+}
+/// What the extensions of one certificate said (§4.2).
+priv struct X509Exts {
+    priv ca: bool = false
+    priv path_len: Option<u8> = .None
+    priv key_usage: Option<KeyUsage> = .None
+    priv eku: Option<Eku> = .None
+    priv eku_critical: bool = false
+    priv san: Option<std.bytes.Span> = .None
+    priv san_critical: bool = false
+    priv name_constraints: Option<std.bytes.Span> = .None
+    priv ski: Option<std.bytes.Span> = .None
+    priv aki: Option<std.bytes.Span> = .None
+    priv unknown_critical: bool = false
+}
+
+/// Inline extension OID deduplication cap before promoting to a sorted heap `Vec`.
+priv const X509_EXT_INLINE_MAX: u64 = 16
+
+/// Promotes the inline extension OID array to a sorted-on-exit heap `Vec` once full.
+@cold
+priv fn x509_ids_promote(small: [std.bytes.Span; 16], extra: std.bytes.Span) -> Vec<std.bytes.Span> {
+    let ids: Vec<std.bytes.Span> = Vec.with_capacity(24)
+    for i in 0u64..X509_EXT_INLINE_MAX { ids.push(small[i]) }
+    ids.push(extra)
+    ids
+}
+
+/// Each extension may occur only once (§4.2). Remember unsupported critical extensions
+/// and whether subjectAltName was critical for the empty-subject rule (§4.2.1.6).
+priv fn x509_read_extensions(r: DerReader, der: [u8], wrap: DerItem, role: X509Role, mut exts: X509Exts) fails { BadDer } {
+    let outer: DerReader = r.enter(wrap)?
+    let list: DerItem = outer.expect(der, DER_SEQUENCE)?
+    outer.finish()?
+    let each: DerReader = outer.enter(list)?
+    if each.done() { fail BadDer { at: list.whole.off.to_u64() } }
+    let small_ids: [std.bytes.Span; 16] = [std.bytes.Span { off: 0, len: 0 }; 16]
+    let small_n: u64 = 0
+    let ids: Vec<std.bytes.Span> = []
+    while !each.done() {
+        let ext: DerItem = each.expect(der, DER_SEQUENCE)?
+        let fields: DerReader = each.enter(ext)?
+        let id: DerItem = fields.expect(der, DER_OID)?
+        let oid: Option<X509Oid> = x509_oid(span_bytes(der, der_oid(der, id)?))
+        if ids.len() > 0 {
+            ids.push(id.whole)
+        } else {
+            let cur: [u8] = span_bytes(der, id.whole)
+            for i in 0u64..small_n {
+                if std.bytes.eq(span_bytes(der, small_ids[i]), cur) { fail BadDer { at: id.whole.off.to_u64() } }
+            }
+            if small_n < X509_EXT_INLINE_MAX {
+                small_ids[small_n] = id.whole
+                small_n += 1
+            } else {
+                ids = x509_ids_promote(small_ids, id.whole)
+            }
+        }
+        let critical: bool = x509_read_flag(mut fields, der)?
+        let value: DerItem = fields.expect(der, DER_OCTET_STRING)?
+        fields.finish()?
+        let inner: DerReader = fields.over(value.body)?
+        match oid {
+            .Some(X509Oid.BasicConstraints) => x509_read_basic_constraints(mut inner, der, role, critical, mut exts)?
+            .Some(X509Oid.KeyUsage) => x509_read_key_usage(mut inner, der, role, mut exts)?
+            .Some(X509Oid.ExtKeyUsage) => { x509_read_eku(mut inner, der, mut exts)?; exts.eku_critical = critical }
+            .Some(X509Oid.SubjectAltName) => {
+                x509_read_san(mut inner, der, mut exts)?
+                exts.san_critical = critical
+            }
+            .Some(X509Oid.NameConstraints) => x509_read_name_constraints(mut inner, der, mut exts)?
+            .Some(X509Oid.AuthorityInfoAccess) => {
+                if critical { exts.unknown_critical = true }
+                if role is X509Role.Peer { x509_read_aia(mut inner, der)? }
+            }
+            .Some(X509Oid.AuthorityKeyIdentifier) => if critical { exts.unknown_critical = true } else if role is X509Role.Anchor { exts.aki = .Some(value.body) }
+            .Some(X509Oid.SubjectKeyIdentifier) => if critical { exts.unknown_critical = true } else if role is X509Role.Anchor { exts.ski = .Some(value.body) }
+            _ => {
+                if critical { exts.unknown_critical = true }
+            }
+        }
+    }
+    if ids.len() > 0 { x509_unique(der, mut ids)? }
+}
+
+/// An optional BOOLEAN DEFAULT FALSE, `critical` or `cA`: true when it is there. DER leaves a
+/// default out (X.690 §11.5), so an encoded FALSE is refused.
+priv fn x509_read_flag(mut r: DerReader, der: [u8]) -> bool fails { BadDer } {
+    if !x509_next_is(r, der, DER_BOOLEAN) { return false }
+    let item: DerItem = r.next(der)?
+    if !der_bool(der, item)? { fail BadDer { at: item.whole.off.to_u64() } }
+    true
+}
+
+/// Fails when two of `ids`, each the whole extnID of one extension, are the same OID. Sorted
+/// first, so a certificate with many extensions costs no more than it weighs.
+priv fn x509_unique(der: [u8], mut ids: Vec<std.bytes.Span>) fails { BadDer } {
+    ids.sort_by(|a: std.bytes.Span, b: std.bytes.Span| -> std.Ordering { std.slice.cmp(span_bytes(der, a), span_bytes(der, b)) })
+    for i in 1..ids.len() {
+        if std.bytes.eq(span_bytes(der, ids[i - 1]), span_bytes(der, ids[i])) { fail BadDer { at: ids[i].off.to_u64() } }
+    }
+}
+
+/// BasicConstraints ::= SEQUENCE { cA BOOLEAN DEFAULT FALSE, pathLenConstraint INTEGER
+/// OPTIONAL } (§4.2.1.9). A path is at most `X509_MAX_DEPTH` long, so a length over 255 is 255.
+/// A pathLenConstraint without cA is refused: §4.2.1.9 says a CA "MUST NOT include" it unless cA
+/// is asserted, so a certificate that has one claims to constrain what it may not issue.
+/// Under `X509Role.Peer`, a CA certificate (`cA = TRUE`) must mark basicConstraints critical
+/// (§4.2.1.9); trust anchors and non-CA leaves retain existing behavior.
+priv fn x509_read_basic_constraints(mut r: DerReader, der: [u8], role: X509Role, critical: bool, mut exts: X509Exts) fails { BadDer } {
+    let seq: DerItem = r.expect(der, DER_SEQUENCE)?
+    r.finish()?
+    let fields: DerReader = r.enter(seq)?
+    exts.ca = x509_read_flag(mut fields, der)?
+    if role is X509Role.Peer && exts.ca && !critical { fail BadDer { at: seq.whole.off.to_u64() } }
+    exts.path_len = Option.None
+    if !fields.done() {
+        let item: DerItem = fields.expect(der, DER_INTEGER)?
+        if !exts.ca { fail BadDer { at: item.whole.off.to_u64() } }
+        let len: u64 = der_u64(der, item)?
+        exts.path_len = Option.Some { value: if len > 255 { 255 } else { len.to_u8() } }
+    }
+    fields.finish()?
+}
+
+/// KeyUsage ::= BIT STRING { digitalSignature (0), ..., decipherOnly (8) } (§4.2.1.3), counted
+/// from the top of the first byte (X.690 §8.6.2). Under `X509Role.Peer`, a named bit list keeps
+/// no trailing zero bit (X.690 §11.2.2), so 1..=9 significant bits remain with the last one 1.
+/// Under `X509Role.Anchor`, redundant trailing zero bits (within 1..=2 octets, and unused padding
+/// still zero via `der_bits`) are tolerated for legacy trust roots while still rejecting empty
+/// bit strings (§4.2.1.3) and any set bit past decipherOnly (bit 8). encipherOnly (7) and
+/// decipherOnly (8) without keyAgreement (4) are refused for both roles.
+priv fn x509_read_key_usage(mut r: DerReader, der: [u8], role: X509Role, mut exts: X509Exts) fails { BadDer } {
+    let item: DerItem = r.expect(der, DER_BIT_STRING)?
+    r.finish()?
+    let bits: DerBits = der_bits(der, item)?
+    let at: u64 = item.whole.off.to_u64()
+    let len: u64 = bits.bytes.len.to_u64()
+    if len == 0 || len > 2 { fail BadDer { at } }
+    let first: u8 = der[bits.bytes.off.to_u64()]
+    let second: u8 = if len == 2 { der[bits.bytes.off.to_u64() + 1] } else { 0u8 }
+    if role is X509Role.Peer {
+        if len == 2 && bits.unused != 7 { fail BadDer { at } }
+        let last: u8 = if len == 2 { second } else { first }
+        if last & (1u8 << bits.unused) == 0 { fail BadDer { at } }
+    } else if (first == 0 && second == 0) || (second & 0x7fu8 != 0) {
+        fail BadDer { at }
+    }
+    let key_agreement: bool = first & 0x08 != 0
+    // encipherOnly is bit 7 (LSB of octet 0); decipherOnly is bit 8 (MSB of octet 1).
+    if (first & 0x01 != 0 || (second & 0x80u8 != 0)) && !key_agreement { fail BadDer { at: at } }
+    exts.key_usage = Option.Some { value: KeyUsage { digital_signature: first & 0x80 != 0, key_cert_sign: first & 0x04 != 0 } }
+}
+
+/// ExtKeyUsageSyntax ::= SEQUENCE SIZE (1..MAX) OF KeyPurposeId (§4.2.1.12).
+priv fn x509_read_eku(mut r: DerReader, der: [u8], mut exts: X509Exts) fails { BadDer } {
+    let seq: DerItem = r.expect(der, DER_SEQUENCE)?
+    r.finish()?
+    let purposes: DerReader = r.enter(seq)?
+    if purposes.done() { fail BadDer { at: seq.whole.off.to_u64() } }
+    let eku: Eku = Eku { server_auth: false, client_auth: false, any_eku: false }
+    while !purposes.done() {
+        match x509_oid(span_bytes(der, der_oid(der, purposes.expect(der, DER_OID)?)?)) {
+            .Some(X509Oid.ServerAuth) => eku.server_auth = true
+            .Some(X509Oid.ClientAuth) => eku.client_auth = true
+            .Some(X509Oid.AnyExtendedKeyUsage) => eku.any_eku = true
+            _ => ()
+        }
+    }
+    exts.eku = Option.Some(eku)
+}
+
+/// SubjectAltName ::= SEQUENCE SIZE (1..MAX) OF GeneralName (§4.2.1.6).
+priv fn x509_read_san(mut r: DerReader, der: [u8], mut exts: X509Exts) fails { BadDer } {
+    let seq: DerItem = r.expect(der, DER_SEQUENCE)?
+    r.finish()?
+    let names: DerReader = r.enter(seq)?
+    if names.done() { fail BadDer { at: seq.whole.off.to_u64() } }
+    while !names.done() {
+        let name: DerItem = names.next(der)?
+        x509_read_general_name(names, der, name, X509NameContext.San)?
+    }
+    exts.san = Option.Some(seq.body)
+}
+/// AuthorityInfoAccessSyntax ::= SEQUENCE SIZE (1..MAX) OF AccessDescription (§4.2.2.1), where
+/// `AccessDescription ::= SEQUENCE { accessMethod OBJECT IDENTIFIER, accessLocation GeneralName }`.
+/// Validates `accessLocation` under `X509NameContext.San` (rejecting empty URI/rfc822/DNS values;
+/// `otherName`, `x400Address`, and `ediPartyName` contents remain opaque).
+priv fn x509_read_aia(mut r: DerReader, der: [u8]) fails { BadDer } {
+    let seq: DerItem = r.expect(der, DER_SEQUENCE)?
+    r.finish()?
+    let descs: DerReader = r.enter(seq)?
+    if descs.done() { fail BadDer { at: seq.whole.off.to_u64() } }
+    while !descs.done() {
+        let desc: DerItem = descs.expect(der, DER_SEQUENCE)?
+        let fields: DerReader = descs.enter(desc)?
+        let _method: std.bytes.Span = der_oid(der, fields.expect(der, DER_OID)?)?
+        let loc: DerItem = fields.next(der)?
+        x509_read_general_name(fields, der, loc, X509NameContext.San)?
+        fields.finish()?
+    }
+}
+
+/// Validates a self-issued trust anchor's AKI (RFC 5280 §4.2.1.1 / CABF §7.1.2.1.3): requires
+/// `[0] keyIdentifier`, paired `[1] authorityCertIssuer` + `[2] authorityCertSerialNumber` (kept
+/// when both appear for legacy OS trust-store roots), and `keyIdentifier == ski` when SKI is present.
+priv fn x509_root_aki_ok(der: [u8], aki_body: std.bytes.Span, ski: Option<std.bytes.Span>) -> bool fails { BadDer } {
+    let top = DerReader.new(der); let r = top.over(aki_body)?
+    let seq = r.expect(der, DER_SEQUENCE)?; r.finish()?
+    let f = r.enter(seq)?
+    let kid: Option<std.bytes.Span> = if x509_next_is(f, der, der_context(0, false)) { .Some(f.next(der)?.body) } else { .None }
+    let has_iss = if x509_next_is(f, der, der_context(1, true)) { if f.next(der)?.body.len == 0 { return false }; true } else { false }
+    let has_ser = if x509_next_is(f, der, der_context(2, false)) { let _ = der_int(der, f.next(der)?)?; true } else { false }
+    f.finish()?
+    let aki_id = match kid { .Some(s) => s, .None => return false }
+    if has_iss != has_ser { return false }
+    if ski is .Some(ski_body) {
+        let sr = top.over(ski_body)?; let si = sr.expect(der, DER_OCTET_STRING)?; sr.finish()?
+        if !std.bytes.eq(span_bytes(der, aki_id), span_bytes(der, si.body)) { return false }
+    }
+    true
+}
+
+/// NameConstraints ::= SEQUENCE { permittedSubtrees [0] GeneralSubtrees OPTIONAL,
+/// excludedSubtrees [1] GeneralSubtrees OPTIONAL } (§4.2.1.10), which is never empty.
+priv fn x509_read_name_constraints(mut r: DerReader, der: [u8], mut exts: X509Exts) fails { BadDer } {
+    let seq: DerItem = r.expect(der, DER_SEQUENCE)?
+    r.finish()?
+    let lists: DerReader = r.enter(seq)?
+    if lists.done() { fail BadDer { at: seq.whole.off.to_u64() } }
+    if x509_next_is(lists, der, X509_PERMITTED) {
+        let list: DerItem = lists.next(der)?
+        x509_read_subtrees(lists, der, list)?
+    }
+    if x509_next_is(lists, der, X509_EXCLUDED) {
+        let list: DerItem = lists.next(der)?
+        x509_read_subtrees(lists, der, list)?
+    }
+    lists.finish()?
+    exts.name_constraints = Option.Some(seq.body)
+}
+
+/// GeneralSubtrees ::= SEQUENCE SIZE (1..MAX) OF GeneralSubtree, each a base and nothing more:
+/// `minimum` is 0, which DER leaves out, and `maximum` is never there (§4.2.1.10).
+priv fn x509_read_subtrees(r: DerReader, der: [u8], list: DerItem) fails { BadDer } {
+    let trees: DerReader = r.enter(list)?
+    if trees.done() { fail BadDer { at: list.whole.off.to_u64() } }
+    while !trees.done() {
+        let tree: DerItem = trees.expect(der, DER_SEQUENCE)?
+        let fields: DerReader = trees.enter(tree)?
+        let base: DerItem = fields.next(der)?
+        x509_read_general_name(fields, der, base, X509NameContext.Subtree)?
+        fields.finish()?
+    }
+}
+
+/// Holds one GeneralName (§4.2.1.6) to its form as far as a path reads it: the three IA5Strings
+/// are ASCII and, as a subjectAltName, never empty (each holds a Mailbox, a URI or a domain
+/// name); an iPAddress is 4 or 16 bytes, a directoryName is a Name and a registeredID an OID.
+/// otherName, x400Address and ediPartyName are not opened. As the base of a subtree
+/// (§4.2.1.10) an iPAddress is an address and a mask of ones then zeros, 8 or 32 bytes, and a
+/// dNSName is empty or a name, with or without a dot before it: an empty dNSName subtree holds
+/// every name (§4.2.1.10).
+/// Whether a GeneralName is validated as a SAN entry (§4.2.1.6) or a NameConstraints subtree (§4.2.1.10).
+@derive(Copy)
+priv enum X509NameContext {
+    San
+    Subtree
+}
+
+priv fn x509_read_general_name(r: DerReader, der: [u8], item: DerItem, ctx: X509NameContext) fails { BadDer } {
+    let at: u64 = item.whole.off.to_u64()
+    let body: [u8] = span_bytes(der, item.body)
+    let tag: u8 = item.tag
+    if tag == X509_NAME_RFC822 || tag == X509_NAME_URI || tag == X509_NAME_DNS {
+        if ctx is .San && body.len == 0 { fail BadDer { at } }
+        if !std.bytes.is_ascii(body) || x509_has_nul(body) { fail BadDer { at } }
+        if tag == X509_NAME_DNS && ctx is .Subtree && body.len != 0 {
+            if std.bytes.find_byte(body, 0, body.len, X509_STAR) < body.len { fail BadDer { at: at } }
+            let from: u64 = if body[0] == X509_DOT { 1 } else { 0 }
+            if x509_labels(body, from) == 0 { fail BadDer { at: at } }
+        }
+    } else if tag == X509_NAME_IP {
+        if ctx is X509NameContext.Subtree {
+            if body.len != 8 && body.len != 32 { fail BadDer { at: at } }
+            if !x509_mask_ok(body, body.len / 2) { fail BadDer { at: at } }
+        } else if body.len != 4 && body.len != 16 {
+            fail BadDer { at: at }
+        }
+    } else if tag == X509_NAME_DIRECTORY {
+        let inner: DerReader = r.enter(item)?
+        let _name: std.bytes.Span = x509_read_name(mut inner, der, true)?
+        inner.finish()?
+    } else if tag == X509_NAME_REGISTERED_ID {
+        let _oid: std.bytes.Span = der_oid(der, item)?
+    } else if tag != X509_NAME_OTHER && tag != X509_NAME_X400 && tag != X509_NAME_EDI_PARTY {
+        fail BadDer { at: at }
+    }
+}
+
+/// Whether `subtree[from..]`, the mask of an iPAddress subtree, is ones then zeros, as a prefix
+/// length writes it (RFC 4632 §3.1).
+priv fn x509_mask_ok(subtree: [u8], from: u64) -> bool {
+    let ended: bool = false
+    for i in from..subtree.len {
+        let b: u8 = subtree[i]
+        if ended {
+            if b != 0 { return false }
+        } else if b != 0xff {
+            // The byte the ones end in: its zeros are its low bits, so one more than them
+            // carries out of them all.
+            let zeros: u16 = (~b).to_u16()
+            if zeros & (zeros + 1) != 0 { return false }
+            ended = true
+        }
+    }
+    true
+}

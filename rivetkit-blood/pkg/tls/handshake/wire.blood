@@ -1,0 +1,782 @@
+/// EARLY PRE-ALPHA and UNAUDITED. Do not use in production.
+/// APIs will change.
+///
+/// The server's flight on the wire (RFC 8446 §4): the waits of one protected flight, reading
+/// ServerHello/HelloRetryRequest, accepting it, and each message of the flight as it arrives.
+/// Tests: handshake_tests.blood.
+namespace tls
+
+/// Which message of the server's protected flight is due, as `step` holds it between records:
+/// the four waits of `HandshakeState` that share a `Flight`, without it, so one record can move
+/// through several of them while the flight is lent.
+priv enum HsWait {
+    EncryptedExtensions
+    Certificate
+    CertificateVerify { leaf: Leaf }
+    Finished { leaf: Leaf }
+}
+
+priv fn hs_phase(wait: HsWait) -> Phase {
+    match wait {
+        HsWait.EncryptedExtensions => Phase.EncryptedExtensions
+        HsWait.Certificate => Phase.Certificate
+        HsWait.CertificateVerify { .. } => Phase.CertificateVerify
+        HsWait.Finished { .. } => Phase.Finished
+    }
+}
+
+/// The handshake state a flight and its wait stand for.
+priv fn hs_waiting(move flight: Flight, move wait: HsWait) -> HandshakeState {
+    match wait {
+        HsWait.EncryptedExtensions => HandshakeState.WaitEncryptedExtensions { flight }
+        HsWait.Certificate => HandshakeState.WaitCertificate { flight }
+        HsWait.CertificateVerify { leaf } => HandshakeState.WaitCertificateVerify { flight, leaf }
+        HsWait.Finished { leaf } => HandshakeState.WaitFinished { flight, leaf }
+    }
+}
+
+/// Whether a message of type `ty` is the one `wait` takes (§4): CertificateRequest may come
+/// before Certificate, once.
+priv fn hs_takes(wait: HsWait, asked: bool, ty: u8) -> bool {
+    match wait {
+        HsWait.EncryptedExtensions => ty == HS_ENCRYPTED_EXTENSIONS
+        HsWait.Certificate => ty == HS_CERTIFICATE || (ty == HS_CERTIFICATE_REQUEST && !asked)
+        HsWait.CertificateVerify { .. } => ty == HS_CERTIFICATE_VERIFY
+        HsWait.Finished { .. } => ty == HS_FINISHED
+    }
+}
+
+/// The wait after CertificateVerify verified under `scheme`.
+priv fn hs_verified(move wait: HsWait, scheme: SigScheme) -> HsWait {
+    match wait {
+        HsWait.CertificateVerify { leaf } => HsWait.Finished { leaf: Leaf { scheme: Option.Some(scheme), ..leaf } }
+        HsWait.EncryptedExtensions => HsWait.EncryptedExtensions
+        HsWait.Certificate => HsWait.Certificate
+        HsWait.Finished { leaf } => HsWait.Finished { leaf }
+    }
+}
+
+/// What the ServerHello that was accepted fixed: the suite, and the key schedule at the
+/// Handshake Secret.
+priv struct HsKeyed { priv suite: CipherSuite, priv schedule: KeySchedule }
+
+/// What the record at the front of `rx` did while ServerHello was awaited.
+priv enum HsHelloTook {
+    /// Not a whole record yet.
+    Partial
+    /// `len` bytes of `rx` were used and ServerHello is still awaited.
+    More { len: u64 }
+    /// `len` bytes of `rx` were used, and they completed a ServerHello that was accepted.
+    Keyed { len: u64, keyed: HsKeyed }
+    /// The handshake is over.
+    Stop { error: Error }
+}
+
+/// What the record at the front of `rx` did to the server's protected flight.
+priv enum HsFlightTook {
+    Partial
+    More { len: u64 }
+    /// `len` bytes of `rx` were used, and they completed the server's Finished, which verified.
+    Verified { len: u64, peer: PeerInfo }
+    Stop { error: Error }
+}
+
+/// What `Session.open` found at the front of `rx`.
+priv enum HsRead {
+    /// `len` bytes of `rx` were used: none for `Opened.NeedMore`.
+    Took { len: u64, what: Opened }
+    /// The session is over.
+    Stop { error: Error }
+}
+
+/// Writes the first ClientHello, with a share for `GROUPS[0]`, as one record. Refuses an invalid
+/// `ServerName.Dns` or `alpn` list before writing anything to `tx`, wiping `plan`'s seed.
+priv fn hs_start(move plan: HelloPlan, mut tx: std.bytes.Bytes) -> HelloSent fails { Error } {
+    if !hs_cfg_valid(plan.cfg, GROUPS[0]) {
+        hs_end_plan(move plan)
+        fail Error.Protocol { rule: Rule.IllegalParameter, at: Phase.ClientHello }
+    }
+    let transcript = std.bytes.Bytes.with_capacity(384)
+    client_hello(plan, GROUPS[0], "", mut transcript)
+    push_plain_record(RecordKind.Handshake, HS_FIRST_RECORD_VERSION, transcript.view_of(), mut tx)
+    HelloSent { plan, group: GROUPS[0], transcript, retry: Option.None, inbox: std.bytes.Bytes.new(), ccs_sent: false, idle: 0 }
+}
+
+/// A ServerHello or HelloRetryRequest that parsed and passed the checks the two share (§4.1.3).
+/// Only a HelloRetryRequest may carry a `cookie` extension.
+@derive(Copy)
+priv enum HsHello {
+    ServerHello { suite: CipherSuite, key_share: Option<HsReader> }
+    RetryRequest { suite: CipherSuite, key_share: Option<HsReader>, cookie: Option<HsReader> }
+}
+
+/// Keeps the body of an extension that may come once, or answers the rule a second one breaks.
+priv fn hs_keep(mut slot: Option<HsReader>, body: HsReader) -> Option<Rule> {
+    if slot is Option.Some { return .Some(Rule.IllegalParameter) }
+    slot = Option.Some(body)
+    .None
+}
+
+/// Whether the 32 bytes of `src` at `at` are `want`.
+priv fn hs_is_random(src: [u8], at: u64, want: [u8; 32]) -> bool requires at + 32 <= src.len {
+    for i: u64 in 0..32 { if src[at + i] != want[i] { break false } } else { true }
+}
+
+/// Whether the ServerHello.random at `at` ends in a downgrade sentinel (§4.1.3).
+priv fn hs_downgraded(src: [u8], at: u64) -> bool requires at + 32 <= src.len {
+    for i: u64 in 0..7 { if src[at + 24 + i] != HS_DOWNGRADE[i] { break false } } else { src[at + 31] <= 1 }
+}
+
+/// Reads a ServerHello (§4.1.3) and makes the checks that do not depend on which of the two it
+/// is, in the order `TlsHandshake.step` gives them. The message must parse before anything in
+/// it is judged, and supported_versions is judged before anything else is.
+priv fn hs_read_hello(msg: [u8], session_id: [u8; 32]) -> HsHello fails { RuleBroken } {
+    let r: HsReader = hs_body(msg)
+    let version: u16 = hs_u16(mut r, msg)?
+    let random: u64 = hs_take(mut r, 32)?
+    let echo: HsReader = hs_vec(mut r, msg, 1)?
+    if hs_left(echo) > 32 { fail RuleBroken { rule: Rule.Decode } }
+    let code: u16 = hs_u16(mut r, msg)?
+    let compression: u8 = hs_u8(mut r, msg)?
+    // A hello that ends here has no extensions at all, which is one way TLS 1.2 answers.
+    let exts: HsReader = if r.at == r.end { HsReader { at: r.at, end: r.end } } else { hs_vec(mut r, msg, 2)? }
+    hs_done(r)?
+    let retry: bool = hs_is_random(msg, random, HS_RETRY_RANDOM)
+    let versions: Option<HsReader> = .None
+    let key_share: Option<HsReader> = .None
+    let cookie: Option<HsReader> = .None
+    // What the first extension that may not be here breaks, in the order sent.
+    let fault: Option<Rule> = .None
+    while exts.at < exts.end {
+        let ty: u16 = hs_u16(mut exts, msg)?
+        let body: HsReader = hs_vec(mut exts, msg, 2)?
+        let broken: Option<Rule> = match hs_ext(ty) {
+            .Some(HsExt.SupportedVersions) => hs_keep(mut versions, body)
+            .Some(HsExt.KeyShare) => hs_keep(mut key_share, body)
+            .Some(HsExt.Cookie) => {
+                if retry { hs_keep(mut cookie, body) } else { Option.Some(Rule.UnsupportedExtension) }
+            }
+            .Some(HsExt.PreSharedKey) => Option.Some(Rule.UnsupportedPsk)
+            .Some(HsExt.EarlyData) => Option.Some(Rule.UnsupportedPsk)
+            .Some(_) => Option.Some(Rule.UnsupportedExtension)
+            .None => Option.Some(Rule.UnsupportedExtension)
+        }
+        if fault is .None { fault = broken }
+    }
+    // The sentinel marks a server that was talked down to TLS 1.2 or older, whatever it then
+    // selected, and §4.1.3 answers it with illegal_parameter; a hello that selects no version
+    // at all is TLS 1.2 or older (§D.1), and one that selects anything but TLS 1.3 names a
+    // version that was not offered (§4.2.1).
+    if !retry && hs_downgraded(msg, random) { fail RuleBroken { rule: Rule.IllegalParameter } }
+    let selected: HsReader = versions ?? fail RuleBroken { rule: Rule.VersionDowngrade }
+    if hs_left(selected) != 2 { fail RuleBroken { rule: Rule.Decode } }
+    if be16(msg, selected.at) != HS_TLS13 { fail RuleBroken { rule: Rule.IllegalParameter } }
+    if version != HS_LEGACY_VERSION { fail RuleBroken { rule: Rule.IllegalParameter } }
+    let echoed: bool = hs_left(echo) == 32 && hs_is_random(msg, echo.at, session_id)
+    if !echoed { fail RuleBroken { rule: Rule.IllegalParameter } }
+    let suite: CipherSuite = CipherSuite.from_code(code) ?? fail RuleBroken { rule: Rule.IllegalParameter }
+    if compression != 0 { fail RuleBroken { rule: Rule.IllegalParameter } }
+    if fault is .Some(rule) { fail RuleBroken { rule } }
+    if retry {
+        HsHello.RetryRequest { suite, key_share, cookie }
+    } else {
+        HsHello.ServerHello { suite, key_share }
+    }
+}
+
+/// How many more bytes the extensions of `hello`, a whole ClientHello, have room for: their
+/// length is counted in 16 bits (§4.1.2).
+priv fn hs_hello_room(hello: [u8]) -> u64 fails { RuleBroken } {
+    let r: HsReader = hs_body(hello)
+    // legacy_version and random; then legacy_session_id, cipher_suites and compression methods.
+    let _fixed: u64 = hs_take(mut r, 34)?
+    let _id: HsReader = hs_vec(mut r, hello, 1)?
+    let _suites: HsReader = hs_vec(mut r, hello, 2)?
+    let _methods: HsReader = hs_vec(mut r, hello, 1)?
+    let exts: HsReader = hs_vec(mut r, hello, 2)?
+    0xffff - hs_left(exts)
+}
+
+/// Honours a HelloRetryRequest (§4.1.4): the transcript becomes message_hash ||
+/// HelloRetryRequest (§4.4.1), and the dummy change_cipher_spec and the second ClientHello go out.
+priv fn hs_retry(mut st: HelloSent, suite: CipherSuite, key_share: Option<HsReader>, cookie_ext: Option<HsReader>, msg: [u8], trailing: bool, mut tx: std.bytes.Bytes) fails { RuleBroken } {
+    if st.retry is Option.Some { fail RuleBroken { rule: Rule.SecondHelloRetry } }
+    let group: Group = match key_share {
+        .Some(body) => {
+            // KeyShareHelloRetryRequest: the selected group and nothing else (§4.2.8).
+            if hs_left(body) != 2 { fail RuleBroken { rule: Rule.Decode } }
+            let asked: Group = Group.from_code(be16(msg, body.at)) ?? fail RuleBroken { rule: Rule.IllegalParameter }
+            if asked == st.group { fail RuleBroken { rule: Rule.IllegalParameter } }
+            asked
+        }
+        .None => st.group
+    }
+    let cookie: HsReader = match cookie_ext {
+        .Some(body) => {
+            let b: HsReader = body
+            let held: HsReader = hs_vec(mut b, msg, 2)?
+            hs_done(b)?
+            if hs_left(held) == 0 { fail RuleBroken { rule: Rule.Decode } }
+            held
+        }
+        .None => HsReader { at: 0, end: 0 }
+    }
+    // A request with neither would have the same ClientHello sent again.
+    if key_share is .None && cookie_ext is .None { fail RuleBroken { rule: Rule.IllegalParameter } }
+    // The server waits for the second ClientHello: nothing of its own can follow the request.
+    if trailing { fail RuleBroken { rule: Rule.UnexpectedMessage } }
+    // The second ClientHello is the first with its share changed and the cookie added (§4.1.2).
+    // One that has no room for them cannot be written, so the request is refused here, where
+    // `client_hello` would trap: the transcript is still the first ClientHello and nothing else.
+    let cookie_ext_len: u64 = if hs_left(cookie) > 0 { 6 + hs_left(cookie) } else { 0 }
+    let room: u64 = st.group.share_len() + hs_hello_room(st.transcript.view_of())?
+    if group.share_len() + cookie_ext_len > room { fail RuleBroken { rule: Rule.IllegalParameter } }
+    hs_retry_prefix(suite.hash(), mut st.transcript, msg)
+    let ch2_mark: u64 = st.transcript.len()
+    client_hello(st.plan, group, msg[cookie.at..cookie.end], mut st.transcript)
+    if !st.ccs_sent {
+        push_dummy_ccs(mut tx)
+        st.ccs_sent = true
+    }
+    push_plain_record(RecordKind.Handshake, HS_LEGACY_VERSION, st.transcript.view_of()[ch2_mark..st.transcript.len()], mut tx)
+    st.group = group
+    st.retry = Option.Some(suite)
+}
+
+/// Accepts a ServerHello that is not a retry (§4.1.3): its share gives the (EC)DHE secret, and
+/// the key schedule enters the Handshake Secret.
+priv fn hs_accept(mut st: HelloSent, suite: CipherSuite, key_share: Option<HsReader>, msg: [u8], trailing: bool) -> HsKeyed fails { RuleBroken } {
+    let body: HsReader = key_share ?? fail RuleBroken { rule: Rule.MissingExtension }
+    // KeyShareEntry: the group, then its key_exchange led by a 16-bit length (§4.2.8).
+    let entry: HsReader = body
+    let code: u16 = hs_u16(mut entry, msg)?
+    let share: HsReader = hs_vec(mut entry, msg, 2)?
+    hs_done(entry)?
+    if code != st.group.code() { fail RuleBroken { rule: Rule.IllegalParameter } }
+    if st.retry is .Some(chosen) && chosen != suite { fail RuleBroken { rule: Rule.IllegalParameter } }
+    // The keys change after ServerHello, so nothing may follow it in its record (§5.1).
+    if trailing { fail RuleBroken { rule: Rule.KeyBoundary } }
+    let scalar: [u8; 32] = [0; 32]
+    hs_private_into(st.plan.seed, st.group, .Client, mut scalar)
+    let shared = Secret32.from_array([0u8; 32])
+    try {
+        hs_shared_into(mut scalar, st.group, msg[share.at..share.end], mut shared)?
+    } catch {
+        err => {
+            shared.wipe()
+            fail err
+        }
+    }
+    // The seed's last use: every private key and random byte of this handshake came from it.
+    zeroize_bytes(mut st.plan.seed)
+    st.transcript.push_bytes(msg)
+    let schedule = KeySchedule.early(suite.hash())
+    hs_enter_handshake(mut schedule, mut shared)
+    shared.wipe()
+    HsKeyed { suite, schedule }
+}
+
+/// Reads the 32-byte legacy_session_id already written into `st.transcript` on the initial
+/// ClientHello (offset 39 after type, length, legacy_version, random, and length byte 32),
+/// avoiding a redundant `seed_bytes` derivation; falls back on retry or synthetic transcripts.
+priv fn hs_expected_session_id(st: HelloSent) -> [u8; 32] {
+    if st.retry is .None {
+        let t: [u8] = st.transcript.view_of()
+        if t.len >= 71 && t[0] == HS_CLIENT_HELLO && t[38] == 32 {
+            return array32(t[39..71])
+        }
+    }
+    seed_bytes(st.plan.seed, "session id")
+}
+
+priv fn hs_hello_dispatch(mut st: HelloSent, msg: [u8], trailing: bool, mut tx: std.bytes.Bytes) -> Option<HsKeyed> fails { RuleBroken } {
+    match hs_read_hello(msg, hs_expected_session_id(st))? {
+        HsHello.RetryRequest { suite, key_share, cookie } => {
+            hs_retry(mut st, suite, key_share, cookie, msg, trailing, mut tx)?
+            Option<HsKeyed>.None
+        }
+        HsHello.ServerHello { suite, key_share } => {
+            Option.Some { value: hs_accept(mut st, suite, key_share, msg, trailing)? }
+        }
+    }
+}
+
+/// Takes the handshake message at the front of `st.inbox`, once it has all arrived: only
+/// ServerHello is awaited, and its type is judged from its first byte, before its length.
+/// Swaps `st.inbox` out so the message is parsed directly without a stack or arena copy.
+priv fn hs_hello_message(mut st: HelloSent, mut tx: std.bytes.Bytes) -> Option<HsKeyed> fails { RuleBroken } {
+    let n: u64 = st.inbox.len()
+    if n == 0 { return Option<HsKeyed>.None }
+    if st.inbox.byte(0) != HS_SERVER_HELLO { fail RuleBroken { rule: Rule.UnexpectedMessage } }
+    let total: u64 = match handshake_ready(st.inbox.view_of())? {
+        .Some(value) => value
+        .None => return Option<HsKeyed>.None
+    }
+    st.idle = 0
+    let inbox: std.bytes.Bytes = std.mem.replace<std.bytes.Bytes>(mut st.inbox, std.bytes.Bytes.new())
+    let res: Option<HsKeyed> = try {
+        hs_hello_dispatch(mut st, inbox.view_of()[0..total], total < n, mut tx)?
+    } catch {
+        err => {
+            if total < n { inbox.consume(total) } else { inbox.truncate(0) }
+            st.inbox = move inbox
+            fail err
+        }
+    }
+    inbox.truncate(0)
+    st.inbox = move inbox
+    res
+}
+
+/// Takes the record at the front of `rx` while ServerHello is awaited: nothing is protected yet.
+priv fn hs_hello_record(mut st: HelloSent, rx: [u8], mut tx: std.bytes.Bytes) -> HsHelloTook {
+    try {
+        match record_frame(rx)? {
+            Frame.Partial => HsHelloTook.Partial
+            Frame.Whole { kind, len } => {
+                let total: u64 = RECORD_HEADER_LEN + len
+                let content: [u8] = rx[RECORD_HEADER_LEN..total]
+                match kind {
+                    RecordKind.ChangeCipherSpec => {
+                        hs_drop_ccs(content, st.inbox.len(), mut st.idle)?
+                        HsHelloTook.More { len: total }
+                    }
+                    RecordKind.Alert => {
+                        // No other record may come between the parts of a handshake message (§5.1).
+                        if st.inbox.len() != 0 { fail RuleBroken { rule: Rule.UnexpectedMessage } }
+                        HsHelloTook.Stop { error: Error.Alert { code: hs_alert_code(content)?, at: Phase.ServerHello } }
+                    }
+                    RecordKind.ApplicationData => fail RuleBroken { rule: Rule.UnexpectedMessage }
+                    RecordKind.Handshake => {
+                        let keyed_opt: Option<HsKeyed> = if st.inbox.len() == 0 && content.len > 0 {
+                            if content[0] != HS_SERVER_HELLO { fail RuleBroken { rule: Rule.UnexpectedMessage } }
+                            match handshake_ready(content)? {
+                                .Some(msg_len) => {
+                                    st.idle = 0
+                                    hs_hello_dispatch(mut st, content[0..msg_len], msg_len < content.len, mut tx)?
+                                }
+                                .None => {
+                                    st.inbox.push_bytes(content)
+                                    Option<HsKeyed>.None
+                                }
+                            }
+                        } else {
+                            st.inbox.push_bytes(content)
+                            hs_hello_message(mut st, mut tx)?
+                        }
+                        match keyed_opt {
+                            .Some(keyed) => HsHelloTook.Keyed { len: total, keyed }
+                            .None => HsHelloTook.More { len: total }
+                        }
+                    }
+                }
+            }
+        }
+    } catch {
+        RuleBroken { rule } => HsHelloTook.Stop { error: Error.Protocol { rule, at: Phase.ServerHello } }
+    }
+}
+
+/// The protected part of the handshake, from what ServerHello fixed: both handshake traffic
+/// secrets and their keys, over ClientHello..ServerHello (§7.1, §7.3).
+priv fn hs_flight(move st: HelloSent, move keyed: HsKeyed) -> Flight {
+    let HelloSent { plan, group, transcript: sent, ccs_sent, .. } = st
+    defer sent.zeroize()
+    let HelloPlan { cfg, now, .. } = plan
+    let HsKeyed { suite, schedule } = keyed
+    let hash: HashAlg = suite.hash()
+    let transcript = Sha2.new(hash)
+    transcript.update(sent.view_of())
+    let client_secret: [u8; 48] = [0; 48]
+    let server_secret: [u8; 48] = [0; 48]
+    hs_traffic(schedule, transcript, .Handshake, mut client_secret, mut server_secret)
+    let read = HalfConn.from_secret(suite, server_secret[0..hash.len()])
+    let write = HalfConn.from_secret(suite, client_secret[0..hash.len()])
+    let fl = Flight {
+        cfg, now, suite, group, transcript, schedule, client_secret, server_secret, read, write,
+        inbox: std.bytes.Bytes.new(), alpn: .None, cert_request: false, ccs_sent, idle: 0,
+    }
+    zeroize_bytes(mut client_secret)
+    zeroize_bytes(mut server_secret)
+    fl
+}
+
+/// Index into `cfg.alpn` of the one protocol the server's ALPN extension names (RFC 7301 §3.1),
+/// which must be one that was offered.
+priv fn hs_read_alpn(cfg: ClientConfig, src: [u8], body: HsReader) -> u64 fails { RuleBroken } {
+    let b: HsReader = body
+    let list: HsReader = hs_vec(mut b, src, 2)?
+    hs_done(b)?
+    let chosen: HsReader = hs_vec(mut list, src, 1)?
+    if hs_left(chosen) == 0 { fail RuleBroken { rule: Rule.Decode } }
+    let more: bool = false
+    while list.at < list.end {
+        let other: HsReader = hs_vec(mut list, src, 1)?
+        if hs_left(other) == 0 { fail RuleBroken { rule: Rule.Decode } }
+        more = true
+    }
+    if more { fail RuleBroken { rule: Rule.IllegalParameter } }
+    let named: Option<u64> = for i in 0..cfg.alpn.len() {
+        if std.crypto.ct_eq(cfg.alpn[i], src[chosen.at..chosen.end]) { break Option.Some(i) }
+    } else { Option.None }
+    named ?? fail RuleBroken { rule: Rule.IllegalParameter }
+}
+
+/// EncryptedExtensions (§4.3.1): each extension answers one the ClientHello carried.
+priv fn hs_on_encrypted_extensions(mut fl: Flight, msg: [u8]) fails { RuleBroken } {
+    let r: HsReader = hs_body(msg)
+    let exts: HsReader = hs_vec(mut r, msg, 2)?
+    hs_done(r)?
+    let named: bool = false
+    let grouped: bool = false
+    let chose: bool = false
+    while exts.at < exts.end {
+        let ty: u16 = hs_u16(mut exts, msg)?
+        let body: HsReader = hs_vec(mut exts, msg, 2)?
+        match hs_ext(ty) {
+            .Some(HsExt.ServerName) => {
+                if !(fl.cfg.server_name is ServerName.Dns) { fail RuleBroken { rule: Rule.UnsupportedExtension } }
+                hs_once(mut named)?
+                hs_done(body)?
+            }
+            .Some(HsExt.SupportedGroups) => {
+                hs_once(mut grouped)?
+                let _ = hs_read_codes(msg, body, 2)?
+            }
+            .Some(HsExt.Alpn) => {
+                if fl.cfg.alpn.len() == 0 { fail RuleBroken { rule: Rule.UnsupportedExtension } }
+                hs_once(mut chose)?
+                fl.alpn = Option.Some { value: hs_read_alpn(fl.cfg, msg, body)? }
+            }
+            .Some(HsExt.EarlyData) => fail RuleBroken { rule: Rule.UnsupportedPsk }
+            .Some(_) => fail RuleBroken { rule: Rule.UnsupportedExtension }
+            .None => fail RuleBroken { rule: Rule.UnsupportedExtension }
+        }
+    }
+    fl.transcript.update(msg)
+}
+
+/// CertificateRequest (§4.3.2). Inside the handshake its context is empty, since only
+/// post-handshake authentication names one; it must say which signatures it takes; and an
+/// extension this client knows from another message may not be here, while one it does not
+/// know is skipped (§4.2).
+priv fn hs_on_certificate_request(mut fl: Flight, msg: [u8]) fails { RuleBroken } {
+    let r: HsReader = hs_body(msg)
+    let context: HsReader = hs_vec(mut r, msg, 1)?
+    if hs_left(context) != 0 { fail RuleBroken { rule: Rule.IllegalParameter } }
+    let exts: HsReader = hs_vec(mut r, msg, 2)?
+    hs_done(r)?
+    let signed: bool = false
+    let seen_small: [u16; 32] = [0u16; 32]; let seen_count: u64 = 0; let seen_big: Vec<u8> = Vec.new<u8>()
+    while exts.at < exts.end {
+        let ty: u16 = hs_u16(mut exts, msg)?
+        let body: HsReader = hs_vec(mut exts, msg, 2)?
+        hs_seen_record(mut seen_small, mut seen_count, mut seen_big, ty)?
+        match hs_ext(ty) {
+            .Some(HsExt.SignatureAlgorithms) => {
+                signed = true
+                let _ = hs_read_codes(msg, body, 2)?
+            }
+            .Some(_) => fail RuleBroken { rule: Rule.UnsupportedExtension }
+            .None => { () }
+        }
+    }
+    if !signed { fail RuleBroken { rule: Rule.MissingExtension } }
+    fl.cert_request = true
+    fl.transcript.update(msg)
+}
+
+/// At most this many certificate entries are accepted in one Certificate message (§4.4.2).
+priv const HS_MAX_CERTS: u64 = 32
+
+/// Copies only the public-key material referenced by `key` out of `leaf_der` and rebases its
+/// spans to offset 0, avoiding retaining the full X.509 certificate while awaiting CertificateVerify.
+priv fn hs_copy_leaf_key(leaf_der: [u8], key: PublicKey) -> (Vec<u8>, PublicKey) fails { RuleBroken } {
+    if !x509_key_in_bounds(key, leaf_der.len) { fail RuleBroken { rule: Rule.InternalError } }
+    match key {
+        PublicKey.Ed25519 { key: k } => (std.slice.to_vec(span_bytes(leaf_der, k)), PublicKey.Ed25519 { key: std.bytes.Span { off: 0, len: k.len } })
+        PublicKey.P256 { point } => (std.slice.to_vec(span_bytes(leaf_der, point)), PublicKey.P256 { point: std.bytes.Span { off: 0, len: point.len } })
+        PublicKey.P384 { point } => (std.slice.to_vec(span_bytes(leaf_der, point)), PublicKey.P384 { point: std.bytes.Span { off: 0, len: point.len } })
+        PublicKey.Rsa { n, e, form } => {
+            let buf = std.bytes.Bytes.with_capacity(n.len.to_u64() + e.len.to_u64())
+            buf.push_bytes(span_bytes(leaf_der, n))
+            let e_off: u32 = buf.len().to_u32()
+            buf.push_bytes(span_bytes(leaf_der, e))
+            (buf.into_vec(), PublicKey.Rsa { n: std.bytes.Span { off: 0, len: n.len }, e: std.bytes.Span { off: e_off, len: e.len }, form })
+        }
+    }
+}
+
+/// Parses and validates Certificate (§4.4.2) and updates `fl.transcript`, returning the leaf span
+/// inside `msg` plus its verified key and metadata so a coalesced CertificateVerify can verify
+/// straight out of `inbox` without copying the public key.
+priv fn hs_verify_certificate(mut fl: Flight, msg: [u8]) -> (std.bytes.Span, PublicKey, i64, u8) fails { RuleBroken, CertRejected } {
+    let r: HsReader = hs_body(msg)
+    let context: HsReader = hs_vec(mut r, msg, 1)?
+    if hs_left(context) != 0 { fail RuleBroken { rule: Rule.IllegalParameter } }
+    let list: HsReader = hs_vec(mut r, msg, 3)?
+    hs_done(r)?
+    let certs: Vec<std.bytes.Span> = Vec.with_capacity(4)
+    while list.at < list.end {
+        if certs.len() >= HS_MAX_CERTS { fail RuleBroken { rule: Rule.ChainTooLarge } }
+        let cert: HsReader = hs_vec(mut list, msg, 3)?
+        if hs_left(cert) == 0 { fail RuleBroken { rule: Rule.Decode } }
+        let exts: HsReader = hs_vec(mut list, msg, 2)?
+        // An entry's extensions answer status_request or signed_certificate_timestamp, and
+        // ClientHello carried neither (§4.4.2.1). Reject immediately without scanning further.
+        if hs_left(exts) != 0 { fail RuleBroken { rule: Rule.UnsupportedExtension } }
+        certs.push(std.bytes.Span { off: cert.at.to_u32(), len: hs_left(cert).to_u32() })
+    }
+    if certs.len() == 0 { fail RuleBroken { rule: Rule.Decode } }
+    let leaf_span: std.bytes.Span = certs[0]
+    let verified: Verified = verify_server_chain(fl.cfg.roots, msg, certs, fl.cfg.server_name, fl.now)?
+    if !x509_key_in_bounds(verified.leaf.key, leaf_span.len.to_u64()) { fail RuleBroken { rule: Rule.InternalError } }
+    fl.transcript.update(msg)
+    (leaf_span, verified.leaf.key, verified.leaf.not_after, verified.chain_len)
+}
+
+/// Appends the RFC 8446 §4.4.1 `message_hash || u24(digest.len) || digest || retry` transcript prefix.
+priv fn hs_push_retry_frame(digest: [u8], retry: [u8], mut out: std.bytes.Bytes) {
+    out.push_byte(HS_MESSAGE_HASH)
+    push_be24(mut out, digest.len.to_u32())
+    out.push_bytes(digest)
+    out.push_bytes(retry)
+}
+
+/// CertificateVerify (§4.4.3) verified against a borrowed `key_src` (either `Leaf.key_buf` or the
+/// leaf DER slice inside a coalesced flight `inbox`).
+priv fn hs_verify_cert_key(mut fl: Flight, key: PublicKey, key_src: [u8], msg: [u8]) -> SigScheme fails { RuleBroken } {
+    let r: HsReader = hs_body(msg)
+    let code: u16 = hs_u16(mut r, msg)?
+    let sig: HsReader = hs_vec(mut r, msg, 2)?
+    hs_done(r)?
+    let scheme: SigScheme = SigScheme.from_code(code) ?? fail RuleBroken { rule: Rule.BadSignatureScheme }
+    if !scheme.takes(key) { fail RuleBroken { rule: Rule.BadSignatureScheme } }
+    if fl.cfg.sig_schemes.len() > 0 {
+        let offered: bool = false
+        for s in fl.cfg.sig_schemes { if s == scheme { offered = true } }
+        if !offered { fail RuleBroken { rule: Rule.BadSignatureScheme } }
+    }
+    let signed_buf: [u8; 162] = [0; 162]
+    defer zeroize_bytes(mut signed_buf)
+    let dlen: u64 = fl.suite.hash().len()
+    let digest_buf: [u8; 64] = [0; 64] // HashAlg is Sha256 (32), Sha384 (48), or Sha512 (64).
+    defer zeroize_bytes(mut digest_buf)
+    fl.transcript.finish_into(mut digest_buf[0..dlen])
+    let slen: u64 = certificate_verify_input_into(VerifySide.Server, digest_buf[0..dlen], mut signed_buf)
+    try {
+        verify_signature(scheme.alg(), key, key_src, signed_buf[0..slen], msg[sig.at..sig.end])?
+    } catch { BadSignature { .. } => fail RuleBroken { rule: Rule.BadCertificateVerify } }
+    fl.transcript.update(msg)
+    scheme
+}
+
+/// CertificateVerify (§4.4.3): the leaf's key signed the transcript up to Certificate, under a
+/// scheme a handshake may use and that key may sign with.
+priv fn hs_on_certificate_verify(mut fl: Flight, leaf: Leaf, msg: [u8]) -> SigScheme fails { RuleBroken } {
+    hs_verify_cert_key(mut fl, leaf.key, leaf.key_buf.view_of(), msg)?
+}
+
+/// The server's Finished (§4.4.4): its verify_data is the MAC of the transcript up to
+/// CertificateVerify under the server's handshake secret, and it ends its record, because the
+/// read key changes behind it (§5.1).
+priv fn hs_on_finished(mut fl: Flight, leaf: Leaf, msg: [u8]) -> PeerInfo fails { RuleBroken } {
+    hs_on_finished_inner(mut fl, leaf, msg, fl.inbox.len() != 0)?
+}
+
+priv fn hs_on_finished_inner(mut fl: Flight, leaf: Leaf, msg: [u8], trailing: bool) -> PeerInfo fails { RuleBroken } {
+    // A leaf no CertificateVerify was checked under never proved its key (§4.4.3).
+    let scheme: SigScheme = leaf.scheme ?? fail RuleBroken { rule: .UnexpectedMessage }
+    hs_check_finished(fl.transcript, fl.server_secret, msg)?
+    if trailing { fail RuleBroken { rule: Rule.KeyBoundary } }
+    fl.transcript.update(msg)
+    let alpn: Option<str> = match fl.alpn {
+        .Some(idx) => try { Option.Some(fl.cfg.alpn.swap_remove(idx)?) } catch { NotFound {} => Option.None }
+        .None => Option.None
+    }
+    fl.alpn = Option.None
+    PeerInfo { suite: fl.suite, group: fl.group, scheme, alpn, chain_len: leaf.chain_len, not_after: leaf.not_after }
+}
+
+/// Takes one whole message of the server's flight and moves `wait` on: the one place the
+/// protected handshake changes state. Answers what was proved once the server's Finished
+/// verified.
+priv fn hs_flight_message(mut fl: Flight, mut wait: HsWait, msg: [u8], trailing: bool) -> Option<PeerInfo> fails { RuleBroken, CertRejected } {
+    match wait {
+        HsWait.EncryptedExtensions => {
+            hs_on_encrypted_extensions(mut fl, msg)?
+            wait = HsWait.Certificate
+            Option<PeerInfo>.None
+        }
+        HsWait.Certificate => {
+            if msg[0] == HS_CERTIFICATE_REQUEST {
+                hs_on_certificate_request(mut fl, msg)?
+            } else {
+                // `hs_flight_messages` handles `HS_CERTIFICATE` before dispatching here.
+                fail RuleBroken { rule: Rule.UnexpectedMessage }
+            }
+            Option<PeerInfo>.None
+        }
+        HsWait.CertificateVerify { leaf } => {
+            let scheme: SigScheme = hs_on_certificate_verify(mut fl, leaf, msg)?
+            wait = hs_verified(move wait, scheme)
+            Option<PeerInfo>.None
+        }
+        HsWait.Finished { leaf } => Option.Some { value: hs_on_finished_inner(mut fl, leaf, msg, trailing)? }
+    }
+}
+
+/// Takes every whole message `fl.inbox` holds, in order, swapping `fl.inbox` out so each message
+/// is parsed directly from the decrypted buffer without per-message copies or shifts. When
+/// `Certificate` and a complete `CertificateVerify` are coalesced in `inbox`, verifies directly
+/// against the borrowed leaf DER without copying the key (falling back to `hs_copy_leaf_key` on
+/// partial/unframed `CertificateVerify` or error). A message's type is judged from its first byte
+/// before its length, and `inbox` is zeroized when drained or on any failure.
+priv fn hs_flight_messages(mut fl: Flight, mut wait: HsWait) -> Option<PeerInfo> fails { RuleBroken, CertRejected } {
+    let inbox: std.bytes.Bytes = std.mem.replace<std.bytes.Bytes>(mut fl.inbox, std.bytes.Bytes.new())
+    let at: u64 = 0
+    let res: Option<PeerInfo> = try {
+        loop {
+            let n: u64 = inbox.len()
+            if at == n { break Option<PeerInfo>.None }
+            let rem: [u8] = inbox.view_of()[at..n]
+            if !hs_takes(wait, fl.cert_request, rem[0]) { fail RuleBroken { rule: Rule.UnexpectedMessage } }
+            let ready = if wait is .Finished {
+                hs_finished_size(rem, fl.suite.hash())?
+            } else {
+                handshake_ready(rem)?
+            }
+            let .Some(total) = ready else { break Option<PeerInfo>.None }
+            fl.idle = 0
+            let end: u64 = at + total
+            if (wait is HsWait.Certificate) && rem[0] == HS_CERTIFICATE {
+                let (leaf_span, raw_key, not_after, chain_len) = hs_verify_certificate(mut fl, inbox.view_of()[at..end])?
+                // `hs_flight_message` on CertificateVerify only calls `hs_on_certificate_verify`
+                // and `hs_verified`, `fl.idle` is already 0, and `HsWait.Finished` reads only
+                // `scheme`, `chain_len`, and `not_after`. When a
+                // complete CertificateVerify is already framed in `inbox`, verify directly against
+                // the borrowed leaf DER (falling through on partial or framing-invalid headers, and
+                // setting `HsWait.CertificateVerify` on a body/signature error so `hs_phase(wait)`
+                // reports `Phase.CertificateVerify` identically to the split path).
+                if end < n && inbox.byte(end) == HS_CERTIFICATE_VERIFY {
+                    if (try handshake_ready(inbox.view_of()[end..n])) is .Ok(.Some(cv_len)) {
+                        let leaf_der: [u8] = span_bytes(inbox.view_of()[at..end], leaf_span)
+                        let scheme: SigScheme = try {
+                            hs_verify_cert_key(mut fl, raw_key, leaf_der, inbox.view_of()[end..end + cv_len])?
+                        } catch {
+                            err => {
+                                let (key_buf, key) = hs_copy_leaf_key(leaf_der, raw_key)?
+                                wait = HsWait.CertificateVerify { leaf: Leaf { key_buf, key, not_after, chain_len, scheme: Option.None } }
+                                fail err
+                            }
+                        }
+                        wait = HsWait.Finished { leaf: Leaf { key_buf: [], key: raw_key, not_after, chain_len, scheme: Option.Some(scheme) } }
+                        at = end + cv_len
+                        continue
+                    }
+                }
+                let (key_buf, key) = hs_copy_leaf_key(span_bytes(inbox.view_of()[at..end], leaf_span), raw_key)?
+                wait = HsWait.CertificateVerify { leaf: Leaf { key_buf, key, not_after, chain_len, scheme: Option.None } }
+                at = end
+                continue
+            }
+            let proved: Option<PeerInfo> = hs_flight_message(mut fl, mut wait, inbox.view_of()[at..end], end < n)?
+            at = end
+            if proved is Option.Some { break proved }
+        }
+    } catch {
+        RuleBroken { rule } => { inbox.zeroize(); fl.inbox = move inbox; fail RuleBroken { rule } }
+        CertRejected { fault, depth } => { inbox.zeroize(); fl.inbox = move inbox; fail CertRejected { fault, depth } }
+    }
+    if at == inbox.len() {
+        inbox.zeroize()
+    } else if at > 0 {
+        let rem: u64 = inbox.len() - at
+        inbox.copy_within(0, at, rem)
+        inbox.truncate_zeroize(rem)
+    }
+    fl.inbox = move inbox
+    res
+}
+
+/// Takes the record at the front of `rx` once the handshake keys exist: every record is
+/// protected but a change_cipher_spec, which is dropped.
+priv fn hs_flight_record(mut fl: Flight, mut wait: HsWait, rx: [u8]) -> HsFlightTook {
+    try {
+        match record_frame(rx)? {
+            Frame.Partial => HsFlightTook.Partial
+            Frame.Whole { kind, len } => {
+                let total: u64 = RECORD_HEADER_LEN + len
+                if kind is RecordKind.ChangeCipherSpec {
+                    hs_drop_ccs(rx[RECORD_HEADER_LEN..total], fl.inbox.len(), mut fl.idle)?
+                    HsFlightTook.More { len: total }
+                } else {
+                    let mark: u64 = fl.inbox.len()
+                    match fl.read.open(rx[0..total], mut fl.inbox)? {
+                        RecordKind.Handshake => {
+                            match hs_flight_messages(mut fl, mut wait)? {
+                                .Some(peer) => HsFlightTook.Verified { len: total, peer }
+                                .None => HsFlightTook.More { len: total }
+                            }
+                        }
+                        RecordKind.Alert => {
+                            // No other record may come between the parts of a handshake message (§5.1).
+                            if mark != 0 { fail RuleBroken { rule: Rule.UnexpectedMessage } }
+                            let code: u8 = hs_alert_code(fl.inbox.view_of()[mark..fl.inbox.len()])?
+                            HsFlightTook.Stop { error: Error.Alert { code, at: hs_phase(wait) } }
+                        }
+                        RecordKind.ApplicationData => fail RuleBroken { rule: Rule.UnexpectedMessage }
+                        // `HalfConn.open` refuses this inner type itself.
+                        RecordKind.ChangeCipherSpec => fail RuleBroken { rule: Rule.BadRecord }
+                    }
+                }
+            }
+        }
+    } catch {
+        RuleBroken { rule } => HsFlightTook.Stop { error: Error.Protocol { rule, at: hs_phase(wait) } }
+        CertRejected { fault, depth } => HsFlightTook.Stop { error: Error.Cert { fault, depth } }
+    }
+}
+
+/// Processes complete post-handshake messages from `bytes` in one pass, returning the byte count
+/// consumed. Charges `t.idle` per coalesced message (or once when `bytes` holds only a fragment).
+priv fn hs_post_handshake_slice(mut t: TrafficState, bytes: [u8], mut tx: std.bytes.Bytes) -> u64 fails { RuleBroken } {
+    let at: u64 = 0
+    let end: u64 = bytes.len
+    let messages: u64 = 0
+    while at < end {
+        let ty = bytes[at]
+        if ty != HS_NEW_SESSION_TICKET && ty != HS_KEY_UPDATE { fail RuleBroken { rule: .Renegotiation } }
+        if ty == HS_NEW_SESSION_TICKET && t.role == ConnectionRole.Server { fail RuleBroken { rule: .UnexpectedMessage } }
+        let ready: Option<u64> = {
+            let rem = bytes[at..end]
+            if rem.len < 4 {
+                Option.None
+            } else {
+                if ty == HS_KEY_UPDATE && be24(rem, 1) != 1 { fail RuleBroken { rule: .Decode } }
+                handshake_ready(rem)?
+            }
+        }
+        let .Some(total) = ready else { break }
+        hs_idle(mut t.idle)?
+        messages += 1
+        let start = at
+        at += total
+        if ty == HS_NEW_SESSION_TICKET {
+            hs_read_ticket(bytes[start..at])?
+        } else {
+            if at != end { fail RuleBroken { rule: .KeyBoundary } }
+            let request = bytes[start + 4]
+            if request > 1 { fail RuleBroken { rule: .IllegalParameter } }
+            hs_ratchet(mut t.read, t.suite, mut t.read_secret)
+            t.read_key_update_requested = false
+            // §4.6.3: a request is answered once, not once per request. A KeyUpdate already
+            // queued at the end of `tx` answers every request that arrives before it reaches the
+            // transport, so a peer that alternates update_requested with data while the socket is
+            // backpressured adds nothing to a buffer this session cannot drain.
+            if request == 1 && t.key_update_tail is .None { hs_update_write(mut t, .NotRequested, mut tx) }
+        }
+    }
+    if messages == 0 { hs_idle(mut t.idle)? }
+    at
+}

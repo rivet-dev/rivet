@@ -1,0 +1,1295 @@
+/// Incremental, chunked RFC 8949 CBOR stream decoder (`StreamDecoder`).
+///
+/// Accepts arbitrarily fragmented input via `push` / `try_push` and emits validated [[Event]]s
+/// via `next`, returning `Step.NeedMore` when more bytes are required and `Step.Eof` once
+/// `finish()` has been called at a clean top-level item boundary. Enforces the full [[Options]]
+/// contract including exact `max_bytes` boundaries, bounded key memory, deterministic map-key
+/// ordering, and semantic duplicate-key rejection across arbitrary chunk splits.
+namespace cbor;
+
+priv const STREAM_FAST_CAP: u64 = 16u64;
+priv const STREAM_FAST_MAX_REM: u64 = 0x07ff_ffff_ffff_ffffu64;
+
+@derive(Copy)
+priv struct StreamFrame {
+    priv kind: u8
+    priv expect_val: bool
+    priv has_prev_key: bool
+    priv dup_node_base: u64
+    priv dup_root: u64
+    priv key_buf_base: u32
+    priv canon_buf_base: u64
+    priv rem: u64
+    priv str_bytes: u64
+    priv cur_key_off: u64
+    priv cur_key_abs: u64
+    priv prev_key_off: u64
+    priv prev_key_end: u64
+}
+
+/// Stateful incremental CBOR decoder supporting arbitrary chunk boundaries (including 1 byte
+/// at a time), full container/tag/indefinite-chunk framing validation, and configurable limits.
+///
+/// Uses an inline 16-level container stack with zero heap stack allocation for definite streams
+/// without key-order tracking, spilling seamlessly to a general frame stack when indefinite
+/// containers, depth > 16, or map-key ordering/uniqueness checks are active.
+pub struct StreamDecoder {
+    priv buf: std.bytes.Bytes
+    priv pos: u64
+    priv base_offset: u64
+    priv items: u64
+    priv root_done: bool
+    priv finished: bool
+    priv failed: bool
+    priv slow_mode: bool
+    priv cur_kind: u8
+    priv cur_rem: u64
+    priv fast_depth: u64
+    priv fast_stack: [u64; 16]
+    priv opts: Options
+    priv max_buffer_bytes: u64
+    priv stack: Vec<StreamFrame>
+    priv key_buf: std.bytes.Bytes
+    priv canon_buf: std.bytes.Bytes
+    priv dup_nodes: Vec<DupNode>
+    priv canon_scratch: KeyCanonScratch
+    priv capturing_maps: u64
+}
+
+/// Creates a `StreamDecoder` with [[Options.standard]].
+@inline
+pub fn StreamDecoder.new() -> StreamDecoder {
+    StreamDecoder.with_options(Options.standard())
+}
+
+/// Creates a `StreamDecoder` with `options` (and `max_buffer_bytes = options.max_bytes`).
+@inline
+pub fn StreamDecoder.with_options(options: Options) -> StreamDecoder {
+    StreamDecoder.with_buffer_limit(options, options.max_bytes)
+}
+
+/// Creates a `StreamDecoder` with `options` and an explicit unread-buffer limit for `try_push`.
+pub fn StreamDecoder.with_buffer_limit(options: Options, max_buffer_bytes: u64) -> StreamDecoder {
+    let slow: bool = options.require_sorted_keys || options.reject_duplicate_keys || options.require_canonical
+    StreamDecoder {
+        buf: std.bytes.Bytes.new(),
+        pos: 0u64,
+        base_offset: 0u64,
+        items: 0u64,
+        root_done: false,
+        finished: false,
+        failed: false,
+        slow_mode: slow,
+        cur_kind: 0u8,
+        cur_rem: 0u64,
+        fast_depth: 0u64,
+        fast_stack: [0u64; 16],
+        opts: options,
+        max_buffer_bytes,
+        stack: Vec.new<StreamFrame>(),
+        key_buf: std.bytes.Bytes.new(),
+        canon_buf: std.bytes.Bytes.new(),
+        dup_nodes: Vec.new<DupNode>(),
+        canon_scratch: key_canon_scratch_empty(),
+        capturing_maps: 0u64,
+    }
+}
+
+/// Absolute byte offset of the next unread byte in the stream.
+@inline(always)
+@overflow(wrap)
+pub fn StreamDecoder.offset(s: StreamDecoder) -> u64 { s.base_offset + s.pos }
+
+/// Number of unread bytes currently buffered.
+@inline(always)
+pub fn StreamDecoder.buffered_bytes(s: StreamDecoder) -> u64 {
+    let blen: u64 = s.buf.len()
+    if blen > s.pos { blen - s.pos } else { 0u64 }
+}
+
+/// Borrowed backing buffer slice indexed by `Event.Bytes` and `Event.Text` spans returned from
+/// [[StreamDecoder.next]]. Valid until the next `push` or `try_push`.
+@inline(always)
+pub fn StreamDecoder.buffer(s: StreamDecoder) -> [u8] { s.buf.view_of() }
+
+/// True after [[StreamDecoder.finish]] has been called.
+@inline(always)
+pub fn StreamDecoder.is_finished(s: StreamDecoder) -> bool { s.finished }
+
+/// Current container/tag nesting depth.
+@inline(always)
+pub fn StreamDecoder.depth(s: StreamDecoder) -> u64 {
+    if s.slow_mode { s.stack.len() } else { s.fast_depth }
+}
+
+/// Compacts already-consumed prefix bytes from `s.buf`.
+priv fn StreamDecoder.compact(mut s: StreamDecoder) {
+    if s.pos == 0u64 { return }
+    let blen: u64 = s.buf.len()
+    if s.pos >= blen {
+        s.base_offset += blen
+        s.buf.clear()
+        s.pos = 0u64
+    } else if s.pos >= 4096u64 || s.pos >= (blen >> 1u64) {
+        s.base_offset += s.pos
+        s.buf.consume(s.pos)
+        s.pos = 0u64
+    }
+}
+
+/// Appends `chunk` to the stream buffer (compacting consumed bytes first).
+pub fn StreamDecoder.push(mut s: StreamDecoder, chunk: [u8]) fails { Error } {
+    if s.finished || s.failed {
+        fail err_wrong_state(s.offset())
+    }
+    s.compact()
+    if chunk.len != 0u64 {
+        s.buf.push_bytes(chunk)
+    }
+}
+
+/// Appends `chunk` if unread bytes plus `chunk.len` stays within `max_buffer_bytes`; otherwise
+/// fails `BufferTooLarge` without mutating or poisoning the decoder.
+pub fn StreamDecoder.try_push(mut s: StreamDecoder, chunk: [u8]) fails { Error } {
+    if s.finished || s.failed {
+        fail err_wrong_state(s.offset())
+    }
+    let unread: u64 = s.buffered_bytes()
+    if chunk.len > s.max_buffer_bytes || unread > s.max_buffer_bytes - chunk.len {
+        fail err_buffer_too_large(s.offset(), unread.wrapping_add(chunk.len), s.max_buffer_bytes)
+    }
+    s.compact()
+    if chunk.len != 0u64 {
+        s.buf.push_bytes(chunk)
+    }
+}
+
+/// Marks physical end of input. Subsequent `next()` calls drain remaining events and either
+/// return `Step.Eof` or fail `UnexpectedEof` if a token or container is incomplete.
+@inline(always)
+pub fn StreamDecoder.finish(mut s: StreamDecoder) {
+    s.finished = true
+}
+
+@inline(always)
+priv fn StreamDecoder.check_keys_enabled(s: StreamDecoder) -> bool {
+    s.opts.require_sorted_keys || s.opts.reject_duplicate_keys
+}
+
+/// Migrates the inline fast stack to `s.stack` once when entering slow mode (indefinite items
+/// or depth > 16).
+@cold
+@overflow(wrap)
+priv fn StreamDecoder.spill_to_slow(mut s: StreamDecoder) {
+    if s.slow_mode { return }
+    let d: u64 = s.fast_depth
+    if d > 0u64 {
+        for idx in 1u64..d {
+            let packed: u64 = s.fast_stack[idx]
+            let fk: u8 = (packed & 0x0fu64).to_u8()
+            let fr: u64 = packed >> 4u64
+            let ev: bool = fk == FRAME_MAP_DEF && ((fr & 1u64) != 0u64)
+            let rem_out: u64 = if fk == FRAME_MAP_DEF { (fr + 1u64) >> 1u64 } else { fr }
+            s.stack.push(StreamFrame {
+                kind: fk, expect_val: ev, has_prev_key: false, dup_node_base: 0u64, dup_root: DUP_NONE,
+                key_buf_base: 0u32, canon_buf_base: 0u64, rem: rem_out, str_bytes: 0u64, cur_key_off: 0u64,
+                cur_key_abs: 0u64, prev_key_off: 0u64, prev_key_end: 0u64,
+            })
+        }
+        let ck: u8 = s.cur_kind
+        let cr: u64 = s.cur_rem
+        let cev: bool = ck == FRAME_MAP_DEF && ((cr & 1u64) != 0u64)
+        let crem_out: u64 = if ck == FRAME_MAP_DEF { (cr + 1u64) >> 1u64 } else { cr }
+        s.stack.push(StreamFrame {
+            kind: ck, expect_val: cev, has_prev_key: false, dup_node_base: 0u64, dup_root: DUP_NONE,
+            key_buf_base: 0u32, canon_buf_base: 0u64, rem: crem_out, str_bytes: 0u64, cur_key_off: 0u64,
+            cur_key_abs: 0u64, prev_key_off: 0u64, prev_key_end: 0u64,
+        })
+    }
+    s.fast_depth = 0u64
+    s.cur_rem = 0u64
+    s.cur_kind = 0u8
+    s.slow_mode = true
+}
+
+/// Fast inline unwind after a definite child completes when `!s.slow_mode`.
+@inline(always)
+@overflow(wrap)
+priv fn StreamDecoder.complete_fast(mut s: StreamDecoder) {
+    if s.fast_depth == 0u64 {
+        s.root_done = true
+        return
+    }
+    let rem: u64 = s.cur_rem - 1u64
+    if rem != 0u64 {
+        s.cur_rem = rem
+        return
+    }
+    let d: u64 = s.fast_depth
+    loop {
+        d -= 1u64
+        if d == 0u64 {
+            s.fast_depth = 0u64
+            s.cur_rem = 0u64
+            s.root_done = true
+            return
+        }
+        let packed: u64 = s.fast_stack[d]
+        let r: u64 = (packed >> 4u64) - 1u64
+        if r != 0u64 {
+            s.fast_depth = d
+            s.cur_kind = (packed & 0x0fu64).to_u8()
+            s.cur_rem = r
+            return
+        }
+    }
+}
+
+/// Unwinds completed definite containers and tags in slow mode, verifying map key ordering and
+/// semantic/canonical uniqueness while preserving outer ancestor keys and bounding key memory.
+@cold
+priv fn StreamDecoder.complete_child(mut s: StreamDecoder) fails { Error } {
+    let check_keys: bool = s.check_keys_enabled()
+    while s.stack.len() > 0u64 {
+        let top_idx: u64 = s.stack.len() - 1u64
+        let f: StreamFrame = s.stack[top_idx]
+        if f.kind == FRAME_TAG {
+            s.stack.truncate(top_idx)
+        } else if f.kind == FRAME_ARRAY_DEF {
+            f.rem -= 1u64
+            if f.rem == 0u64 {
+                s.stack.truncate(top_idx)
+            } else {
+                s.stack[top_idx] = f
+                return
+            }
+        } else if f.kind == FRAME_MAP_DEF || f.kind == FRAME_MAP_INDEF {
+            if !f.expect_val {
+                if check_keys {
+                    s.capturing_maps -= 1u64
+                    let cur_off: u64 = f.cur_key_off
+                    let cur_end: u64 = s.key_buf.len()
+                    let wire_unique: bool = s.opts.require_canonical && !s.opts.allow_indefinite
+                    let track_dups: bool = s.opts.reject_duplicate_keys && !(s.opts.require_sorted_keys && wire_unique)
+                    if s.opts.require_sorted_keys {
+                        let kb: [u8] = s.key_buf.view_of()
+                        if f.has_prev_key {
+                            let ord: Ordering = std.bytes.cmp(kb[f.prev_key_off..f.prev_key_end], kb[cur_off..cur_end])
+                            if ord is Ordering.Equal {
+                                if track_dups {
+                                    s.dup_nodes.truncate(f.dup_node_base)
+                                    s.canon_buf.truncate(f.canon_buf_base)
+                                }
+                                s.failed = true
+                                fail err_duplicate_key(f.cur_key_abs)
+                            }
+                            if ord is Ordering.Greater {
+                                s.failed = true
+                                fail err_unsorted_keys(f.cur_key_abs)
+                            }
+                        }
+                    }
+                    if track_dups {
+                        // Always canonicalize into `canon_buf`: `track_dups` runs whenever
+                        // `require_sorted_keys` is false or wire bytes are not guaranteed
+                        // canonical and definite, so nested map-as-key raw bytes in `key_buf`
+                        // may not be unique (e.g. definite vs indefinite strings or reordered
+                        // map-as-key entries) and must be compared canonically while raw bytes
+                        // in `key_buf` stay intact.
+                        let c_off: u64 = s.canon_buf.len()
+                        try {
+                            canonicalize_key_wire_with(s.key_buf.view_of()[cur_off..cur_end], s.opts, mut s.canon_scratch, mut s.canon_buf)?
+                        } catch {
+                            e => { s.failed = true; fail Error { at: f.cur_key_abs, fault: e.fault } }
+                        }
+                        let c_end: u64 = s.canon_buf.len()
+                        match dup_insert(mut s.dup_nodes, f.dup_root, s.canon_buf.view_of(), c_off, c_end) {
+                            .Some(new_root) => { f.dup_root = new_root },
+                            .None => {
+                                s.dup_nodes.truncate(f.dup_node_base)
+                                s.canon_buf.truncate(f.canon_buf_base)
+                                s.failed = true
+                                fail err_duplicate_key(f.cur_key_abs)
+                            },
+                        }
+                        if !s.opts.require_sorted_keys && s.capturing_maps == 0u64 {
+                            s.key_buf.truncate(cur_off)
+                        }
+                    }
+                    if s.opts.require_sorted_keys {
+                        let cur_len: u64 = cur_end - cur_off
+                        // Reclaim superseded previous key when no outer map is capturing our bytes:
+                        // keeps key_buf O(depth * max_key_size) for arbitrarily large sorted maps.
+                        if s.capturing_maps == 0u64 {
+                            let base: u64 = f.key_buf_base.to_u64()
+                            if cur_off > base {
+                                s.key_buf.copy_within(base, cur_off, cur_len)
+                                s.key_buf.truncate(base + cur_len)
+                            }
+                            f.prev_key_off = base
+                            f.prev_key_end = base + cur_len
+                        } else {
+                            f.prev_key_off = cur_off
+                            f.prev_key_end = cur_end
+                        }
+                        f.has_prev_key = true
+                    }
+                }
+                f.expect_val = true
+                s.stack[top_idx] = f
+                return
+            } else {
+                f.expect_val = false
+                if f.kind == FRAME_MAP_DEF {
+                    f.rem -= 1u64
+                    if f.rem == 0u64 {
+                        if check_keys {
+                            s.dup_nodes.truncate(f.dup_node_base)
+                            s.canon_buf.truncate(f.canon_buf_base)
+                            // Only truncate down to this map's own key_buf_base so outer ancestor
+                            // maps keep their prev_key intact!
+                            if s.capturing_maps == 0u64 {
+                                s.key_buf.truncate(f.key_buf_base.to_u64())
+                            }
+                        }
+                        s.stack.truncate(top_idx)
+                        continue
+                    }
+                }
+                if check_keys {
+                    f.cur_key_off = s.key_buf.len()
+                    f.cur_key_abs = s.offset()
+                    s.capturing_maps += 1u64
+                }
+                s.stack[top_idx] = f
+                return
+            }
+        } else {
+            return
+        }
+    }
+    s.root_done = true
+}
+
+/// Pulls the next [[Step]] from the incremental stream.
+///
+/// Uses a single cold fall-through to `next_dispatch_slow`, keeping the hot definite path lean
+/// while validating non-ASCII text directly without re-decoding the header.
+@inline
+@overflow(wrap)
+pub fn StreamDecoder.next(mut s: StreamDecoder) -> Step fails { Error } {
+    if !s.failed && !s.slow_mode {
+        let data: [u8] = s.buf.view_of()
+        let blen: u64 = data.len
+        let pos: u64 = s.pos
+        let depth: u64 = s.fast_depth
+        if pos < blen && (depth > 0u64 || !s.root_done || s.opts.allow_trailing) {
+            let abs_at: u64 = s.base_offset + pos
+            let items: u64 = s.items
+            let max_items: u64 = s.opts.max_items
+            let max_bytes: u64 = s.opts.max_bytes
+            if items < max_items && abs_at < max_bytes {
+                let ib: u8 = data[pos]
+                let major: u8 = ib >> 5u8
+                let ai: u8 = ib & 0x1fu8
+                let rem: u64 = blen - pos
+                let byte_rem: u64 = max_bytes - abs_at
+
+                if major == MAJOR_SIMPLE {
+                    if ai == SIMPLE_FALSE {
+                        s.pos = pos + 1u64
+                        s.items = items + 1u64
+                        s.complete_fast()
+                        return .Event { event: .Bool { value: false } }
+                    }
+                    if ai == SIMPLE_TRUE {
+                        s.pos = pos + 1u64
+                        s.items = items + 1u64
+                        s.complete_fast()
+                        return .Event { event: .Bool { value: true } }
+                    }
+                    if ai == SIMPLE_NULL {
+                        s.pos = pos + 1u64
+                        s.items = items + 1u64
+                        s.complete_fast()
+                        return .Event { event: .Null }
+                    }
+                    if ai == AI_UINT64 && rem >= 9u64 && byte_rem >= 9u64 {
+                        s.pos = pos + 9u64
+                        s.items = items + 1u64
+                        s.complete_fast()
+                        return .Event { event: .Float64 { value: std.f64.from_bits(std.bytes.load_u64_be(data, pos + 1u64)) } }
+                    }
+                } else {
+                    let ok_arg: bool = true
+                    let arg: u64 = ai.to_u64()
+                    let hdr: u64 = 1u64
+                    if ai >= 24u8 {
+                        if ai == AI_UINT8 && rem >= 2u64 && byte_rem >= 2u64 {
+                            arg = data[pos + 1u64].to_u64()
+                            hdr = 2u64
+                        } else if ai == AI_UINT16 && rem >= 3u64 && byte_rem >= 3u64 {
+                            arg = std.bytes.load_u16_be(data, pos + 1u64).to_u64()
+                            hdr = 3u64
+                        } else if ai == AI_UINT32 && rem >= 5u64 && byte_rem >= 5u64 {
+                            arg = std.bytes.load_u32_be(data, pos + 1u64).to_u64()
+                            hdr = 5u64
+                        } else if ai == AI_UINT64 && rem >= 9u64 && byte_rem >= 9u64 {
+                            arg = std.bytes.load_u64_be(data, pos + 1u64)
+                            hdr = 9u64
+                        } else {
+                            ok_arg = false
+                        }
+                    }
+
+                    if ok_arg {
+                        let next: u64 = pos + hdr
+                        if major == MAJOR_UNSIGNED {
+                            s.pos = next
+                            s.items = items + 1u64
+                            s.complete_fast()
+                            return .Event { event: .Unsigned { value: arg } }
+                        }
+                        if major == MAJOR_TEXT {
+                            if arg <= s.opts.max_string_bytes && arg <= byte_rem - hdr && arg <= blen - next {
+                                if !is_short_ascii(data, next, arg) {
+                                    try { check_utf8_slow(data, next, arg)? } catch {
+                                        e => { s.failed = true; fail Error { at: s.base_offset + e.at, fault: e.fault } }
+                                    }
+                                }
+                                s.pos = next + arg
+                                s.items = items + 1u64
+                                s.complete_fast()
+                                return .Event { event: .Text { start: next, len: arg } }
+                            }
+                        } else if major == MAJOR_NEGATIVE {
+                            s.pos = next
+                            s.items = items + 1u64
+                            s.complete_fast()
+                            return .Event { event: .Negative { value: arg } }
+                        } else if major == MAJOR_BYTES {
+                            if arg <= s.opts.max_string_bytes && arg <= byte_rem - hdr && arg <= blen - next {
+                                s.pos = next + arg
+                                s.items = items + 1u64
+                                s.complete_fast()
+                                return .Event { event: .Bytes { start: next, len: arg } }
+                            }
+                        } else if major == MAJOR_MAP {
+                            let rem_items: u64 = max_items - items - 1u64
+                            if arg <= (rem_items >> 1u64) {
+                                if arg == 0u64 {
+                                    s.pos = next
+                                    s.items = items + 1u64
+                                    s.complete_fast()
+                                    return .Event { event: .Map { len: .Some(0u64) } }
+                                }
+                                let slots: u64 = arg << 1u64
+                                if depth < s.opts.max_depth && depth < STREAM_FAST_CAP && slots <= STREAM_FAST_MAX_REM {
+                                    s.fast_stack[depth] = (s.cur_rem << 4u64) | s.cur_kind.to_u64()
+                                    s.fast_depth = depth + 1u64
+                                    s.cur_kind = FRAME_MAP_DEF
+                                    s.cur_rem = slots
+                                    s.pos = next
+                                    s.items = items + 1u64
+                                    return .Event { event: .Map { len: .Some(arg) } }
+                                }
+                            }
+                        } else if major == MAJOR_ARRAY {
+                            let rem_items: u64 = max_items - items - 1u64
+                            if arg <= rem_items {
+                                if arg == 0u64 {
+                                    s.pos = next
+                                    s.items = items + 1u64
+                                    s.complete_fast()
+                                    return .Event { event: .Array { len: .Some(0u64) } }
+                                }
+                                if depth < s.opts.max_depth && depth < STREAM_FAST_CAP && arg <= STREAM_FAST_MAX_REM {
+                                    s.fast_stack[depth] = (s.cur_rem << 4u64) | s.cur_kind.to_u64()
+                                    s.fast_depth = depth + 1u64
+                                    s.cur_kind = FRAME_ARRAY_DEF
+                                    s.cur_rem = arg
+                                    s.pos = next
+                                    s.items = items + 1u64
+                                    return .Event { event: .Array { len: .Some(arg) } }
+                                }
+                            }
+                        } else if depth < s.opts.max_depth && depth < STREAM_FAST_CAP {
+                            s.fast_stack[depth] = (s.cur_rem << 4u64) | s.cur_kind.to_u64()
+                            s.fast_depth = depth + 1u64
+                            s.cur_kind = FRAME_TAG
+                            s.cur_rem = 1u64
+                            s.pos = next
+                            s.items = items + 1u64
+                            return .Event { event: .Tag { tag: arg } }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    s.next_dispatch_slow()?
+}
+
+/// Drains every complete [[Event]] currently buffered in `s` to `on_event(event, buffer)` in a
+/// register-hoisted, block-expanded loop, returning `.NeedMore` or `.Eof` when the buffer is
+/// exhausted. Enforces the exact same RFC 8949 framing, UTF-8, bounds, and deterministic rules
+/// as `next`.
+@inline
+pub fn StreamDecoder.drain(
+    mut s: StreamDecoder,
+    on_event: |Event, [u8]| -> () from { on_event },
+) -> Step fails { Error } {
+    let data: [u8] = s.buf.view_of()
+    let blen: u64 = data.len
+    let base_off: u64 = s.base_offset
+    let max_items: u64 = s.opts.max_items
+    let max_bytes: u64 = s.opts.max_bytes
+    let max_str: u64 = s.opts.max_string_bytes
+    let max_depth: u64 = s.opts.max_depth
+    let allow_trailing: bool = s.opts.allow_trailing
+    let fast: bool = !s.failed && !s.slow_mode
+    let pos: u64 = s.pos
+    let items: u64 = s.items
+    let depth: u64 = s.fast_depth
+    let cur_rem: u64 = s.cur_rem
+    let cur_kind: u8 = s.cur_kind
+    let root_done: bool = s.root_done
+
+    loop {
+        let ev: Event = .Null
+        let have_ev: bool = false
+        let completed: bool = false
+        if fast && pos < blen && (depth > 0u64 || !root_done || allow_trailing) {
+            let abs_at: u64 = base_off + pos
+            if items < max_items && abs_at < max_bytes {
+                let ib: u8 = data[pos]
+                let major: u8 = ib >> 5u8
+                let ai: u8 = ib & 0x1fu8
+                let rem: u64 = blen - pos
+                let byte_rem: u64 = max_bytes - abs_at
+
+                if major == MAJOR_SIMPLE {
+                    if ai == SIMPLE_FALSE {
+                        pos += 1u64
+                        items += 1u64
+                        ev = .Bool { value: false }
+                        have_ev = true
+                        completed = true
+                    } else if ai == SIMPLE_TRUE {
+                        pos += 1u64
+                        items += 1u64
+                        ev = .Bool { value: true }
+                        have_ev = true
+                        completed = true
+                    } else if ai == SIMPLE_NULL {
+                        pos += 1u64
+                        items += 1u64
+                        ev = .Null
+                        have_ev = true
+                        completed = true
+                    } else if ai == AI_UINT64 && rem >= 9u64 && byte_rem >= 9u64 {
+                        ev = .Float64 { value: std.f64.from_bits(std.bytes.load_u64_be(data, pos + 1u64)) }
+                        pos += 9u64
+                        items += 1u64
+                        have_ev = true
+                        completed = true
+                    }
+                } else {
+                    let ok_arg: bool = true
+                    let arg: u64 = ai.to_u64()
+                    let hdr: u64 = 1u64
+                    if ai >= 24u8 {
+                        if ai == AI_UINT8 && rem >= 2u64 && byte_rem >= 2u64 {
+                            arg = data[pos + 1u64].to_u64()
+                            hdr = 2u64
+                        } else if ai == AI_UINT16 && rem >= 3u64 && byte_rem >= 3u64 {
+                            arg = std.bytes.load_u16_be(data, pos + 1u64).to_u64()
+                            hdr = 3u64
+                        } else if ai == AI_UINT32 && rem >= 5u64 && byte_rem >= 5u64 {
+                            arg = std.bytes.load_u32_be(data, pos + 1u64).to_u64()
+                            hdr = 5u64
+                        } else if ai == AI_UINT64 && rem >= 9u64 && byte_rem >= 9u64 {
+                            arg = std.bytes.load_u64_be(data, pos + 1u64)
+                            hdr = 9u64
+                        } else {
+                            ok_arg = false
+                        }
+                    }
+
+                    if ok_arg {
+                        let next: u64 = pos + hdr
+                        if major == MAJOR_UNSIGNED {
+                            pos = next
+                            items += 1u64
+                            ev = .Unsigned { value: arg }
+                            have_ev = true
+                            completed = true
+                        } else if major == MAJOR_TEXT {
+                            if arg <= max_str && arg <= byte_rem - hdr && arg <= blen - next {
+                                if !is_short_ascii(data, next, arg) {
+                                    try { check_utf8_slow(data, next, arg)? } catch {
+                                        e => {
+                                            s.pos = pos
+                                            s.items = items
+                                            s.fast_depth = depth
+                                            s.cur_rem = cur_rem
+                                            s.cur_kind = cur_kind
+                                            s.root_done = root_done
+                                            s.failed = true
+                                            fail Error { at: base_off + e.at, fault: e.fault }
+                                        }
+                                    }
+                                }
+                                pos = next + arg
+                                items += 1u64
+                                ev = .Text { start: next, len: arg }
+                                have_ev = true
+                                completed = true
+                            }
+                        } else if major == MAJOR_NEGATIVE {
+                            pos = next
+                            items += 1u64
+                            ev = .Negative { value: arg }
+                            have_ev = true
+                            completed = true
+                        } else if major == MAJOR_BYTES {
+                            if arg <= max_str && arg <= byte_rem - hdr && arg <= blen - next {
+                                pos = next + arg
+                                items += 1u64
+                                ev = .Bytes { start: next, len: arg }
+                                have_ev = true
+                                completed = true
+                            }
+                        } else if major == MAJOR_MAP {
+                            let rem_items: u64 = max_items - items - 1u64
+                            if arg <= (rem_items >> 1u64) {
+                                if arg == 0u64 {
+                                    pos = next
+                                    items += 1u64
+                                    ev = .Map { len: .Some(0u64) }
+                                    have_ev = true
+                                    completed = true
+                                } else {
+                                    let slots: u64 = arg << 1u64
+                                    if depth < max_depth && depth < STREAM_FAST_CAP && slots <= STREAM_FAST_MAX_REM {
+                                        s.fast_stack[depth] = (cur_rem << 4u64) | cur_kind.to_u64()
+                                        depth += 1u64
+                                        cur_kind = FRAME_MAP_DEF
+                                        cur_rem = slots
+                                        pos = next
+                                        items += 1u64
+                                        ev = .Map { len: .Some(arg) }
+                                        have_ev = true
+                                    }
+                                }
+                            }
+                        } else if major == MAJOR_ARRAY {
+                            let rem_items: u64 = max_items - items - 1u64
+                            if arg <= rem_items {
+                                if arg == 0u64 {
+                                    pos = next
+                                    items += 1u64
+                                    ev = .Array { len: .Some(0u64) }
+                                    have_ev = true
+                                    completed = true
+                                } else if depth < max_depth && depth < STREAM_FAST_CAP && arg <= STREAM_FAST_MAX_REM {
+                                    s.fast_stack[depth] = (cur_rem << 4u64) | cur_kind.to_u64()
+                                    depth += 1u64
+                                    cur_kind = FRAME_ARRAY_DEF
+                                    cur_rem = arg
+                                    pos = next
+                                    items += 1u64
+                                    ev = .Array { len: .Some(arg) }
+                                    have_ev = true
+                                }
+                            }
+                        } else if depth < max_depth && depth < STREAM_FAST_CAP {
+                            s.fast_stack[depth] = (cur_rem << 4u64) | cur_kind.to_u64()
+                            depth += 1u64
+                            cur_kind = FRAME_TAG
+                            cur_rem = 1u64
+                            pos = next
+                            items += 1u64
+                            ev = .Tag { tag: arg }
+                            have_ev = true
+                        }
+                    }
+                }
+            }
+        }
+        if completed {
+            if depth == 0u64 {
+                root_done = true
+            } else {
+                cur_rem -= 1u64
+                if cur_rem == 0u64 {
+                    loop {
+                        depth -= 1u64
+                        if depth == 0u64 {
+                            root_done = true
+                            break
+                        }
+                        let packed: u64 = s.fast_stack[depth]
+                        let r: u64 = (packed >> 4u64) - 1u64
+                        if r != 0u64 {
+                            cur_kind = (packed & 0x0fu64).to_u8()
+                            cur_rem = r
+                            break
+                        }
+                    }
+                }
+            }
+        }
+        if !have_ev {
+            if fast {
+                s.pos = pos
+                s.items = items
+                s.fast_depth = depth
+                s.cur_rem = cur_rem
+                s.cur_kind = cur_kind
+                s.root_done = root_done
+            }
+            match s.next_dispatch_slow()? {
+                .Event { event } => {
+                    ev = event
+                    fast = !s.failed && !s.slow_mode
+                    if fast {
+                        pos = s.pos
+                        items = s.items
+                        depth = s.fast_depth
+                        cur_rem = s.cur_rem
+                        cur_kind = s.cur_kind
+                        root_done = s.root_done
+                    }
+                },
+                .NeedMore => return .NeedMore,
+                .Eof => return .Eof,
+            }
+        }
+        on_event(ev, data)
+    }
+}
+
+@cold
+@overflow(wrap)
+priv fn StreamDecoder.next_dispatch_slow(mut s: StreamDecoder) -> Step fails { Error } {
+    if s.failed {
+        fail err_wrong_state(s.offset())
+    }
+    if !s.slow_mode {
+        // Fast-mode cold handling: EOF/NeedMore/trailing/non-ASCII UTF-8/rare major-7/spill.
+        let data: [u8] = s.buf.view_of()
+        let blen: u64 = data.len
+        let pos: u64 = s.pos
+
+        if s.fast_depth == 0u64 && s.root_done && !s.opts.allow_trailing {
+            if pos < blen {
+                s.failed = true
+                fail err_trailing(s.base_offset + pos)
+            }
+            if s.finished { return .Eof }
+            return .NeedMore
+        }
+        if pos >= blen {
+            if s.finished {
+                if s.fast_depth == 0u64 && (s.root_done || s.opts.allow_trailing) { return .Eof }
+                s.failed = true
+                fail err_eof(s.base_offset + pos)
+            }
+            return .NeedMore
+        }
+        let abs_at: u64 = s.base_offset + pos
+        let rem: u64 = blen - pos
+        let ib: u8 = data[pos]
+        let major: u8 = ib >> 5u8
+        let ai: u8 = ib & 0x1fu8
+
+        if ib == BYTE_BREAK {
+            s.failed = true
+            fail err_unexpected_break(abs_at)
+        }
+        if s.items >= s.opts.max_items {
+            s.failed = true
+            fail err_item_limit(abs_at, s.opts.max_items)
+        }
+        if abs_at >= s.opts.max_bytes {
+            s.failed = true
+            fail err_input_too_large(abs_at + 1u64, s.opts.max_bytes)
+        }
+        let byte_rem: u64 = s.opts.max_bytes - abs_at
+
+        let hdr_bytes: u64 = if ai < 24u8 || ai == AI_INDEF { 1u64 }
+            else if ai == AI_UINT8 { 2u64 }
+            else if ai == AI_UINT16 { 3u64 }
+            else if ai == AI_UINT32 { 5u64 }
+            else if ai == AI_UINT64 { 9u64 }
+            else {
+                s.failed = true
+                fail err_reserved_ai(abs_at, ai)
+            }
+        if hdr_bytes > byte_rem {
+            s.failed = true
+            fail err_input_too_large(abs_at + hdr_bytes, s.opts.max_bytes)
+        }
+        if rem < hdr_bytes {
+            if s.finished { s.failed = true; fail err_eof(abs_at) }
+            return .NeedMore
+        }
+        if major == MAJOR_SIMPLE {
+            return s.next_fast_major7_rare(data, pos, abs_at, rem, ai)?
+        }
+        if ai == AI_INDEF {
+            s.spill_to_slow()
+            return s.next_slow()?
+        }
+        let (arg, next) = try { decode_arg(data, pos, ai, false)? } catch {
+            e => { s.failed = true; fail Error { at: abs_at, fault: e.fault } }
+        }
+        if major == MAJOR_BYTES || major == MAJOR_TEXT {
+            if arg > s.opts.max_string_bytes {
+                s.failed = true
+                fail err_string_too_large(abs_at, arg, s.opts.max_string_bytes)
+            }
+            if arg > byte_rem - hdr_bytes {
+                s.failed = true
+                fail err_input_too_large(abs_at + hdr_bytes + arg, s.opts.max_bytes)
+            }
+            if arg > blen - next {
+                if s.finished { s.failed = true; fail err_eof(abs_at) }
+                return .NeedMore
+            }
+            if major == MAJOR_TEXT {
+                try { check_utf8_slow(data, next, arg)? } catch {
+                    e => { s.failed = true; fail Error { at: s.base_offset + e.at, fault: e.fault } }
+                }
+            }
+            s.pos = next + arg
+            s.items += 1u64
+            s.complete_fast()
+            return .Event {
+                event: if major == MAJOR_BYTES { .Bytes { start: next, len: arg } } else { .Text { start: next, len: arg } },
+            }
+        }
+        // Depth > 16, depth limit, item limit, or huge container -> spill cleanly to slow mode.
+        s.spill_to_slow()
+    }
+    s.next_slow()?
+}
+
+@cold
+@overflow(wrap)
+priv fn StreamDecoder.next_fast_major7_rare(mut s: StreamDecoder, data: [u8], pos: u64, abs_at: u64, rem: u64, ai: u8) -> Step fails { Error } {
+    if ai == SIMPLE_UNDEFINED {
+        s.pos = pos + 1u64
+        s.items += 1u64
+        s.complete_fast()
+        return .Event { event: .Undefined }
+    }
+    if ai < 20u8 {
+        s.pos = pos + 1u64
+        s.items += 1u64
+        s.complete_fast()
+        return .Event { event: .Simple { value: ai } }
+    }
+    if ai == AI_UINT8 {
+        if rem < 2u64 {
+            if s.finished { s.failed = true; fail err_eof(abs_at) }
+            return .NeedMore
+        }
+        let v: u8 = data[pos + 1u64]
+        if v < 32u8 { s.failed = true; fail err_invalid_simple(abs_at, v) }
+        s.pos = pos + 2u64
+        s.items += 1u64
+        s.complete_fast()
+        return .Event { event: .Simple { value: v } }
+    }
+    if ai == AI_UINT16 {
+        if rem < 3u64 {
+            if s.finished { s.failed = true; fail err_eof(abs_at) }
+            return .NeedMore
+        }
+        let bits: u16 = std.bytes.load_u16_be(data, pos + 1u64)
+        s.pos = pos + 3u64
+        s.items += 1u64
+        s.complete_fast()
+        return .Event { event: .Float16 { bits } }
+    }
+    if ai == AI_UINT32 {
+        if rem < 5u64 {
+            if s.finished { s.failed = true; fail err_eof(abs_at) }
+            return .NeedMore
+        }
+        let f: f32 = std.f32.from_bits(std.bytes.load_u32_be(data, pos + 1u64))
+        s.pos = pos + 5u64
+        s.items += 1u64
+        s.complete_fast()
+        return .Event { event: .Float32 { value: f } }
+    }
+    s.failed = true
+    fail err_reserved_ai(abs_at, ai)
+}
+
+/// Full general path handling indefinite-length items, depth > 16, canonical forms, and
+/// deterministic/unique map-key checks.
+@cold
+@overflow(wrap)
+priv fn StreamDecoder.next_slow(mut s: StreamDecoder) -> Step fails { Error } {
+    let data: [u8] = s.buf.view_of()
+    let blen: u64 = data.len
+    let pos: u64 = s.pos
+
+    if s.stack.len() == 0u64 && s.root_done && !s.opts.allow_trailing {
+        if pos < blen {
+            s.failed = true
+            fail err_trailing(s.base_offset + pos)
+        }
+        if s.finished { return .Eof }
+        return .NeedMore
+    }
+
+    if pos >= blen {
+        if s.finished {
+            if s.stack.len() == 0u64 && (s.root_done || s.opts.allow_trailing) { return .Eof }
+            s.failed = true
+            fail err_eof(s.base_offset + pos)
+        }
+        return .NeedMore
+    }
+
+    let abs_at: u64 = s.base_offset + pos
+    let rem: u64 = blen - pos
+    let ib: u8 = data[pos]
+    let major: u8 = ib >> 5u8
+    let ai: u8 = ib & 0x1fu8
+    let check_keys: bool = s.check_keys_enabled()
+
+    if abs_at >= s.opts.max_bytes {
+        s.failed = true
+        fail err_input_too_large(abs_at + 1u64, s.opts.max_bytes)
+    }
+    let byte_rem: u64 = s.opts.max_bytes - abs_at
+
+    if ib == BYTE_BREAK {
+        if s.stack.len() == 0u64 {
+            s.failed = true
+            fail err_unexpected_break(abs_at)
+        }
+        let top_idx: u64 = s.stack.len() - 1u64
+        let f: StreamFrame = s.stack[top_idx]
+        if f.kind == FRAME_ARRAY_INDEF || f.kind == FRAME_BYTES_INDEF || f.kind == FRAME_TEXT_INDEF {
+            if check_keys && s.capturing_maps > 0u64 {
+                s.key_buf.push_byte(BYTE_BREAK)
+            }
+            s.pos = pos + 1u64
+            s.stack.truncate(top_idx)
+            s.complete_child()?
+            return .Event { event: .Break }
+        }
+        if f.kind == FRAME_MAP_INDEF {
+            if f.expect_val {
+                s.failed = true
+                fail err_odd_map(abs_at)
+            }
+            if check_keys {
+                s.capturing_maps -= 1u64
+                if s.capturing_maps > 0u64 {
+                    s.key_buf.push_byte(BYTE_BREAK)
+                }
+                s.dup_nodes.truncate(f.dup_node_base)
+                s.canon_buf.truncate(f.canon_buf_base)
+                if s.capturing_maps == 0u64 {
+                    s.key_buf.truncate(f.key_buf_base.to_u64())
+                }
+            }
+            s.pos = pos + 1u64
+            s.stack.truncate(top_idx)
+            s.complete_child()?
+            return .Event { event: .Break }
+        }
+        s.failed = true
+        fail err_unexpected_break(abs_at)
+    }
+
+    if s.items >= s.opts.max_items {
+        s.failed = true
+        fail err_item_limit(abs_at, s.opts.max_items)
+    }
+
+    let in_indef_bytes: bool = s.stack.len() > 0u64 && s.stack[s.stack.len() - 1u64].kind == FRAME_BYTES_INDEF
+    let in_indef_text: bool = s.stack.len() > 0u64 && s.stack[s.stack.len() - 1u64].kind == FRAME_TEXT_INDEF
+    if in_indef_bytes && (major != MAJOR_BYTES || ai == AI_INDEF) {
+        s.failed = true
+        fail err_invalid_chunk(abs_at, MAJOR_BYTES, major)
+    }
+    if in_indef_text && (major != MAJOR_TEXT || ai == AI_INDEF) {
+        s.failed = true
+        fail err_invalid_chunk(abs_at, MAJOR_TEXT, major)
+    }
+
+    let hdr_bytes: u64 = if ai < 24u8 || ai == AI_INDEF { 1u64 }
+        else if ai == AI_UINT8 { 2u64 }
+        else if ai == AI_UINT16 { 3u64 }
+        else if ai == AI_UINT32 { 5u64 }
+        else if ai == AI_UINT64 { 9u64 }
+        else {
+            s.failed = true
+            fail err_reserved_ai(abs_at, ai)
+        }
+
+    if hdr_bytes > byte_rem {
+        s.failed = true
+        fail err_input_too_large(abs_at + hdr_bytes, s.opts.max_bytes)
+    }
+    if rem < hdr_bytes {
+        if s.finished { s.failed = true; fail err_eof(abs_at) }
+        return .NeedMore
+    }
+
+    if major == MAJOR_UNSIGNED || major == MAJOR_NEGATIVE {
+        if ai == AI_INDEF {
+            s.failed = true
+            fail err_invalid_indef(abs_at, major)
+        }
+        let (v, next) = try { decode_arg(data, pos, ai, s.opts.require_canonical)? } catch {
+            e => { s.failed = true; fail Error { at: abs_at, fault: e.fault } }
+        }
+        if check_keys && s.capturing_maps > 0u64 { s.key_buf.push_bytes(data[pos..next]) }
+        s.pos = next
+        s.items += 1u64
+        s.complete_child()?
+        return .Event { event: if major == MAJOR_UNSIGNED { .Unsigned { value: v } } else { .Negative { value: v } } }
+    }
+
+    if major == MAJOR_BYTES || major == MAJOR_TEXT {
+        if ai == AI_INDEF {
+            if !s.opts.allow_indefinite {
+                s.failed = true
+                fail err_indef_not_allowed(abs_at)
+            }
+            if s.stack.len() >= s.opts.max_depth {
+                s.failed = true
+                fail err_depth_limit(abs_at, s.opts.max_depth)
+            }
+            if check_keys && s.capturing_maps > 0u64 { s.key_buf.push_byte(ib) }
+            s.pos = pos + 1u64
+            s.items += 1u64
+            let fkind: u8 = if major == MAJOR_BYTES { FRAME_BYTES_INDEF } else { FRAME_TEXT_INDEF }
+            s.stack.push(StreamFrame {
+                kind: fkind, expect_val: false, has_prev_key: false, dup_node_base: 0u64, dup_root: DUP_NONE,
+                key_buf_base: 0u32, canon_buf_base: 0u64, rem: 0u64, str_bytes: 0u64, cur_key_off: 0u64, cur_key_abs: 0u64,
+                prev_key_off: 0u64, prev_key_end: 0u64,
+            })
+            return .Event { event: if major == MAJOR_BYTES { .BytesIndef } else { .TextIndef } }
+        }
+        let (slen, payload_start) = try { decode_arg(data, pos, ai, s.opts.require_canonical)? } catch {
+            e => { s.failed = true; fail Error { at: abs_at, fault: e.fault } }
+        }
+        if slen > s.opts.max_string_bytes {
+            s.failed = true
+            fail err_string_too_large(abs_at, slen, s.opts.max_string_bytes)
+        }
+        if in_indef_bytes || in_indef_text {
+            let top_idx: u64 = s.stack.len() - 1u64
+            let cur_str: u64 = s.stack[top_idx].str_bytes
+            if slen > s.opts.max_string_bytes - cur_str {
+                s.failed = true
+                fail err_string_too_large(abs_at, cur_str + slen, s.opts.max_string_bytes)
+            }
+        }
+        if slen > byte_rem - hdr_bytes {
+            s.failed = true
+            fail err_input_too_large(abs_at + hdr_bytes + slen, s.opts.max_bytes)
+        }
+        if slen > blen - payload_start {
+            if s.finished { s.failed = true; fail err_eof(abs_at) }
+            return .NeedMore
+        }
+        if major == MAJOR_TEXT {
+            if !is_short_ascii(data, payload_start, slen) {
+                try { check_utf8_slow(data, payload_start, slen)? } catch {
+                    e => { s.failed = true; fail Error { at: s.base_offset + e.at, fault: e.fault } }
+                }
+            }
+        }
+        let end_pos: u64 = payload_start + slen
+        if check_keys && s.capturing_maps > 0u64 { s.key_buf.push_bytes(data[pos..end_pos]) }
+        s.pos = end_pos
+        s.items += 1u64
+        if in_indef_bytes || in_indef_text {
+            let top_idx: u64 = s.stack.len() - 1u64
+            let f: StreamFrame = s.stack[top_idx]
+            f.str_bytes += slen
+            s.stack[top_idx] = f
+        } else {
+            s.complete_child()?
+        }
+        return .Event {
+            event: if major == MAJOR_BYTES {
+                .Bytes { start: payload_start, len: slen }
+            } else {
+                .Text { start: payload_start, len: slen }
+            },
+        }
+    }
+
+    if major == MAJOR_ARRAY || major == MAJOR_MAP {
+        if ai == AI_INDEF {
+            if !s.opts.allow_indefinite {
+                s.failed = true
+                fail err_indef_not_allowed(abs_at)
+            }
+            if s.stack.len() >= s.opts.max_depth {
+                s.failed = true
+                fail err_depth_limit(abs_at, s.opts.max_depth)
+            }
+            if check_keys && s.capturing_maps > 0u64 { s.key_buf.push_byte(ib) }
+            s.pos = pos + 1u64
+            s.items += 1u64
+            let fkind: u8 = if major == MAJOR_ARRAY { FRAME_ARRAY_INDEF } else { FRAME_MAP_INDEF }
+            let koff: u64 = s.key_buf.len()
+            let kbase: u64 = if major == MAJOR_MAP { s.dup_nodes.len() } else { 0u64 }
+            let cbase: u64 = if major == MAJOR_MAP { s.canon_buf.len() } else { 0u64 }
+            if check_keys && major == MAJOR_MAP { s.capturing_maps += 1u64 }
+            s.stack.push(StreamFrame {
+                kind: fkind, expect_val: false, has_prev_key: false, dup_node_base: kbase, dup_root: DUP_NONE,
+                key_buf_base: koff.to_u32(), canon_buf_base: cbase, rem: 0u64, str_bytes: 0u64, cur_key_off: koff,
+                cur_key_abs: abs_at + 1u64, prev_key_off: 0u64, prev_key_end: 0u64,
+            })
+            return .Event { event: if major == MAJOR_ARRAY { .Array { len: .None } } else { .Map { len: .None } } }
+        }
+        let (clen, next) = try { decode_arg(data, pos, ai, s.opts.require_canonical)? } catch {
+            e => { s.failed = true; fail Error { at: abs_at, fault: e.fault } }
+        }
+        let rem_items: u64 = s.opts.max_items - s.items - 1u64
+        if major == MAJOR_ARRAY && clen > rem_items {
+            s.failed = true
+            fail err_item_limit(abs_at, s.opts.max_items)
+        }
+        if major == MAJOR_MAP && clen > (rem_items >> 1u64) {
+            s.failed = true
+            fail err_item_limit(abs_at, s.opts.max_items)
+        }
+        if check_keys && s.capturing_maps > 0u64 { s.key_buf.push_bytes(data[pos..next]) }
+        s.pos = next
+        s.items += 1u64
+        if clen > 0u64 {
+            if s.stack.len() >= s.opts.max_depth {
+                s.failed = true
+                fail err_depth_limit(abs_at, s.opts.max_depth)
+            }
+            let fkind: u8 = if major == MAJOR_ARRAY { FRAME_ARRAY_DEF } else { FRAME_MAP_DEF }
+            let koff: u64 = s.key_buf.len()
+            let kbase: u64 = if major == MAJOR_MAP { s.dup_nodes.len() } else { 0u64 }
+            let cbase: u64 = if major == MAJOR_MAP { s.canon_buf.len() } else { 0u64 }
+            if check_keys && major == MAJOR_MAP { s.capturing_maps += 1u64 }
+            s.stack.push(StreamFrame {
+                kind: fkind, expect_val: false, has_prev_key: false, dup_node_base: kbase, dup_root: DUP_NONE,
+                key_buf_base: koff.to_u32(), canon_buf_base: cbase, rem: clen, str_bytes: 0u64, cur_key_off: koff,
+                cur_key_abs: s.base_offset + next, prev_key_off: 0u64, prev_key_end: 0u64,
+            })
+        } else {
+            s.complete_child()?
+        }
+        return .Event {
+            event: if major == MAJOR_ARRAY { .Array { len: .Some(clen) } } else { .Map { len: .Some(clen) } },
+        }
+    }
+
+    if major == MAJOR_TAG {
+        if ai == AI_INDEF {
+            s.failed = true
+            fail err_invalid_indef(abs_at, major)
+        }
+        if s.stack.len() >= s.opts.max_depth {
+            s.failed = true
+            fail err_depth_limit(abs_at, s.opts.max_depth)
+        }
+        let (tnum, next) = try { decode_arg(data, pos, ai, s.opts.require_canonical)? } catch {
+            e => { s.failed = true; fail Error { at: abs_at, fault: e.fault } }
+        }
+        if check_keys && s.capturing_maps > 0u64 { s.key_buf.push_bytes(data[pos..next]) }
+        s.pos = next
+        s.items += 1u64
+        s.stack.push(StreamFrame {
+            kind: FRAME_TAG, expect_val: false, has_prev_key: false, dup_node_base: 0u64, dup_root: DUP_NONE,
+            key_buf_base: 0u32, canon_buf_base: 0u64, rem: 1u64, str_bytes: 0u64, cur_key_off: 0u64, cur_key_abs: 0u64,
+            prev_key_off: 0u64, prev_key_end: 0u64,
+        })
+        return .Event { event: .Tag { tag: tnum } }
+    }
+
+    if ai < 20u8 {
+        if check_keys && s.capturing_maps > 0u64 { s.key_buf.push_byte(ib) }
+        s.pos = pos + 1u64
+        s.items += 1u64
+        s.complete_child()?
+        return .Event { event: .Simple { value: ai } }
+    }
+    if ai == SIMPLE_FALSE || ai == SIMPLE_TRUE {
+        if check_keys && s.capturing_maps > 0u64 { s.key_buf.push_byte(ib) }
+        s.pos = pos + 1u64
+        s.items += 1u64
+        s.complete_child()?
+        return .Event { event: .Bool { value: ai == SIMPLE_TRUE } }
+    }
+    if ai == SIMPLE_NULL {
+        if check_keys && s.capturing_maps > 0u64 { s.key_buf.push_byte(ib) }
+        s.pos = pos + 1u64
+        s.items += 1u64
+        s.complete_child()?
+        return .Event { event: .Null }
+    }
+    if ai == SIMPLE_UNDEFINED {
+        if check_keys && s.capturing_maps > 0u64 { s.key_buf.push_byte(ib) }
+        s.pos = pos + 1u64
+        s.items += 1u64
+        s.complete_child()?
+        return .Event { event: .Undefined }
+    }
+    if ai == AI_UINT8 {
+        let v: u8 = data[pos + 1u64]
+        if v < 32u8 {
+            s.failed = true
+            fail err_invalid_simple(abs_at, v)
+        }
+        if check_keys && s.capturing_maps > 0u64 { s.key_buf.push_bytes(data[pos..pos + 2u64]) }
+        s.pos = pos + 2u64
+        s.items += 1u64
+        s.complete_child()?
+        return .Event { event: .Simple { value: v } }
+    }
+    if ai == AI_UINT16 {
+        let bits: u16 = std.bytes.load_u16_be(data, pos + 1u64)
+        if s.opts.require_canonical && !f16_is_canonical(bits) {
+            s.failed = true
+            fail err_non_canonical_float(abs_at)
+        }
+        if check_keys && s.capturing_maps > 0u64 { s.key_buf.push_bytes(data[pos..pos + 3u64]) }
+        s.pos = pos + 3u64
+        s.items += 1u64
+        s.complete_child()?
+        return .Event { event: .Float16 { bits } }
+    }
+    if ai == AI_UINT32 {
+        let f: f32 = std.f32.from_bits(std.bytes.load_u32_be(data, pos + 1u64))
+        if s.opts.require_canonical && !f32_is_canonical(f) {
+            s.failed = true
+            fail err_non_canonical_float(abs_at)
+        }
+        if check_keys && s.capturing_maps > 0u64 { s.key_buf.push_bytes(data[pos..pos + 5u64]) }
+        s.pos = pos + 5u64
+        s.items += 1u64
+        s.complete_child()?
+        return .Event { event: .Float32 { value: f } }
+    }
+    let v: f64 = std.f64.from_bits(std.bytes.load_u64_be(data, pos + 1u64))
+    if s.opts.require_canonical && !f64_is_canonical(v) {
+        s.failed = true
+        fail err_non_canonical_float(abs_at)
+    }
+    if check_keys && s.capturing_maps > 0u64 { s.key_buf.push_bytes(data[pos..pos + 9u64]) }
+    s.pos = pos + 9u64
+    s.items += 1u64
+    s.complete_child()?
+    .Event { event: .Float64 { value: v } }
+}
