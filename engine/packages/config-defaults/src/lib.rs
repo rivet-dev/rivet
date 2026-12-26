@@ -83,6 +83,17 @@ pub mod topology {
 	pub const LOOKUP_REQUEST_CAPACITY: usize = 128;
 	pub const ENDPOINT_TIMEOUT_INVALIDATE_AFTER_MS: u64 = 5_000;
 	pub const WATCH_POLL_INTERVAL_MS: u64 = 120_000;
+
+	/// How long a worker may serve after a confirmed heartbeat write's send time.
+	pub const fn lease_serving_ms(ttl_ms: u64, safety_margin_ms: u64) -> u64 {
+		ttl_ms.saturating_sub(safety_margin_ms)
+	}
+
+	/// How long after a confirmed heartbeat write's send time a worker still admits new ownership.
+	/// Half the serving window; at or past this point, renewals are reported late until a fresh confirmation lands.
+	pub const fn lease_degrade_after_ms(ttl_ms: u64, safety_margin_ms: u64) -> u64 {
+		lease_serving_ms(ttl_ms, safety_margin_ms) / 2
+	}
 }
 
 /// Log shard status-notice and slow-disk defaults.

@@ -46,6 +46,10 @@ pub struct LeaseTiming {
 	/// Heartbeat lifetime measured in store time from `Last-Modified`.
 	pub ttl_ms: u64,
 	/// `Timer::Renew` is scheduled from the latest send time, not its response time.
+	/// Validation requires this to stay strictly below `degrade_after_ms()`, because an
+	/// interval at or above `degrade_after_ms()` guarantees the lease stops admitting new
+	/// ownership before a renewal can be confirmed. Leave enough margin below `degrade_after_ms()`
+	/// for object-store renewal latency.
 	pub renew_interval_ms: u64,
 	/// The owner stops serving this long before `ttl_ms` elapses.
 	pub safety_margin_ms: u64,
@@ -118,7 +122,7 @@ impl LeaseTiming {
 
 	/// How long the owner may serve after a confirmed renewal's send time.
 	pub fn serving_ms(&self) -> u64 {
-		self.ttl_ms.saturating_sub(self.safety_margin_ms)
+		rivet_config_defaults::topology::lease_serving_ms(self.ttl_ms, self.safety_margin_ms)
 	}
 
 	/// How long after a confirmed renewal's send time the owner still takes on new ownership:
@@ -126,7 +130,7 @@ impl LeaseTiming {
 	/// renewal, the worker serves only what it already holds, so a store stall that later
 	/// fences it strands as little as possible.
 	pub fn degrade_after_ms(&self) -> u64 {
-		self.serving_ms() / 2
+		rivet_config_defaults::topology::lease_degrade_after_ms(self.ttl_ms, self.safety_margin_ms)
 	}
 
 	pub fn validate(&self) -> anyhow::Result<()> {
@@ -145,6 +149,13 @@ impl LeaseTiming {
 					.saturating_add(self.renew_interval_ms)
 					.saturating_add(self.heartbeat_attempt_ms),
 			"heartbeat TTL must cover renewal, one renewal attempt, and margin"
+		);
+		let degrade_after_ms = self.degrade_after_ms();
+		anyhow::ensure!(
+			self.renew_interval_ms < degrade_after_ms,
+			"heartbeat renewal interval ({} ms) must stay below the degrade threshold ({} ms)",
+			self.renew_interval_ms,
+			degrade_after_ms
 		);
 		anyhow::ensure!(
 			self.zombie_grace_ms.saturating_add(self.safety_margin_ms)
@@ -317,5 +328,108 @@ impl TopologyConfig {
 		);
 
 		Ok(())
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	#[test]
+	fn lease_timing_defaults_match_shared_degrade_formula() {
+		let timing = LeaseTiming::default();
+		assert_eq!(timing.renew_interval_ms, 3_000);
+		assert_eq!(timing.serving_ms(), 27_000);
+		assert_eq!(
+			timing.degrade_after_ms(),
+			rivet_config_defaults::topology::lease_degrade_after_ms(
+				timing.ttl_ms,
+				timing.safety_margin_ms,
+			)
+		);
+		assert_eq!(timing.degrade_after_ms(), 13_500);
+		timing.validate().expect("default lease timing is valid");
+	}
+
+	#[test]
+	fn lease_timing_validates_renew_interval_against_degrade_threshold() {
+		for valid_ms in [1, 3_000, 10_000, 13_499] {
+			let config = TopologyConfig {
+				lease: LeaseTiming {
+					renew_interval_ms: valid_ms,
+					..LeaseTiming::default()
+				},
+				..TopologyConfig::default()
+			};
+			config
+				.validate()
+				.unwrap_or_else(|err| panic!("expected {valid_ms} ms to validate, got: {err}"));
+		}
+
+		for invalid_ms in [13_500, 15_000, 23_999] {
+			let config = TopologyConfig {
+				lease: LeaseTiming {
+					renew_interval_ms: invalid_ms,
+					..LeaseTiming::default()
+				},
+				..TopologyConfig::default()
+			};
+			let lease_err = config
+				.lease
+				.validate()
+				.expect_err("renew_interval_ms >= degrade_after_ms must fail");
+			assert!(
+				lease_err.to_string().contains(&format!(
+					"({invalid_ms} ms) must stay below the degrade threshold (13500 ms)"
+				)),
+				"unexpected error for {invalid_ms}: {lease_err}"
+			);
+			let topology_err = config
+				.validate()
+				.expect_err("TopologyConfig::validate must surface LeaseTiming error");
+			assert!(
+				topology_err
+					.to_string()
+					.contains("degrade threshold (13500 ms)"),
+				"unexpected TopologyConfig error for {invalid_ms}: {topology_err}"
+			);
+		}
+
+		let zero = LeaseTiming {
+			renew_interval_ms: 0,
+			..LeaseTiming::default()
+		};
+		let zero_err = zero.validate().expect_err("0 ms renew interval must fail");
+		assert!(
+			zero_err
+				.to_string()
+				.contains("membership intervals must be positive"),
+			"unexpected zero error: {zero_err}"
+		);
+
+		// Custom TTL / safety margin scales degrade_after_ms accordingly:
+		// (20_000 - 2_000) / 2 = 9_000 ms.
+		let mut custom = LeaseTiming {
+			ttl_ms: 20_000,
+			safety_margin_ms: 2_000,
+			renew_interval_ms: 8_999,
+			boot_timeout_ms: 30_000,
+			..LeaseTiming::default()
+		};
+		assert_eq!(custom.degrade_after_ms(), 9_000);
+		custom
+			.validate()
+			.expect("custom renew_interval_ms below custom degrade_after_ms should pass");
+
+		custom.renew_interval_ms = 9_000;
+		let custom_err = custom
+			.validate()
+			.expect_err("custom renew_interval_ms at custom degrade_after_ms must fail");
+		assert!(
+			custom_err
+				.to_string()
+				.contains("(9000 ms) must stay below the degrade threshold (9000 ms)"),
+			"unexpected custom error: {custom_err}"
+		);
 	}
 }
