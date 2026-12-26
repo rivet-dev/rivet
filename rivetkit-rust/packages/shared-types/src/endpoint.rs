@@ -106,7 +106,11 @@ pub fn is_local_engine_endpoint(endpoint: &str) -> bool {
 		return false;
 	};
 
-	if host.eq_ignore_ascii_case("localhost") {
+	if host.eq_ignore_ascii_case("localhost")
+		|| host
+			.get(host.len().saturating_sub(10)..)
+			.is_some_and(|suffix| suffix.eq_ignore_ascii_case(".localhost"))
+	{
 		return true;
 	}
 
@@ -146,5 +150,25 @@ fn hex_value(byte: u8) -> Option<u8> {
 		b'a'..=b'f' => Some(byte - b'a' + 10),
 		b'A'..=b'F' => Some(byte - b'A' + 10),
 		_ => None,
+	}
+}
+
+#[cfg(test)]
+mod is_local_engine_endpoint_tests {
+	use super::is_local_engine_endpoint;
+
+	#[test]
+	fn accepts_localhost_subdomains() {
+		assert!(is_local_engine_endpoint("http://localhost:6420"));
+		assert!(is_local_engine_endpoint("http://App.LocalHost:6420"));
+		assert!(is_local_engine_endpoint("http://app.localhost:6420"));
+		assert!(is_local_engine_endpoint("http://127.0.0.1:6420"));
+	}
+
+	#[test]
+	fn rejects_non_local_hosts() {
+		assert!(!is_local_engine_endpoint("http://localhost.example:6420"));
+		assert!(!is_local_engine_endpoint("https://api.rivet.dev"));
+		assert!(!is_local_engine_endpoint("not-a-url"));
 	}
 }
