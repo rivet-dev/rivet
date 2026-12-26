@@ -32,7 +32,7 @@ npm run client
 
 The `todoList` actor creates its database and a scoped token in `onCreate` and saves them in its embedded SQLite database, then opens a client and creates its table in `createVars`. The client uses HTTP, so an idle client holds no connections and is never closed. `deleteList` destroys the actor, which runs `onDestroy`.
 
-See the implementation in [`src/index.ts`](https://github.com/rivet-dev/rivet/tree/main/examples/turso/src/index.ts) and the test in [`tests/turso.test.ts`](https://github.com/rivet-dev/rivet/tree/main/examples/turso/tests/turso.test.ts).
+See the implementation in [`src/index.ts`](https://github.com/rivet-dev/rivet/tree/main/examples/turso/src/index.ts).
 
 ## Resources
 

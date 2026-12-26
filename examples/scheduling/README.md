@@ -23,7 +23,7 @@ npm run dev
 
 This example demonstrates time-based task scheduling in Rivet Actors:
 
-- **Actor Definition** ([`src/backend/registry.ts`](https://github.com/rivet-dev/rivet/tree/main/examples/scheduling/src/backend/registry.ts)): Shows how to use `schedule.at()` and `schedule.after()` to schedule future actions with persistent state
+- **Actor Definition** ([`src/index.ts`](https://github.com/rivet-dev/rivet/tree/main/examples/scheduling/src/index.ts)): Shows how to use `schedule.at()` and `schedule.after()` to schedule future actions with persistent state
 
 ## Resources
 

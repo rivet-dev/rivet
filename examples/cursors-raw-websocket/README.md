@@ -23,7 +23,7 @@ npm run dev
 
 This example demonstrates low-level WebSocket handling for real-time collaboration:
 
-- **Actor Definition** ([`src/backend/registry.ts`](https://github.com/rivet-dev/rivet/tree/main/examples/cursors-raw-websocket/src/backend/registry.ts)): Uses raw `onWebsocket` handler for custom WebSocket protocol implementation
+- **Actor Definition** ([`src/index.ts`](https://github.com/rivet-dev/rivet/tree/main/examples/cursors-raw-websocket/src/index.ts)): Uses raw `onWebsocket` handler for custom WebSocket protocol implementation
 
 ## Resources
 

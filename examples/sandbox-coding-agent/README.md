@@ -30,9 +30,9 @@ pnpm dev
 
 The example keeps a thin UI-facing agent actor, but the sandbox lifecycle and sandbox-agent API now live behind `sandboxActor(...)`.
 
-- **Sandbox actor integration** ([`src/actors.ts`](https://github.com/rivet-dev/rivet/tree/main/examples/sandbox-coding-agent/src/actors.ts))
+- **Sandbox actor integration** ([`src/index.ts`](https://github.com/rivet-dev/rivet/tree/main/examples/sandbox-coding-agent/src/index.ts))
 - **Frontend orchestration** ([`frontend/App.tsx`](https://github.com/rivet-dev/rivet/tree/main/examples/sandbox-coding-agent/frontend/App.tsx))
-- **Server entry point** ([`src/server.ts`](https://github.com/rivet-dev/rivet/tree/main/examples/sandbox-coding-agent/src/server.ts))
+- **Server entry point** ([`src/index.ts`](https://github.com/rivet-dev/rivet/tree/main/examples/sandbox-coding-agent/src/index.ts))
 
 ## Resources
 
