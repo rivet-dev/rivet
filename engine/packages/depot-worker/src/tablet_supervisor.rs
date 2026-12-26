@@ -1139,7 +1139,7 @@ impl TabletSupervisor {
 			.filter(|tablet| tablet.maintainer == Some(*self.worker.as_bytes()))
 			.count();
 		let cold_config = self.deps.cold_config.for_maintained_tablets(maintained);
-		crate::metrics::publish_cold_store_capacity(&self.deps.cold_config, maintained);
+		crate::metrics::publish_cold_store_capacity(&self.deps.cold_config);
 
 		// Each start checks the lease again, and a tablet whose predecessor is still
 		// closing waits for `join_closed` so two local owners never share one store. A

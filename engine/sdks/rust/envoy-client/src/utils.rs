@@ -68,6 +68,22 @@ impl std::fmt::Display for SqliteRequestTimeoutError {
 
 impl std::error::Error for SqliteRequestTimeoutError {}
 
+/// Error returned when a remote SQLite request's deadline passed before its response arrived.
+#[derive(Debug)]
+pub struct RemoteSqliteRequestTimeoutError {
+	/// The connection session the request was sent on, so the engine may still run it there.
+	/// `None` when it was never sent.
+	pub sent_session: Option<u64>,
+}
+
+impl std::fmt::Display for RemoteSqliteRequestTimeoutError {
+	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+		write!(f, "remote sqlite request timed out")
+	}
+}
+
+impl std::error::Error for RemoteSqliteRequestTimeoutError {}
+
 /// Error returned before a transaction-bound remote SQLite request is sent
 /// when its owning WebSocket session is no longer current.
 #[derive(Debug)]

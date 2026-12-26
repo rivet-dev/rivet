@@ -100,6 +100,10 @@ pub(super) struct TransactionCoordinatorState {
 	pub(super) poisoned: BTreeMap<String, ExpiredKey>,
 	pub(super) poisoned_order: VecDeque<String>,
 	pub(super) last_expired_timeout: Option<Duration>,
+	/// The connection session of a `BEGIN` that timed out after it was sent. The engine may still
+	/// open that transaction, so no SQL runs until a `ROLLBACK` on this session is confirmed.
+	/// Changed only under the exclusive gate.
+	pub(super) abandoned_begin: Option<u64>,
 	pub(super) closed: bool,
 }
 
@@ -284,6 +288,7 @@ impl Default for TransactionCoordinator {
 				poisoned: BTreeMap::new(),
 				poisoned_order: VecDeque::new(),
 				last_expired_timeout: None,
+				abandoned_begin: None,
 				closed: false,
 			}),
 			epoch: AtomicU64::new(0),
@@ -318,26 +323,72 @@ impl SqliteDb {
 		let epoch = self.transaction_coordinator.epoch.load(Ordering::Acquire);
 		let permit = self.try_transaction_admission()?;
 		let wait = CoordinatorWaitGuard::new(self);
-		let gate = Arc::clone(&self.transaction_coordinator.gate)
+		let mut gate = Arc::clone(&self.transaction_coordinator.gate)
 			.read_owned()
 			.await;
 		drop(wait);
+		if self.check_admission(epoch).await?.is_some() {
+			drop(gate);
+			let exclusive_gate = Arc::clone(&self.transaction_coordinator.gate)
+				.write_owned()
+				.await;
+			self.roll_back_abandoned_begin(epoch).await?;
+			gate = exclusive_gate.downgrade();
+		}
+		Ok(RegularOperationGuard {
+			_gate: gate,
+			_permit: permit,
+		})
+	}
+
+	/// Refuses an operation submitted at `epoch` if the coordinator closed or the epoch moved
+	/// while it waited for the gate. Returns the session of an abandoned `BEGIN`, which must be
+	/// rolled back before the operation may run.
+	async fn check_admission(&self, epoch: u64) -> Result<Option<u64>> {
 		let state = self.transaction_coordinator.state.lock().await;
 		if state.closed {
 			return Err(transaction_coordinator_closed_error());
 		}
 		if self.transaction_coordinator.epoch.load(Ordering::Acquire) != epoch {
+			if state.abandoned_begin.is_some() {
+				return Err(abandoned_begin_error("an earlier rollback attempt failed"));
+			}
 			return Err(transaction_expired_error(
 				state
 					.last_expired_timeout
 					.unwrap_or(DEFAULT_TRANSACTION_TIMEOUT),
 			));
 		}
-		drop(state);
-		Ok(RegularOperationGuard {
-			_gate: gate,
-			_permit: permit,
-		})
+		Ok(state.abandoned_begin)
+	}
+
+	/// Rolls back a `BEGIN` that timed out after it was sent, for an operation submitted at
+	/// `epoch` that holds the exclusive gate. The engine runs one session's requests in order, so
+	/// an answered `ROLLBACK` proves that the `BEGIN` and every earlier `ROLLBACK` ran or never
+	/// will. Until then the mark stays, also when this future is dropped.
+	async fn roll_back_abandoned_begin(&self, epoch: u64) -> Result<()> {
+		let Some(session) = self.check_admission(epoch).await? else {
+			return Ok(());
+		};
+		let rollback = self
+			.execute_backend_in_session("ROLLBACK".to_owned(), None, Some(session))
+			.await;
+		if let Err(error) = rollback
+			&& may_leave_transaction_open(&error)
+		{
+			// Operations already waiting fail with this one, so each does not wait out its own
+			// `ROLLBACK` in turn.
+			self.transaction_coordinator
+				.epoch
+				.fetch_add(1, Ordering::AcqRel);
+			return Err(abandoned_begin_error(format_args!("{error:#}")));
+		}
+		self.transaction_coordinator
+			.state
+			.lock()
+			.await
+			.abandoned_begin = None;
+		Ok(())
 	}
 
 	pub async fn begin_transaction(&self, timeout: Option<Duration>) -> Result<SqliteTransaction> {
@@ -430,18 +481,9 @@ impl SqliteDb {
 		drop(wait);
 		#[cfg(feature = "sqlite-local")]
 		let transaction_wait = transaction_wait_started_at.map(|started| started.elapsed());
+		self.roll_back_abandoned_begin(epoch).await?;
 		{
 			let state = self.transaction_coordinator.state.lock().await;
-			if state.closed {
-				return Err(transaction_coordinator_closed_error());
-			}
-			if self.transaction_coordinator.epoch.load(Ordering::Acquire) != epoch {
-				return Err(transaction_expired_error(
-					state
-						.last_expired_timeout
-						.unwrap_or(DEFAULT_TRANSACTION_TIMEOUT),
-				));
-			}
 			if let Some(error) = transaction_known_state_error(&state, &key) {
 				return Err(error);
 			}
@@ -471,7 +513,21 @@ impl SqliteDb {
 		let begin_result = self
 			.execute_backend_in_session("BEGIN".to_owned(), None, None)
 			.await;
-		let (_, remote_session) = begin_result.map_err(map_transaction_connection_error)?;
+		let (_, remote_session) = match begin_result {
+			Ok(begun) => begun,
+			Err(error) => {
+				if let Some(timed_out) =
+					error.downcast_ref::<super::RemoteSqliteRequestTimeoutError>()
+				{
+					self.transaction_coordinator
+						.state
+						.lock()
+						.await
+						.abandoned_begin = timed_out.sent_session;
+				}
+				return Err(map_transaction_connection_error(error));
+			}
+		};
 		// A successful BEGIN response and the coordinator state update are two
 		// separate async events. If the socket disconnected in that narrow gap,
 		// pegboard-envoy has already dropped the connection-owned database handle
@@ -975,11 +1031,7 @@ impl SqliteDb {
 		let rollback = self
 			.execute_backend_in_session("ROLLBACK".to_owned(), None, remote_session)
 			.await;
-		let rollback_failed = rollback.as_ref().is_err_and(|error| {
-			!is_no_active_transaction_error(error)
-				&& !is_remote_connection_error(error)
-				&& !is_database_closed_error(error)
-		});
+		let rollback_failed = rollback.as_ref().is_err_and(may_leave_transaction_open);
 		// Advance again before releasing the exclusive gate. Calls submitted both
 		// before and during expiry cleanup must observe a changed epoch and fail;
 		// only calls submitted after cleanup may proceed.
@@ -1230,11 +1282,7 @@ impl SqliteDb {
 				let rollback = self
 					.execute_backend_in_session("ROLLBACK".to_owned(), None, remote_session)
 					.await;
-				let rollback_failed = rollback.as_ref().is_err_and(|error| {
-					!is_no_active_transaction_error(error)
-						&& !is_remote_connection_error(error)
-						&& !is_database_closed_error(error)
-				});
+				let rollback_failed = rollback.as_ref().is_err_and(may_leave_transaction_open);
 				match &rollback {
 					Err(error) if rollback_failed => {
 						tracing::error!(%error, "sqlite rollback during coordinator shutdown failed");
@@ -1662,6 +1710,23 @@ fn is_no_active_transaction_error(error: &anyhow::Error) -> bool {
 fn is_database_closed_error(error: &anyhow::Error) -> bool {
 	let structured = rivet_error::RivetError::extract(error);
 	structured.group() == "sqlite" && structured.code() == "closed"
+}
+
+/// Whether a `ROLLBACK` that failed with `error` may have left its transaction open.
+fn may_leave_transaction_open(error: &anyhow::Error) -> bool {
+	!is_no_active_transaction_error(error)
+		&& !is_remote_connection_error(error)
+		&& !is_database_closed_error(error)
+}
+
+/// Refuses SQL, before it runs, while a `BEGIN` that timed out is not rolled back.
+fn abandoned_begin_error(cause: impl fmt::Display) -> anyhow::Error {
+	super::SqliteRuntimeError::RemoteUnavailable {
+		reason: format!(
+			"the database is still recovering from a transaction that timed out, so this statement did not run; try again: {cause}"
+		),
+	}
+	.build()
 }
 
 fn transaction_queue_full_error() -> anyhow::Error {

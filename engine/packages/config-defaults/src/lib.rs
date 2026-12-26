@@ -139,7 +139,22 @@ pub mod cold_store {
 	pub const COMPACTOR_POLL_INTERVAL_MS: u64 = 5_000;
 	pub const MANIFEST_POLL_INTERVAL_MS: u64 = 5_000;
 	pub const COMPACTOR_COMMIT_INTERVAL_MS: u64 = 250;
+	/// Fewest compactions a process allows at once by default: an L0 drain beside two merges, so
+	/// a reclaim rewrite can run and leave a merge permit for the other partitions.
+	pub const MIN_PROCESS_COMPACTIONS: usize = 3;
 	pub const CLEANUP_CONCURRENCY: usize = 2;
 	pub const RECLAIM_MIN_INTERVAL_MS: u64 = 15 * 60 * 1000;
-	pub const RECLAIM_MAX_INPUT_BYTES: u64 = 128 * 1024 * 1024;
+	pub const RECLAIM_PACE_BYTES: u64 = 128 * 1024 * 1024;
+	pub const RECLAIM_AMPLIFICATION_PERCENT: u64 = 50;
+
+	/// Default number of a process's `max_process_compactions` that may be sorted-run merges:
+	/// half, but two where that leaves one compaction for L0 drains, because a reclaim rewrite
+	/// only starts when another merge permit stays free.
+	pub const fn process_merges(max_process_compactions: usize) -> usize {
+		match max_process_compactions {
+			0..=2 => 1,
+			3..=5 => 2,
+			_ => max_process_compactions / 2,
+		}
+	}
 }

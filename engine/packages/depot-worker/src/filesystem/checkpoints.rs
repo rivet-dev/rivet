@@ -4,7 +4,10 @@
 //! holder flushes an applied floor before replying, so replay cannot resurrect removed
 //! holds; such changes share one flush.
 
-use super::store::{FilesystemStore, LockOperation, PlannedWrites};
+use super::{
+	scan::{self, UnfilteredScanReason},
+	store::{FilesystemStore, LockOperation, PlannedWrites},
+};
 use crate::tablet_maintainer_machine::state::checkpoints::logged_minimum;
 use anyhow::{Context, Result, ensure};
 use bytes::Bytes;
@@ -16,7 +19,7 @@ use rivet_keys::keys::{
 	KeyAddress, PrefixAddress,
 	codec::{AtVersion, FormalKey},
 };
-use slatedb::WriteBatch;
+use slatedb::{WriteBatch, config::ScanOptions};
 use std::{collections::BTreeMap, ops::Bound};
 use uuid::Uuid;
 
@@ -89,15 +92,9 @@ impl FilesystemStore {
 			0,
 			key.sequence(),
 			Bytes::copy_from_slice(key.checkpoint_name()),
-		)
-		.pack();
-		Ok(self
-			.db
-			.scan_prefix(prefix, ..)
-			.await?
-			.next()
-			.await?
-			.is_some())
+		);
+		let mut holds = scan::scan_filtered(&self.db, &prefix, .., &ScanOptions::default()).await?;
+		Ok(holds.next().await?.is_some())
 	}
 	/// Streams the compact checkpoint prefix; fork-only checkpoints do not need
 	/// to fit in the named cap or in a caller's memory budget.
@@ -107,9 +104,8 @@ impl FilesystemStore {
 		name: &[u8],
 	) -> Result<CheckpointInspection> {
 		let prefix =
-			keys::CheckpointRowsPrefix::new(scope.hash, scope.name.clone(), scope.incarnation, 0)
-				.pack();
-		let mut rows = self.db.scan_prefix(prefix, ..).await?;
+			keys::CheckpointRowsPrefix::new(scope.hash, scope.name.clone(), scope.incarnation, 0);
+		let mut rows = scan::scan_filtered(&self.db, &prefix, .., &ScanOptions::default()).await?;
 		let mut named_count = 0u32;
 		let mut checkpoint = None;
 		while let Some(row) = rows.next().await? {
@@ -221,10 +217,14 @@ impl FilesystemStore {
 		let lower = after.as_ref().map_or(Bound::Unbounded, |a| {
 			Bound::Excluded(a.slice(prefix.len()..))
 		});
-		let mut scan = self
-			.db
-			.scan_prefix(prefix, (lower, Bound::<Bytes>::Unbounded))
-			.await?;
+		let mut scan = scan::scan_unfiltered(
+			&self.db,
+			prefix,
+			(lower, Bound::<Bytes>::Unbounded),
+			&ScanOptions::default(),
+			UnfilteredScanReason::CheckpointList,
+		)
+		.await?;
 		let mut checkpoints = Vec::new();
 		let mut after = None;
 		for _ in 0..self.batch_rows {
@@ -339,9 +339,8 @@ impl FilesystemStore {
 			0,
 			key.sequence(),
 			Bytes::copy_from_slice(key.checkpoint_name()),
-		)
-		.pack();
-		let mut holds = self.db.scan_prefix(prefix, ..).await?;
+		);
+		let mut holds = scan::scan_filtered(&self.db, &prefix, .., &ScanOptions::default()).await?;
 		let held = named || retention || holds.next().await?.is_some();
 		let replayable = current.is_some_and(|record| {
 			let mut record = record.clone();
@@ -402,9 +401,8 @@ impl FilesystemStore {
 		};
 		let scope = keys::Scope::new(&key, Uuid::from_bytes(record.volume_incarnation));
 		let prefix =
-			keys::CheckpointRowsPrefix::new(scope.hash, scope.name.clone(), scope.incarnation, 0)
-				.pack();
-		let mut rows = self.db.scan_prefix(prefix, ..).await?;
+			keys::CheckpointRowsPrefix::new(scope.hash, scope.name.clone(), scope.incarnation, 0);
+		let mut rows = scan::scan_filtered(&self.db, &prefix, .., &ScanOptions::default()).await?;
 		let mut retained = BTreeMap::new();
 		while let Some(row) = rows.next().await? {
 			self.admit()?;
@@ -931,9 +929,8 @@ impl FilesystemStore {
 		}
 		let scope = keys::Scope::new(&key, Uuid::from_bytes(record.volume_incarnation));
 		let prefix =
-			keys::CheckpointRowsPrefix::new(scope.hash, scope.name.clone(), scope.incarnation, 0)
-				.pack();
-		let mut rows = self.db.scan_prefix(prefix, ..).await?;
+			keys::CheckpointRowsPrefix::new(scope.hash, scope.name.clone(), scope.incarnation, 0);
+		let mut rows = scan::scan_filtered(&self.db, &prefix, .., &ScanOptions::default()).await?;
 		let mut retained = BTreeMap::new();
 		while let Some(row) = rows.next().await? {
 			self.admit()?;

@@ -52,6 +52,15 @@ lazy_static::lazy_static! {
 	).unwrap();
 }
 
+lazy_static::lazy_static! {
+	pub(crate) static ref COLD_STORE_MERGES: IntGauge = register_int_gauge_with_registry!(Opts::new("depot_cold_store_merges_in_flight", "Running SlateDB compactions of this process that merge sorted runs only, reclaim rewrites included."), *rivet_metrics::REGISTRY).unwrap();
+	pub(crate) static ref COLD_STORE_MERGES_CAPACITY: IntGauge = register_int_gauge_with_registry!(Opts::new("depot_cold_store_merges_capacity", "Most sorted-run merges this process runs at once (storage.cold_store.max_process_merges)."), *rivet_metrics::REGISTRY).unwrap();
+	pub(crate) static ref COLD_STORE_COMPACTIONS_WAITING: IntGauge = register_int_gauge_with_registry!(Opts::new("depot_cold_store_compactions_waiting", "SlateDB compactions of this process waiting for a compaction or merge permit."), *rivet_metrics::REGISTRY).unwrap();
+	pub(crate) static ref COLD_STORE_COMPACTION_ADMISSION_WAIT_SECONDS: HistogramVec = register_histogram_vec_with_registry!(HistogramOpts::new("depot_cold_store_compaction_admission_wait_seconds", "Time a SlateDB compaction waited for the process permits it runs under, by kind: drain (takes at least one L0 SST) or merge (sorted runs only).").buckets(rivet_metrics::QUEUE_WAIT_BUCKETS.to_vec()), &["kind"], *rivet_metrics::REGISTRY).unwrap();
+	pub(crate) static ref COLD_STORE_MERGES_WITHHELD: IntCounterVec = register_int_counter_vec_with_registry!(Opts::new("depot_cold_store_merges_withheld_total", "Sorted-run merges that native compaction wanted and that were not proposed, counted at every scheduler poll that withholds one, by reason: process_limit (no merge permit was free) or tablet_slot (the merge would have taken the slot a partition keeps for L0 drains)."), &["reason"], *rivet_metrics::REGISTRY).unwrap();
+	pub(crate) static ref COLD_STORE_RECLAMATION_ENABLED: IntGauge = register_int_gauge_with_registry!(Opts::new("depot_cold_store_reclamation_enabled", "1 when the tablets of this process rewrite their sorted runs to reclaim space, 0 when a storage.cold_store setting turns that off."), *rivet_metrics::REGISTRY).unwrap();
+}
+
 pub(crate) fn observe_storage_identity(worker: &[u8; 16], disk: &[u8; 16]) {
 	use sha2::Digest;
 	for (kind, id) in [("worker", worker), ("disk", disk)] {
@@ -128,8 +137,8 @@ lazy_static::lazy_static! {
  pub(crate) static ref TABLETS: IntGaugeVec = register_int_gauge_vec_with_registry!(Opts::new("depot_tablets", "Tablets this worker maintains (maintained) or holds a replica of (replica), from its latest manifest."), &["worker_role"], *rivet_metrics::REGISTRY).unwrap();
  pub(crate) static ref COLD_STORE_UNFLUSHED: IntGauge = register_int_gauge_with_registry!(Opts::new("depot_cold_store_unflushed_bytes", "SlateDB unflushed memtable and WAL bytes across every database of this process, as of each database's last write."), *rivet_metrics::REGISTRY).unwrap();
  pub(crate) static ref COLD_STORE_UNFLUSHED_CAPACITY: IntGauge = register_int_gauge_with_registry!(Opts::new("depot_cold_store_unflushed_capacity_bytes", "Process budget for SlateDB unflushed bytes, split across maintained tablets."), *rivet_metrics::REGISTRY).unwrap();
- pub(crate) static ref COLD_STORE_COMPACTIONS: IntGauge = register_int_gauge_with_registry!(Opts::new("depot_cold_store_compactions_in_flight", "SlateDB compactions running across every database of this process."), *rivet_metrics::REGISTRY).unwrap();
- pub(crate) static ref COLD_STORE_COMPACTIONS_CAPACITY: IntGauge = register_int_gauge_with_registry!(Opts::new("depot_cold_store_compactions_capacity", "Most SlateDB compactions this process runs at once: maintained tablets times the per-database limit."), *rivet_metrics::REGISTRY).unwrap();
+ pub(crate) static ref COLD_STORE_COMPACTIONS: IntGauge = register_int_gauge_with_registry!(Opts::new("depot_cold_store_compactions_in_flight", "SlateDB compactions of this process that hold a compaction permit and are merging. depot_cold_store_compactions_waiting counts those still waiting for one."), *rivet_metrics::REGISTRY).unwrap();
+ pub(crate) static ref COLD_STORE_COMPACTIONS_CAPACITY: IntGauge = register_int_gauge_with_registry!(Opts::new("depot_cold_store_compactions_capacity", "Most SlateDB compactions this process runs at once (storage.cold_store.max_process_compactions)."), *rivet_metrics::REGISTRY).unwrap();
  pub(crate) static ref COORDINATOR_REGRANTS: IntCounterVec = register_int_counter_vec_with_registry!(Opts::new("depot_coordinator_regrants_total", "Tablets whose maintainer left storage discovery: re-granted to a live member (granted) or left without one (no_member)."), &["result"], *rivet_metrics::REGISTRY).unwrap();
  pub(crate) static ref COORDINATOR_WRITE_COMMANDS: Histogram = register_histogram_with_registry!("depot_coordinator_write_commands", "Queued coordinator commands applied by one manifest write.", rivet_metrics::PAGE_COUNT_BUCKETS.to_vec(), *rivet_metrics::REGISTRY).unwrap();
  pub(crate) static ref COORDINATOR_STOP_PERMITS: IntCounter = register_int_counter_with_registry!(Opts::new("depot_coordinator_stop_permits_total", "Durably granted worker stop permits."), *rivet_metrics::REGISTRY).unwrap();
@@ -280,15 +289,6 @@ lazy_static::lazy_static! {
 	)
 	.unwrap();
 
-	static ref RUNS_MAX: IntGauge = register_int_gauge_with_registry!(
-		Opts::new(
-			"depot_cold_store_sorted_runs_max",
-			"Highest sampled sorted-run count among open tablet handles.",
-		),
-		*rivet_metrics::REGISTRY
-	)
-	.unwrap();
-
 	static ref L0_CAP_MAX: IntGauge = register_int_gauge_with_registry!(
 		Opts::new(
 			"depot_cold_store_l0_limit_max",
@@ -395,45 +395,74 @@ lazy_static::lazy_static! {
 }
 
 lazy_static::lazy_static! {
-	static ref COMPACTION_STORES: Mutex<BTreeMap<u64, (slatedb::Db, usize)>> = {
+	/// Every open tablet database, with the L0 count its compactor starts at. A frozen
+	/// database runs no compactor and has none.
+	static ref MANIFEST_STORES: Mutex<BTreeMap<u64, (slatedb::Db, Option<usize>)>> = {
 		let oldest = Gauge::new(
 			"depot_cold_store_l0_backlog_oldest_timestamp_seconds",
 			"Unix timestamp of the oldest L0 SST in a tree at the configured compaction minimum, or zero when no tree qualifies.",
 		).unwrap();
-		rivet_metrics::REGISTRY.register(Box::new(CompactionBacklog(oldest))).unwrap();
+		let sorted_runs_max = IntGauge::new(
+			"depot_cold_store_sorted_runs_max",
+			"Highest sampled sorted-run count among open tablet handles.",
+		).unwrap();
+		rivet_metrics::REGISTRY.register(Box::new(ManifestGauges { oldest, sorted_runs_max })).unwrap();
 		Mutex::default()
 	};
 }
 
-struct CompactionBacklog(Gauge);
+/// Gauges computed at scrape time from the manifests of the open databases.
+struct ManifestGauges {
+	oldest: Gauge,
+	sorted_runs_max: IntGauge,
+}
 
-impl Collector for CompactionBacklog {
+impl Collector for ManifestGauges {
 	fn desc(&self) -> Vec<&core::Desc> {
-		self.0.desc()
+		let mut desc = self.oldest.desc();
+		desc.extend(self.sorted_runs_max.desc());
+		desc
 	}
 
 	fn collect(&self) -> Vec<proto::MetricFamily> {
 		// Read cached manifests so a completed compaction shows up even on idle tablets.
-		let stores = COMPACTION_STORES.lock();
-		let oldest = stores
-			.values()
-			.filter_map(|(db, minimum)| {
-				let status = db.status();
-				if status.close_reason.is_some() {
-					return None;
-				}
-				let manifest = status.current_manifest;
-				std::iter::once(manifest.l0())
-					.chain(manifest.segments().iter().map(|segment| segment.l0()))
-					.filter(|tree| tree.len() >= *minimum)
-					.flat_map(|tree| tree.iter())
-					.map(|view| view.sst.id.value().timestamp_ms())
-					.min()
-			})
-			.min();
-		self.0.set(oldest.unwrap_or(0) as f64 / 1_000.0);
-		self.0.collect()
+		let mut oldest: Option<u64> = None;
+		let mut runs = 0;
+		for (db, minimum) in MANIFEST_STORES.lock().values() {
+			let status = db.status();
+			if status.close_reason.is_some() {
+				continue;
+			}
+			let manifest = status.current_manifest;
+			runs = runs.max(sorted_runs(&manifest));
+			let Some(minimum) = minimum else {
+				continue;
+			};
+			let backlog = std::iter::once(manifest.l0())
+				.chain(manifest.segments().iter().map(|segment| segment.l0()))
+				.filter(|tree| tree.len() >= *minimum)
+				.flat_map(|tree| tree.iter())
+				.map(|view| view.sst.id.value().timestamp_ms())
+				.min();
+			oldest = oldest.into_iter().chain(backlog).min();
+		}
+		self.oldest.set(oldest.unwrap_or(0) as f64 / 1_000.0);
+		self.sorted_runs_max.set(runs as i64);
+
+		let mut families = self.oldest.collect();
+		families.extend(self.sorted_runs_max.collect());
+		families
 	}
+}
+
+/// The sorted runs of a database, summed over its trees.
+fn sorted_runs(manifest: &VersionedManifest) -> usize {
+	manifest.compacted().len()
+		+ manifest
+			.segments()
+			.iter()
+			.map(|segment| segment.compacted().len())
+			.sum::<usize>()
 }
 
 static NEXT_OBSERVER: AtomicU64 = AtomicU64::new(1);
@@ -442,7 +471,6 @@ static NEXT_OBSERVER: AtomicU64 = AtomicU64::new(1);
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct StoreSample {
 	l0: u64,
-	runs: u64,
 	l0_limit: u64,
 	referenced_bytes: u64,
 	oldest_l0_ms: Option<u64>,
@@ -458,7 +486,6 @@ impl StoreSample {
 		let mut sample = Self {
 			l0_limit: l0_limit as u64,
 			l0: manifest.l0().len() as u64,
-			runs: manifest.compacted().len() as u64,
 			..Default::default()
 		};
 		for view in l0 {
@@ -472,7 +499,6 @@ impl StoreSample {
 		for segment in manifest.segments() {
 			// SlateDB applies the cap independently to each tree.
 			sample.l0 = sample.l0.max(segment.l0().len() as u64);
-			sample.runs += segment.compacted().len() as u64;
 		}
 
 		// Multiple projected views can refer to one physical file.
@@ -543,8 +569,11 @@ impl ColdStoreObserver {
 		observer
 	}
 
-	pub(crate) fn track_compaction(&self, db: &slatedb::Db, minimum: usize) {
-		COMPACTION_STORES
+	/// Registers `db` for the gauges read from manifests at scrape time. `minimum` is the L0
+	/// count its compactor starts at, or `None` for a frozen database, whose L0 is not a
+	/// compaction backlog.
+	pub(crate) fn track_manifest(&self, db: &slatedb::Db, minimum: Option<usize>) {
+		MANIFEST_STORES
 			.lock()
 			.insert(self.id, (db.clone(), minimum));
 	}
@@ -556,9 +585,10 @@ impl ColdStoreObserver {
 		if let Some(shared) = &self.shared_cache {
 			publish_cache(shared.usage());
 		}
-		let sample = StoreSample::from_manifest(&db.manifest(), self.l0_limit);
+		let manifest = db.manifest();
+		let sample = StoreSample::from_manifest(&manifest, self.l0_limit);
 		COLD_STORE_L0_SSTS_SAMPLED.observe(sample.l0 as f64);
-		COLD_STORE_SORTED_RUNS_SAMPLED.observe(sample.runs as f64);
+		COLD_STORE_SORTED_RUNS_SAMPLED.observe(sorted_runs(&manifest) as f64);
 		let pressure = sample.pressure();
 		if pressure > self.pressure {
 			match pressure {
@@ -595,7 +625,7 @@ impl ColdStoreObserver {
 
 impl Drop for ColdStoreObserver {
 	fn drop(&mut self) {
-		COMPACTION_STORES.lock().remove(&self.id);
+		MANIFEST_STORES.lock().remove(&self.id);
 		let mut stores = STORES.lock();
 		stores.remove(self.id);
 		publish(&stores);
@@ -607,7 +637,6 @@ fn publish(stores: &StoreObservations) {
 	let aggregate = stores.aggregate();
 	let gauge = |value: u64| value.min(i64::MAX as u64) as i64;
 	L0_MAX.set(gauge(aggregate.l0));
-	RUNS_MAX.set(gauge(aggregate.runs));
 	L0_CAP_MAX.set(gauge(aggregate.l0_limit));
 	SST_BYTES.set(gauge(aggregate.referenced_bytes));
 	LAG_MAX.set(aggregate.oldest_l0_ms.map_or(0.0, |oldest| {
@@ -737,6 +766,203 @@ fn publish_cache(usage: rivet_env::capabilities::slatedb::SlateDbCacheUsage) {
 			.with_label_values(&[cache])
 			.set(gauge(capacity));
 	}
+	warn_meta_cache_thrashing(|| usage);
+}
+
+/// Index and filter lookups in the metadata cache and how many of them missed.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct MetaCacheLookups {
+	lookups: u64,
+	misses: u64,
+}
+
+impl MetaCacheLookups {
+	/// The lookups of every cold-store database of this process so far.
+	fn so_far() -> Self {
+		let count = |entry_kind: &str, result: &str| {
+			COLD_STORE_CACHE_ACCESSES
+				.with_label_values(&[entry_kind, result])
+				.get()
+		};
+		let misses = count("index", "miss") + count("filter", "miss");
+		Self {
+			lookups: misses + count("index", "hit") + count("filter", "hit"),
+			misses,
+		}
+	}
+
+	/// The lookups counted here after `earlier` was.
+	fn since(self, earlier: Self) -> Self {
+		Self {
+			lookups: self.lookups.saturating_sub(earlier.lookups),
+			misses: self.misses.saturating_sub(earlier.misses),
+		}
+	}
+
+	/// Whether at least 1% of the lookups missed. Loading the indexes of new SSTs misses a few
+	/// even in a cache that holds everything reads need.
+	fn miss_often(self) -> bool {
+		self.misses > 0 && self.misses.saturating_mul(100) >= self.lookups
+	}
+}
+
+/// How often a metadata cache that stays too small warns again. A worker can run for weeks in
+/// that state, so one line at its start would have scrolled out of the logs by the time someone
+/// looks, and one per check would crowd out other logs.
+const META_CACHE_REPEAT_WARNING_MS: u64 = 10 * 60_000;
+
+/// The fewest lookups a miss ratio is judged on. An index miss can start a check, so a check of
+/// a quiet worker would often see that miss and little else.
+const META_CACHE_MIN_LOOKUPS: u64 = 1000;
+
+/// Decides when the full metadata cache logs that it is too small. A cache fills in normal
+/// use, so fullness alone says nothing: the cache is too small when it is near its capacity
+/// and lookups still miss, because each miss then evicts an entry another read needs.
+///
+/// Memtable flushes and index misses start the checks. Flushes alone would leave a worker that
+/// only reads silent, and misses alone would not notice that they stopped.
+struct MetaCacheMonitor {
+	/// Kept outside the lock, so an index miss inside the interval costs one atomic read.
+	next_check_ms: AtomicU64,
+	warning: Mutex<MetaCacheWarning>,
+}
+
+#[derive(Debug)]
+struct MetaCacheWarning {
+	capacity: rivet_metrics::NearCapacityWarning,
+	/// The lookups counted up to the last check that judged them.
+	checked: MetaCacheLookups,
+	episode: MetaCacheEpisode,
+}
+
+/// The time the cache has been too small without a break.
+#[derive(Clone, Copy, Debug)]
+struct MetaCacheEpisode {
+	/// The lookups counted before it.
+	before: MetaCacheLookups,
+	started_ms: u64,
+	next_warning_ms: u64,
+}
+
+/// What a warning reports about the running episode.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct MetaCacheReport {
+	usage: rivet_env::capabilities::slatedb::SlateDbCacheUsage,
+	/// The lookups since the episode began.
+	lookups: MetaCacheLookups,
+	/// How long ago the first check found the cache too small.
+	episode_ms: u64,
+}
+
+impl MetaCacheMonitor {
+	const fn new() -> Self {
+		const NONE: MetaCacheLookups = MetaCacheLookups {
+			lookups: 0,
+			misses: 0,
+		};
+		Self {
+			next_check_ms: AtomicU64::new(0),
+			warning: Mutex::new(MetaCacheWarning {
+				capacity: rivet_metrics::NearCapacityWarning::new(),
+				checked: NONE,
+				episode: MetaCacheEpisode {
+					before: NONE,
+					started_ms: 0,
+					next_warning_ms: 0,
+				},
+			}),
+		}
+	}
+
+	/// Checks the cache, at most once per warning interval, and returns what to log if it is
+	/// too small and a warning is due. The few lookups between two checks closer together give
+	/// no useful miss ratio.
+	fn check(
+		&self,
+		now_ms: u64,
+		usage: impl FnOnce() -> rivet_env::capabilities::slatedb::SlateDbCacheUsage,
+		so_far: impl FnOnce() -> MetaCacheLookups,
+	) -> Option<MetaCacheReport> {
+		let next_check_ms = self.next_check_ms.load(Ordering::Relaxed);
+		if now_ms < next_check_ms {
+			return None;
+		}
+		let following = now_ms.saturating_add(rivet_metrics::NEAR_CAPACITY_WARNING_INTERVAL_MS);
+		self.next_check_ms
+			.compare_exchange(
+				next_check_ms,
+				following,
+				Ordering::Relaxed,
+				Ordering::Relaxed,
+			)
+			.ok()?;
+		self.warning.lock().judge(now_ms, usage(), so_far())
+	}
+}
+
+impl MetaCacheWarning {
+	fn judge(
+		&mut self,
+		now_ms: u64,
+		usage: rivet_env::capabilities::slatedb::SlateDbCacheUsage,
+		so_far: MetaCacheLookups,
+	) -> Option<MetaCacheReport> {
+		let recent = so_far.since(self.checked);
+		if recent.lookups < META_CACHE_MIN_LOOKUPS {
+			// No lookups, or too few to tell, neither start an episode nor end one. They count
+			// at a later check.
+			return None;
+		}
+		let before = std::mem::replace(&mut self.checked, so_far);
+
+		// A cache that answers its lookups counts as empty, which ends the episode however full
+		// it is, so it warns again if misses return.
+		let used = if recent.miss_often() {
+			usage.meta_bytes
+		} else {
+			0
+		};
+		// Its own rate limit never holds a warning back, since checks are at least as far apart.
+		let entered = self
+			.capacity
+			.observe(used, usage.meta_capacity_bytes, || Some(now_ms))
+			.is_some();
+		if entered {
+			self.episode = MetaCacheEpisode {
+				before,
+				started_ms: now_ms,
+				next_warning_ms: now_ms,
+			};
+		}
+		if !self.capacity.near() || now_ms < self.episode.next_warning_ms {
+			return None;
+		}
+		self.episode.next_warning_ms = now_ms.saturating_add(META_CACHE_REPEAT_WARNING_MS);
+		Some(MetaCacheReport {
+			usage,
+			lookups: so_far.since(self.episode.before),
+			episode_ms: now_ms.saturating_sub(self.episode.started_ms),
+		})
+	}
+}
+
+static META_CACHE_MONITOR: MetaCacheMonitor = MetaCacheMonitor::new();
+
+/// Warns while the metadata cache is nearly full and index and filter lookups miss.
+fn warn_meta_cache_thrashing(
+	usage: impl FnOnce() -> rivet_env::capabilities::slatedb::SlateDbCacheUsage,
+) {
+	let report = META_CACHE_MONITOR.check(telemetry_now_ms(), usage, MetaCacheLookups::so_far);
+	if let Some(report) = report {
+		tracing::warn!(
+			used_bytes = report.usage.meta_bytes,
+			capacity_bytes = report.usage.meta_capacity_bytes,
+			lookups = report.lookups.lookups,
+			misses = report.lookups.misses,
+			episode_seconds = report.episode_ms / 1000,
+			"cold-store metadata cache near capacity while index and filter lookups miss, so reads load them from disk or object storage again; raise storage.cold_store.meta_cache_bytes"
+		);
+	}
 }
 
 /// Ordered indexes keep each update logarithmic in the number of open handles.
@@ -745,7 +971,6 @@ fn publish_cache(usage: rivet_env::capabilities::slatedb::SlateDbCacheUsage) {
 struct StoreObservations {
 	samples: BTreeMap<u64, StoreSample>,
 	l0: BTreeSet<(u64, u64)>,
-	runs: BTreeSet<(u64, u64)>,
 	limits: BTreeSet<(u64, u64)>,
 	oldest: BTreeSet<(u64, u64)>,
 	referenced_bytes: u128,
@@ -755,7 +980,6 @@ impl StoreObservations {
 	fn update(&mut self, id: u64, sample: StoreSample) {
 		self.remove(id);
 		self.l0.insert((sample.l0, id));
-		self.runs.insert((sample.runs, id));
 		self.limits.insert((sample.l0_limit, id));
 		if let Some(oldest) = sample.oldest_l0_ms {
 			self.oldest.insert((oldest, id));
@@ -769,7 +993,6 @@ impl StoreObservations {
 			return;
 		};
 		self.l0.remove(&(sample.l0, id));
-		self.runs.remove(&(sample.runs, id));
 		self.limits.remove(&(sample.l0_limit, id));
 		if let Some(oldest) = sample.oldest_l0_ms {
 			self.oldest.remove(&(oldest, id));
@@ -781,7 +1004,6 @@ impl StoreObservations {
 	fn aggregate(&self) -> StoreSample {
 		StoreSample {
 			l0: self.l0.last().map_or(0, |&(value, _)| value),
-			runs: self.runs.last().map_or(0, |&(value, _)| value),
 			l0_limit: self.limits.last().map_or(0, |&(value, _)| value),
 			oldest_l0_ms: self.oldest.first().map(|&(value, _)| value),
 			referenced_bytes: self.referenced_bytes.min(u128::from(u64::MAX)) as u64,
@@ -810,6 +1032,8 @@ pub(crate) struct CompactionStalls {
 	/// Whether the last finished pass stalled, so a run of stalled passes warns once.
 	stalled: Arc<std::sync::atomic::AtomicBool>,
 	unflushed_limit: Option<UnflushedLimit>,
+	/// The caches the database shares with the others of this process, if its factory has them.
+	shared_cache: Option<Arc<dyn rivet_env::capabilities::slatedb::SharedCacheUsage>>,
 }
 
 /// Reports whether one database's unflushed bytes reached SlateDB's `max_unflushed_bytes`.
@@ -867,12 +1091,6 @@ impl ProcessShare {
 			value: std::sync::atomic::AtomicI64::new(0),
 		}
 	}
-
-	fn add(&self, delta: i64) {
-		self.value.fetch_add(delta, Ordering::Relaxed);
-		self.gauge.add(delta);
-		warn_near_capacity();
-	}
 }
 
 impl slatedb_common::metrics::GaugeFn for ProcessShare {
@@ -880,12 +1098,6 @@ impl slatedb_common::metrics::GaugeFn for ProcessShare {
 		let previous = self.value.swap(value, Ordering::Relaxed);
 		self.gauge.add(value - previous);
 		warn_near_capacity();
-	}
-}
-
-impl slatedb_common::metrics::UpDownCounterFn for ProcessShare {
-	fn increment(&self, value: i64) {
-		self.add(value);
 	}
 }
 
@@ -915,17 +1127,15 @@ fn warn_near_capacity() {
 	}
 }
 
-/// Publishes the cold-store capacities for a worker that maintains `maintained` tablets.
+/// Publishes the process cold-store capacities.
 pub(crate) fn publish_cold_store_capacity(
 	config: &crate::tablet_maintainer_machine::executor::cold_store::ColdStoreConfig,
-	maintained: usize,
 ) {
 	let gauge = |value: usize| value.min(i64::MAX as usize) as i64;
+	let compactions = config.compaction_budget.limits();
 	COLD_STORE_UNFLUSHED_CAPACITY.set(gauge(config.unflushed_budget_bytes));
-	let per_database = config
-		.for_maintained_tablets(maintained)
-		.max_concurrent_compactions;
-	COLD_STORE_COMPACTIONS_CAPACITY.set(gauge(maintained.saturating_mul(per_database)));
+	COLD_STORE_COMPACTIONS_CAPACITY.set(gauge(compactions.max_compactions));
+	COLD_STORE_MERGES_CAPACITY.set(gauge(compactions.max_merges));
 }
 
 /// Forwards one SlateDB counter into a process-global collector shared by every tablet.
@@ -935,6 +1145,33 @@ impl slatedb_common::metrics::CounterFn for PrometheusCounter {
 	fn increment(&self, value: u64) {
 		self.0.inc_by(value);
 	}
+}
+
+/// Forwards SlateDB's index lookups with one result into their exported counter and counts them
+/// towards the scan starting on this task, which opens each SST with one lookup.
+struct IndexLookupCounter {
+	counter: IntCounter,
+	/// Whether these are the lookups the metadata cache did not answer.
+	missed: bool,
+	/// The caches the database shares with the others of this process, if any.
+	shared_cache: Option<Arc<dyn rivet_env::capabilities::slatedb::SharedCacheUsage>>,
+}
+
+impl slatedb_common::metrics::CounterFn for IndexLookupCounter {
+	fn increment(&self, value: u64) {
+		self.counter.inc_by(value);
+		crate::filesystem::scan::record_index_lookups(value);
+		if self.missed
+			&& let Some(shared) = &self.shared_cache
+		{
+			warn_meta_cache_thrashing(|| shared.usage());
+		}
+	}
+}
+
+/// Whether a cache access counter with these labels counts lookups of SST indexes.
+fn counts_index_lookups(name: &str, labels: &[(&str, &str)]) -> bool {
+	name == slatedb::db_cache_stats::ACCESS_COUNT && labels.contains(&("entry_kind", "index"))
 }
 
 /// SlateDB's labelled read-path counters, exported only for the label values SlateDB
@@ -1009,7 +1246,15 @@ impl slatedb_common::metrics::MetricsRecorder for CompactionStalls {
 		} else if let Some(counter) = slatedb_counter(name) {
 			Arc::new(PrometheusCounter(counter))
 		} else if let Some(counter) = slatedb_labelled_counter(name, labels) {
-			Arc::new(PrometheusCounter(counter))
+			if counts_index_lookups(name, labels) {
+				Arc::new(IndexLookupCounter {
+					counter,
+					missed: labels.contains(&("result", "miss")),
+					shared_cache: self.shared_cache.clone(),
+				})
+			} else {
+				Arc::new(PrometheusCounter(counter))
+			}
 		} else {
 			slatedb_common::metrics::NoopMetricsRecorder.register_counter(name, description, labels)
 		}
@@ -1037,15 +1282,11 @@ impl slatedb_common::metrics::MetricsRecorder for CompactionStalls {
 		description: &str,
 		labels: &[(&str, &str)],
 	) -> Arc<dyn slatedb_common::metrics::UpDownCounterFn> {
-		if name == slatedb::compactor::stats::RUNNING_COMPACTIONS {
-			Arc::new(ProcessShare::new(&COLD_STORE_COMPACTIONS))
-		} else {
-			slatedb_common::metrics::NoopMetricsRecorder.register_up_down_counter(
-				name,
-				description,
-				labels,
-			)
-		}
+		slatedb_common::metrics::NoopMetricsRecorder.register_up_down_counter(
+			name,
+			description,
+			labels,
+		)
 	}
 
 	fn register_histogram(
@@ -1074,6 +1315,16 @@ impl CompactionStalls {
 			tablet_id,
 			..Self::default()
 		}
+	}
+
+	/// Checks the metadata cache of `shared_cache` when an index lookup of the database misses,
+	/// for the warning about a cache that is too small and for the scan that missed.
+	pub(crate) fn with_shared_cache(
+		mut self,
+		shared_cache: Option<Arc<dyn rivet_env::capabilities::slatedb::SharedCacheUsage>>,
+	) -> Self {
+		self.shared_cache = shared_cache;
+		self
 	}
 
 	/// Reports through the returned receiver whether the database's unflushed bytes are at
@@ -2726,9 +2977,28 @@ lazy_static::lazy_static! {
 lazy_static::lazy_static! {
 	pub(crate) static ref FS_BULK_RUNS: IntCounter = register_int_counter_with_registry!(Opts::new("depot_tablet_filesystem_bulk_runs_total", "Chunk runs read sessions scanned with the bulk run settings (depot.bulk_read_min_chunks and above)."), *rivet_metrics::REGISTRY).unwrap();
 	pub(crate) static ref TABLET_SESSION_READS_PASSED_OVER: IntCounter = register_int_counter_with_registry!(Opts::new("depot_tablet_session_reads_passed_over_total", "Session reads an admission pass left queued because their volume held its share of client cold-read slots (depot.max_cold_reads_per_volume); a read waiting across several passes counts once per pass."), *rivet_metrics::REGISTRY).unwrap();
+	pub(crate) static ref RECLAIM_REWRITES: IntCounterVec = register_int_counter_vec_with_registry!(Opts::new("depot_cold_store_reclaim_rewrites_total", "Merges of every sorted run of a tablet that Depot started, by reason: delete_marker (a probe found a delete that a rewrite can drop, which only tablets within storage.cold_store.reclaim_pace_bytes are probed for) or amplification (the runs above the oldest sorted run reached storage.cold_store.reclaim_amplification_percent of it)."), &["reason"], *rivet_metrics::REGISTRY).unwrap();
+	pub(crate) static ref RECLAIM_REWRITE_BYTES: IntCounterVec = register_int_counter_vec_with_registry!(Opts::new("depot_cold_store_reclaim_rewrite_bytes_total", "Sorted-run bytes the started reclaim rewrites took as input, by reason. Each tablet stays under storage.cold_store.reclaim_pace_bytes per reclaim_min_interval_ms."), &["reason"], *rivet_metrics::REGISTRY).unwrap();
+	pub(crate) static ref RECLAIM_REWRITES_REFUSED: IntCounterVec = register_int_counter_vec_with_registry!(Opts::new("depot_cold_store_reclaim_rewrites_refused_total", "Amplification rewrites a tablet was due but did not get because its sorted runs hold more than storage.cold_store.reclaim_max_input_bytes, so reason is always amplification. Counted once per tablet and reclaim_min_interval_ms for as long as the tablet stays above both limits."), &["reason"], *rivet_metrics::REGISTRY).unwrap();
+	pub(crate) static ref COLD_STORE_UNFILTERED_SCANS: IntCounterVec = register_int_counter_vec_with_registry!(Opts::new("depot_cold_store_unfiltered_scans_total", "Cold-store scans started under a prefix or range no SST filter hashes, by reason: repair, compaction, startup_catalog, pending_work, bulk_export, layer_metadata, split_import, inode_rows, checkpoint_list or sweep. Each reads every SST whose key range covers it, so its cost grows with the tablet's sorted runs. A scan that starts again to grow its read-ahead counts again."), &["reason"], *rivet_metrics::REGISTRY).unwrap();
+	pub(crate) static ref COMPACTION_UNLOADED_VERSIONS: IntCounter = register_int_counter_with_registry!(Opts::new("depot_cold_store_compaction_unloaded_versions_total", "Older versions of a row that a compaction kept because this process had not loaded the volume's retention, so it could not tell whether a reader still needs them. A volume loads when it is next written or read, and a later compaction then drops them."), *rivet_metrics::REGISTRY).unwrap();
+	pub(crate) static ref FS_SCAN_STALE_VERSIONS_SKIPPED: IntCounterVec = register_int_counter_vec_with_registry!(Opts::new("depot_fs_scan_stale_versions_skipped_total", "Rows whose remaining older versions a read session scan skipped instead of reading them, by row kind. A sustained rate means compaction is not reclaiming overwritten versions."), &["kind"], *rivet_metrics::REGISTRY).unwrap();
 	pub(crate) static ref FS_BULK_BUDGET_WAITS: IntCounter = register_int_counter_with_registry!(Opts::new("depot_tablet_filesystem_bulk_budget_waits_total", "Bulk chunk runs that waited for the process's bulk read budget (depot.bulk_read_bytes_per_sec)."), *rivet_metrics::REGISTRY).unwrap();
 	pub(crate) static ref FS_BULK_BUDGET_WAIT_SECONDS: Histogram = register_histogram_with_registry!("depot_tablet_filesystem_bulk_budget_wait_seconds", "Time a bulk chunk run waited for the process's bulk read budget.", rivet_metrics::BUCKETS.to_vec(), *rivet_metrics::REGISTRY).unwrap();
 	pub(crate) static ref FS_BULK_BUDGET_BYTES_PER_SEC: IntGauge = register_int_gauge_with_registry!(Opts::new("depot_tablet_filesystem_bulk_budget_bytes_per_second", "Configured bulk read budget of this process in bytes per second; 0 when off."), *rivet_metrics::REGISTRY).unwrap();
+}
+
+// The scan histogram is separate because the block above is close to the macro recursion limit.
+lazy_static::lazy_static! {
+	pub(crate) static ref COLD_STORE_SCAN_OPENED_SSTS: HistogramVec = register_histogram_vec_with_registry!(
+		HistogramOpts::new(
+			"depot_cold_store_scan_opened_ssts",
+			"SSTs whose index a cold-store scan read when it started, by reason: filtered for a scan an SST filter answers, or a reason of depot_cold_store_unfiltered_scans_total. That is at most one SST per sorted run plus each L0 SST, after the SST filters skipped the rest. SSTs a sorted run opens later in the same scan are not counted, reads of retained checkpoints are not observed, and a scan that starts again to grow its read-ahead is observed again.",
+		)
+		.buckets(rivet_metrics::SST_COUNT_BUCKETS.to_vec()),
+		&["reason"],
+		*rivet_metrics::REGISTRY
+	).unwrap();
 }
 
 lazy_static::lazy_static! {

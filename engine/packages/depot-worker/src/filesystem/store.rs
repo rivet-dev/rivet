@@ -3,6 +3,7 @@
 
 use super::{
 	filter::{Catalog, PinnedCut, Retention},
+	scan::{self, UnfilteredScanReason},
 	session::SessionConfig,
 };
 use crate::tablet_maintainer_machine::types::FilesystemApplyError;
@@ -20,7 +21,7 @@ use rivet_keys::keys::{
 	KeyAddress, PrefixAddress,
 	codec::{AtVersion, FormalKey},
 };
-use slatedb::{Db, WriteBatch};
+use slatedb::{Db, WriteBatch, config::ScanOptions};
 use std::{
 	collections::{BTreeMap, BTreeSet},
 	sync::Arc,
@@ -803,9 +804,8 @@ impl FilesystemStore {
 	) -> Result<BTreeSet<PinnedCut>> {
 		let mut pins = BTreeSet::new();
 		let prefix =
-			keys::CheckpointRowsPrefix::new(scope.hash, scope.name.clone(), scope.incarnation, 0)
-				.pack();
-		let mut rows = snapshot.scan_prefix(prefix, ..).await?;
+			keys::CheckpointRowsPrefix::new(scope.hash, scope.name.clone(), scope.incarnation, 0);
+		let mut rows = scan::scan_filtered(snapshot, &prefix, .., &ScanOptions::default()).await?;
 		while let Some(row) = rows.next().await? {
 			let address = keys::VolumeCheckpointKey::unpack(&row.key)?;
 			let value = address.deserialize(row.value)?;
@@ -817,9 +817,8 @@ impl FilesystemStore {
 			}
 		}
 		let prefix =
-			keys::ForkHoldRowsPrefix::new(scope.hash, scope.name.clone(), scope.incarnation, 0)
-				.pack();
-		let mut rows = snapshot.scan_prefix(prefix, ..).await?;
+			keys::ForkHoldRowsPrefix::new(scope.hash, scope.name.clone(), scope.incarnation, 0);
+		let mut rows = scan::scan_filtered(snapshot, &prefix, .., &ScanOptions::default()).await?;
 		while let Some(row) = rows.next().await? {
 			let address = keys::ForkHoldKey::unpack(&row.key)?;
 			let value = address.deserialize(row.value)?;
@@ -831,9 +830,8 @@ impl FilesystemStore {
 		// A fork pin stays while any child group of its forks is unarchived; the pin path
 		// deletes it, so every row still present pins its cut.
 		let prefix =
-			keys::ForkPinRowsPrefix::new(scope.hash, scope.name.clone(), scope.incarnation, 0)
-				.pack();
-		let mut rows = snapshot.scan_prefix(prefix, ..).await?;
+			keys::ForkPinRowsPrefix::new(scope.hash, scope.name.clone(), scope.incarnation, 0);
+		let mut rows = scan::scan_filtered(snapshot, &prefix, .., &ScanOptions::default()).await?;
 		while let Some(row) = rows.next().await? {
 			let address = keys::ForkPinKey::unpack(&row.key)?;
 			let value = address.deserialize(row.value)?;
@@ -1371,18 +1369,13 @@ impl FilesystemStore {
 			return Ok(SweepOutcome::Held(SweepHold::ReadSession));
 		}
 		let held = self.db.snapshot().await?;
-		let mut checkpoints = held
-			.scan_prefix(
-				keys::CheckpointRowsPrefix::new(
-					scope.hash,
-					scope.name.clone(),
-					scope.incarnation,
-					0,
-				)
-				.pack(),
-				..,
-			)
-			.await?;
+		let mut checkpoints = scan::scan_filtered(
+			held.as_ref(),
+			&keys::CheckpointRowsPrefix::new(scope.hash, scope.name.clone(), scope.incarnation, 0),
+			..,
+			&ScanOptions::default(),
+		)
+		.await?;
 		while let Some(row) = checkpoints.next().await? {
 			let key = keys::VolumeCheckpointKey::unpack(&row.key)?;
 			let checkpoint = key.deserialize(row.value)?;
@@ -1390,13 +1383,13 @@ impl FilesystemStore {
 				return Ok(SweepOutcome::Held(SweepHold::Checkpoint));
 			}
 		}
-		let mut forks = held
-			.scan_prefix(
-				keys::ForkHoldRowsPrefix::new(scope.hash, scope.name.clone(), scope.incarnation, 0)
-					.pack(),
-				..,
-			)
-			.await?;
+		let mut forks = scan::scan_filtered(
+			held.as_ref(),
+			&keys::ForkHoldRowsPrefix::new(scope.hash, scope.name.clone(), scope.incarnation, 0),
+			..,
+			&ScanOptions::default(),
+		)
+		.await?;
 		if forks.next().await?.is_some() {
 			return Ok(SweepOutcome::Held(SweepHold::Checkpoint));
 		}
@@ -1405,13 +1398,13 @@ impl FilesystemStore {
 		// children the pins wait on are reported, so the maintainer can resume the sweep once
 		// they are archived. A volume's pins are few (one per batch of forks it was written
 		// across), so the scan reads only them.
-		let mut pins = held
-			.scan_prefix(
-				keys::ForkPinRowsPrefix::new(scope.hash, scope.name.clone(), scope.incarnation, 0)
-					.pack(),
-				..,
-			)
-			.await?;
+		let mut pins = scan::scan_filtered(
+			held.as_ref(),
+			&keys::ForkPinRowsPrefix::new(scope.hash, scope.name.clone(), scope.incarnation, 0),
+			..,
+			&ScanOptions::default(),
+		)
+		.await?;
 		let mut waiting = std::collections::BTreeSet::new();
 		while let Some(row) = pins.next().await? {
 			let key = keys::ForkPinKey::unpack(&row.key)?;
@@ -1434,9 +1427,14 @@ impl FilesystemStore {
 		let lower = after.as_ref().map_or(std::ops::Bound::Unbounded, |cursor| {
 			std::ops::Bound::Excluded(cursor.slice(prefix.len()..))
 		});
-		let mut scan = snapshot
-			.scan_prefix(prefix, (lower, std::ops::Bound::<Bytes>::Unbounded))
-			.await?;
+		let mut scan = scan::scan_unfiltered(
+			snapshot.as_ref(),
+			prefix,
+			(lower, std::ops::Bound::<Bytes>::Unbounded),
+			&ScanOptions::default(),
+			UnfilteredScanReason::Sweep,
+		)
+		.await?;
 		let mut batch = WriteBatch::new();
 		let mut last = None;
 		let mut count = 0;

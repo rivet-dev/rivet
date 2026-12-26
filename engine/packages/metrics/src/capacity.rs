@@ -78,6 +78,12 @@ impl NearCapacityWarning {
 			suppressed_episodes: self.suppressed_episodes.swap(0, Ordering::Relaxed),
 		})
 	}
+
+	/// Whether the last sample left the resource in the near band, for a caller that repeats
+	/// its warning while it stays there.
+	pub fn near(&self) -> bool {
+		self.near.load(Ordering::Relaxed)
+	}
 }
 
 /// Whether usage is at 90% of capacity or more. Empty resources are never near, so a zero

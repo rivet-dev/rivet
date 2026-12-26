@@ -1184,6 +1184,56 @@ pub fn fork_pin_prefix_len(bytes: &[u8]) -> Option<usize> {
 	}
 }
 
+/// Length of the range prefix that starts `bytes`: the prefix every row of one listable range
+/// shares, which the scan of that range uses.
+///
+/// - `[VOLUME, hash, name, incarnation, FS_META, object, kind]` for the directory entry,
+///   extended attribute and KV rows of one inode, and for a volume's orphan and KV range
+///   whiteout rows, which sit under object zero.
+/// - `[VOLUME, hash, name, incarnation, FS_DATA, ino]` for the chunk rows of one inode.
+///
+/// It accepts that prefix with any suffix, so a stored row, its row prefix and the scan prefix
+/// of its range all extract the same bytes. Rows of every other kind, control records and
+/// prefixes too short to name one range have none.
+pub fn range_prefix_len(bytes: &[u8]) -> Option<usize> {
+	// Imported here, as the other prefix parsers do: `TupleUnpack` in module scope makes every
+	// formal key's own `unpack` ambiguous.
+	use foundationdb_tuple::{self as tuple, TupleUnpack};
+	use rivet_keys::keys::{
+		codec::{BinaryComponent, expect_tag},
+		tags::slatedb as tags,
+	};
+	struct Length(usize);
+	impl<'a> TupleUnpack<'a> for Length {
+		fn unpack(
+			input: &'a [u8],
+			depth: tuple::TupleDepth,
+		) -> tuple::PackResult<(&'a [u8], Self)> {
+			let mut remaining = input;
+			expect_tag(&mut remaining, depth, tags::VOLUME)?;
+			PartitionKeyHash::unpack_from(&mut remaining, depth)?;
+			Option::<Vec<u8>>::unpack_from(&mut remaining, depth)?;
+			Uuid::unpack_from(&mut remaining, depth)?;
+			let space = u64::unpack_from(&mut remaining, depth)?;
+			let object = u64::unpack_from(&mut remaining, depth)?;
+			if space == tags::FS_META as u64 {
+				let kind = u64::unpack_from(&mut remaining, depth)?;
+				match kind as usize {
+					tags::FS_DENTRY | tags::FS_XATTR | tags::FS_KV => {}
+					tags::FS_ORPHAN | tags::FS_KV_RANGE_WHITEOUT if object == 0 => {}
+					_ => {
+						return Err(tuple::PackError::Message("not a row of a range".into()));
+					}
+				}
+			} else if space != tags::FS_DATA as u64 {
+				return Err(tuple::PackError::Message("not a filesystem row".into()));
+			}
+			Ok((&[], Length(input.len() - remaining.len())))
+		}
+	}
+	tuple::unpack::<Length>(bytes).ok().map(|length| length.0)
+}
+
 /// The length and row kind of the `[VOLUME, hash, name, incarnation, FS_META, object, kind]`
 /// prefix that starts `bytes`, for any kind.
 fn scope_rows_prefix(bytes: &[u8]) -> Option<(usize, u64)> {

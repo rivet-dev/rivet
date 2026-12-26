@@ -171,6 +171,27 @@ impl SharedSlateDbCache {
 	}
 }
 
+/// The fewest bytes a shard of the shared caches holds, unless the whole cache is smaller.
+///
+/// Each shard evicts on its own. One that holds only a few SST indexes evicts them while most of
+/// the cache is unused, and the cache then reports itself far from full while lookups miss, so
+/// the operator's warning does not see that it is too small. An index of a 64 MiB SST takes about 2% of its size, and a shard needs room for
+/// several of them before it reports itself near full, so 4 MiB was measured as too little.
+///
+/// The alternative was to report evictions instead of how full the cache is. That needs a change
+/// in the vendored SlateDB cache wrapper, which does not pass them on.
+const MIN_CACHE_SHARD_BYTES: u64 = 8 * 1024 * 1024;
+
+/// How many shards a cache of `capacity_bytes` is split into on a host where foyer's default is
+/// `default_shards`, one per CPU. Shards only spread lock contention, so fewer of them cost a
+/// small cache little. A cache of 1 GiB or more keeps the default on hosts of up to 128 CPUs,
+/// and one of 512 MiB on hosts of up to 64.
+fn cache_shards(capacity_bytes: u64, default_shards: usize) -> usize {
+	usize::try_from(capacity_bytes / MIN_CACHE_SHARD_BYTES)
+		.unwrap_or(usize::MAX)
+		.clamp(1, default_shards.max(1))
+}
+
 /// A foyer cache that can be emptied while databases use it. Clearing swaps in a fresh cache
 /// of the same capacity; reads and fetches already running finish against the old one, which
 /// is freed when they do, so a clear never blocks or fails a read.
@@ -188,9 +209,10 @@ impl ClearableCache {
 	}
 
 	fn fresh(capacity_bytes: u64) -> Arc<FoyerCache> {
+		let default_shards = FoyerCacheOptions::default().shards;
 		Arc::new(FoyerCache::new_with_opts(FoyerCacheOptions {
 			max_capacity: capacity_bytes,
-			..Default::default()
+			shards: cache_shards(capacity_bytes, default_shards),
 		}))
 	}
 
@@ -408,6 +430,10 @@ impl SlateDbFactory for ProductionSlateDbFactory {
 				.build()
 				.await?;
 			let result = async {
+				#[allow(
+					clippy::disallowed_methods,
+					reason = "this adapter pages a checkpoint by the key range its caller chose"
+				)]
 				let mut scan = reader.scan(range).await?;
 				let mut rows = Vec::new();
 				let mut bytes = 0usize;

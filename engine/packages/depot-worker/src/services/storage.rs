@@ -4,7 +4,10 @@ use crate::{
 	Worker,
 	bootstrap::StorageDirectory,
 	coordinator_requests::CoordinatorRequests,
-	filesystem::filter::{CleanupBudget, CleanupLimits},
+	filesystem::{
+		compaction_budget::{CompactionBudget, CompactionLimits},
+		filter::{CleanupBudget, CleanupLimits},
+	},
 	tablet_coordinator_machine::runner::{CoordinatorTuning, TabletCoordinatorService},
 	tablet_maintainer_machine::{
 		executor::cold_store::ColdStoreConfig,
@@ -403,6 +406,47 @@ async fn run(
 	let group_events = Arc::new(crate::group_events::GroupEventsFeed::new(
 		usize::try_from(settings.groups.max_cached_records()).unwrap_or(usize::MAX),
 	));
+	let cold_config = ColdStoreConfig {
+		checkpoints: checkpoints.clone(),
+		max_read_sessions: settings.max_read_sessions(),
+		read_session_idle_ms: settings.read_session_idle_ms(),
+		latest_session_idle_ms: settings.read_cursor_session_idle_ms(),
+		flush_stage_concurrency: settings
+			.flush_stage_concurrency
+			.unwrap_or(ColdStoreConfig::default().flush_stage_concurrency),
+		volume_lock_stripes: settings
+			.store_volume_lock_stripes
+			.unwrap_or(ColdStoreConfig::default().volume_lock_stripes),
+		bulk_budget: bulk_budget.clone(),
+		inline_metadata_bytes: usize::try_from(settings.groups.inline_metadata_bytes())
+			.unwrap_or(usize::MAX),
+		bulk_run: crate::filesystem::session::BulkRunConfig {
+			min_chunks: settings.bulk_read_min_chunks.unwrap_or(0),
+			cache_blocks: settings.bulk_read_cache_blocks.unwrap_or(true),
+			fetch_tasks: settings.bulk_read_fetch_tasks.unwrap_or(1).max(1),
+		},
+		volume_locks: match settings.store_volume_locks {
+			None => ColdStoreConfig::default().volume_locks,
+			Some(rivet_config::config::depot::StoreVolumeLocks::Core) => {
+				crate::filesystem::locks::VolumeLockMode::Core
+			}
+			Some(rivet_config::config::depot::StoreVolumeLocks::Stripes) => {
+				crate::filesystem::locks::VolumeLockMode::Stripes
+			}
+		},
+		unflushed_budget_bytes: settings.cold_store.unflushed_budget_bytes(),
+		max_concurrent_compactions: settings.cold_store.max_concurrent_compactions(),
+		l0_max_ssts: settings.cold_store.l0_max_ssts(),
+		compacted_sst_size_bytes: settings.cold_store.compacted_sst_bytes(),
+		max_compaction_sources: settings.cold_store.l0_max_ssts(),
+		compression_codec: match settings.cold_store_compression {
+			None => ColdStoreConfig::default().compression_codec,
+			Some(ColdStoreCompression::None) => None,
+			Some(ColdStoreCompression::Lz4) => Some(CompressionCodec::Lz4),
+		},
+		..cold_store_tuning(settings)
+	};
+	report_reclamation(&cold_config);
 	let mut supervisor = TabletSupervisor::new(
 		deps.pubsub.worker_id().clone(),
 		SupervisorDependencies {
@@ -418,46 +462,7 @@ async fn run(
 			replicas,
 			split_reporter: reports,
 			holder_watches: deps.topology.clone(),
-			cold_config: ColdStoreConfig {
-				checkpoints: checkpoints.clone(),
-				max_read_sessions: settings.max_read_sessions(),
-				read_session_idle_ms: settings.read_session_idle_ms(),
-				latest_session_idle_ms: settings.read_cursor_session_idle_ms(),
-				flush_stage_concurrency: settings
-					.flush_stage_concurrency
-					.unwrap_or(ColdStoreConfig::default().flush_stage_concurrency),
-				volume_lock_stripes: settings
-					.store_volume_lock_stripes
-					.unwrap_or(ColdStoreConfig::default().volume_lock_stripes),
-				bulk_budget: bulk_budget.clone(),
-				inline_metadata_bytes: usize::try_from(settings.groups.inline_metadata_bytes())
-					.unwrap_or(usize::MAX),
-				bulk_run: crate::filesystem::session::BulkRunConfig {
-					min_chunks: settings.bulk_read_min_chunks.unwrap_or(0),
-					cache_blocks: settings.bulk_read_cache_blocks.unwrap_or(true),
-					fetch_tasks: settings.bulk_read_fetch_tasks.unwrap_or(1).max(1),
-				},
-				volume_locks: match settings.store_volume_locks {
-					None => ColdStoreConfig::default().volume_locks,
-					Some(rivet_config::config::depot::StoreVolumeLocks::Core) => {
-						crate::filesystem::locks::VolumeLockMode::Core
-					}
-					Some(rivet_config::config::depot::StoreVolumeLocks::Stripes) => {
-						crate::filesystem::locks::VolumeLockMode::Stripes
-					}
-				},
-				unflushed_budget_bytes: settings.cold_store.unflushed_budget_bytes(),
-				max_concurrent_compactions: settings.cold_store.max_concurrent_compactions(),
-				l0_max_ssts: settings.cold_store.l0_max_ssts(),
-				compacted_sst_size_bytes: settings.cold_store.compacted_sst_bytes(),
-				max_compaction_sources: settings.cold_store.l0_max_ssts(),
-				compression_codec: match settings.cold_store_compression {
-					None => ColdStoreConfig::default().compression_codec,
-					Some(ColdStoreCompression::None) => None,
-					Some(ColdStoreCompression::Lz4) => Some(CompressionCodec::Lz4),
-				},
-				..cold_store_tuning(settings)
-			},
+			cold_config,
 			maintainer_config: MaintainerConfig {
 				tuning: MaintainerTuning::from_config(settings),
 				// The shard rejects a batched forget or trim above its own limit, so the
@@ -724,9 +729,30 @@ fn cold_store_tuning(settings: &DepotConfig) -> ColdStoreConfig {
 		l0_sst_size_bytes: cold_store
 			.l0_sst_bytes
 			.map_or(defaults.l0_sst_size_bytes, saturating_usize),
+		compaction_budget: CompactionBudget::new(CompactionLimits {
+			max_compactions: cold_store.max_process_compactions(),
+			max_merges: cold_store.max_process_merges(),
+		}),
 		cleanup_budget: CleanupBudget::new(cleanup_limits(settings)),
 		max_read_session_ms: settings.read_session_max_ms(),
 		..defaults
+	}
+}
+
+/// Publishes whether this worker's tablets reclaim space, and names the setting that keeps them
+/// from it. Without reclamation the oldest sorted run of a large tablet keeps its overwritten
+/// versions and deleted rows, which nothing else reports.
+fn report_reclamation(cold_config: &ColdStoreConfig) {
+	let blocked_by = cold_config.reclamation_blocked_by();
+	crate::metrics::COLD_STORE_RECLAMATION_ENABLED.set(i64::from(blocked_by.is_none()));
+	if let Some(setting) = blocked_by {
+		tracing::warn!(
+			setting,
+			max_concurrent_compactions = cold_config.max_concurrent_compactions,
+			l0_max_ssts = cold_config.l0_max_ssts,
+			min_compaction_sources = cold_config.min_compaction_sources,
+			"cold-store space reclamation is off on this worker, so partitions keep overwritten versions and deleted rows; raise the named setting to turn it on"
+		);
 	}
 }
 
@@ -741,9 +767,11 @@ fn cleanup_limits(settings: &DepotConfig) -> CleanupLimits {
 		min_interval_ms: cold_store
 			.reclaim_min_interval_ms
 			.unwrap_or(defaults.min_interval_ms),
-		max_input_bytes: cold_store
-			.reclaim_max_input_bytes
-			.unwrap_or(defaults.max_input_bytes),
+		pace_bytes: cold_store.reclaim_pace_bytes.unwrap_or(defaults.pace_bytes),
+		max_input_bytes: cold_store.reclaim_max_input_bytes,
+		amplification_percent: cold_store
+			.reclaim_amplification_percent
+			.unwrap_or(defaults.amplification_percent),
 	}
 }
 

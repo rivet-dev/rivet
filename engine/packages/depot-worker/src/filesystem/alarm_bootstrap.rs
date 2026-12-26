@@ -1,7 +1,11 @@
 //! Bounded, resumable import runs before the child's opening response and shard listing.
 //! New split snapshots inherit their indexes without importing rows. Older splits keep
 //! the resumable import from their exact retained checkpoint.
-use super::{shared_flush::FlushCause, store::FilesystemStore};
+use super::{
+	scan::{self, UnfilteredScanReason},
+	shared_flush::FlushCause,
+	store::FilesystemStore,
+};
 use crate::tablet_maintainer_machine::{event::MaintainerEvent, types::OpId};
 use anyhow::{Context, Result, ensure};
 use depot_types::{
@@ -111,13 +115,14 @@ pub(crate) async fn initialize(
 		let rows = rivet_env::timeout(
 			env.clock().as_ref(),
 			Duration::from_secs(3),
-			factory.checkpoint_page(
+			scan::checkpoint_page_unfiltered(
+				factory,
 				TabletVolumePrefix::new(Uuid::from_bytes(source.parent_id)).pack(),
 				Uuid::from_bytes(source.checkpoint_id),
 				source.manifest_id,
 				(lower, Bound::Excluded(bytes::Bytes::copy_from_slice(&end))),
 				128,
-				crate::filesystem::filter::sst_filters(),
+				UnfilteredScanReason::SplitImport,
 			),
 		)
 		.await??;
@@ -210,13 +215,14 @@ async fn import_pending_work(
 		let rows = rivet_env::timeout(
 			env.clock().as_ref(),
 			Duration::from_secs(3),
-			factory.checkpoint_page(
+			scan::checkpoint_page_unfiltered(
+				factory,
 				TabletVolumePrefix::new(Uuid::from_bytes(source.parent_id)).pack(),
 				Uuid::from_bytes(source.checkpoint_id),
 				source.manifest_id,
 				(lower, end.clone()),
 				128,
-				crate::filesystem::filter::sst_filters(),
+				UnfilteredScanReason::SplitImport,
 			),
 		)
 		.await??;

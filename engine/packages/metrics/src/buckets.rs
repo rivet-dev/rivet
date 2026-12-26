@@ -22,6 +22,14 @@ pub const MICRO_BUCKETS: &[f64] = &[
 
 pub const LIFETIME_BUCKETS: &[f64] = &[1.0, 10.0, 60.0, 300.0, 600.0, 1200.0, 1800.0, 3600.0];
 
+/// Seconds a job waits for its turn behind background work, from 1 ms to 24 hours. Such a wait
+/// is usually nothing, matters from a few seconds on, and lasts as long as the work ahead, which
+/// can take hours. `BUCKETS` ends at 500 seconds and `LIFETIME_BUCKETS` starts at one.
+pub const QUEUE_WAIT_BUCKETS: &[f64] = &[
+	0.001, 0.01, 0.1, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0, 60.0, 300.0, 900.0, 1800.0, 3600.0, 7200.0,
+	14400.0, 28800.0, 86400.0,
+];
+
 /// Sizes in bytes from 4 KiB to 32 MiB, in steps of 4 up to 1 MiB and doubling above it, for
 /// write and batch sizes bounded by a write cap of a few MiB.
 pub const BYTE_SIZE_BUCKETS: &[f64] = &[
@@ -34,6 +42,13 @@ pub const PAGE_COUNT_BUCKETS: &[f64] = &[0.0, 1.0, 4.0, 16.0, 64.0, 256.0, 1024.
 /// Small counts such as SSTs or sorted runs of one database, fine around a limit of 16.
 pub const SMALL_COUNT_BUCKETS: &[f64] = &[
 	0.0, 1.0, 2.0, 4.0, 6.0, 8.0, 12.0, 16.0, 20.0, 24.0, 32.0, 48.0, 64.0,
+];
+
+/// SSTs or sorted runs one read touches, doubling up to 512. A tablet can hold more than a
+/// hundred sorted runs, past the end of `SMALL_COUNT_BUCKETS`, and `PAGE_COUNT_BUCKETS` cannot
+/// tell 17 from 64 or 65 from 256.
+pub const SST_COUNT_BUCKETS: &[f64] = &[
+	0.0, 1.0, 2.0, 4.0, 8.0, 16.0, 32.0, 64.0, 128.0, 256.0, 512.0,
 ];
 
 // Calculated based on the LogHistogram configuration in `packages/common/runtime/src/lib.rs`

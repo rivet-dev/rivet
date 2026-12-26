@@ -97,6 +97,33 @@ fn main() -> Result<()> {
 	result
 }
 
+/// The whole CPUs this process may use, which sizes the limits on CPU-bound background work, or
+/// `None` if neither the injected host nor the standard library can tell.
+async fn usable_cpus(env: &dyn Env) -> Option<usize> {
+	let detected = env.host().cpu().await;
+	match detected {
+		Ok(cpu) => {
+			// A cgroup quota may allow a fraction of a CPU, which still needs a whole one.
+			let limit = cpu
+				.limit_millicpus
+				.map_or(u64::MAX, |millicpus| millicpus.div_ceil(1000));
+			let cpus = limit.min(u64::from(cpu.logical_cpus));
+			Some(usize::try_from(cpus).unwrap_or(usize::MAX))
+		}
+		Err(error) => {
+			let fallback_cpus = std::thread::available_parallelism()
+				.ok()
+				.map(std::num::NonZeroUsize::get);
+			tracing::warn!(
+				%error,
+				?fallback_cpus,
+				"cannot detect the cpus this process may use, so the default of storage.cold_store.max_process_compactions may not fit this host; set it if compactions fall behind"
+			);
+			fallback_cpus
+		}
+	}
+}
+
 async fn main_inner(
 	cli: Cli,
 	retained_directory: Arc<OnceLock<Arc<depot_worker::bootstrap::StorageDirectory>>>,
@@ -155,12 +182,17 @@ async fn main_inner(
 				.await;
 			}
 
-			let memory_bytes = env.host().memory().await.ok().map(|memory| {
+			let configured_cold_store = config.depot().cold_store.clone();
+			let memory = env.host().memory().await.ok();
+			let memory_bytes = memory.map(|memory| {
 				memory
 					.total_bytes
 					.min(memory.limit_bytes.unwrap_or(u64::MAX))
 			});
-			let config = config.with_depot_memory_defaults(memory_bytes);
+			let cpus = usable_cpus(env.as_ref()).await;
+			let config = config
+				.with_depot_memory_defaults(memory_bytes)
+				.with_depot_cpu_defaults(cpus);
 			let command = match cli.command {
 				Some(SubCommand::Debug(command)) => {
 					let output =
@@ -200,6 +232,24 @@ async fn main_inner(
 
 			// Initialize telemetry (does nothing if telemetry is disabled)
 			let _guard = rivet_telemetry::init(&config);
+
+			// In a container without a memory limit the detected memory is the whole node's, which
+			// other pods share. The default caches used to stop at 512 MiB there and no longer do.
+			if storage_role
+				&& let Some(memory) = memory
+				&& memory.limit_bytes.is_none()
+				&& let Some((block_cache_bytes, meta_cache_bytes)) = config
+					.depot()
+					.cold_store
+					.defaulted_caches_above_released_cap(&configured_cold_store)
+			{
+				tracing::warn!(
+					host_memory_bytes = memory.total_bytes,
+					block_cache_bytes,
+					meta_cache_bytes,
+					"no cgroup memory limit found, so the default cold-store caches are sized from the memory of the whole host; set a memory limit, or pin storage.cold_store.block_cache_bytes and storage.cold_store.meta_cache_bytes"
+				);
+			}
 
 			// A storage worker sizes its log and disk cache from free disk before opening either.
 			let disk_budget = if storage_role {

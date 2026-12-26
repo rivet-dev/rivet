@@ -7,12 +7,15 @@
 //! the scalar rule, and it stays right when a row's versions come from several logs, where a
 //! per-log rule would drop the version a pin still returns.
 
-pub(crate) use super::compaction::supports_reclamation;
 pub use super::compaction::{CleanupBudget, CleanupLimits, Reclamation, ReclamationProbe};
+use super::{
+	compaction::MergeAdmission,
+	compaction_budget::{CompactionBudget, CompactionPermit, TabletCompactions},
+};
 use async_trait::async_trait;
 use depot_fs_core::keys::slatedb::{
-	Scope, decode_key, deleted_incarnation_prefix_len, fork_pin_prefix_len, row_stamp,
-	scope_hold_prefix_len, versioned_row_prefix_len,
+	Scope, decode_key, deleted_incarnation_prefix_len, fork_pin_prefix_len, range_prefix_len,
+	row_stamp, scope_hold_prefix_len, versioned_row_prefix_len,
 };
 use parking_lot::Mutex;
 use rivet_data::{
@@ -192,6 +195,7 @@ pub struct VersionFilterSupplier {
 	pub clock: Arc<dyn Clock>,
 	pub hash_range: Option<depot_types::PartitionKeyHashRange>,
 	reclamation: Arc<Reclamation>,
+	compactions: Arc<TabletCompactions>,
 }
 
 impl VersionFilterSupplier {
@@ -205,6 +209,7 @@ impl VersionFilterSupplier {
 			clock,
 			hash_range,
 			reclamation: Arc::new(Reclamation::default()),
+			compactions: Arc::new(TabletCompactions::default()),
 		}
 	}
 }
@@ -214,19 +219,30 @@ impl CompactionFilterSupplier for VersionFilterSupplier {
 	fn requires_full_input(&self) -> bool {
 		true
 	}
+	/// Admits the compaction and builds its filter, which holds the permits until the job ends.
+	///
+	/// A job may wait here for as long as it takes. SlateDB's worker refreshes the claim of a
+	/// job from its own heartbeat whatever the job is doing, and puts no timeout on creating a
+	/// filter, so a waiting job is neither failed nor started a second time.
 	async fn create_compaction_filter(
 		&self,
 		context: &CompactionJobContext,
 	) -> Result<Box<dyn CompactionFilter>, CompactionFilterError> {
-		let merge_permit = match self.reclamation.merge_permits(context.destination) {
-			Some(permits) => Some(
+		let reclaim_permit = match self.reclamation.merge_admission(context.destination) {
+			MergeAdmission::Unmetered => None,
+			MergeAdmission::Held(permit) => Some(permit),
+			MergeAdmission::Wait(permits) => Some(
 				permits
 					.acquire_owned()
 					.await
 					.map_err(|error| CompactionFilterError::CreationError(Box::new(error)))?,
 			),
-			None => None,
 		};
+		let compaction_permit = self
+			.compactions
+			.admit(context.destination, self.clock.as_ref())
+			.await
+			.map_err(|error| CompactionFilterError::CreationError(Box::new(error)))?;
 		let now = self
 			.clock
 			.observe()
@@ -234,7 +250,8 @@ impl CompactionFilterSupplier for VersionFilterSupplier {
 			.boot_ms;
 
 		Ok(Box::new(VersionFilter {
-			_merge_permit: merge_permit,
+			_compaction_permit: compaction_permit,
+			_reclaim_permit: reclaim_permit,
 			catalog: self.catalog.clone(),
 			captured_at_boot_ms: now,
 			retention: None,
@@ -247,6 +264,7 @@ impl CompactionFilterSupplier for VersionFilterSupplier {
 			reclamation: self.reclamation.clone(),
 			queued_scope: false,
 			waiting_for_cold: PerLog::Empty,
+			unloaded_versions: 0,
 		}))
 	}
 }
@@ -354,7 +372,8 @@ struct Previous {
 }
 
 struct VersionFilter {
-	_merge_permit: Option<tokio::sync::OwnedSemaphorePermit>,
+	_compaction_permit: CompactionPermit,
+	_reclaim_permit: Option<tokio::sync::OwnedSemaphorePermit>,
 	catalog: Catalog,
 	captured_at_boot_ms: u64,
 	/// Sorted input keeps each scope contiguous. Capture only scopes that input visits.
@@ -371,6 +390,8 @@ struct VersionFilter {
 	reclamation: Arc<Reclamation>,
 	queued_scope: bool,
 	waiting_for_cold: PerLog<u64>,
+	/// Older versions kept only because their scope's retention was not loaded.
+	unloaded_versions: u64,
 }
 
 impl VersionFilter {
@@ -517,11 +538,14 @@ impl CompactionFilter for VersionFilter {
 		};
 		let protect = newer.map_or(!self.bottom && deleted, |(_, _, _, protect)| protect);
 		let mut drop = false;
-		if self
+		let loaded = self
 			.retention
 			.as_ref()
-			.is_some_and(|(_, loaded)| loaded.is_some())
-		{
+			.is_some_and(|(_, loaded)| loaded.is_some());
+		if !loaded && newer.is_some() {
+			self.unloaded_versions += 1;
+		}
+		if loaded {
 			// Pins this version is the first inside of are satisfied by it whether it is kept
 			// or dropped: a dropped bottom tombstone reads as absent there, which no older
 			// version may replace.
@@ -582,6 +606,8 @@ impl CompactionFilter for VersionFilter {
 		Ok(if drop { Decision::Drop } else { Decision::Keep })
 	}
 	async fn on_compaction_end(&mut self) -> Result<(), CompactionFilterError> {
+		crate::metrics::COMPACTION_UNLOADED_VERSIONS
+			.inc_by(std::mem::take(&mut self.unloaded_versions));
 		Ok(())
 	}
 }
@@ -631,26 +657,84 @@ impl slatedb::PrefixExtractor for ForkPrefixExtractor {
 	}
 }
 
+/// Hashes each row's range prefix into a third SST bloom filter, without whole keys: the
+/// directory entry, extended attribute and KV rows of one inode, a volume's orphan and KV range
+/// whiteout rows, and one inode's chunk rows. A listing, a KV range read or a run of chunks
+/// scans one of those prefixes, which [`RowPrefixExtractor`] hashes nothing of, so without this
+/// filter the scan reads an index and a data block of every SST whose key range covers the
+/// prefix. Rows written again and again spread over many SSTs, and the filter holds such a scan
+/// to the SSTs that carry a row of its range.
+///
+/// It answers nothing about any other key or shorter prefix. SSTs written before this policy
+/// have no such filter and are read without one for these scans, and a release without the
+/// policy drops the filter and reads the same rows. The name changes whenever the extracted
+/// prefixes change, so a filter built under an older rule is never asked about a prefix it did
+/// not hash.
+pub struct RangePrefixExtractor;
+impl slatedb::PrefixExtractor for RangePrefixExtractor {
+	fn name(&self) -> &str {
+		"depot-fs-range-v1"
+	}
+	fn prefix_len(&self, target: &slatedb::PrefixTarget) -> Option<usize> {
+		match target {
+			slatedb::PrefixTarget::Point(bytes) | slatedb::PrefixTarget::Prefix(bytes) => {
+				range_prefix_len(bytes)
+			}
+		}
+	}
+}
+
+/// The prefix rule of each SST filter policy. [`sst_filters`] builds one policy from each, and
+/// [`answers_scan_prefix`] asks each whether it hashes a scan prefix, so the two cannot differ.
+fn prefix_extractors() -> [Arc<dyn slatedb::PrefixExtractor>; 3] {
+	[
+		Arc::new(RowPrefixExtractor),
+		Arc::new(ForkPrefixExtractor),
+		Arc::new(RangePrefixExtractor),
+	]
+}
+
 /// Policies shared by filesystem SST writers and retained-checkpoint readers. A read is
 /// skipped when any filter of the SST rules its key or prefix out.
 pub(crate) fn sst_filters() -> Vec<Arc<dyn slatedb::FilterPolicy>> {
+	let [row, fork, range] = prefix_extractors();
 	vec![
+		Arc::new(slatedb::BloomFilterPolicy::new(10).with_prefix_extractor(row)),
 		Arc::new(
-			slatedb::BloomFilterPolicy::new(10).with_prefix_extractor(Arc::new(RowPrefixExtractor)),
+			slatedb::BloomFilterPolicy::new(10)
+				.with_whole_key_filtering(false)
+				.with_prefix_extractor(fork),
 		),
 		Arc::new(
 			slatedb::BloomFilterPolicy::new(10)
 				.with_whole_key_filtering(false)
-				.with_prefix_extractor(Arc::new(ForkPrefixExtractor)),
+				.with_prefix_extractor(range),
 		),
 	]
 }
 
+/// Whether a scan under `prefix` is answered by an SST filter: a policy of [`sst_filters`]
+/// hashes a prefix of it, so the scan skips each SST that holds no entry of the prefix. A scan
+/// under any other prefix reads every SST whose key range covers it.
+pub(crate) fn answers_scan_prefix(prefix: &bytes::Bytes) -> bool {
+	let target = slatedb::PrefixTarget::Prefix(prefix.clone());
+	prefix_extractors()
+		.iter()
+		.any(|extractor| extractor.prefix_len(&target).is_some())
+}
+
 /// The tablet database's storage policy: 4 KiB SST blocks, so each page keeps its own block
-/// and index entry, a bloom filter over row and scope prefixes, and a block cache that also
-/// takes each memtable flush's data blocks.
+/// and index entry, the bloom filters of [`sst_filters`], and a block cache that also takes
+/// each memtable flush's data blocks.
 pub fn storage_policy(catalog: Catalog, clock: Arc<dyn Clock>) -> StoragePolicy {
-	storage_policy_with_reclamation(catalog, clock, None, CleanupBudget::default()).0
+	storage_policy_with_reclamation(
+		catalog,
+		clock,
+		None,
+		CleanupBudget::default(),
+		CompactionBudget::default(),
+	)
+	.0
 }
 
 pub fn storage_policy_with_reclamation(
@@ -658,13 +742,16 @@ pub fn storage_policy_with_reclamation(
 	clock: Arc<dyn Clock>,
 	hash_range: Option<depot_types::PartitionKeyHashRange>,
 	budget: CleanupBudget,
+	compactions: CompactionBudget,
 ) -> (StoragePolicy, Arc<Reclamation>) {
 	let reclamation = Arc::new(Reclamation::with_budget(budget));
+	let compactions = Arc::new(TabletCompactions::new(compactions));
 	let version_filter = VersionFilterSupplier {
 		catalog: catalog.clone(),
 		clock: clock.clone(),
 		hash_range,
 		reclamation: reclamation.clone(),
+		compactions: compactions.clone(),
 	};
 	let policy = StoragePolicy {
 		sst_block_size: Some(slatedb::SstBlockSize::Block4Kib),
@@ -674,6 +761,7 @@ pub fn storage_policy_with_reclamation(
 			catalog,
 			clock,
 			reclamation: reclamation.clone(),
+			compactions,
 		})),
 		compaction_filter: Some(Arc::new(version_filter)),
 		scan: slatedb::config::ScanOptions::default()

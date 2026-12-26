@@ -13,7 +13,10 @@ use parking_lot::Mutex;
 use rivet_envoy_client::protocol;
 use rivet_envoy_client::{
 	handle::EnvoyHandle,
-	utils::{RemoteSqliteConnectionSessionLostError, RemoteSqliteIndeterminateResultError},
+	utils::{
+		RemoteSqliteConnectionSessionLostError, RemoteSqliteIndeterminateResultError,
+		RemoteSqliteRequestTimeoutError,
+	},
 };
 use rivet_error::{ActorSpecifier, RivetError};
 use serde::Serialize;

@@ -9,12 +9,12 @@
 //! volume. Nothing else deletes a pin, and no event starts a pass, which would need a scan of
 //! every volume the group's parent holds. A pass reads only the volume's own pin rows.
 
-use super::{filter::PinnedCut, store::FilesystemStore};
+use super::{filter::PinnedCut, scan, store::FilesystemStore};
 use crate::tablet_maintainer_machine::types::LoadedForkPins;
 use anyhow::{Context, Result};
 use depot_fs_core::{FsForkPin, keys::slatedb as keys};
 use rivet_keys::keys::{
-	KeyAddress, PrefixAddress,
+	KeyAddress,
 	codec::{AtVersion, FormalKey},
 };
 use slatedb::{IterationOrder, WriteBatch, config::ScanOptions};
@@ -41,9 +41,8 @@ impl FilesystemStore {
 	) -> Result<Vec<(keys::ForkPinKey, FsForkPin)>> {
 		self.admit()?;
 		let prefix =
-			keys::ForkPinRowsPrefix::new(scope.hash, scope.name.clone(), scope.incarnation, 0)
-				.pack();
-		let mut rows = self.db.scan_prefix(prefix, ..).await?;
+			keys::ForkPinRowsPrefix::new(scope.hash, scope.name.clone(), scope.incarnation, 0);
+		let mut rows = scan::scan_filtered(&self.db, &prefix, .., &ScanOptions::default()).await?;
 		let mut pins = Vec::new();
 		while let Some(row) = rows.next().await? {
 			let key = keys::ForkPinKey::unpack(&row.key)?;
@@ -67,13 +66,9 @@ impl FilesystemStore {
 	) -> Result<Option<(keys::ForkPinKey, FsForkPin)>> {
 		self.admit()?;
 		let prefix =
-			keys::ForkPinRowsPrefix::new(scope.hash, scope.name.clone(), scope.incarnation, 0)
-				.pack();
+			keys::ForkPinRowsPrefix::new(scope.hash, scope.name.clone(), scope.incarnation, 0);
 		let newest_first = ScanOptions::default().with_order(IterationOrder::Descending);
-		let mut rows = self
-			.db
-			.scan_prefix_with_options(prefix, .., &newest_first)
-			.await?;
+		let mut rows = scan::scan_filtered(&self.db, &prefix, .., &newest_first).await?;
 		let mut newest_last_fork = None;
 		while let Some(row) = rows.next().await? {
 			let key = keys::ForkPinKey::unpack(&row.key)?;

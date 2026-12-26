@@ -619,12 +619,19 @@ fn envoy_volume(scope: &crate::routes::EnvoyScope, envoy_key: &str) -> rivet_key
 
 /// Leaves the active envoy index, so allocation stops picking this envoy. Idempotent: the index
 /// deletes whatever this connection's epoch wrote, keeps a newer connection's entries, and
-/// treats an absent envoy as already gone.
+/// treats an absent envoy as already gone. A connection that claimed its record always
+/// sends the delete, even if no index write was acknowledged, because a write whose reply was lost
+/// may still have landed.
 async fn leave_active_index(ctx: &EngineContext, conn: &Connection) -> Result<()> {
-	if conn.last_heartbeat_unix_ms.load(Ordering::Acquire) == 0 {
-		return Ok(());
-	}
-	let connection_epoch = conn.record.lock().await.entry.connection_epoch;
+	let connection_epoch = {
+		let record = conn.record.lock().await;
+		// Until the first record write lands, this connection has written no index entries and its
+		// epoch is unclaimed, so a delete could remove the entries of a live connection.
+		if !record.connected {
+			return Ok(());
+		}
+		record.entry.connection_epoch
+	};
 	ctx.depot()
 		.command::<IndexDeleteActiveEnvoy>(
 			&ActiveEnvoyIndexVolume::new(

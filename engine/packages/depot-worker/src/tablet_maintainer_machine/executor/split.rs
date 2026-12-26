@@ -1,6 +1,6 @@
 //! Guarded checkpoint retention and projected clones for one frozen parent.
 
-use crate::tablet_maintainer_machine::state::split::SplitStep;
+use crate::{filesystem::scan, tablet_maintainer_machine::state::split::SplitStep};
 use anyhow::{Context, Result, ensure};
 use depot_types::keys::{
 	s3::TabletVolumePrefix,
@@ -75,25 +75,20 @@ pub(crate) async fn prepare(
 		// Validate the exact retained intent as well as the shared physical projection.
 		// Otherwise a changed midpoint would look identical to the full snapshot clone.
 		let address = SplitSnapshotKey::new(tablet.hash_range.start, checkpoint_id);
-		let key = address.pack();
-		let rows = factory
-			.checkpoint_page(
-				TabletVolumePrefix::new(Uuid::from_bytes(tablet.id)).pack(),
-				checkpoint_id,
-				manifest_id,
-				(
-					std::ops::Bound::Included(key.clone()),
-					std::ops::Bound::Included(key.clone()),
-				),
-				1,
-				crate::filesystem::filter::sst_filters(),
-			)
-			.await?;
+		let stored = scan::checkpoint_entry(
+			factory,
+			TabletVolumePrefix::new(Uuid::from_bytes(tablet.id)).pack(),
+			checkpoint_id,
+			manifest_id,
+			address.pack(),
+		)
+		.await?;
+		let retained = match stored {
+			Some(value) => Some(address.deserialize(value)?),
+			None => None,
+		};
 		ensure!(
-			rows.len() == 1
-				&& rows[0].0 == key
-				&& address.deserialize(rows[0].1.clone())?
-					== crate::split_snapshot::from_parent(tablet)?,
+			retained == Some(crate::split_snapshot::from_parent(tablet)?),
 			"split snapshot differs from retained intent"
 		);
 		split_snapshot_range()

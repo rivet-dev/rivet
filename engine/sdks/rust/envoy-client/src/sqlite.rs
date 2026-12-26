@@ -9,7 +9,8 @@ use crate::kv::KV_EXPIRE_MS;
 use crate::metrics;
 use crate::utils::{
 	EnvoyShutdownError, RemoteSqliteConnectionSessionLostError,
-	RemoteSqliteIndeterminateResultError, SqliteRequestTimeoutError,
+	RemoteSqliteIndeterminateResultError, RemoteSqliteRequestTimeoutError,
+	SqliteRequestTimeoutError,
 };
 
 /// Diagnostic-only context retained with one existing pending request. It never crosses
@@ -661,7 +662,9 @@ pub(crate) fn expire_remote_sqlite_request(
 	);
 	let _ = request
 		.response_tx
-		.send(Err(anyhow::anyhow!("remote sqlite request timed out")));
+		.send(Err(anyhow::anyhow!(RemoteSqliteRequestTimeoutError {
+			sent_session: request.sent_session,
+		})));
 }
 
 pub fn fail_sqlite_requests_with_shutdown(ctx: &mut EnvoyContext) {

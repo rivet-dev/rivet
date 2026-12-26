@@ -9,7 +9,12 @@ use super::validation::{ensure_min_le_max, ensure_positive, ensure_positive_opt}
 
 /// Longest `storage.zone`, which every worker's heartbeat carries.
 const MAX_ZONE_BYTES: usize = 128;
-const SLATE_CACHE_CAP_BYTES: u64 = 512 * 1024 * 1024;
+/// SlateDB cache bytes of a config whose memory defaults were never resolved from the host, as
+/// in tests and embedded callers.
+const UNRESOLVED_SLATE_CACHE_BYTES: u64 = 512 * 1024 * 1024;
+/// The most either SlateDB cache defaulted to in releases before the defaults followed large
+/// hosts. A deployment sized under those releases expects no more.
+const RELEASED_SLATE_CACHE_CAP_BYTES: u64 = 512 * 1024 * 1024;
 const UNFLUSHED_BUDGET_CAP_BYTES: u64 = 1024 * 1024 * 1024;
 const FILESYSTEM_CACHE_CAP_BYTES: usize = 1024 * 1024 * 1024;
 
@@ -442,18 +447,49 @@ pub struct DepotConfig {
 	pub read_session_max_ms: Option<u64>,
 }
 
+/// The default data block and metadata cache bytes of a host with `memory_bytes` of RAM whose
+/// unflushed and filesystem cache budgets are already resolved.
+///
+/// The unflushed and filesystem cache budgets take an eighth of RAM each, the block cache a
+/// sixteenth and the metadata cache a thirty-second, which together leave about two thirds of
+/// RAM free. The first two stop growing at their caps, on hosts above 8 GiB. The RAM they leave
+/// unclaimed there goes to the two SlateDB caches, so a large host keeps the share of RAM a
+/// small one gives Depot instead of holding the caches at a size that covers a shrinking part
+/// of its cold data. It first raises the metadata cache to the size of the block cache, and the
+/// rest is split evenly. Keeping the two to one proportion of a small host instead starves the
+/// metadata cache of a host that holds much cold data: the indexes and filters of its SSTs grow
+/// with that data and every read needs them, so once they outgrow their cache each read loads
+/// whole indexes from object storage, while a data block miss loads one block.
+///
+/// A budget an operator raised above its cap claims its RAM back from the caches, so the four
+/// together stay within the same share. One set below its default frees nothing for them: an
+/// operator who lowers a budget is lowering Depot's memory, not moving it.
+fn slate_cache_defaults(
+	memory_bytes: u64,
+	unflushed_budget_bytes: u64,
+	filesystem_cache_bytes: u64,
+) -> (u64, u64) {
+	let eighth = memory_bytes / 8;
+	let unflushed_claim = unflushed_budget_bytes.max(eighth.min(UNFLUSHED_BUDGET_CAP_BYTES));
+	let filesystem_claim =
+		filesystem_cache_bytes.max(eighth.min(FILESYSTEM_CACHE_CAP_BYTES as u64));
+	let unclaimed =
+		eighth.saturating_sub(unflushed_claim) + eighth.saturating_sub(filesystem_claim);
+
+	let block_share = memory_bytes / 16;
+	let meta_share = memory_bytes / 32;
+	let meta_catch_up = unclaimed.min(block_share - meta_share);
+	let half_of_rest = (unclaimed - meta_catch_up) / 2;
+
+	let block_cache_bytes = block_share + half_of_rest;
+	let meta_cache_bytes = meta_share + meta_catch_up + half_of_rest;
+	(block_cache_bytes.max(1), meta_cache_bytes.max(1))
+}
+
 impl DepotConfig {
 	/// Leave about two thirds of RAM for other Engine allocations and the OS page cache.
 	pub(crate) fn set_memory_defaults(&mut self, detected_memory_bytes: Option<u64>) {
 		let memory_bytes = detected_memory_bytes.unwrap_or(1024 * 1024 * 1024);
-		let block_cache_bytes = *self
-			.cold_store
-			.block_cache_bytes
-			.get_or_insert((memory_bytes / 16).clamp(1, SLATE_CACHE_CAP_BYTES));
-		let meta_cache_bytes = *self
-			.cold_store
-			.meta_cache_bytes
-			.get_or_insert((memory_bytes / 32).clamp(1, SLATE_CACHE_CAP_BYTES));
 		let unflushed_budget_bytes = *self
 			.cold_store
 			.unflushed_budget_bytes
@@ -462,6 +498,21 @@ impl DepotConfig {
 			.filesystem
 			.max_process_cache_bytes
 			.get_or_insert((memory_bytes / 8).clamp(1, FILESYSTEM_CACHE_CAP_BYTES as u64) as usize);
+
+		// The SlateDB caches default to what the two budgets above leave of Depot's share.
+		let (default_block_cache_bytes, default_meta_cache_bytes) = slate_cache_defaults(
+			memory_bytes,
+			unflushed_budget_bytes,
+			filesystem_cache_bytes as u64,
+		);
+		let block_cache_bytes = *self
+			.cold_store
+			.block_cache_bytes
+			.get_or_insert(default_block_cache_bytes);
+		let meta_cache_bytes = *self
+			.cold_store
+			.meta_cache_bytes
+			.get_or_insert(default_meta_cache_bytes);
 		tracing::info!(
 			?detected_memory_bytes,
 			memory_bytes,
@@ -484,6 +535,21 @@ impl DepotConfig {
 				"configured Depot memory budgets exceed 60% of the detected memory limit"
 			);
 		}
+	}
+
+	/// Fills the process compaction limit from the CPUs this process may use.
+	pub(crate) fn set_cpu_defaults(&mut self, detected_cpus: Option<usize>) {
+		let at_least = self.cold_store.max_process_compactions();
+		let max_process_compactions = *self
+			.cold_store
+			.max_process_compactions
+			.get_or_insert(detected_cpus.unwrap_or(0).max(at_least));
+		tracing::info!(
+			?detected_cpus,
+			max_process_compactions,
+			max_process_merges = self.cold_store.max_process_merges(),
+			"resolved Depot compaction limits"
+		);
 	}
 
 	pub fn stop_poll_ms(&self) -> u64 {
@@ -1732,20 +1798,46 @@ impl LogShardConfig {
 #[derive(Debug, Serialize, Deserialize, Clone, Default, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ColdStoreConfig {
-	/// Data block cache bytes for the whole process. Defaults to 1/16 of available RAM,
-	/// up to 512 MiB.
+	/// Data block cache bytes for the whole process. Defaults to 1/16 of available RAM on a
+	/// host with up to 8 GiB. A larger host also shares out the RAM that
+	/// `unflushed_budget_bytes` and `filesystem.max_process_cache_bytes` leave unclaimed once
+	/// they reach their 1 GiB caps: first to the `meta_cache_bytes` default until it equals this
+	/// one, then evenly to both, so the four budgets together stay at about a third of RAM. That
+	/// is 1.75 GiB with 16 GiB of RAM, 4.5 GiB with 32 GiB and 10 GiB with 64 GiB. On such a
+	/// host, raising either of those two budgets above 1 GiB takes the added bytes out of these
+	/// two defaults, which never go below 1/16 and 1/32 of RAM.
 	pub block_cache_bytes: Option<u64>,
 	/// Index, filter and statistics cache bytes for the whole process. Defaults to 1/32 of
-	/// available RAM, up to 512 MiB.
+	/// available RAM on a host with up to 8 GiB, and grows to the size of the default
+	/// `block_cache_bytes` on a larger one: 1.75 GiB with 16 GiB of RAM, 4.5 GiB with 32 GiB and
+	/// 10 GiB with 64 GiB. Raise it when the indexes and filters of the process's cold data
+	/// outgrow it, since every read needs them.
 	/// An index miss loads and decodes the SST's whole index, about 2% of its size.
 	pub meta_cache_bytes: Option<u64>,
 	/// Unflushed memtable bytes for the whole process, split evenly across the partitions this
 	/// worker maintains (capped per partition by `max_partition_unflushed_bytes`, default
 	/// 512 MiB). Defaults to 1/8 of available RAM, up to 1 GiB.
 	pub unflushed_budget_bytes: Option<u64>,
-	/// Concurrent compactions per partition database. A worker maintaining more than 8 partitions
-	/// runs one per database. Defaults to 2.
+	/// Concurrent compactions per partition database, within the process limits of
+	/// `max_process_compactions` and `max_process_merges`. Space reclamation needs at least 2,
+	/// so flushed SSTs keep draining beside a rewrite. With 2 or more, one always stays free of
+	/// merges of sorted runs, unless L0 cannot drain before one ends. Must be greater than 0.
+	/// Defaults to 2.
 	pub max_concurrent_compactions: Option<usize>,
+	/// Compactions of any kind that run at once in the process, across every partition it
+	/// maintains. Further ones wait in line. Must be at least 2 and greater than
+	/// `max_process_merges`. Defaults to the number of CPUs the process may use, within its
+	/// cgroup CPU limit, but at least 3 and at least one more than a configured
+	/// `max_process_merges`.
+	pub max_process_compactions: Option<usize>,
+	/// How many of `max_process_compactions` may merge sorted runs at once, space-reclamation
+	/// rewrites included. The rest stay available to compactions that drain L0, whose delay
+	/// stalls writes. A space-reclamation rewrite starts only while it leaves another merge
+	/// free, except with a limit of 1, where a rewrite may take the only one and other merges
+	/// wait until it ends. Must be greater than 0 and less than `max_process_compactions`.
+	/// Defaults to half of `max_process_compactions` but at least 2, or 1 when
+	/// `max_process_compactions` is 2.
+	pub max_process_merges: Option<usize>,
 	/// L0 SSTs a partition database holds before SlateDB stalls memtable flushes until a
 	/// compaction drains them. One compaction takes up to this many sources, so it drains a
 	/// full L0 at once. Higher values absorb flush bursts at the cost of more SSTs per read.
@@ -1794,22 +1886,70 @@ pub struct ColdStoreConfig {
 	/// `max_partition_unflushed_bytes`. Defaults to 67108864 (64 MiB).
 	pub l0_sst_bytes: Option<u64>,
 	/// Maximum concurrent cold-store space-reclamation probes and merges one storage worker runs
-	/// across its partitions. Must be greater than 0. Defaults to 2.
+	/// across its partitions. Probes look for deletes a rewrite can drop, and only in partitions
+	/// that hold at most `reclaim_pace_bytes`. 0 turns space reclamation off: no new rewrite
+	/// starts, neither for a delete nor for amplification, so overwritten versions and deleted
+	/// rows stay until ordinary compaction happens to merge them. A rewrite that already started
+	/// runs to completion, including one this worker takes over from a partition's previous
+	/// owner. Defaults to 2.
 	pub reclaim_concurrency: Option<usize>,
 	/// Minimum interval in milliseconds between full-segment space-reclamation rewrites of a
-	/// single partition. Must be greater than 0. Defaults to 900000 (15 minutes).
+	/// single partition. It is also the least time a partition database stays open before its
+	/// first rewrite, the longest a rewrite for amplification waits for an empty L0, and how long one
+	/// of the `reclaim_concurrency` merge permits stays reserved for a rewrite that has not
+	/// started merging. Must be greater than 0. Defaults to 900000 (15 minutes).
 	pub reclaim_min_interval_ms: Option<u64>,
-	/// Maximum compacted bytes rewritten in a single space-reclamation compaction pass. Must be
-	/// greater than 0. Defaults to 134217728 (128 MiB).
+	/// Compacted bytes a single partition's space-reclamation rewrites may take per
+	/// `reclaim_min_interval_ms`. A rewrite takes every sorted run of the partition, so a
+	/// partition that holds more waits proportionally longer before its next rewrite: with the
+	/// defaults, one holding 8 GiB is rewritten at most every 16 hours. The wait is kept in
+	/// memory while the partition is open, so a restart or a move to another worker allows one
+	/// rewrite after `reclaim_min_interval_ms` plus, for a partition that holds more than this, a
+	/// random time up to that longer wait or four times `reclaim_min_interval_ms`, whichever is
+	/// shorter. With the defaults that is 15 minutes plus up to one hour. A partition that holds
+	/// more is also rewritten for amplification only, never searched or rewritten for a single
+	/// delete. Must be greater than 0. Defaults to 134217728 (128 MiB).
+	pub reclaim_pace_bytes: Option<u64>,
+	/// Maximum compacted bytes rewritten in a single space-reclamation compaction pass. A
+	/// partition that holds more is never rewritten, so it keeps the overwritten versions and
+	/// deleted rows of its oldest sorted run for as long as it is above the limit. Must be
+	/// greater than 0. Defaults to no limit, which leaves `reclaim_pace_bytes` to bound the
+	/// cost of rewriting a large partition.
 	pub reclaim_max_input_bytes: Option<u64>,
+	/// Rewrites an idle partition's sorted runs into one when the runs above its oldest sorted
+	/// run hold at least this percentage of the oldest run's bytes. Size-tiered compaction
+	/// rarely merges the oldest run of a large partition again, so without this it keeps the
+	/// overwritten versions and deleted rows it holds. Lower values reclaim sooner and rewrite
+	/// more often, within the `reclaim_min_interval_ms` and `reclaim_pace_bytes` bounds.
+	/// 0 disables this trigger alone and leaves rewrites that drop a found delete on, which only
+	/// partitions within `reclaim_pace_bytes` get; set `reclaim_concurrency` to 0 to turn off
+	/// both. Defaults to 50.
+	pub reclaim_amplification_percent: Option<u64>,
 }
 
 impl ColdStoreConfig {
 	pub fn memory_cache_bytes(&self) -> (u64, u64) {
 		(
-			self.block_cache_bytes.unwrap_or(SLATE_CACHE_CAP_BYTES),
-			self.meta_cache_bytes.unwrap_or(SLATE_CACHE_CAP_BYTES),
+			self.block_cache_bytes
+				.unwrap_or(UNRESOLVED_SLATE_CACHE_BYTES),
+			self.meta_cache_bytes
+				.unwrap_or(UNRESOLVED_SLATE_CACHE_BYTES),
 		)
+	}
+
+	/// The data block and metadata cache sizes, if one of them was left unset in `configured`
+	/// and its default from host memory is above the 512 MiB cap of earlier releases. These are
+	/// the caches that grow with the node when the process has no memory limit of its own.
+	pub fn defaulted_caches_above_released_cap(
+		&self,
+		configured: &ColdStoreConfig,
+	) -> Option<(u64, u64)> {
+		let (block_cache_bytes, meta_cache_bytes) = self.memory_cache_bytes();
+		let block_grew = configured.block_cache_bytes.is_none()
+			&& block_cache_bytes > RELEASED_SLATE_CACHE_CAP_BYTES;
+		let meta_grew = configured.meta_cache_bytes.is_none()
+			&& meta_cache_bytes > RELEASED_SLATE_CACHE_CAP_BYTES;
+		(block_grew || meta_grew).then_some((block_cache_bytes, meta_cache_bytes))
 	}
 
 	pub fn unflushed_budget_bytes(&self) -> usize {
@@ -1820,6 +1960,23 @@ impl ColdStoreConfig {
 
 	pub fn max_concurrent_compactions(&self) -> usize {
 		self.max_concurrent_compactions.unwrap_or(2)
+	}
+
+	/// The CPU count is only known once startup detects it, so a configuration built without it
+	/// gets the limit of the smallest host. An unset limit always exceeds a configured
+	/// `max_process_merges`, which would otherwise be valid on one host and not on another.
+	pub fn max_process_compactions(&self) -> usize {
+		self.max_process_compactions.unwrap_or_else(|| {
+			let above_merges = self
+				.max_process_merges
+				.map_or(0, |merges| merges.saturating_add(1));
+			cold_store::MIN_PROCESS_COMPACTIONS.max(above_merges)
+		})
+	}
+
+	pub fn max_process_merges(&self) -> usize {
+		self.max_process_merges
+			.unwrap_or_else(|| cold_store::process_merges(self.max_process_compactions()))
 	}
 
 	pub fn l0_max_ssts(&self) -> usize {
@@ -1866,6 +2023,7 @@ impl ColdStoreConfig {
 				),
 				("l0_sst_bytes", self.l0_sst_bytes),
 				("reclaim_min_interval_ms", self.reclaim_min_interval_ms),
+				("reclaim_pace_bytes", self.reclaim_pace_bytes),
 				("reclaim_max_input_bytes", self.reclaim_max_input_bytes),
 			],
 		)?;
@@ -1876,9 +2034,18 @@ impl ColdStoreConfig {
 					"max_concurrent_compactions",
 					self.max_concurrent_compactions,
 				),
-				("reclaim_concurrency", self.reclaim_concurrency),
+				("max_process_compactions", self.max_process_compactions),
+				("max_process_merges", self.max_process_merges),
 			],
 		)?;
+		if self.max_process_compactions.is_some_and(|limit| limit < 2) {
+			bail!("storage.cold_store.max_process_compactions must be at least 2");
+		}
+		if self.max_process_merges() >= self.max_process_compactions() {
+			bail!(
+				"storage.cold_store.max_process_merges must be less than storage.cold_store.max_process_compactions, so that an L0 drain can run beside the merges"
+			);
+		}
 		if self.disk_cache_part_bytes.is_some_and(|b| b % 1024 != 0) {
 			bail!("storage.cold_store.disk_cache_part_bytes must be a multiple of 1024");
 		}
@@ -1912,10 +2079,14 @@ impl ColdStoreConfig {
 				"storage.cold_store.l0_sst_bytes must stay below storage.cold_store.max_partition_unflushed_bytes"
 			);
 		}
-		if let Some(concurrency) = self.reclaim_concurrency {
+		for (key, permits) in [
+			("reclaim_concurrency", self.reclaim_concurrency),
+			("max_process_compactions", self.max_process_compactions),
+			("max_process_merges", self.max_process_merges),
+		] {
 			ensure!(
-				concurrency <= tokio::sync::Semaphore::MAX_PERMITS,
-				"storage.cold_store.reclaim_concurrency must be at most {}",
+				permits.is_none_or(|permits| permits <= tokio::sync::Semaphore::MAX_PERMITS),
+				"storage.cold_store.{key} must be at most {}",
 				tokio::sync::Semaphore::MAX_PERMITS
 			);
 		}

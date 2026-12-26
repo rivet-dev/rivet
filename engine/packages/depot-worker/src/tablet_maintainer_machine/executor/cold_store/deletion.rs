@@ -1,7 +1,9 @@
 //! Bounded cleanup of one deleted incarnation; discovery remains a maintainer decision.
 
 use super::*;
+use crate::filesystem::scan::{self, UnfilteredScanReason};
 use rivet_data::generated::shared_depot_fs_v2::FsVolumeStatus;
+use slatedb::config::ScanOptions;
 
 pub use crate::tablet_maintainer_machine::types::DeleteSweepResult;
 
@@ -112,14 +114,15 @@ impl ColdStore {
 				fs.admit()?;
 				return Ok(DeleteSweepResult::Complete);
 			}
-			let mut remaining = self
-				.db
-				.scan_prefix(
-					keys::IncarnationPrefix::new(scope.hash, scope.name.clone(), scope.incarnation)
-						.pack(),
-					..,
-				)
-				.await?;
+			let mut remaining = scan::scan_unfiltered(
+				&self.db,
+				keys::IncarnationPrefix::new(scope.hash, scope.name.clone(), scope.incarnation)
+					.pack(),
+				..,
+				&ScanOptions::default(),
+				UnfilteredScanReason::Sweep,
+			)
+			.await?;
 			// The terminal incarnation receipt deliberately survives its data.
 			// At most that one key can be skipped; any other row still requires
 			// a durable cleanup marker and must not be silently reclaimed.

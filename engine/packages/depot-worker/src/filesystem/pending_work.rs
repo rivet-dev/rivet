@@ -1,5 +1,8 @@
 //! Bounded resumable reclamation driven by the maintainer's existing store queue.
-use super::store::{FilesystemStore, LockOperation, SweepOutcome};
+use super::{
+	scan::{self, UnfilteredScanReason},
+	store::{FilesystemStore, LockOperation, SweepOutcome},
+};
 use anyhow::{Context, Result, ensure};
 use bytes::Bytes;
 use depot_fs_core::{
@@ -11,7 +14,7 @@ use rivet_keys::keys::{
 	KeyAddress, PrefixAddress,
 	codec::{AtVersion, FormalKey},
 };
-use slatedb::WriteBatch;
+use slatedb::{WriteBatch, config::ScanOptions};
 use std::ops::Bound;
 
 impl FilesystemStore {
@@ -41,7 +44,13 @@ impl FilesystemStore {
 		// One snapshot serves the whole page, so the rows and the records they name
 		// agree. The maintainer core runs no writer of pending rows beside the scan.
 		let snapshot = self.db.snapshot().await?;
-		let mut scan = snapshot.scan((lower, end)).await?;
+		let mut scan = scan::scan_range_unfiltered(
+			snapshot.as_ref(),
+			(lower, end),
+			&ScanOptions::default(),
+			UnfilteredScanReason::StartupCatalog,
+		)
+		.await?;
 		let mut page = empty_page();
 		for _ in 0..limit.min(self.batch_rows as u32) {
 			let Some(row) = scan.next().await? else {
@@ -87,9 +96,14 @@ impl FilesystemStore {
 			Bound::Excluded(a.slice(prefix.len()..))
 		});
 		let snapshot = self.db.snapshot().await?;
-		let mut scan = snapshot
-			.scan_prefix(prefix.clone(), (lower.clone(), Bound::<Bytes>::Unbounded))
-			.await?;
+		let mut scan = scan::scan_unfiltered(
+			snapshot.as_ref(),
+			prefix.clone(),
+			(lower.clone(), Bound::<Bytes>::Unbounded),
+			&ScanOptions::default(),
+			UnfilteredScanReason::PendingWork,
+		)
+		.await?;
 		let mut page = empty_page();
 		let mut skipped_checks = false;
 		let mut read = 0;
@@ -108,9 +122,14 @@ impl FilesystemStore {
 				);
 				skipped_checks = true;
 				lower = past_checks.clone();
-				scan = snapshot
-					.scan_prefix(prefix.clone(), (lower.clone(), Bound::<Bytes>::Unbounded))
-					.await?;
+				scan = scan::scan_unfiltered(
+					snapshot.as_ref(),
+					prefix.clone(),
+					(lower.clone(), Bound::<Bytes>::Unbounded),
+					&ScanOptions::default(),
+					UnfilteredScanReason::PendingWork,
+				)
+				.await?;
 				continue;
 			}
 			read += 1;

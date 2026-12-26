@@ -434,7 +434,7 @@
       "type": "object",
       "properties": {
         "block_cache_bytes": {
-          "description": "Data block cache bytes for the whole process. Defaults to 1/16 of available RAM, up to 512 MiB.",
+          "description": "Data block cache bytes for the whole process. Defaults to 1/16 of available RAM on a host with up to 8 GiB. A larger host also shares out the RAM that `unflushed_budget_bytes` and `filesystem.max_process_cache_bytes` leave unclaimed once they reach their 1 GiB caps: first to the `meta_cache_bytes` default until it equals this one, then evenly to both, so the four budgets together stay at about a third of RAM. That is 1.75 GiB with 16 GiB of RAM, 4.5 GiB with 32 GiB and 10 GiB with 64 GiB. On such a host, raising either of those two budgets above 1 GiB takes the added bytes out of these two defaults, which never go below 1/16 and 1/32 of RAM.",
           "type": [
             "integer",
             "null"
@@ -536,7 +536,7 @@
           "minimum": 0.0
         },
         "max_concurrent_compactions": {
-          "description": "Concurrent compactions per partition database. A worker maintaining more than 8 partitions runs one per database. Defaults to 2.",
+          "description": "Concurrent compactions per partition database, within the process limits of `max_process_compactions` and `max_process_merges`. Space reclamation needs at least 2, so flushed SSTs keep draining beside a rewrite. With 2 or more, one always stays free of merges of sorted runs, unless L0 cannot drain before one ends. Must be greater than 0. Defaults to 2.",
           "type": [
             "integer",
             "null"
@@ -553,8 +553,26 @@
           "format": "uint64",
           "minimum": 0.0
         },
+        "max_process_compactions": {
+          "description": "Compactions of any kind that run at once in the process, across every partition it maintains. Further ones wait in line. Must be at least 2 and greater than `max_process_merges`. Defaults to the number of CPUs the process may use, within its cgroup CPU limit, but at least 3 and at least one more than a configured `max_process_merges`.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint",
+          "minimum": 0.0
+        },
+        "max_process_merges": {
+          "description": "How many of `max_process_compactions` may merge sorted runs at once, space-reclamation rewrites included. The rest stay available to compactions that drain L0, whose delay stalls writes. A space-reclamation rewrite starts only while it leaves another merge free, except with a limit of 1, where a rewrite may take the only one and other merges wait until it ends. Must be greater than 0 and less than `max_process_compactions`. Defaults to half of `max_process_compactions` but at least 2, or 1 when `max_process_compactions` is 2.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint",
+          "minimum": 0.0
+        },
         "meta_cache_bytes": {
-          "description": "Index, filter and statistics cache bytes for the whole process. Defaults to 1/32 of available RAM, up to 512 MiB. An index miss loads and decodes the SST's whole index, about 2% of its size.",
+          "description": "Index, filter and statistics cache bytes for the whole process. Defaults to 1/32 of available RAM on a host with up to 8 GiB, and grows to the size of the default `block_cache_bytes` on a larger one: 1.75 GiB with 16 GiB of RAM, 4.5 GiB with 32 GiB and 10 GiB with 64 GiB. Raise it when the indexes and filters of the process's cold data outgrow it, since every read needs them. An index miss loads and decodes the SST's whole index, about 2% of its size.",
           "type": [
             "integer",
             "null"
@@ -571,8 +589,17 @@
           "format": "uint",
           "minimum": 0.0
         },
+        "reclaim_amplification_percent": {
+          "description": "Rewrites an idle partition's sorted runs into one when the runs above its oldest sorted run hold at least this percentage of the oldest run's bytes. Size-tiered compaction rarely merges the oldest run of a large partition again, so without this it keeps the overwritten versions and deleted rows it holds. Lower values reclaim sooner and rewrite more often, within the `reclaim_min_interval_ms` and `reclaim_pace_bytes` bounds. 0 disables this trigger alone and leaves rewrites that drop a found delete on, which only partitions within `reclaim_pace_bytes` get; set `reclaim_concurrency` to 0 to turn off both. Defaults to 50.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0.0
+        },
         "reclaim_concurrency": {
-          "description": "Maximum concurrent cold-store space-reclamation probes and merges one storage worker runs across its partitions. Must be greater than 0. Defaults to 2.",
+          "description": "Maximum concurrent cold-store space-reclamation probes and merges one storage worker runs across its partitions. Probes look for deletes a rewrite can drop, and only in partitions that hold at most `reclaim_pace_bytes`. 0 turns space reclamation off: no new rewrite starts, neither for a delete nor for amplification, so overwritten versions and deleted rows stay until ordinary compaction happens to merge them. A rewrite that already started runs to completion, including one this worker takes over from a partition's previous owner. Defaults to 2.",
           "type": [
             "integer",
             "null"
@@ -581,7 +608,7 @@
           "minimum": 0.0
         },
         "reclaim_max_input_bytes": {
-          "description": "Maximum compacted bytes rewritten in a single space-reclamation compaction pass. Must be greater than 0. Defaults to 134217728 (128 MiB).",
+          "description": "Maximum compacted bytes rewritten in a single space-reclamation compaction pass. A partition that holds more is never rewritten, so it keeps the overwritten versions and deleted rows of its oldest sorted run for as long as it is above the limit. Must be greater than 0. Defaults to no limit, which leaves `reclaim_pace_bytes` to bound the cost of rewriting a large partition.",
           "type": [
             "integer",
             "null"
@@ -590,7 +617,16 @@
           "minimum": 0.0
         },
         "reclaim_min_interval_ms": {
-          "description": "Minimum interval in milliseconds between full-segment space-reclamation rewrites of a single partition. Must be greater than 0. Defaults to 900000 (15 minutes).",
+          "description": "Minimum interval in milliseconds between full-segment space-reclamation rewrites of a single partition. It is also the least time a partition database stays open before its first rewrite, the longest a rewrite for amplification waits for an empty L0, and how long one of the `reclaim_concurrency` merge permits stays reserved for a rewrite that has not started merging. Must be greater than 0. Defaults to 900000 (15 minutes).",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0.0
+        },
+        "reclaim_pace_bytes": {
+          "description": "Compacted bytes a single partition's space-reclamation rewrites may take per `reclaim_min_interval_ms`. A rewrite takes every sorted run of the partition, so a partition that holds more waits proportionally longer before its next rewrite: with the defaults, one holding 8 GiB is rewritten at most every 16 hours. The wait is kept in memory while the partition is open, so a restart or a move to another worker allows one rewrite after `reclaim_min_interval_ms` plus, for a partition that holds more than this, a random time up to that longer wait or four times `reclaim_min_interval_ms`, whichever is shorter. With the defaults that is 15 minutes plus up to one hour. A partition that holds more is also rewritten for amplification only, never searched or rewritten for a single delete. Must be greater than 0. Defaults to 134217728 (128 MiB).",
           "type": [
             "integer",
             "null"
@@ -4135,11 +4171,15 @@
             "manifest_poll_interval_ms": null,
             "max_concurrent_compactions": null,
             "max_partition_unflushed_bytes": null,
+            "max_process_compactions": null,
+            "max_process_merges": null,
             "meta_cache_bytes": null,
             "min_compaction_sources": null,
+            "reclaim_amplification_percent": null,
             "reclaim_concurrency": null,
             "reclaim_max_input_bytes": null,
             "reclaim_min_interval_ms": null,
+            "reclaim_pace_bytes": null,
             "unflushed_budget_bytes": null
           },
           "allOf": [

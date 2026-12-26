@@ -1,7 +1,11 @@
 //! Store reads and writes of operator repair calls: the audit rows each call's audit op writes,
 //! and the probe a record rebuild plans with.
 
-use super::{session::Result as SessionResult, store::FilesystemStore};
+use super::{
+	scan::{self, UnfilteredScanReason},
+	session::Result as SessionResult,
+	store::FilesystemStore,
+};
 use crate::repair_types::{PrepareReads, RepairPrepared, RepairProbe};
 use anyhow::{Context, Result, ensure};
 use bytes::Bytes;
@@ -14,7 +18,7 @@ use rivet_keys::keys::{
 	KeyAddress, PrefixAddress,
 	codec::{AtVersion, FormalKey},
 };
-use slatedb::WriteBatch;
+use slatedb::{WriteBatch, config::ScanOptions};
 use std::ops::Bound;
 use uuid::Uuid;
 use vbare::Versioned;
@@ -105,10 +109,14 @@ impl FilesystemStore {
 			}
 			None => Bound::Unbounded,
 		};
-		let mut scan = self
-			.db
-			.scan_prefix(prefix, (lower, Bound::<Bytes>::Unbounded))
-			.await?;
+		let mut scan = scan::scan_unfiltered(
+			&self.db,
+			prefix,
+			(lower, Bound::<Bytes>::Unbounded),
+			&ScanOptions::default(),
+			UnfilteredScanReason::Repair,
+		)
+		.await?;
 		let mut rows = Vec::new();
 		while rows.len() < limit {
 			let Some(found) = scan.next().await? else {

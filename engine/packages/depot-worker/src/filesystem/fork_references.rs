@@ -1,6 +1,7 @@
 //! A source reference fixes its checkpoint and keeps an immutable retry receipt.
 use super::{
 	checkpoints::address,
+	scan,
 	store::{FilesystemStore, LockOperation},
 };
 use anyhow::{Result, ensure};
@@ -13,7 +14,7 @@ use rivet_keys::keys::{
 	KeyAddress, PrefixAddress,
 	codec::{AtVersion, FormalKey},
 };
-use slatedb::WriteBatch;
+use slatedb::{WriteBatch, config::ScanOptions};
 use uuid::Uuid;
 
 pub use crate::tablet_maintainer_machine::types::GroupChildren;
@@ -422,21 +423,22 @@ impl FilesystemStore {
 		let hash = depot_types::partition_key_hash(key);
 		let name: Option<Vec<u8>> = key.name.clone().map(Into::into);
 		let partition_key: bytes::Bytes = key.partition_key.clone().into();
-		let prefix =
-			keys::DeletedIncarnationPrefix::new(hash, name.clone(), partition_key.clone()).pack();
+		let fork_index =
+			keys::DeletedIncarnationPrefix::new(hash, name.clone(), partition_key.clone());
+		let prefix = fork_index.pack();
 		let from =
 			keys::DeletedIncarnationKey::new(hash, name, partition_key, fork_number, Uuid::nil())
 				.pack();
-		let mut rows = self
-			.db
-			.scan_prefix(
-				prefix.clone(),
-				(
-					std::ops::Bound::Included(from.slice(prefix.len()..)),
-					std::ops::Bound::<bytes::Bytes>::Unbounded,
-				),
-			)
-			.await?;
+		let mut rows = scan::scan_filtered(
+			&self.db,
+			&fork_index,
+			(
+				std::ops::Bound::Included(from.slice(prefix.len()..)),
+				std::ops::Bound::<bytes::Bytes>::Unbounded,
+			),
+			&ScanOptions::default(),
+		)
+		.await?;
 		let first = rows.next().await?;
 		self.admit()?;
 		let Some(row) = first else {
@@ -853,7 +855,6 @@ impl FilesystemStore {
 		flush: bool,
 		loaded_parent_incarnations: &[[u8; 16]],
 	) -> Outcome<()> {
-		use rivet_keys::keys::PrefixAddress;
 		let hash = depot_types::partition_key_hash(&spec.parent_volume_key);
 		let fork = Uuid::from_bytes(spec.operation_id);
 		let reference = keys::ForkReferenceKey::new(
@@ -935,9 +936,8 @@ impl FilesystemStore {
 			0,
 			link_position.volume_seq,
 			link.checkpoint_name.clone().into(),
-		)
-		.pack();
-		let mut rows = self.db.scan_prefix(prefix, ..).await?;
+		);
+		let mut rows = scan::scan_filtered(&self.db, &prefix, .., &ScanOptions::default()).await?;
 		let mut other = false;
 		while let Some(row) = rows.next().await? {
 			if row.key != hold.pack() {

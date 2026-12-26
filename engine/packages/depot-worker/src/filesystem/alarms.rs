@@ -1,5 +1,6 @@
 //! Canonical MVCC alarm values and a reconstructible, monotonic time-index projection.
 use super::{
+	scan::{self, UnfilteredScanReason},
 	session::ReadSession,
 	store::{FilesystemStore, PlannedWrites},
 };
@@ -23,6 +24,7 @@ use rivet_data::{
 	versioned::DepotVolumeAlarmData,
 };
 use rivet_keys::keys::{KeyAddress, PrefixAddress, codec::FormalKey};
+use slatedb::config::ScanOptions;
 use std::ops::Bound;
 use uuid::Uuid;
 use vbare::Versioned;
@@ -225,9 +227,13 @@ impl FilesystemStore {
 		let lower = after.map_or(Bound::Included(prefix.clone()), Bound::Excluded);
 		let mut end = prefix.to_vec();
 		*end.last_mut().context("empty alarm prefix")? += 1;
-		let mut scan = snapshot
-			.scan((lower, Bound::Excluded(bytes::Bytes::from(end))))
-			.await?;
+		let mut scan = scan::scan_range_unfiltered(
+			snapshot,
+			(lower, Bound::Excluded(bytes::Bytes::from(end))),
+			&ScanOptions::default(),
+			UnfilteredScanReason::StartupCatalog,
+		)
+		.await?;
 		let mut rows = Vec::new();
 		for _ in 0..limit {
 			let Some(row) = scan.next().await? else {

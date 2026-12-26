@@ -1,10 +1,14 @@
 //! Bounded, read-only operator pages over exact volume metadata prefixes.
-use super::store::FilesystemStore;
+use super::{
+	scan::{self, ScanPrefix, UnfilteredScanReason},
+	store::FilesystemStore,
+};
 use anyhow::{Result, bail, ensure};
 use bytes::Bytes;
 use depot_fs_core::{FsCut, keys::slatedb as keys};
 use rivet_data::generated::depot_client_protocol_v2::*;
 use rivet_keys::keys::{KeyAddress, PrefixAddress, codec::FormalKey};
+use slatedb::config::ScanOptions;
 use std::ops::Bound;
 use uuid::Uuid;
 
@@ -81,29 +85,39 @@ impl FilesystemStore {
 				after: None,
 			});
 		}
-		let prefix = match request.kind {
+		// The fork hold prefix is one an SST filter answers. The pending rows of a volume key
+		// are not, and an operator reads a page of them rarely.
+		let scan_prefix = match request.kind {
 			RepairDiagnosticsKind::Forks => {
-				keys::ForkHoldRowsPrefix::new(scope.hash, scope.name, scope.incarnation, 0).pack()
+				let holds =
+					keys::ForkHoldRowsPrefix::new(scope.hash, scope.name, scope.incarnation, 0);
+				ScanPrefix::filtered(&holds)
 			}
 			RepairDiagnosticsKind::Pending => {
-				keys::PendingVolumePrefix::new(scope.hash, scope.name).pack()
+				let pending = keys::PendingVolumePrefix::new(scope.hash, scope.name).pack();
+				ScanPrefix::Unfiltered(pending, UnfilteredScanReason::Repair)
 			}
 			RepairDiagnosticsKind::Pins
 			| RepairDiagnosticsKind::Alarms
 			| RepairDiagnosticsKind::Incarnations
 			| RepairDiagnosticsKind::Activity => bail!("not a metadata prefix page"),
 		};
+		let prefix = scan_prefix.bytes();
 		let after = request.after.as_deref();
 		ensure!(
-			after.is_none_or(|v| v.starts_with(&prefix)),
+			after.is_none_or(|v| v.starts_with(prefix)),
 			"foreign diagnostic cursor"
 		);
 		let lower = after.map_or(Bound::Unbounded, |v| {
 			Bound::Excluded(Bytes::copy_from_slice(&v[prefix.len()..]))
 		});
 		let snapshot = self.db.snapshot().await?;
-		let mut scan = snapshot
-			.scan_prefix(prefix, (lower, Bound::<Bytes>::Unbounded))
+		let mut scan = scan_prefix
+			.scan(
+				snapshot.as_ref(),
+				(lower, Bound::<Bytes>::Unbounded),
+				&ScanOptions::default(),
+			)
 			.await?;
 		let mut rows = Vec::new();
 		while rows.len() < limit {
@@ -146,9 +160,14 @@ impl FilesystemStore {
 			|v| Bound::Excluded(Bytes::copy_from_slice(&v[prefix.len()..])),
 		);
 		let snapshot = self.db.snapshot().await?;
-		let mut scan = snapshot
-			.scan_prefix(prefix, (lower, Bound::<Bytes>::Unbounded))
-			.await?;
+		let mut scan = scan::scan_unfiltered(
+			snapshot.as_ref(),
+			prefix,
+			(lower, Bound::<Bytes>::Unbounded),
+			&ScanOptions::default(),
+			UnfilteredScanReason::Repair,
+		)
+		.await?;
 		let mut rows = Vec::new();
 		let mut cursor = None;
 		for _ in 0..limit.saturating_mul(4) {

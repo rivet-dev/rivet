@@ -3,6 +3,10 @@
 use super::filter::PinnedCut;
 use super::{
 	filter::Catalog,
+	scan::{
+		self, AnyFilteredPrefix, FilteredPrefix, KvRangeWhiteoutsPrefix, RowVersionsPrefix,
+		ScanPrefix, UnfilteredScanReason, VolumeKvRangeWhiteoutsPrefix, VolumeOrphansPrefix,
+	},
 	store::{FilesystemStore, LockOperation},
 };
 use bytes::Bytes;
@@ -425,6 +429,18 @@ impl ReadSession {
 			.map(|s| s.db.clone())
 			.ok_or(Error::TooOld)
 	}
+	/// Options for a scan of up to `count` rows, which reads ahead a 4 KiB block for each row, up
+	/// to the bytes one read may return.
+	///
+	/// The read-ahead is sized from the request because it does not make a small listing read
+	/// more: SlateDB ends each SST's fetch at the last block of the scan's key range, so a range
+	/// of a few rows costs its own blocks whatever the read-ahead is.
+	///
+	/// Starting with a few blocks and growing while the scan keeps reading was rejected. It saves
+	/// bytes only for a caller that stops early inside a large range, and SlateDB fixes the
+	/// read-ahead when a scan starts, so each growth starts the scan again and fetches from every
+	/// SST once more. Listing 10,000 rows over 8 SSTs took 15 GETs sized from the request, 23
+	/// when the read-ahead grew once, and 103 when it grew in steps.
 	fn options(&self, count: usize) -> ScanOptions {
 		self.config
 			.scan
@@ -619,12 +635,13 @@ impl ReadSession {
 	) -> Result<Option<RangeWhiteout>> {
 		let snapshot = self.snapshot()?;
 		let range = RowRange::KvRangeWhiteouts(ino);
-		let (prefix, _, _) = range_bounds(&self.scope, &range);
+		let range_prefix = range_prefix(&self.scope, &range);
+		let prefix = range_prefix.bytes().clone();
 		let past = whiteout_versions_end(&self.scope, ino, key)?;
 		let options = self.options(1).with_order(IterationOrder::Descending);
-		let mut scan = snapshot
-			.scan_prefix_with_options(
-				prefix.clone(),
+		let mut scan = range_prefix
+			.scan(
+				snapshot.as_ref(),
 				(
 					Bound::<Bytes>::Unbounded,
 					Bound::Excluded(past.slice(prefix.len()..)),
@@ -688,7 +705,6 @@ impl ReadSession {
 			.scan_within(
 				&snapshot,
 				&range,
-				prefix.clone(),
 				(Bound::Included(lower.slice(prefix.len()..)), upper),
 				limit.min(self.config.max_rows),
 				true,
@@ -767,24 +783,32 @@ impl ReadSession {
 	/// The scan starts at the newest position the session reads any claim log at and passes
 	/// over versions the session does not see, of another log or above that log's position,
 	/// to the first it does. A session of one claim log sees the first version it meets.
+	///
+	/// This stays a key-ordered scan of the session's snapshot under the row's prefix, which
+	/// the SST filters hash. SlateDB's scan by recency is not a substitute: it reads the live
+	/// database instead of the snapshot, takes no start bound so it cannot begin at the
+	/// session's position, and yields the row's versions in the order their SSTs were written.
+	/// That order is not sequence order, because claim logs number their entries independently
+	/// and a later write can carry a lower sequence, so its first visible version is not always
+	/// the newest one.
 	pub(super) async fn local_version(
 		&self,
 		key: &RowKey,
 	) -> Result<Option<(u64, u16, Option<Row>)>> {
 		let snapshot = self.snapshot()?;
-		let prefix = keys::row_prefix(&self.scope, key);
+		let prefix = RowVersionsPrefix::new(&self.scope, key);
 		let mut suffix = Vec::new();
 		DescendingU64(self.newest()).pack_into(&mut suffix);
-		let mut scan = snapshot
-			.scan_prefix_with_options(
-				prefix,
-				(
-					Bound::Included(Bytes::copy_from_slice(&suffix[1..])),
-					Bound::<Bytes>::Unbounded,
-				),
-				&self.options(1),
-			)
-			.await?;
+		let mut scan = scan::scan_filtered(
+			snapshot.as_ref(),
+			&prefix,
+			(
+				Bound::Included(Bytes::copy_from_slice(&suffix[1..])),
+				Bound::<Bytes>::Unbounded,
+			),
+			&self.options(1),
+		)
+		.await?;
 		let mut result = None;
 		while let Some(found) = scan.next().await? {
 			if found.key.len().saturating_add(found.value.len()) > self.config.max_read_bytes {
@@ -818,19 +842,19 @@ impl ReadSession {
 			return Err(Error::TooLarge);
 		}
 		let snapshot = self.snapshot()?;
-		let prefix = keys::row_prefix(&self.scope, key);
+		let prefix = RowVersionsPrefix::new(&self.scope, key);
 		let mut suffix = Vec::new();
 		DescendingU64(self.newest()).pack_into(&mut suffix);
-		let mut scan = snapshot
-			.scan_prefix_with_options(
-				prefix,
-				(
-					Bound::Included(Bytes::copy_from_slice(&suffix[1..])),
-					Bound::<Bytes>::Unbounded,
-				),
-				&self.options(limit.max(1)),
-			)
-			.await?;
+		let mut scan = scan::scan_filtered(
+			snapshot.as_ref(),
+			&prefix,
+			(
+				Bound::Included(Bytes::copy_from_slice(&suffix[1..])),
+				Bound::<Bytes>::Unbounded,
+			),
+			&self.options(limit.max(1)),
+		)
+		.await?;
 
 		// Versions sort newest first under the descending sequence suffix.
 		let mut versions = Vec::new();
@@ -922,10 +946,10 @@ impl ReadSession {
 		limit: usize,
 	) -> Result<(Vec<(RowKey, u16, Option<Row>)>, bool)> {
 		let snapshot = self.snapshot()?;
-		let Some((prefix, bounds)) = self.scan_bounds(range, after)? else {
+		let Some(bounds) = self.scan_bounds(range, after)? else {
 			return Ok((Vec::new(), true));
 		};
-		self.scan_within(&snapshot, range, prefix, bounds, limit, true, true)
+		self.scan_within(&snapshot, range, bounds, limit, true, true)
 			.await
 	}
 
@@ -1110,14 +1134,13 @@ impl ReadSession {
 		include_whiteouts: bool,
 	) -> Result<Vec<(RowKey, u16, Option<Row>)>> {
 		let snapshot = self.snapshot()?;
-		let Some((prefix, bounds)) = self.scan_bounds(range, after)? else {
+		let Some(bounds) = self.scan_bounds(range, after)? else {
 			return Ok(Vec::new());
 		};
 		let (rows, _) = self
 			.scan_within(
 				&snapshot,
 				range,
-				prefix,
 				bounds,
 				limit,
 				allow_partial_page,
@@ -1133,7 +1156,7 @@ impl ReadSession {
 		&self,
 		range: &RowRange,
 		after: Option<&RowKey>,
-	) -> Result<Option<(Bytes, (Bound<Bytes>, Bound<Bytes>))>> {
+	) -> Result<Option<(Bound<Bytes>, Bound<Bytes>)>> {
 		let (prefix, mut lower, upper) = range_bounds(&self.scope, range);
 		if let Some(after) = after {
 			if !range.contains(after) {
@@ -1145,21 +1168,16 @@ impl ReadSession {
 			}
 			lower = Bound::Included(next.slice(prefix.len()..));
 		}
-		Ok(Some((prefix, (lower, upper))))
+		Ok(Some((lower, upper)))
 	}
 
-	/// This volume's own rows between `bounds` under `prefix`, which must hold only rows of
-	/// `range`, as [`Self::scan_inner`] reads them, and whether the scan reached the end of the
-	/// bounds rather than stopping at `limit` or the read byte bound.
-	#[allow(
-		clippy::too_many_arguments,
-		reason = "the scan's flags are the private knobs of its few callers"
-	)]
+	/// This volume's own rows of `range` between `bounds`, which are relative to the range's
+	/// scan prefix, as [`Self::scan_inner`] reads them, and whether the scan reached the end of
+	/// the bounds rather than stopping at `limit` or the read byte bound.
 	async fn scan_within(
 		&self,
 		snapshot: &DbSnapshot,
 		range: &RowRange,
-		prefix: Bytes,
 		bounds: (Bound<Bytes>, Bound<Bytes>),
 		limit: usize,
 		allow_partial_page: bool,
@@ -1176,9 +1194,11 @@ impl ReadSession {
 		if bounds_empty(&bounds) {
 			return Ok((Vec::new(), true));
 		}
+		let range_prefix = range_prefix(&self.scope, range);
+		let prefix = range_prefix.bytes().clone();
 		let upper = bounds.1.clone();
-		let mut scan = snapshot
-			.scan_prefix_with_options(prefix.clone(), bounds, &self.options(limit))
+		let mut scan = range_prefix
+			.scan(snapshot, bounds, &self.options(limit))
 			.await?;
 		let mut rows = Vec::new();
 		let mut seen = None;
@@ -1225,9 +1245,9 @@ impl ReadSession {
 						};
 					if let Some(skip_to) = skip_to {
 						let next = prefix_end(skip_to).ok_or(Error::Corrupt)?;
-						scan = snapshot
-							.scan_prefix_with_options(
-								prefix.clone(),
+						scan = range_prefix
+							.scan(
+								snapshot,
 								(Bound::Included(next.slice(prefix.len()..)), upper.clone()),
 								&self.options(limit - rows.len()),
 							)
@@ -1245,7 +1265,25 @@ impl ReadSession {
 			if scope != self.scope {
 				return Err(Error::Corrupt);
 			}
-			if !range.contains(&key) || seq > self.newest() || seen.as_ref() == Some(&key) {
+			if !range.contains(&key) || seq > self.newest() {
+				continue;
+			}
+			if seen.as_ref() == Some(&key) {
+				// The row's visible version is decided, so everything left under its prefix is
+				// older history. The step that reached this version is cheaper than a seek for
+				// a row with one version; past it, one seek replaces a read of every version
+				// compaction has not reclaimed yet.
+				crate::metrics::FS_SCAN_STALE_VERSIONS_SKIPPED
+					.with_label_values(&[row_kind(&key)])
+					.inc();
+				let next_row =
+					prefix_end(&keys::row_prefix(&self.scope, &key)).ok_or(Error::Corrupt)?;
+				if !below_upper(&prefix, &upper, &next_row) {
+					// Only that history is left inside the bounds.
+					ended = true;
+					break;
+				}
+				scan.seek(&next_row).await?;
 				continue;
 			}
 			let (claim_log, value) = keys::decode_stamped_row(&key, found.value.clone())?;
@@ -1292,13 +1330,12 @@ impl ReadSession {
 		indices: &[u64],
 	) -> Result<Vec<Option<(u64, Option<Row>)>>> {
 		let snapshot = self.snapshot()?;
-		let prefix = keys::DataPrefix::new(
+		let run_prefix = AnyFilteredPrefix::new(&keys::DataPrefix::new(
 			self.scope.hash,
 			self.scope.name.clone(),
 			self.scope.incarnation,
 			ino,
-		)
-		.pack();
+		));
 		let address = |index, seq| {
 			keys::ChunkKey::new(
 				self.scope.hash,
@@ -1324,17 +1361,18 @@ impl ReadSession {
 			rest = remaining;
 			let lower = address(first, self.newest());
 			let upper = address(run[count - 1].0, 0);
-			// A single chunk scans under its own row prefix, which the SST filters hash,
-			// so the scan skips every SST that holds no version of it. A run spans
-			// several rows and scans under the inode's data prefix, which only the optional
-			// data prefix filter hashes; without it the run reads every SST whose key range
-			// covers it.
-			let single = keys::row_prefix(&self.scope, &RowKey::Chunk(ino, first));
-			let scan_prefix = if count == 1 && lower.starts_with(&single) {
-				single
+			// A single chunk scans under its own row prefix, which the row filter hashes, so
+			// the scan skips every SST that holds no version of it. A run spans several rows
+			// and scans under the inode's data prefix, which the range filter hashes, so it
+			// skips every SST that holds no chunk of the inode. An SST written before the
+			// range filter has none and is read whenever its key range covers the run.
+			let single = RowVersionsPrefix::new(&self.scope, &RowKey::Chunk(ino, first));
+			let scan_prefix = if count == 1 && lower.starts_with(&single.packed()) {
+				AnyFilteredPrefix::new(&single)
 			} else {
-				prefix.clone()
+				run_prefix.clone()
 			};
+			let scan_prefix_len = scan_prefix.bytes().len();
 			// Include encoding overhead and retain fetched blocks, with a hard
 			// read-ahead cap even when the session permits a larger response.
 			let options = self
@@ -1356,13 +1394,13 @@ impl ReadSession {
 			} else {
 				options
 			};
-			let mut scan = snapshot
-				.scan_prefix_with_options(
-					scan_prefix.clone(),
-					lower.slice(scan_prefix.len()..)..=upper.slice(scan_prefix.len()..),
-					&options,
-				)
-				.await?;
+			let mut scan = scan::scan_filtered(
+				snapshot.as_ref(),
+				&scan_prefix,
+				lower.slice(scan_prefix_len..)..=upper.slice(scan_prefix_len..),
+				&options,
+			)
+			.await?;
 			let mut next = scan.next().await?;
 			for &(index, slot) in run {
 				self.check()?;
@@ -1710,16 +1748,10 @@ impl FilesystemStore {
 				0,
 				link_position.volume_seq,
 				link.checkpoint_name.clone().into(),
-			)
-			.pack();
-			if self
-				.db
-				.scan_prefix(prefix, ..)
-				.await?
-				.next()
-				.await?
-				.is_none()
-			{
+			);
+			let mut holds =
+				scan::scan_filtered(&self.db, &prefix, .., &ScanOptions::default()).await?;
+			if holds.next().await?.is_none() {
 				return Err(Error::NotFound);
 			}
 		}
@@ -2023,6 +2055,35 @@ fn prefix_end(prefix: &[u8]) -> Option<Bytes> {
 	}
 	None
 }
+
+/// Whether `key` is inside a scan of `prefix` bounded above by `upper`, a suffix of the prefix
+/// as SlateDB takes scan bounds, so the scan may seek to it. `key` must sort after a key the
+/// scan returned: a key that leaves the prefix is then past every key under it.
+fn below_upper(prefix: &[u8], upper: &Bound<Bytes>, key: &[u8]) -> bool {
+	let Some(suffix) = key.strip_prefix(prefix) else {
+		return false;
+	};
+	match upper {
+		Bound::Included(end) => suffix <= end.as_ref(),
+		Bound::Excluded(end) => suffix < end.as_ref(),
+		Bound::Unbounded => true,
+	}
+}
+
+/// The row kind of `key` as a metric label.
+fn row_kind(key: &RowKey) -> &'static str {
+	match key {
+		RowKey::Format => "format",
+		RowKey::Inode(_) => "inode",
+		RowKey::Dentry(..) => "dentry",
+		RowKey::Link(..) => "link",
+		RowKey::Xattr(..) => "xattr",
+		RowKey::Kv(..) => "kv",
+		RowKey::Orphan(_) => "orphan",
+		RowKey::Chunk(..) => "chunk",
+		RowKey::KvRangeWhiteout(..) => "kv_range_whiteout",
+	}
+}
 /// The first key past every version of the range whiteout of KV file `ino` starting at `start`,
 /// and before the whiteout of any later start.
 fn whiteout_versions_end(scope: &keys::Scope, ino: u64, start: &[u8]) -> Result<Bytes> {
@@ -2087,29 +2148,53 @@ fn present(rows: Vec<(RowKey, u16, Option<Row>)>) -> Vec<(RowKey, u16, Row)> {
 		.collect()
 }
 
-fn range_bounds(scope: &keys::Scope, range: &RowRange) -> (Bytes, Bound<Bytes>, Bound<Bytes>) {
+/// The prefix a scan of `range` in `scope` runs under. The ranges of one inode's rows of one
+/// kind, of a volume's orphans and of its KV range whiteouts are hashed by the range filter.
+/// A whole layer, a whole space and all the metadata of one inode are not.
+fn range_prefix(scope: &keys::Scope, range: &RowRange) -> ScanPrefix {
 	let (hash, name, incarnation) = (scope.hash, scope.name.clone(), scope.incarnation);
-	let prefix = match range {
-		RowRange::All => keys::IncarnationPrefix::new(hash, name, incarnation).pack(),
-		RowRange::MetadataAll => keys::MetadataSpacePrefix::new(hash, name, incarnation).pack(),
-		RowRange::ChunksAll => keys::DataSpacePrefix::new(hash, name, incarnation).pack(),
-		RowRange::Metadata(ino) => keys::MetadataPrefix::new(hash, name, incarnation, *ino).pack(),
+	match range {
+		RowRange::All => ScanPrefix::Unfiltered(
+			keys::IncarnationPrefix::new(hash, name, incarnation).pack(),
+			UnfilteredScanReason::BulkExport,
+		),
+		RowRange::MetadataAll => ScanPrefix::Unfiltered(
+			keys::MetadataSpacePrefix::new(hash, name, incarnation).pack(),
+			UnfilteredScanReason::LayerMetadata,
+		),
+		RowRange::ChunksAll => ScanPrefix::Unfiltered(
+			keys::DataSpacePrefix::new(hash, name, incarnation).pack(),
+			UnfilteredScanReason::BulkExport,
+		),
+		RowRange::Metadata(ino) => ScanPrefix::Unfiltered(
+			keys::MetadataPrefix::new(hash, name, incarnation, *ino).pack(),
+			UnfilteredScanReason::InodeRows,
+		),
 		RowRange::Chunks(ino) | RowRange::ChunkSuffix { ino, .. } => {
-			keys::DataPrefix::new(hash, name, incarnation, *ino).pack()
+			ScanPrefix::filtered(&keys::DataPrefix::new(hash, name, incarnation, *ino))
 		}
 		RowRange::Directory(ino) => {
-			keys::DirectoryRowsPrefix::new(hash, name, incarnation, *ino).pack()
+			let entries = keys::DirectoryRowsPrefix::new(hash, name, incarnation, *ino);
+			ScanPrefix::filtered(&entries)
 		}
-		RowRange::Xattrs(ino) => keys::XattrRowsPrefix::new(hash, name, incarnation, *ino).pack(),
-		RowRange::Kv { ino, .. } => keys::KvRowsPrefix::new(hash, name, incarnation, *ino).pack(),
-		RowRange::Orphans => keys::OrphanRowsPrefix::new(hash, name, incarnation, 0).pack(),
+		RowRange::Xattrs(ino) => {
+			ScanPrefix::filtered(&keys::XattrRowsPrefix::new(hash, name, incarnation, *ino))
+		}
+		RowRange::Kv { ino, .. } => {
+			ScanPrefix::filtered(&keys::KvRowsPrefix::new(hash, name, incarnation, *ino))
+		}
+		RowRange::Orphans => ScanPrefix::filtered(&VolumeOrphansPrefix::new(scope)),
 		RowRange::KvRangeWhiteouts(ino) => {
-			keys::KvRangeWhiteoutRowsPrefix::new(hash, name, incarnation, 0, *ino).pack()
+			ScanPrefix::filtered(&KvRangeWhiteoutsPrefix::new(scope, *ino))
 		}
 		RowRange::KvRangeWhiteoutsAll => {
-			keys::KvRangeWhiteoutSpacePrefix::new(hash, name, incarnation, 0).pack()
+			ScanPrefix::filtered(&VolumeKvRangeWhiteoutsPrefix::new(scope))
 		}
-	};
+	}
+}
+
+fn range_bounds(scope: &keys::Scope, range: &RowRange) -> (Bytes, Bound<Bytes>, Bound<Bytes>) {
+	let prefix = range_prefix(scope, range).bytes().clone();
 	let (lower, upper) = if let RowRange::Kv { start, end, .. } = range {
 		let mut lower = Vec::new();
 		Bytes::copy_from_slice(start).pack_into(&mut lower);

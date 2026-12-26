@@ -48,7 +48,16 @@ pub struct ColdStoreConfig {
 	/// Cadence for publishing finished compactions to the manifest. SlateDB reads object
 	/// storage on this tick only while a compaction is running.
 	pub compactor_commit_interval_ms: u64,
+	/// Compactions one database runs at once, the same on every worker however many tablets it
+	/// maintains. `compaction_budget` bounds the process.
+	///
+	/// One slot on a worker with many tablets would bound nothing, since a slot for each of 96
+	/// tablets still allows 96 compactions, and it would leave no slot for L0 to drain beside a
+	/// reclaim rewrite. Reserving a second slot for rewrites alone would leave the process just as
+	/// unbounded.
 	pub max_concurrent_compactions: usize,
+	/// All tablet configs cloned by this storage worker share these compaction permits.
+	pub compaction_budget: crate::filesystem::compaction_budget::CompactionBudget,
 	/// All tablet configs cloned by this storage worker share these probe and merge limits.
 	pub cleanup_budget: crate::filesystem::filter::CleanupBudget,
 	pub min_compaction_sources: usize,
@@ -102,6 +111,7 @@ impl Default for ColdStoreConfig {
 			compactor_commit_interval_ms:
 				rivet_config_defaults::cold_store::COMPACTOR_COMMIT_INTERVAL_MS,
 			max_concurrent_compactions: 2,
+			compaction_budget: Default::default(),
 			cleanup_budget: Default::default(),
 			max_read_sessions: depot_fs_core::wire::DEFAULT_MAX_SESSIONS,
 			read_session_idle_ms: depot_fs_core::wire::DEFAULT_READ_SESSION_IDLE_MS,
@@ -124,10 +134,6 @@ impl Default for ColdStoreConfig {
 /// Default process budget for unflushed SlateDB bytes across every maintained tablet.
 pub const DEFAULT_UNFLUSHED_BUDGET_BYTES: usize = 1024 * 1024 * 1024;
 
-/// Above this many maintained tablets each database runs one compaction at a time, so the
-/// process does not run two per tablet. SlateDB has no limiter shared across databases.
-pub const SINGLE_COMPACTION_ABOVE_TABLETS: usize = 8;
-
 impl ColdStoreConfig {
 	/// Limits for one database on a worker that maintains `maintained` tablets.
 	///
@@ -143,10 +149,26 @@ impl ColdStoreConfig {
 		let mut config = self.clone();
 		config.max_unflushed_bytes = share;
 		config.l0_sst_size_bytes = self.l0_sst_size_bytes.min(share / 2);
-		if tablets > SINGLE_COMPACTION_ABOVE_TABLETS {
-			config.max_concurrent_compactions = 1;
-		}
 		config
+	}
+
+	/// The setting that keeps every tablet of this worker from reclaiming space, if one does.
+	///
+	/// Only the compactor's options decide this, so it holds for the limits of the whole worker,
+	/// which need not be valid for one database: the L0 SST size is only fitted to the unflushed
+	/// limit once [`Self::for_maintained_tablets`] knows the share.
+	pub(crate) fn reclamation_blocked_by(&self) -> Option<&'static str> {
+		if self.cleanup_budget.reclaims(&self.compactor_options()) {
+			return None;
+		}
+		if self.cleanup_budget.is_off() {
+			return Some("storage.cold_store.reclaim_concurrency");
+		}
+		if self.max_concurrent_compactions < 2 {
+			return Some("storage.cold_store.max_concurrent_compactions");
+		}
+		// L0 cannot hold enough fresh SSTs for a native merge beside a rewrite.
+		Some("storage.cold_store.l0_max_ssts")
 	}
 
 	/// The volume log is the write-ahead log. Frozen parents retain their files
@@ -167,6 +189,30 @@ impl ColdStoreConfig {
 				&& self.max_compaction_sources >= self.min_compaction_sources,
 			"invalid cold-store limits"
 		);
+		let mut settings = Settings {
+			wal_enabled: false,
+			flush_interval: None,
+			l0_sst_size_bytes: self.l0_sst_size_bytes,
+			l0_max_ssts: self.l0_max_ssts,
+			l0_max_ssts_per_key: self.l0_max_ssts,
+			max_unflushed_bytes: self.max_unflushed_bytes,
+			min_filter_keys: self.min_filter_keys,
+			manifest_poll_interval: Duration::from_millis(self.manifest_poll_interval_ms),
+			compactor_options: if frozen {
+				None
+			} else {
+				Some(self.compactor_options())
+			},
+			compression_codec: self.compression_codec,
+			..Default::default()
+		};
+		if frozen {
+			settings.garbage_collector_options = None;
+		}
+		Ok(settings)
+	}
+
+	fn compactor_options(&self) -> CompactorOptions {
 		let mut compactor = CompactorOptions {
 			poll_interval: Duration::from_millis(self.compactor_poll_interval_ms),
 			commit_compacted_interval: Duration::from_millis(self.compactor_commit_interval_ms),
@@ -181,35 +227,16 @@ impl ColdStoreConfig {
 			"max_compaction_sources".into(),
 			self.max_compaction_sources.to_string(),
 		);
-		let cleanup_enabled =
-			!frozen && crate::filesystem::filter::supports_reclamation(&compactor);
 		if let Some(worker) = compactor.worker.as_mut() {
 			worker.compactions_poll_interval =
 				Duration::from_millis(self.compactor_poll_interval_ms);
 			worker.max_sst_size = self.compacted_sst_size_bytes;
-			if cleanup_enabled {
-				// SlateDB prefetches input before the filter acquires a merge slot.
-				worker.max_fetch_tasks = 1;
-				worker.bytes_to_fetch = 256 * 1024;
-			}
+			// SlateDB prefetches a compaction's input before it creates the filter, where the
+			// compaction waits for its permits, so that prefetch stays small.
+			worker.max_fetch_tasks = 1;
+			worker.bytes_to_fetch = 256 * 1024;
 		}
-		let mut settings = Settings {
-			wal_enabled: false,
-			flush_interval: None,
-			l0_sst_size_bytes: self.l0_sst_size_bytes,
-			l0_max_ssts: self.l0_max_ssts,
-			l0_max_ssts_per_key: self.l0_max_ssts,
-			max_unflushed_bytes: self.max_unflushed_bytes,
-			min_filter_keys: self.min_filter_keys,
-			manifest_poll_interval: Duration::from_millis(self.manifest_poll_interval_ms),
-			compactor_options: if frozen { None } else { Some(compactor) },
-			compression_codec: self.compression_codec,
-			..Default::default()
-		};
-		if frozen {
-			settings.garbage_collector_options = None;
-		}
-		Ok(settings)
+		compactor
 	}
 }
 
@@ -271,7 +298,9 @@ impl ColdStore {
 			env.clock(),
 			Some(tablet.hash_range.clone()),
 			config.cleanup_budget.clone(),
+			config.compaction_budget.for_tablet(tablet_id),
 		);
+		reclamation.jitter_first_rewrite(env.rng("depot.reclaim.first_rewrite"));
 		let session_config = crate::filesystem::session::SessionConfig {
 			scan: policy.scan.clone(),
 			max_sessions: config.max_read_sessions,
@@ -284,13 +313,14 @@ impl ColdStore {
 		};
 		let (compaction_stalls, unflushed_full) =
 			crate::metrics::CompactionStalls::for_tablet(tablet_id)
+				.with_shared_cache(factory.shared_cache())
 				.with_unflushed_limit(config.max_unflushed_bytes);
 		let compaction_stalls = std::sync::Arc::new(compaction_stalls);
 		let settings = config.settings(frozen)?;
 		let probe_enabled = settings
 			.compactor_options
 			.as_ref()
-			.is_some_and(crate::filesystem::filter::supports_reclamation);
+			.is_some_and(|options| config.cleanup_budget.reclaims(options));
 		let db = factory
 			.open_with_storage_policy(
 				TabletVolumePrefix::new(tablet_id).pack(),
@@ -342,9 +372,7 @@ impl ColdStore {
 			config.l0_max_ssts,
 			factory.shared_cache(),
 		);
-		if !frozen {
-			observer.track_compaction(&db, config.min_compaction_sources);
-		}
+		observer.track_manifest(&db, (!frozen).then_some(config.min_compaction_sources));
 		observer.observe(&db);
 		let observer = std::sync::Arc::new(parking_lot::Mutex::new(observer));
 		if probe_enabled {
