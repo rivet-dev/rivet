@@ -1,8 +1,8 @@
 import type { Context as HonoContext } from "hono";
 import invariant from "invariant";
 import { deserializeActorKey, serializeActorKey } from "@/actor/keys";
-import type { ClientConfig } from "@/client/client";
 import type { IssuedToken, IssueTokenOptions } from "@/client/auth";
+import type { ClientConfig } from "@/client/client";
 import {
 	isInvalidToken,
 	isInvalidTokenResponse,
@@ -258,11 +258,14 @@ export class RemoteEngineControlClient
 					name,
 					key: serializeActorKey(key),
 					pool: poolName ?? this.#config.poolName,
-					input: actorInput
-						? uint8ArrayToBase64(
-								encodeCborCompat(actorInput as JsonCompatValue),
-							)
-						: undefined,
+					input:
+						actorInput !== undefined
+							? uint8ArrayToBase64(
+									encodeCborCompat(
+										actorInput as JsonCompatValue,
+									),
+								)
+							: undefined,
 				}),
 			);
 
@@ -328,11 +331,12 @@ export class RemoteEngineControlClient
 				name,
 				pool: poolName ?? this.#config.poolName,
 				key: serializeActorKey(key),
-				input: input
-					? uint8ArrayToBase64(
-							encodeCborCompat(input as JsonCompatValue),
-						)
-					: undefined,
+				input:
+					input !== undefined
+						? uint8ArrayToBase64(
+								encodeCborCompat(input as JsonCompatValue),
+							)
+						: undefined,
 			}),
 		);
 
