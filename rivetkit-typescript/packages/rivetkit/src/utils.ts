@@ -365,18 +365,19 @@ export function combineUrlPath(
 ): string {
 	const baseUrl = new URL(endpoint);
 
-	// Extract path and query from the provided path
-	const pathParts = path.split("?");
-	const pathOnly = pathParts[0];
-	const existingQuery = pathParts[1] || "";
+	// Split only on the first question mark so question marks inside a query
+	// value stay part of that value.
+	const queryIndex = path.indexOf("?");
+	const pathOnly = queryIndex === -1 ? path : path.slice(0, queryIndex);
+	const existingQuery = queryIndex === -1 ? "" : path.slice(queryIndex + 1);
 
-	// Remove trailing slash from base path and ensure path starts with /
-	const basePath = baseUrl.pathname.replace(/\/$/, "");
+	// Remove the trailing slash from the base path and ensure the joined path
+	// has exactly one separator. Internal double slashes are part of the path.
+	const basePath = baseUrl.pathname.replace(/\/+$/, "");
 	const cleanPath = pathOnly.startsWith("/") ? pathOnly : `/${pathOnly}`;
-	// Combine paths and remove any double slashes
-	const fullPath = (basePath + cleanPath).replace(/\/\//g, "/");
+	const fullPath = `${basePath}${cleanPath}`;
 
-	// Build query string
+	// Keep the existing query string verbatim and append additional parameters.
 	const queryParts: string[] = [];
 	if (existingQuery) {
 		queryParts.push(existingQuery);
@@ -390,7 +391,6 @@ export function combineUrlPath(
 			}
 		}
 	}
-
 	const fullQuery = queryParts.length > 0 ? `?${queryParts.join("&")}` : "";
 	return `${baseUrl.protocol}//${baseUrl.host}${fullPath}${fullQuery}`;
 }
