@@ -3,6 +3,7 @@ use std::time::Duration;
 use crate::actor_context::{StateDeltaPayload, state_deltas_from_payload};
 use crate::async_promise::spawn_promise;
 use crate::buffer::Buffer;
+use napi::bindgen_prelude::{BigInt, FromNapiValue, Null, ToNapiValue};
 use napi::{Env, JsObject};
 use napi_derive::napi;
 use rivetkit_core::ActorStateTransaction as CoreActorStateTransaction;
@@ -62,6 +63,8 @@ impl Drop for JsNativeDatabase {
 pub struct JsBindParam {
 	pub kind: String,
 	pub int_value: Option<i64>,
+	/// Decimal string for a 64-bit integer that does not fit exactly in a JS number.
+	pub int_string_value: Option<String>,
 	pub float_value: Option<f64>,
 	pub text_value: Option<String>,
 	pub blob_value: Option<Buffer>,
@@ -72,18 +75,78 @@ pub struct ExecuteResult {
 	pub changes: i64,
 }
 
+/// A SQLite value converted for JavaScript. Integers outside the JS safe range are returned as
+/// BigInt so 64-bit values round-trip exactly, and blobs are returned as buffers.
+#[derive(Debug, Clone, PartialEq)]
+pub enum JsSqliteValue {
+	Null,
+	Integer(i64),
+	Float(f64),
+	Text(String),
+	Blob(Vec<u8>),
+}
+
+impl From<ColumnValue> for JsSqliteValue {
+	fn from(value: ColumnValue) -> Self {
+		match value {
+			ColumnValue::Null => Self::Null,
+			ColumnValue::Integer(value) => Self::Integer(value),
+			ColumnValue::Float(value) => Self::Float(value),
+			ColumnValue::Text(value) => Self::Text(value),
+			ColumnValue::Blob(value) => Self::Blob(value),
+		}
+	}
+}
+
+impl FromNapiValue for JsSqliteValue {
+	unsafe fn from_napi_value(
+		_env: napi::sys::napi_env,
+		_value: napi::sys::napi_value,
+	) -> napi::Result<Self> {
+		Err(napi::Error::from_reason(
+			"JsSqliteValue is an output-only SQLite value",
+		))
+	}
+}
+
+impl ToNapiValue for JsSqliteValue {
+	unsafe fn to_napi_value(
+		env: napi::sys::napi_env,
+		val: Self,
+	) -> napi::Result<napi::sys::napi_value> {
+		const JS_MAX_SAFE_INTEGER: i64 = 9_007_199_254_740_991;
+		match val {
+			Self::Null => unsafe { <Null as ToNapiValue>::to_napi_value(env, Null) },
+			Self::Integer(value)
+				if (-JS_MAX_SAFE_INTEGER..=JS_MAX_SAFE_INTEGER).contains(&value) =>
+			unsafe { <i64 as ToNapiValue>::to_napi_value(env, value) },
+			Self::Integer(value) => unsafe {
+				<BigInt as ToNapiValue>::to_napi_value(env, BigInt::from(value))
+			},
+			Self::Float(value) => unsafe { <f64 as ToNapiValue>::to_napi_value(env, value) },
+			Self::Text(value) => unsafe { <String as ToNapiValue>::to_napi_value(env, value) },
+			Self::Blob(value) => unsafe {
+				<Buffer as ToNapiValue>::to_napi_value(env, Buffer::from(value))
+			},
+		}
+	}
+}
+
 #[napi(object)]
 pub struct QueryResult {
 	pub columns: Vec<String>,
-	pub rows: Vec<Vec<serde_json::Value>>,
+	#[napi(ts_type = "Array<Array<number | bigint | string | Buffer | null>>")]
+	pub rows: Vec<Vec<JsSqliteValue>>,
 }
 
 #[napi(object)]
 pub struct NativeExecuteResult {
 	pub columns: Vec<String>,
-	pub rows: Vec<Vec<serde_json::Value>>,
+	#[napi(ts_type = "Array<Array<number | bigint | string | Buffer | null>>")]
+	pub rows: Vec<Vec<JsSqliteValue>>,
 	pub changes: i64,
-	pub last_insert_row_id: Option<i64>,
+	#[napi(ts_type = "number | bigint")]
+	pub last_insert_row_id: Option<JsSqliteValue>,
 }
 
 #[napi(object)]
@@ -364,7 +427,18 @@ fn js_bind_params_to_core(params: Vec<JsBindParam>) -> napi::Result<Vec<BindPara
 		.into_iter()
 		.map(|param| match param.kind.as_str() {
 			"null" => Ok(BindParam::Null),
-			"int" => Ok(BindParam::Integer(param.int_value.unwrap_or_default())),
+			"int" => match param.int_string_value {
+				Some(value) => value.parse::<i64>().map(BindParam::Integer).map_err(|_| {
+					napi_anyhow_error(
+						NapiInvalidArgument {
+							argument: "intStringValue".to_owned(),
+							reason: format!("invalid 64-bit integer: {value}"),
+						}
+						.build(),
+					)
+				}),
+				None => Ok(BindParam::Integer(param.int_value.unwrap_or_default())),
+			},
 			"float" => Ok(BindParam::Float(param.float_value.unwrap_or_default())),
 			"text" => Ok(BindParam::Text(param.text_value.unwrap_or_default())),
 			"blob" => Ok(BindParam::Blob(
@@ -402,7 +476,7 @@ fn core_query_result_to_js(result: CoreQueryResult) -> QueryResult {
 		rows: result
 			.rows
 			.into_iter()
-			.map(|row| row.into_iter().map(column_value_to_json).collect())
+			.map(|row| row.into_iter().map(JsSqliteValue::from).collect())
 			.collect(),
 	}
 }
@@ -413,21 +487,85 @@ fn core_execute_result_to_js(result: CoreExecuteResult) -> NativeExecuteResult {
 		rows: result
 			.rows
 			.into_iter()
-			.map(|row| row.into_iter().map(column_value_to_json).collect())
+			.map(|row| row.into_iter().map(JsSqliteValue::from).collect())
 			.collect(),
 		changes: result.changes,
-		last_insert_row_id: result.last_insert_row_id,
+		last_insert_row_id: result
+			.last_insert_row_id
+			.map(|value| JsSqliteValue::Integer(value)),
 	}
 }
 
-fn column_value_to_json(value: ColumnValue) -> serde_json::Value {
-	match value {
-		ColumnValue::Null => serde_json::Value::Null,
-		ColumnValue::Integer(value) => serde_json::Value::from(value),
-		ColumnValue::Float(value) => serde_json::Value::from(value),
-		ColumnValue::Text(value) => serde_json::Value::String(value),
-		ColumnValue::Blob(value) => {
-			serde_json::Value::Array(value.into_iter().map(serde_json::Value::from).collect())
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	fn int_param(fields: (Option<i64>, Option<&str>)) -> JsBindParam {
+		JsBindParam {
+			kind: "int".to_owned(),
+			int_value: fields.0,
+			int_string_value: fields.1.map(str::to_owned),
+			float_value: None,
+			text_value: None,
+			blob_value: None,
 		}
+	}
+
+	#[test]
+	fn int_string_bindings_keep_all_i64_values() {
+		let params = js_bind_params_to_core(vec![
+			int_param((None, Some("9007199254740993"))),
+			int_param((None, Some("-9223372036854775808"))),
+			int_param((None, Some("9223372036854775807"))),
+		])
+		.unwrap();
+		assert_eq!(
+			params,
+			vec![
+				BindParam::Integer(9_007_199_254_740_993),
+				BindParam::Integer(i64::MIN),
+				BindParam::Integer(i64::MAX),
+			]
+		);
+	}
+
+	#[test]
+	fn malformed_int_string_bindings_are_rejected() {
+		assert!(js_bind_params_to_core(vec![int_param((None, Some("abc")))]).is_err());
+		assert!(
+			js_bind_params_to_core(vec![int_param((None, Some("9223372036854775808")))]).is_err()
+		);
+	}
+
+	#[test]
+	fn numeric_int_bindings_still_work() {
+		let params = js_bind_params_to_core(vec![int_param((Some(42), None))]).unwrap();
+		assert_eq!(params, vec![BindParam::Integer(42)]);
+	}
+
+	#[test]
+	fn sqlite_integers_keep_their_i64_variant_for_js_conversion() {
+		assert_eq!(
+			JsSqliteValue::from(ColumnValue::Integer(9_007_199_254_740_993)),
+			JsSqliteValue::Integer(9_007_199_254_740_993)
+		);
+		assert_eq!(
+			JsSqliteValue::from(ColumnValue::Blob(vec![1, 2, 3])),
+			JsSqliteValue::Blob(vec![1, 2, 3])
+		);
+	}
+
+	#[test]
+	fn execute_results_keep_large_rowids() {
+		let result = core_execute_result_to_js(CoreExecuteResult {
+			columns: Vec::new(),
+			rows: Vec::new(),
+			changes: 1,
+			last_insert_row_id: Some(9_007_199_254_740_993),
+		});
+		assert_eq!(
+			result.last_insert_row_id,
+			Some(JsSqliteValue::Integer(9_007_199_254_740_993))
+		);
 	}
 }

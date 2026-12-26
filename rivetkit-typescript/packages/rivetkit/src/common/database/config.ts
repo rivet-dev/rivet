@@ -20,7 +20,7 @@ export interface SqliteQueryResult {
 
 export interface SqliteExecuteResult extends SqliteQueryResult {
 	changes: number;
-	lastInsertRowId?: number | null;
+	lastInsertRowId?: number | bigint | null;
 }
 
 export interface SqliteBatchStatement {
