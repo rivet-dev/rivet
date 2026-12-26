@@ -133,7 +133,9 @@ function toNapiSqlBindParam(
 		case "null":
 			return { kind: "null" };
 		case "int":
-			return { kind: "int", intValue: param.intValue };
+			return param.intStringValue !== undefined
+				? { kind: "int", intStringValue: param.intStringValue }
+				: { kind: "int", intValue: param.intValue };
 		case "float":
 			return { kind: "float", floatValue: param.floatValue };
 		case "text":

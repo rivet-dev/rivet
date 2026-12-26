@@ -217,6 +217,7 @@ export interface RuntimeKvEntry {
 
 type RuntimeSqlBindNoValues = {
 	intValue?: never;
+	intStringValue?: never;
 	floatValue?: never;
 	textValue?: never;
 	blobValue?: never;
@@ -227,6 +228,15 @@ export type RuntimeSqlBindParam =
 	| {
 			kind: "int";
 			intValue: number;
+			intStringValue?: never;
+			floatValue?: never;
+			textValue?: never;
+			blobValue?: never;
+	  }
+	| {
+			kind: "int";
+			intValue?: never;
+			intStringValue: string;
 			floatValue?: never;
 			textValue?: never;
 			blobValue?: never;
@@ -234,6 +244,7 @@ export type RuntimeSqlBindParam =
 	| {
 			kind: "float";
 			intValue?: never;
+			intStringValue?: never;
 			floatValue: number;
 			textValue?: never;
 			blobValue?: never;
@@ -241,6 +252,7 @@ export type RuntimeSqlBindParam =
 	| {
 			kind: "text";
 			intValue?: never;
+			intStringValue?: never;
 			floatValue?: never;
 			textValue: string;
 			blobValue?: never;
@@ -264,7 +276,7 @@ export type RuntimeSqlExecResult = RuntimeSqlQueryResult;
 
 export interface RuntimeSqlExecuteResult extends RuntimeSqlQueryResult {
 	changes: number;
-	lastInsertRowId?: number | null;
+	lastInsertRowId?: number | bigint | null;
 }
 
 export interface RuntimeSqlBatchStatement {
@@ -275,7 +287,7 @@ export interface RuntimeSqlBatchStatement {
 export function normalizeRuntimeSqlExecuteResult(
 	result: RuntimeSqlQueryResult & {
 		changes: number;
-		lastInsertRowId?: number | null;
+		lastInsertRowId?: number | bigint | null;
 	},
 ): RuntimeSqlExecuteResult {
 	return result;
