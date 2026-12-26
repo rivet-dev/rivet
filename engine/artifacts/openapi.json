@@ -3337,6 +3337,13 @@
             "type": "string",
             "description": "Name of the node pool the actor runs in."
           },
+          "node_key": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Key of the node hosting the running actor, matching the pool's node listing. Otherwise `null`. Older servers may omit this field."
+          },
           "create_ts": {
             "type": "integer",
             "format": "int64",

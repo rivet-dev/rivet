@@ -9,6 +9,7 @@ export const Actor: core.serialization.ObjectSchema<serializers.Actor.Raw, Rivet
     key: core.serialization.string(),
     namespace: core.serialization.string(),
     pool: core.serialization.string(),
+    nodeKey: core.serialization.property("node_key", core.serialization.string().nullable().optional()),
     createTs: core.serialization.property("create_ts", core.serialization.number()),
     startTs: core.serialization.property("start_ts", core.serialization.number() .nullable()),
     pendingAllocationTs: core.serialization.property("pending_allocation_ts", core.serialization.number() .nullable()),
@@ -28,6 +29,7 @@ export declare namespace Actor {
         key: string;
         namespace: string;
         pool: string;
+        node_key?: string | null;
         create_ts: number;
         start_ts: number | null;
         pending_allocation_ts: number | null;
