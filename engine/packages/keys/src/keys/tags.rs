@@ -205,6 +205,7 @@ pub mod partition {
 		(125, POOL_VERSION, "pool-version"),
 		(126, LOST_ACTOR_INDEX, "lost-actor-index"),
 		(127, LOST_ACTOR, "lost-actor"),
+		(128, MACHINE_LEGACY_TIMERS_DRAINED, "machine-legacy-timers-drained"),
 	}
 }
 

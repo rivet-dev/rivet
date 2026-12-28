@@ -1183,16 +1183,38 @@ impl ReadSession {
 		allow_partial_page: bool,
 		include_whiteouts: bool,
 	) -> Result<(Vec<(RowKey, u16, Option<Row>)>, bool)> {
+		let (rows, ended, _, _) = self
+			.scan_within_observed(
+				snapshot,
+				range,
+				bounds,
+				limit,
+				allow_partial_page,
+				include_whiteouts,
+			)
+			.await?;
+		Ok((rows, ended))
+	}
+
+	async fn scan_within_observed(
+		&self,
+		snapshot: &DbSnapshot,
+		range: &RowRange,
+		bounds: (Bound<Bytes>, Bound<Bytes>),
+		limit: usize,
+		allow_partial_page: bool,
+		include_whiteouts: bool,
+	) -> Result<(Vec<(RowKey, u16, Option<Row>)>, bool, u64, u64)> {
 		if limit > self.config.max_rows {
 			return Err(Error::TooLarge);
 		}
 		if limit == 0 {
-			return Ok((Vec::new(), false));
+			return Ok((Vec::new(), false, 0, 0));
 		}
 		// SlateDB refuses an empty range by panicking, and a range whose end is its start, or a
 		// cursor at a range's last key, describes one.
 		if bounds_empty(&bounds) {
-			return Ok((Vec::new(), true));
+			return Ok((Vec::new(), true, 0, 0));
 		}
 		let range_prefix = range_prefix(&self.scope, range);
 		let prefix = range_prefix.bytes().clone();
@@ -1204,6 +1226,14 @@ impl ReadSession {
 		let mut seen = None;
 		let mut bytes = 0usize;
 		let mut ended = false;
+		let mut skip_guard = ScanSkipGuard {
+			range_kind: range_kind(range),
+			volume_hash: self.scope.hash,
+			incarnation: self.scope.incarnation,
+			tombstones_skipped: 0,
+			stale_versions_skipped: 0,
+			rows_returned: 0,
+		};
 		while rows.len() < limit {
 			let Some(found) = scan.next().await? else {
 				ended = true;
@@ -1268,14 +1298,19 @@ impl ReadSession {
 			if !range.contains(&key) || seq > self.newest() {
 				continue;
 			}
-			if seen.as_ref() == Some(&key) {
+			if let Some((seen_key, skipped_tombstone)) = &seen
+				&& seen_key == &key
+			{
 				// The row's visible version is decided, so everything left under its prefix is
 				// older history. The step that reached this version is cheaper than a seek for
 				// a row with one version; past it, one seek replaces a read of every version
 				// compaction has not reclaimed yet.
-				crate::metrics::FS_SCAN_STALE_VERSIONS_SKIPPED
-					.with_label_values(&[row_kind(&key)])
-					.inc();
+				if !skipped_tombstone {
+					crate::metrics::FS_SCAN_STALE_VERSIONS_SKIPPED
+						.with_label_values(&[row_kind(&key)])
+						.inc();
+					skip_guard.stale_versions_skipped += 1;
+				}
 				let next_row =
 					prefix_end(&keys::row_prefix(&self.scope, &key)).ok_or(Error::Corrupt)?;
 				if !below_upper(&prefix, &upper, &next_row) {
@@ -1291,8 +1326,15 @@ impl ReadSession {
 			if !self.sees(claim_log, seq) {
 				continue;
 			}
-			seen = Some(key.clone());
-			if value.is_none() && !include_whiteouts {
+			let skipped_tombstone = value.is_none() && !include_whiteouts;
+			seen = Some((key.clone(), skipped_tombstone));
+			if skipped_tombstone {
+				// Count the deleted row once. The next step can stay sequential if there is
+				// no older version of this row to seek past.
+				crate::metrics::FS_SCAN_TOMBSTONES_SKIPPED
+					.with_label_values(&[row_kind(&key)])
+					.inc();
+				skip_guard.tombstones_skipped += 1;
 				continue;
 			}
 			let next_bytes = bytes
@@ -1307,9 +1349,12 @@ impl ReadSession {
 			};
 			bytes = next_bytes;
 			rows.push((key, claim_log, value));
+			skip_guard.rows_returned = rows.len();
 		}
 		self.check()?;
-		Ok((rows, ended))
+		let tombstones_skipped = skip_guard.tombstones_skipped;
+		let stale_versions_skipped = skip_guard.stale_versions_skipped;
+		Ok((rows, ended, tombstones_skipped, stale_versions_skipped))
 	}
 	pub(super) fn check_chunk_count(&self, count: usize) -> Result<()> {
 		self.check()?;
@@ -2070,6 +2115,30 @@ fn below_upper(prefix: &[u8], upper: &Bound<Bytes>, key: &[u8]) -> bool {
 	}
 }
 
+/// Emits a rate-limited expensive-scan warning when dropped, so scans that fail or cancel mid-way
+/// after walking thousands of tombstones still surface in logs.
+struct ScanSkipGuard {
+	range_kind: &'static str,
+	volume_hash: [u8; 16],
+	incarnation: Uuid,
+	tombstones_skipped: u64,
+	stale_versions_skipped: u64,
+	rows_returned: usize,
+}
+
+impl Drop for ScanSkipGuard {
+	fn drop(&mut self) {
+		crate::metrics::maybe_warn_expensive_scan(
+			self.range_kind,
+			&self.volume_hash,
+			self.incarnation,
+			self.tombstones_skipped,
+			self.stale_versions_skipped,
+			self.rows_returned,
+		);
+	}
+}
+
 /// The row kind of `key` as a metric label.
 fn row_kind(key: &RowKey) -> &'static str {
 	match key {
@@ -2082,6 +2151,24 @@ fn row_kind(key: &RowKey) -> &'static str {
 		RowKey::Orphan(_) => "orphan",
 		RowKey::Chunk(..) => "chunk",
 		RowKey::KvRangeWhiteout(..) => "kv_range_whiteout",
+	}
+}
+
+/// The range kind of `range` as a warning log label.
+fn range_kind(range: &RowRange) -> &'static str {
+	match range {
+		RowRange::All => "all",
+		RowRange::MetadataAll => "metadata_all",
+		RowRange::ChunksAll => "chunks_all",
+		RowRange::Metadata(_) => "metadata",
+		RowRange::Chunks(_) => "chunks",
+		RowRange::ChunkSuffix { .. } => "chunk_suffix",
+		RowRange::Directory(_) => "dentry",
+		RowRange::Xattrs(_) => "xattr",
+		RowRange::Kv { .. } => "kv",
+		RowRange::Orphans => "orphan",
+		RowRange::KvRangeWhiteouts(_) => "kv_range_whiteout",
+		RowRange::KvRangeWhiteoutsAll => "kv_range_whiteout_all",
 	}
 }
 /// The first key past every version of the range whiteout of KV file `ino` starting at `start`,

@@ -1,8 +1,9 @@
 use crate::{
 	DurableStateMachine, Effects, Executor, RuntimeEvent,
 	keys::kv::{
-		LegacyMachineTimerByIdKey, LegacyMachineTimerKey, LegacyMachineTimerPrefix, MachineDataKey,
-		MachineStateKey, MachineTimerByIdKey, MachineTimerKey, MachineTimerPrefix,
+		LegacyMachineTimerByIdKey, LegacyMachineTimerKey, LegacyMachineTimerPrefix,
+		LegacyMachineTimersDrainedKey, MachineDataKey, MachineStateKey, MachineTimerByIdKey,
+		MachineTimerDeadlinePrefix, MachineTimerKey, MachineTimerPrefix,
 	},
 };
 use anyhow::{Context, Result, bail};
@@ -112,26 +113,78 @@ impl<M: DurableStateMachine> Runner<M> {
 		let (mut machine, legacy_timers, due_timers) = {
 			let mut snapshot = db.snapshot().await?;
 			let machine = Machine::<M>::read(&mut snapshot, method).await?;
-			let legacy_timers = read_legacy_timers::<M>(&mut snapshot).await?;
+			// A delivery for a revision the machine no longer has armed raced a transition that
+			// re-armed or cleared the alarm in the same commit as the Depot alarm row, so the
+			// current revision, if any, has its own delivery. Acknowledge it before scanning
+			// timer rows so stale deliveries do no range scan work.
+			if let BackendEvent::Alarm(revision) = &event
+				&& !machine
+					.data
+					.alarm
+					.as_ref()
+					.is_some_and(|alarm| alarm.arm_id == revision.arm_id)
+			{
+				tracing::debug!(
+					machine = M::DEBUG_NAME,
+					"durable alarm delivery is for a revision that is no longer armed; acknowledged as stale"
+				);
+				crate::metrics::STALE_ALARM_DELIVERIES_TOTAL
+					.with_label_values(&[M::DEBUG_NAME])
+					.inc();
+				drop(snapshot);
+				drop(guard);
+				return Ok(Attempt::Committed(machine.state));
+			}
+
+			let legacy_timers = if machine.stored_state.is_some() && !machine.legacy_timers_drained
+			{
+				read_legacy_timers::<M>(&mut snapshot).await?
+			} else {
+				Vec::new()
+			};
 			let due_timers = match &event {
 				BackendEvent::Event(_) => Vec::new(),
 				BackendEvent::Alarm(_) => {
 					let now = ctx.env().clock().observe()?;
 					let max_events = ctx.config().depot().durable_max_events_per_commit() as usize;
-					let range = MachineTimerPrefix::new().range();
-					let entries = snapshot
-						.scan(scan_bounds(&range), Some(max_events), false)
-						.await?;
+					let armed_head = machine
+						.data
+						.alarm
+						.as_ref()
+						.map(|alarm| alarm.deadline_unix_ms);
 					let mut due = Vec::new();
-					for (key, payload) in entries {
-						let key = MachineTimerKey::unpack(&key)?;
-						if key.deadline_unix_ms.0 > now.unix_ms {
-							break;
+					// Every armed `MachineTimerKey` sorts at or after `armed_head`, so bounding
+					// the scan to `[armed_head, now]` skips historical fired-timer tombstones
+					// below `armed_head` and future timers above `now`.
+					if let Some(armed_head) = armed_head
+						&& armed_head <= now.unix_ms
+					{
+						let lower = MachineTimerDeadlinePrefix::new(OrderedI64(armed_head))
+							.range()
+							.start;
+						let upper = MachineTimerDeadlinePrefix::new(OrderedI64(now.unix_ms))
+							.range()
+							.end;
+						let entries = snapshot
+							.scan(
+								(
+									Bound::Included(lower.as_slice()),
+									Bound::Excluded(upper.as_slice()),
+								),
+								Some(max_events),
+								false,
+							)
+							.await?;
+						for (key, payload) in entries {
+							let key = MachineTimerKey::unpack(&key)?;
+							if key.deadline_unix_ms.0 > now.unix_ms {
+								break;
+							}
+							due.push(DueTimer {
+								key,
+								payload: Bytes::from(payload),
+							});
 						}
-						due.push(DueTimer {
-							key,
-							payload: Bytes::from(payload),
-						});
 					}
 
 					// Due legacy timers fire with the rest, in deadline order. They move to the
@@ -148,27 +201,6 @@ impl<M: DurableStateMachine> Runner<M> {
 			};
 			(machine, legacy_timers, due_timers)
 		};
-		// A delivery for a revision the machine no longer has armed raced a transition that
-		// re-armed or cleared the alarm in the same commit as the Depot alarm row, so the current
-		// revision, if any, has its own delivery. The stale one is acknowledged as done without
-		// firing anything; refusing it would only log an internal error and retry it.
-		if let BackendEvent::Alarm(revision) = &event
-			&& !machine
-				.data
-				.alarm
-				.as_ref()
-				.is_some_and(|alarm| alarm.arm_id == revision.arm_id)
-		{
-			tracing::debug!(
-				machine = M::DEBUG_NAME,
-				"durable alarm delivery is for a revision that is no longer armed; acknowledged as stale"
-			);
-			crate::metrics::STALE_ALARM_DELIVERIES_TOTAL
-				.with_label_values(&[M::DEBUG_NAME])
-				.inc();
-			drop(guard);
-			return Ok(Attempt::Committed(machine.state));
-		}
 
 		let armed_head = machine
 			.data
@@ -590,6 +622,10 @@ struct TimerWrites {
 	durable_armed_head: Option<i64>,
 	/// The earliest deadline this transaction armed.
 	new_armed_head: Option<i64>,
+	/// The earliest deadline written into `MachineTimerPrefix` by this transaction (via `arm` or
+	/// `move_legacy`). Together with `durable_armed_head`, this lower-bounds `head` so it skips
+	/// historical fired/cancelled timer tombstones below every live row.
+	min_written_deadline: Option<i64>,
 	head_removed: bool,
 }
 
@@ -598,6 +634,7 @@ impl TimerWrites {
 		Self {
 			durable_armed_head,
 			new_armed_head: None,
+			min_written_deadline: None,
 			head_removed: false,
 		}
 	}
@@ -655,6 +692,11 @@ impl TimerWrites {
 			&entry.serialize(wire::TimerEntry { deadline_unix_ms })?,
 		)?;
 
+		self.min_written_deadline = Some(
+			self.min_written_deadline
+				.map_or(deadline_unix_ms, |earliest| earliest.min(deadline_unix_ms)),
+		);
+
 		Ok(())
 	}
 
@@ -689,8 +731,26 @@ impl TimerWrites {
 
 	async fn head(&self, tx: &mut Transaction) -> Result<Option<i64>> {
 		if self.head_removed {
+			let Some(scan_floor) = (match (self.durable_armed_head, self.min_written_deadline) {
+				(Some(durable), Some(written)) => Some(durable.min(written)),
+				(durable, written) => durable.or(written),
+			}) else {
+				return Ok(None);
+			};
+			let lower = MachineTimerDeadlinePrefix::new(OrderedI64(scan_floor))
+				.range()
+				.start;
 			let range = MachineTimerPrefix::new().range();
-			let first = tx.scan(scan_bounds(&range), Some(1), false).await?;
+			let first = tx
+				.scan(
+					(
+						Bound::Included(lower.as_slice()),
+						Bound::Excluded(range.end.as_slice()),
+					),
+					Some(1),
+					false,
+				)
+				.await?;
 			return first
 				.into_iter()
 				.next()
@@ -750,6 +810,8 @@ struct Machine<M: DurableStateMachine> {
 	read_version: u64,
 	data: wire::Data,
 	data_changed: bool,
+	/// Whether `LegacyMachineTimersDrainedKey` was already persisted on disk when read.
+	legacy_timers_drained: bool,
 }
 
 impl<M: DurableStateMachine> Machine<M> {
@@ -765,6 +827,10 @@ impl<M: DurableStateMachine> Machine<M> {
 		let data = tx.get(&data_key_packed).await?;
 
 		let machine = if let Some(state) = state {
+			let legacy_timers_drained = tx
+				.get(&LegacyMachineTimersDrainedKey::new().pack())
+				.await?
+				.is_some();
 			Some(Machine {
 				state: M::deserialize_state(&state)?,
 				stored_state: Some(state.to_vec()),
@@ -777,6 +843,7 @@ impl<M: DurableStateMachine> Machine<M> {
 						alarm: None,
 					}),
 				data_changed: false,
+				legacy_timers_drained,
 			})
 		} else {
 			None
@@ -794,6 +861,7 @@ impl<M: DurableStateMachine> Machine<M> {
 					alarm: None,
 				},
 				data_changed: false,
+				legacy_timers_drained: false,
 			}),
 		}
 	}
@@ -823,6 +891,11 @@ impl<M: DurableStateMachine> Machine<M> {
 			let data_key = MachineDataKey::new();
 			let data_key_packed = data_key.pack();
 			tx.put(&data_key_packed, &data_key.serialize(self.data.clone())?)?;
+		}
+
+		if !self.legacy_timers_drained {
+			let drained_key = LegacyMachineTimersDrainedKey::new();
+			tx.put(&drained_key.pack(), &drained_key.serialize(())?)?;
 		}
 
 		Ok(())

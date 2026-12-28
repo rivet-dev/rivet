@@ -1151,23 +1151,30 @@ async fn pool_handler(
 		}
 		wire::PoolOperation::PoolRead => {}
 		wire::PoolOperation::PoolDelete => {
-			// Newest lease first: one row proves whether any connected node remains.
+			// Seek directly to the first live lease timestamp (`> oldest`) so expired heartbeat
+			// tombstones below the eligibility cutoff are skipped without a full forward scan.
 			let range = PoolHeartbeatPrefix::new(name.clone()).range();
-			let newest = txn
-				.scan(
-					(
-						Bound::Included(range.start.as_slice()),
-						Bound::Excluded(range.end.as_slice()),
-					),
-					Some(1),
-					true,
-				)
-				.await?;
-			let connected = newest
-				.first()
-				.map(|(raw, _)| PoolHeartbeatKey::unpack(raw))
-				.transpose()?
-				.is_some_and(|lease| lease.heartbeat_unix_ms > oldest);
+			let connected = match oldest.checked_add(1) {
+				Some(min_live) => {
+					let start =
+						PoolHeartbeatKey::new(name.clone(), min_live, uuid::Uuid::nil()).pack();
+					let live = txn
+						.scan(
+							(
+								Bound::Included(start.as_ref()),
+								Bound::Excluded(range.end.as_slice()),
+							),
+							Some(1),
+							false,
+						)
+						.await?;
+					live.first()
+						.map(|(raw, _)| PoolHeartbeatKey::unpack(raw))
+						.transpose()?
+						.is_some_and(|lease| lease.heartbeat_unix_ms > oldest)
+				}
+				None => false,
+			};
 			if connected {
 				status = wire::PoolStatus::Connected;
 			} else {

@@ -510,6 +510,13 @@ async fn legacy_alarm_read_handler(
 /// Legacy: the alarm armed in a timer row from before timers had stable ids, which stays there
 /// until the actor's next commit moves it. An actor holds a few timers at most.
 async fn legacy_row_alarm_unix_ms(snapshot: &mut Transaction) -> Result<Option<i64>> {
+	if snapshot
+		.get(&rivet_state_machine_durable::keys::kv::LegacyMachineTimersDrainedKey::new().pack())
+		.await?
+		.is_some()
+	{
+		return Ok(None);
+	}
 	let range = rivet_state_machine_durable::keys::kv::LegacyMachineTimerPrefix::new().range();
 	let rows = snapshot
 		.scan(

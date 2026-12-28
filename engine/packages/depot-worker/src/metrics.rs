@@ -948,6 +948,100 @@ impl MetaCacheWarning {
 
 static META_CACHE_MONITOR: MetaCacheMonitor = MetaCacheMonitor::new();
 
+/// Minimum combined tombstones and stale row versions skipped inside one `ReadSession::scan_within`
+/// before logging a rate-limited warning. Normal bounded scans skip zero or a handful of rows.
+pub(crate) const FS_SCAN_EXPENSIVE_SKIP_THRESHOLD: u64 = 1_000;
+
+/// What a rate-limited expensive-scan warning reports, including counts suppressed since the
+/// previous warning.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ExpensiveScanReport {
+	suppressed_scans: u64,
+	suppressed_skips: u64,
+}
+
+/// Rate-limits warnings for read session scans that skip excessive tombstones or stale versions,
+/// keeping a lock-free fast path while still reporting how many expensive scans were suppressed.
+struct ExpensiveScanMonitor {
+	next_warn_ms: AtomicU64,
+	suppressed_scans: AtomicU64,
+	suppressed_skips: AtomicU64,
+}
+
+impl ExpensiveScanMonitor {
+	const fn new() -> Self {
+		Self {
+			next_warn_ms: AtomicU64::new(0),
+			suppressed_scans: AtomicU64::new(0),
+			suppressed_skips: AtomicU64::new(0),
+		}
+	}
+
+	/// Observes one scan that skipped `total_skips` tombstones and stale versions at `now_ms`.
+	/// Returns `Some(report)` when a warning should be emitted, or `None` when below threshold
+	/// or rate-limited (accumulating into the next warning's suppressed counters).
+	fn observe(&self, now_ms: u64, total_skips: u64) -> Option<ExpensiveScanReport> {
+		if total_skips < FS_SCAN_EXPENSIVE_SKIP_THRESHOLD {
+			return None;
+		}
+		let next_warn_ms = self.next_warn_ms.load(Ordering::Relaxed);
+		if now_ms < next_warn_ms {
+			self.suppressed_scans.fetch_add(1, Ordering::Relaxed);
+			self.suppressed_skips
+				.fetch_add(total_skips, Ordering::Relaxed);
+			return None;
+		}
+		let following = now_ms.saturating_add(rivet_metrics::NEAR_CAPACITY_WARNING_INTERVAL_MS);
+		if self
+			.next_warn_ms
+			.compare_exchange(
+				next_warn_ms,
+				following,
+				Ordering::Relaxed,
+				Ordering::Relaxed,
+			)
+			.is_err()
+		{
+			self.suppressed_scans.fetch_add(1, Ordering::Relaxed);
+			self.suppressed_skips
+				.fetch_add(total_skips, Ordering::Relaxed);
+			return None;
+		}
+		Some(ExpensiveScanReport {
+			suppressed_scans: self.suppressed_scans.swap(0, Ordering::Relaxed),
+			suppressed_skips: self.suppressed_skips.swap(0, Ordering::Relaxed),
+		})
+	}
+}
+
+static EXPENSIVE_SCAN_MONITOR: ExpensiveScanMonitor = ExpensiveScanMonitor::new();
+
+/// Logs a rate-limited warning when a filesystem read scan skips at least
+/// [`FS_SCAN_EXPENSIVE_SKIP_THRESHOLD`] tombstones and stale versions.
+pub(crate) fn maybe_warn_expensive_scan(
+	range_kind: &'static str,
+	volume_hash: &[u8; 16],
+	incarnation: uuid::Uuid,
+	tombstones_skipped: u64,
+	stale_versions_skipped: u64,
+	rows_returned: usize,
+) {
+	let total_skips = tombstones_skipped.saturating_add(stale_versions_skipped);
+	if let Some(report) = EXPENSIVE_SCAN_MONITOR.observe(telemetry_now_ms(), total_skips) {
+		tracing::warn!(
+			range_kind,
+			volume_hash = %uuid::Uuid::from_bytes(*volume_hash).simple(),
+			%incarnation,
+			tombstones_skipped,
+			stale_versions_skipped,
+			rows_returned,
+			suppressed_scans = report.suppressed_scans,
+			suppressed_skips = report.suppressed_skips,
+			"filesystem read scan skipped excessive tombstones or stale versions; check for unbounded scans over create-and-delete KV prefixes or unreclaimed history"
+		);
+	}
+}
+
 /// Warns while the metadata cache is nearly full and index and filter lookups miss.
 fn warn_meta_cache_thrashing(
 	usage: impl FnOnce() -> rivet_env::capabilities::slatedb::SlateDbCacheUsage,
@@ -2983,6 +3077,7 @@ lazy_static::lazy_static! {
 	pub(crate) static ref COLD_STORE_UNFILTERED_SCANS: IntCounterVec = register_int_counter_vec_with_registry!(Opts::new("depot_cold_store_unfiltered_scans_total", "Cold-store scans started under a prefix or range no SST filter hashes, by reason: repair, compaction, startup_catalog, pending_work, bulk_export, layer_metadata, split_import, inode_rows, checkpoint_list or sweep. Each reads every SST whose key range covers it, so its cost grows with the tablet's sorted runs. A scan that starts again to grow its read-ahead counts again."), &["reason"], *rivet_metrics::REGISTRY).unwrap();
 	pub(crate) static ref COMPACTION_UNLOADED_VERSIONS: IntCounter = register_int_counter_with_registry!(Opts::new("depot_cold_store_compaction_unloaded_versions_total", "Older versions of a row that a compaction kept because this process had not loaded the volume's retention, so it could not tell whether a reader still needs them. A volume loads when it is next written or read, and a later compaction then drops them."), *rivet_metrics::REGISTRY).unwrap();
 	pub(crate) static ref FS_SCAN_STALE_VERSIONS_SKIPPED: IntCounterVec = register_int_counter_vec_with_registry!(Opts::new("depot_fs_scan_stale_versions_skipped_total", "Rows whose remaining older versions a read session scan skipped instead of reading them, by row kind. A sustained rate means compaction is not reclaiming overwritten versions."), &["kind"], *rivet_metrics::REGISTRY).unwrap();
+	pub(crate) static ref FS_SCAN_TOMBSTONES_SKIPPED: IntCounterVec = register_int_counter_vec_with_registry!(Opts::new("depot_fs_scan_tombstones_skipped_total", "Deleted rows (tombstones) a read session scan skipped instead of returning them, by row kind. A sustained rate means scans are walking deleted history compaction has not reclaimed."), &["kind"], *rivet_metrics::REGISTRY).unwrap();
 	pub(crate) static ref FS_BULK_BUDGET_WAITS: IntCounter = register_int_counter_with_registry!(Opts::new("depot_tablet_filesystem_bulk_budget_waits_total", "Bulk chunk runs that waited for the process's bulk read budget (depot.bulk_read_bytes_per_sec)."), *rivet_metrics::REGISTRY).unwrap();
 	pub(crate) static ref FS_BULK_BUDGET_WAIT_SECONDS: Histogram = register_histogram_with_registry!("depot_tablet_filesystem_bulk_budget_wait_seconds", "Time a bulk chunk run waited for the process's bulk read budget.", rivet_metrics::BUCKETS.to_vec(), *rivet_metrics::REGISTRY).unwrap();
 	pub(crate) static ref FS_BULK_BUDGET_BYTES_PER_SEC: IntGauge = register_int_gauge_with_registry!(Opts::new("depot_tablet_filesystem_bulk_budget_bytes_per_second", "Configured bulk read budget of this process in bytes per second; 0 when off."), *rivet_metrics::REGISTRY).unwrap();
