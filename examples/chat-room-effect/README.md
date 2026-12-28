@@ -4,18 +4,23 @@ Example project demonstrating a real-time chat room built with the [Effect](http
 
 ## Getting Started
 
+Use pnpm for workspace dependencies and Rust to build the native bindings and matching Rivet Engine.
+
 ```sh
 git clone https://github.com/rivet-dev/rivet.git
-cd rivet/examples/chat-room-effect
-npm install
-npm run dev
+cd rivet
+pnpm install
+pnpm build --filter='example-chat-room-effect^...'
+cargo build -p rivet-engine
+cd examples/chat-room-effect
+pnpm run dev
 ```
 
 In a separate terminal, run a client against the server:
 
 ```sh
-npm run client      # Effect client
-npm run client:raw  # plain RivetKit client
+pnpm run client      # Effect client
+pnpm run client:raw  # plain RivetKit client
 ```
 
 ## Features

@@ -4,11 +4,17 @@ Unified kitchen-sink showcasing Rivet Actor features with a single registry, gro
 
 ## Getting Started
 
+Use pnpm for workspace dependencies and Rust to build the native bindings and matching Rivet Engine.
+
 ```sh
 git clone https://github.com/rivet-dev/rivet.git
-cd rivet/examples/kitchen-sink
-npm install
-npm run dev
+cd rivet
+pnpm install
+pnpm build --filter='kitchen-sink^...'
+cargo build -p rivet-engine
+export RIVET_ENGINE_BINARY="$PWD/target/debug/rivet-engine"
+cd examples/kitchen-sink
+pnpm run dev
 ```
 
 

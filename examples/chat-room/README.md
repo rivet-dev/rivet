@@ -4,11 +4,17 @@ Example project demonstrating real-time messaging and actor state management.
 
 ## Getting Started
 
+Use pnpm for workspace dependencies and Rust to build the native bindings and matching Rivet Engine.
+
 ```sh
 git clone https://github.com/rivet-dev/rivet.git
-cd rivet/examples/chat-room
-npm install
-npm run dev
+cd rivet
+pnpm install
+pnpm build --filter='chat-room^...'
+cargo build -p rivet-engine
+export RIVET_ENGINE_BINARY="$PWD/target/debug/rivet-engine"
+cd examples/chat-room
+pnpm run dev
 ```
 
 

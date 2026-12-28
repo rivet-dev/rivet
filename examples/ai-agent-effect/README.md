@@ -14,17 +14,22 @@ The test suite needs neither a key nor network access: it runs a real in-process
 
 ## Getting Started
 
+Use pnpm for workspace dependencies and Rust to build the native bindings and matching Rivet Engine.
+
 ```sh
 git clone https://github.com/rivet-dev/rivet.git
-cd rivet/examples/ai-agent-effect
-npm install
-npm run dev
+cd rivet
+pnpm install
+pnpm build --filter='example-ai-agent-effect^...'
+cargo build -p rivet-engine
+cd examples/ai-agent-effect
+pnpm run dev
 ```
 
 In a separate terminal, run the client against the server:
 
 ```sh
-npm run client
+pnpm run client
 ```
 
 ## Features

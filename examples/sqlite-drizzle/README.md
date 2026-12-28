@@ -4,11 +4,17 @@ Demonstrates Drizzle ORM integration with Rivet Actors for type-safe database op
 
 ## Getting Started
 
+Use pnpm for workspace dependencies and Rust to build the native bindings and matching Rivet Engine.
+
 ```sh
 git clone https://github.com/rivet-dev/rivet.git
-cd rivet/examples/sqlite-drizzle
-npm install
-npm run dev
+cd rivet
+pnpm install
+pnpm build --filter='example-sqlite-drizzle^...'
+cargo build -p rivet-engine
+export RIVET_ENGINE_BINARY="$PWD/target/debug/rivet-engine"
+cd examples/sqlite-drizzle
+pnpm run dev
 ```
 
 
