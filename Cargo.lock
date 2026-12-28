@@ -5071,6 +5071,8 @@ dependencies = [
  "base64 0.22.1",
  "bytes",
  "futures-util",
+ "getrandom 0.2.16",
+ "js-sys",
  "opentelemetry",
  "opentelemetry-http",
  "opentelemetry_sdk",
@@ -5092,6 +5094,9 @@ dependencies = [
  "tungstenite 0.26.2",
  "urlencoding",
  "vbare",
+ "wasm-bindgen",
+ "wasm-bindgen-futures",
+ "web-sys",
  "webpki-roots 1.0.12",
 ]
 

@@ -7,7 +7,7 @@ use tracing::debug;
 
 use crate::{
 	protocol::{codec, to_client, to_server},
-	EncodingKind,
+	runtime, EncodingKind,
 };
 
 use super::{
@@ -37,7 +37,7 @@ pub(crate) async fn connect(args: DriverConnectArgs) -> Result<DriverConnection>
 	let (in_tx, in_rx) = mpsc::unbounded_channel::<MessageToClient>();
 	let (out_tx, out_rx) = mpsc::unbounded_channel::<MessageToServer>();
 
-	let task = tokio::spawn(start(ws, args.encoding_kind, in_tx, out_rx));
+	let task = runtime::spawn(start(ws, args.encoding_kind, in_tx, out_rx));
 	let handle = DriverHandle::new(out_tx, task.abort_handle());
 
 	Ok((handle, in_rx, task))

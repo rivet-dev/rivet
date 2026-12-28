@@ -18,7 +18,7 @@ impl Backoff {
 	}
 
 	pub async fn tick(&mut self) {
-		tokio::time::sleep(self.delay).await;
+		crate::runtime::sleep(self.delay).await;
 		self.delay = cmp::min(self.delay * 2, self.max_delay);
 	}
 }

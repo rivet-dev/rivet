@@ -24,8 +24,11 @@ pub const HEADER_RIVET_NAMESPACE: &str = "x-rivet-namespace";
 pub const PATH_CONNECT_WEBSOCKET: &str = "/connect";
 pub const PATH_WEBSOCKET_PREFIX: &str = "/websocket/";
 
+#[cfg(not(target_arch = "wasm32"))]
 pub type RawWebSocket =
 	tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
+#[cfg(target_arch = "wasm32")]
+pub type RawWebSocket = crate::wasm::ws::RawWebSocket;
 
 // WebSocket protocol prefixes
 pub const WS_PROTOCOL_STANDARD: &str = "rivet";
