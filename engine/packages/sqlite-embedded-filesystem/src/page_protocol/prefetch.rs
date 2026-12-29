@@ -264,6 +264,12 @@ impl Database {
 			"SQLite commit leaves no room for derived metadata"
 		);
 		let mut planner = self.take_prefetcher();
+		let txid = self.root.txid.saturating_add(1);
+		if !self.server_prefetch {
+			let plan = planner.plan_purge(builder, size, txid, budget);
+			self.prefetcher = planner;
+			return Ok(plan);
+		}
 		let plan = driver::plan_commit(
 			&mut planner,
 			&Store {
@@ -272,7 +278,7 @@ impl Database {
 			},
 			builder,
 			size,
-			self.root.txid.saturating_add(1),
+			txid,
 			budget,
 		)
 		.await;

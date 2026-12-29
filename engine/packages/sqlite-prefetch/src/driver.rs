@@ -336,6 +336,20 @@ pub async fn plan_commit<S: Store>(
 	txid: u64,
 	budget: usize,
 ) -> Result<CommitPlan> {
+	prefetcher.begin_commit_lookups();
+	let plan = plan_commit_inner(prefetcher, store, builder, new_size, txid, budget).await;
+	prefetcher.finish_commit_lookups();
+	plan
+}
+
+async fn plan_commit_inner<S: Store>(
+	prefetcher: &mut Prefetcher,
+	store: &S,
+	builder: &CommitBuilder,
+	new_size: u32,
+	txid: u64,
+	budget: usize,
+) -> Result<CommitPlan> {
 	let mut previous: Option<Vec<Lookup>> = None;
 	for _ in 0..COMMIT_LOOKUP_ROUNDS {
 		let lookups = match prefetcher.plan_commit(builder, new_size, txid, budget) {
@@ -357,6 +371,12 @@ pub async fn plan_commit<S: Store>(
 			tracing::debug!(
 				?error,
 				"sqlite prefetch commit lookup failed; purging the overflow map"
+			);
+			break;
+		}
+		if prefetcher.row_cache_evicted_during_commit_lookups() {
+			tracing::debug!(
+				"sqlite prefetch commit lookup evicted overflow rows from the LRU cache; purging the overflow map"
 			);
 			break;
 		}
