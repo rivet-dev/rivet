@@ -503,6 +503,24 @@ export class WorkflowContextImpl implements WorkflowContextInterface {
 		await flush(this.storage, this.driver, this.historyNotifier);
 	}
 
+	private createCompletedMetadata(entryId: string): EntryMetadata {
+		const metadata = getOrCreateMetadata(this.storage, entryId);
+		metadata.status = "completed";
+		metadata.completedAt = metadata.createdAt;
+		metadata.dirty = true;
+		return metadata;
+	}
+
+	private markEntryCompleted(entryId: string): void {
+		const metadata = getOrCreateMetadata(this.storage, entryId);
+		if (metadata.status !== "completed") {
+			metadata.status = "completed";
+			metadata.completedAt = Math.max(Date.now(), metadata.createdAt);
+			metadata.error = undefined;
+			metadata.dirty = true;
+		}
+	}
+
 	/**
 	 * Create a new branch context for parallel/nested execution.
 	 */
@@ -1097,7 +1115,7 @@ export class WorkflowContextImpl implements WorkflowContextInterface {
 			entry.dirty = true;
 			metadata.status = "completed";
 			metadata.error = undefined;
-			metadata.completedAt = Date.now();
+			metadata.completedAt = Math.max(Date.now(), metadata.createdAt);
 			metadata.dirty = true;
 
 			// Ephemeral steps don't trigger an immediate flush. This avoids the
@@ -1494,7 +1512,10 @@ export class WorkflowContextImpl implements WorkflowContextInterface {
 				entry.dirty = true;
 				if (metadata) {
 					metadata.status = "completed";
-					metadata.completedAt = Date.now();
+					metadata.completedAt = Math.max(
+						Date.now(),
+						metadata.createdAt,
+					);
 					metadata.dirty = true;
 				}
 
@@ -1682,6 +1703,7 @@ export class WorkflowContextImpl implements WorkflowContextInterface {
 				data: { deadline, state: "pending" },
 			});
 			setEntry(this.storage, location, entry);
+			getOrCreateMetadata(this.storage, entry.id);
 			entry.dirty = true;
 			await this.flushStorage();
 		}
@@ -1695,6 +1717,7 @@ export class WorkflowContextImpl implements WorkflowContextInterface {
 				entry.kind.data.state = "completed";
 			}
 			entry.dirty = true;
+			this.markEntryCompleted(entry.id);
 			await this.flushStorage();
 			return;
 		}
@@ -1709,6 +1732,7 @@ export class WorkflowContextImpl implements WorkflowContextInterface {
 				entry.kind.data.state = "completed";
 			}
 			entry.dirty = true;
+			this.markEntryCompleted(entry.id);
 			await this.flushStorage();
 			return;
 		}
@@ -1761,6 +1785,7 @@ export class WorkflowContextImpl implements WorkflowContextInterface {
 			data: { name },
 		});
 		setEntry(this.storage, location, entry);
+		this.createCompletedMetadata(entry.id);
 		entry.dirty = true;
 		await this.flushStorage();
 
@@ -1861,6 +1886,7 @@ export class WorkflowContextImpl implements WorkflowContextInterface {
 					data: { deadline, state: "pending" },
 				});
 				setEntry(this.storage, deadlineLocation, created);
+				getOrCreateMetadata(this.storage, created.id);
 				created.dirty = true;
 				await this.flushStorage();
 				deadlineEntry = created;
@@ -1881,6 +1907,7 @@ export class WorkflowContextImpl implements WorkflowContextInterface {
 			if (deadlineEntry && deadlineEntry.kind.type === "sleep") {
 				deadlineEntry.kind.data.state = "completed";
 				deadlineEntry.dirty = true;
+				this.markEntryCompleted(deadlineEntry.id);
 			}
 			await this.recordQueueCountEntry(
 				countLocation,
@@ -1902,6 +1929,7 @@ export class WorkflowContextImpl implements WorkflowContextInterface {
 			if (deadlineEntry && deadlineEntry.kind.type === "sleep") {
 				deadlineEntry.kind.data.state = "interrupted";
 				deadlineEntry.dirty = true;
+				this.markEntryCompleted(deadlineEntry.id);
 			}
 			await this.recordQueueMessages(
 				name,
@@ -1984,6 +2012,7 @@ export class WorkflowContextImpl implements WorkflowContextInterface {
 				},
 			});
 			setEntry(this.storage, messageLocation, messageEntry);
+			this.createCompletedMetadata(messageEntry.id);
 			this.markVisited(locationToKey(this.storage, messageLocation));
 		}
 		await this.recordQueueCountEntry(
@@ -2006,6 +2035,7 @@ export class WorkflowContextImpl implements WorkflowContextInterface {
 			},
 		});
 		setEntry(this.storage, countLocation, countEntry);
+		this.createCompletedMetadata(countEntry.id);
 		await this.flushStorage();
 	}
 
@@ -2248,6 +2278,7 @@ export class WorkflowContextImpl implements WorkflowContextInterface {
 				},
 			});
 			setEntry(this.storage, location, entry);
+			getOrCreateMetadata(this.storage, entry.id);
 			entry.dirty = true;
 			// Flush immediately to persist entry before branches execute
 			await this.flushStorage();
@@ -2264,6 +2295,12 @@ export class WorkflowContextImpl implements WorkflowContextInterface {
 		);
 
 		const joinData = entry.kind.data;
+		const wasAlreadySettled =
+			existing !== undefined &&
+			!Object.values(joinData.branches).some(
+				(branch) =>
+					branch.status === "pending" || branch.status === "running",
+			);
 		const results: Record<string, unknown> = {};
 		const errors: Record<string, Error> = {};
 		let schedulerYieldState: SchedulerYieldState | undefined;
@@ -2374,18 +2411,34 @@ export class WorkflowContextImpl implements WorkflowContextInterface {
 
 		// Wait for ALL branches (no short-circuit on error)
 		await Promise.allSettled(branchPromises);
-		await this.flushStorage();
+
+		const hasIncompleteBranches = Object.values(joinData.branches).some(
+			(branch) =>
+				branch.status === "pending" || branch.status === "running",
+		);
+		if (!wasAlreadySettled && this.mode !== "rollback") {
+			if (!propagatedError && !hasIncompleteBranches) {
+				if (Object.keys(errors).length > 0) {
+					const joinMetadata = getOrCreateMetadata(
+						this.storage,
+						entry.id,
+					);
+					joinMetadata.status = "failed";
+					joinMetadata.error = Object.keys(errors).join(", ");
+					joinMetadata.dirty = true;
+				} else {
+					this.markEntryCompleted(entry.id);
+				}
+			}
+
+			await this.flushStorage();
+		}
 
 		if (propagatedError) {
 			throw propagatedError;
 		}
 
-		if (
-			Object.values(joinData.branches).some(
-				(branch) =>
-					branch.status === "pending" || branch.status === "running",
-			)
-		) {
+		if (hasIncompleteBranches) {
 			if (!schedulerYieldState) {
 				throw new Error(
 					`Join "${name}" has pending branches without a scheduler yield`,
@@ -2481,6 +2534,7 @@ export class WorkflowContextImpl implements WorkflowContextInterface {
 				},
 			});
 			setEntry(this.storage, location, entry);
+			getOrCreateMetadata(this.storage, entry.id);
 			entry.dirty = true;
 			// Flush immediately to persist entry before branches execute
 			await this.flushStorage();
@@ -2538,6 +2592,30 @@ export class WorkflowContextImpl implements WorkflowContextInterface {
 		if (hasWinner && winnerName !== null) {
 			this.markSettledHistoryVisited(location);
 			return { winner: winnerName, value: winnerValue as T };
+		}
+
+		// Replay a previously settled all-failed race without rewriting metadata.
+		if (
+			existing !== undefined &&
+			!Object.values(raceData.branches).some(
+				(branch) =>
+					branch.status === "pending" || branch.status === "running",
+			)
+		) {
+			this.markSettledHistoryVisited(location);
+			throw attachTryBlockFailure(
+				new RaceError(
+					"All branches failed",
+					Object.entries(errors).map(([branchName, error]) => ({
+						name: branchName,
+						error: String(error),
+					})),
+				),
+				{
+					source: "race",
+					name,
+				},
+			);
 		}
 
 		// Execute branches that need to run
@@ -2817,6 +2895,15 @@ export class WorkflowContextImpl implements WorkflowContextInterface {
 			}
 		}
 
+		if (hasWinner && winnerName !== null) {
+			this.markEntryCompleted(entry.id);
+		} else {
+			const raceMetadata = getOrCreateMetadata(this.storage, entry.id);
+			raceMetadata.status = "failed";
+			raceMetadata.error = "All branches failed";
+			raceMetadata.dirty = true;
+		}
+
 		// Flush final state
 		await this.flushStorageWithDeletions(loserDeletions);
 
@@ -2901,6 +2988,7 @@ export class WorkflowContextImpl implements WorkflowContextInterface {
 			data: { originalType, originalName: name },
 		});
 		setEntry(this.storage, location, entry);
+		this.createCompletedMetadata(entry.id);
 		await this.flushStorage();
 	}
 
@@ -2968,6 +3056,7 @@ export class WorkflowContextImpl implements WorkflowContextInterface {
 			data: { resolved, latest },
 		});
 		setEntry(this.storage, location, entry);
+		this.createCompletedMetadata(entry.id);
 		await this.flushStorage();
 
 		return resolved;

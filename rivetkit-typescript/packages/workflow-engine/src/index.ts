@@ -181,7 +181,7 @@ import {
 	buildWorkflowOutputKey,
 	buildWorkflowStateKey,
 } from "./keys.js";
-import { isLocationPrefix } from "./location.js";
+import { isLocationPrefix, isLoopIterationMarker } from "./location.js";
 import { replayFailedStep } from "./replay-failed-step.js";
 import {
 	createHistorySnapshot,
@@ -193,6 +193,7 @@ import {
 import type {
 	Entry,
 	EntryMetadata,
+	Location,
 	RollbackContextInterface,
 	RunWorkflowOptions,
 	Storage,
@@ -227,7 +228,8 @@ type HistoryNotifier = (() => void) | undefined;
 type ReplayEntryRecord = {
 	key: string;
 	entry: Entry;
-	metadata: EntryMetadata;
+	metadata: EntryMetadata | undefined;
+	createdAt: number;
 };
 
 function createLiveRuntime(): LiveRuntime {
@@ -816,18 +818,102 @@ export async function replayWorkflowFromStep(
 		}
 		return history;
 	}
-	const entries = await Promise.all(
-		Array.from(storage.history.entries.entries()).map(
-			async ([key, entry]) => ({
+	const rawEntries = Array.from(storage.history.entries.entries()).map(
+		([key, entry]) => {
+			const metadata = storage.entryMetadata.get(entry.id);
+			return {
 				key,
 				entry,
-				metadata: await loadMetadata(storage, driver, entry.id),
-			}),
-		),
+				metadata,
+				createdAt: metadata?.createdAt,
+			};
+		},
+	);
+
+	// Legacy histories written before non-step/non-loop entries persisted
+	// metadata may omit metadata on join/race/sleep/message/checkpoint/etc.
+	// First derive container timestamps from their earliest persisted descendant.
+	for (const record of rawEntries) {
+		if (
+			record.createdAt !== undefined ||
+			!isReplayBoundaryKind(record.entry.kind.type)
+		) {
+			continue;
+		}
+		for (const other of rawEntries) {
+			if (
+				other.metadata !== undefined &&
+				other.entry.location.length > record.entry.location.length &&
+				isLocationPrefix(record.entry.location, other.entry.location)
+			) {
+				record.createdAt =
+					record.createdAt === undefined
+						? other.metadata.createdAt
+						: Math.min(record.createdAt, other.metadata.createdAt);
+			}
+		}
+	}
+
+	// For any remaining legacy entry without a timestamp (e.g. sleep, message,
+	// rollback_checkpoint, version_check, removed, or a step-less join/race),
+	// interpolate its timestamp from the nearest timestamped entries in
+	// location/NameIndex order.
+	const timestampedByLocation = rawEntries
+		.filter(
+			(
+				record,
+			): record is typeof record & {
+				createdAt: number;
+			} => record.createdAt !== undefined,
+		)
+		.sort((a, b) => compareLocations(a.entry.location, b.entry.location));
+
+	const entries: ReplayEntryRecord[] = rawEntries.map(
+		({ key, entry, metadata, createdAt }) => {
+			let resolvedCreatedAt = createdAt;
+			if (resolvedCreatedAt === undefined) {
+				let prev: { createdAt: number } | undefined;
+				let next: { createdAt: number } | undefined;
+				for (const candidate of timestampedByLocation) {
+					const cmp = compareLocations(
+						candidate.entry.location,
+						entry.location,
+					);
+					if (cmp < 0) {
+						prev = candidate;
+					} else if (cmp > 0) {
+						next = candidate;
+						break;
+					}
+				}
+				if (prev !== undefined && next !== undefined) {
+					resolvedCreatedAt =
+						prev.createdAt < next.createdAt
+							? (prev.createdAt + next.createdAt) / 2
+							: prev.createdAt;
+				} else if (prev !== undefined) {
+					resolvedCreatedAt = prev.createdAt + 1;
+				} else if (next !== undefined) {
+					resolvedCreatedAt = next.createdAt - 1;
+				} else {
+					resolvedCreatedAt = 0;
+				}
+			}
+			return {
+				key,
+				entry,
+				metadata,
+				createdAt: resolvedCreatedAt,
+			};
+		},
 	);
 	const ordered = [...entries].sort((a, b) => {
-		if (a.metadata.createdAt !== b.metadata.createdAt) {
-			return a.metadata.createdAt - b.metadata.createdAt;
+		if (a.createdAt !== b.createdAt) {
+			return a.createdAt - b.createdAt;
+		}
+		const locCmp = compareLocations(a.entry.location, b.entry.location);
+		if (locCmp !== 0) {
+			return locCmp;
 		}
 		return a.key.localeCompare(b.key);
 	});
@@ -836,17 +922,38 @@ export async function replayWorkflowFromStep(
 	if (entryId !== undefined) {
 		const target = entries.find(({ entry }) => entry.id === entryId);
 		if (!target) {
-			throw new WorkflowReplayError(`Workflow step not found: ${entryId}`);
+			throw new WorkflowReplayError(
+				`Workflow step not found: ${entryId}`,
+			);
 		}
 		if (target.entry.kind.type !== "step") {
-			throw new WorkflowReplayError("Workflow replay target must be a step");
+			throw new WorkflowReplayError(
+				"Workflow replay target must be a step",
+			);
 		}
 
 		const replayBoundary = findReplayBoundaryEntry(entries, target);
 		const targetIndex = ordered.findIndex(
 			({ entry }) => entry.id === replayBoundary.entry.id,
 		);
-		entriesToDelete = ordered.slice(targetIndex);
+		const sliced = ordered.slice(targetIndex);
+		const deleteSet = new Set(sliced);
+		for (const candidate of sliced) {
+			if (!isReplayBoundaryKind(candidate.entry.kind.type)) {
+				continue;
+			}
+			for (const record of entries) {
+				if (
+					isLocationPrefix(
+						candidate.entry.location,
+						record.entry.location,
+					)
+				) {
+					deleteSet.add(record);
+				}
+			}
+		}
+		entriesToDelete = Array.from(deleteSet);
 	}
 
 	const entryIdsToDelete = new Set(
@@ -855,7 +962,7 @@ export async function replayWorkflowFromStep(
 	if (
 		entries.some(
 			({ entry, metadata }) =>
-				metadata.status === "running" &&
+				metadata?.status === "running" &&
 				!entryIdsToDelete.has(entry.id),
 		)
 	) {
@@ -911,15 +1018,48 @@ function findIncompleteStep(
 	return undefined;
 }
 
+function isReplayBoundaryKind(type: Entry["kind"]["type"]): boolean {
+	return type === "loop" || type === "join" || type === "race";
+}
+
+function compareLocations(a: Location, b: Location): number {
+	const minLen = Math.min(a.length, b.length);
+	for (let i = 0; i < minLen; i++) {
+		const segA = a[i];
+		const segB = b[i];
+		const aIsLoop = isLoopIterationMarker(segA);
+		const bIsLoop = isLoopIterationMarker(segB);
+		if (!aIsLoop && !bIsLoop) {
+			if (segA !== segB) {
+				return segA - segB;
+			}
+		} else if (aIsLoop && bIsLoop) {
+			if (segA.loop !== segB.loop) {
+				return segA.loop - segB.loop;
+			}
+			if (segA.iteration !== segB.iteration) {
+				return segA.iteration - segB.iteration;
+			}
+		} else {
+			const idxA = aIsLoop ? segA.loop : segA;
+			const idxB = bIsLoop ? segB.loop : segB;
+			if (idxA !== idxB) {
+				return idxA - idxB;
+			}
+			return aIsLoop ? 1 : -1;
+		}
+	}
+	return a.length - b.length;
+}
+
 function findReplayBoundaryEntry(
 	entries: ReplayEntryRecord[],
 	target: ReplayEntryRecord,
 ): ReplayEntryRecord {
 	let boundary = target;
-	let boundaryDepth = -1;
 
 	for (const candidate of entries) {
-		if (candidate.entry.kind.type !== "loop") {
+		if (!isReplayBoundaryKind(candidate.entry.kind.type)) {
 			continue;
 		}
 		if (
@@ -928,9 +1068,8 @@ function findReplayBoundaryEntry(
 		) {
 			continue;
 		}
-		if (candidate.entry.location.length > boundaryDepth) {
+		if (candidate.entry.location.length < boundary.entry.location.length) {
 			boundary = candidate;
-			boundaryDepth = candidate.entry.location.length;
 		}
 	}
 
