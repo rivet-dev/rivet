@@ -2631,6 +2631,7 @@ struct WasmConnHibernationEntry {
 struct WasmBindParam {
 	kind: String,
 	int_value: Option<f64>,
+	int_string_value: Option<String>,
 	float_value: Option<f64>,
 	text_value: Option<String>,
 	blob_value: Option<Vec<u8>>,
@@ -3194,7 +3195,14 @@ fn bind_params_from_js(value: JsValue) -> Result<Option<Vec<BindParam>>, JsValue
 fn bind_param_from_wasm(param: WasmBindParam) -> Result<BindParam, JsValue> {
 	match param.kind.as_str() {
 		"null" => Ok(BindParam::Null),
-		"int" => Ok(BindParam::Integer(param.int_value.unwrap_or(0.0) as i64)),
+		"int" => {
+			if let Some(value) = param.int_string_value {
+				return value.parse::<i64>().map(BindParam::Integer).map_err(|_| {
+					js_error(&format!("invalid 64-bit integer bind parameter: {value}"))
+				});
+			}
+			Ok(BindParam::Integer(param.int_value.unwrap_or(0.0) as i64))
+		}
 		"float" => Ok(BindParam::Float(param.float_value.unwrap_or(0.0))),
 		"text" => Ok(BindParam::Text(param.text_value.unwrap_or_default())),
 		"blob" => Ok(BindParam::Blob(param.blob_value.unwrap_or_default())),
@@ -3230,7 +3238,7 @@ fn execute_result_to_js(result: rivetkit_core::ExecuteResult) -> JsValue {
 		set(
 			&object,
 			"lastInsertRowId",
-			JsValue::from_f64(last_insert_row_id as f64),
+			integer_to_js(last_insert_row_id),
 		)
 		.unwrap_throw();
 	}
@@ -3260,10 +3268,20 @@ fn rows_to_js_array(rows: Vec<Vec<ColumnValue>>) -> Array {
 fn column_value_to_js(value: ColumnValue) -> JsValue {
 	match value {
 		ColumnValue::Null => JsValue::NULL,
-		ColumnValue::Integer(value) => JsValue::from_f64(value as f64),
+		ColumnValue::Integer(value) => integer_to_js(value),
 		ColumnValue::Float(value) => JsValue::from_f64(value),
 		ColumnValue::Text(value) => JsValue::from_str(&value),
 		ColumnValue::Blob(value) => bytes_to_js(&value),
+	}
+}
+
+/// Converts an i64 to a JS number when exact, otherwise a BigInt so the value round-trips.
+fn integer_to_js(value: i64) -> JsValue {
+	const JS_MAX_SAFE_INTEGER: i64 = 9_007_199_254_740_991;
+	if (-JS_MAX_SAFE_INTEGER..=JS_MAX_SAFE_INTEGER).contains(&value) {
+		JsValue::from_f64(value as f64)
+	} else {
+		JsValue::bigint_from_str(&value.to_string())
 	}
 }
 

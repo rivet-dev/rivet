@@ -18,11 +18,20 @@ type NativeBindNoValues = {
 	blobValue?: never;
 };
 
-type NativeBindParam =
+export type NativeBindParam =
 	| ({ kind: "null" } & NativeBindNoValues)
 	| {
 			kind: "int";
 			intValue: number;
+			intStringValue?: never;
+			floatValue?: never;
+			textValue?: never;
+			blobValue?: never;
+	  }
+	| {
+			kind: "int";
+			intValue?: never;
+			intStringValue: string;
 			floatValue?: never;
 			textValue?: never;
 			blobValue?: never;
@@ -67,7 +76,7 @@ interface NativeExecuteResult {
 	columns: string[];
 	rows: unknown[][];
 	changes: number;
-	lastInsertRowId?: number | null;
+	lastInsertRowId?: number | bigint | null;
 }
 
 interface NativeBatchStatement {
@@ -162,15 +171,28 @@ function enrichNativeDatabaseError(
 	throw error;
 }
 
+const MIN_SQLITE_INTEGER = -(2n ** 63n);
+const MAX_SQLITE_INTEGER = 2n ** 63n - 1n;
+
 function toNativeBinding(arg: unknown): NativeBindParam {
 	if (arg === null || arg === undefined) {
 		return { kind: "null" };
 	}
 	if (typeof arg === "bigint") {
-		return { kind: "int", intValue: Number(arg) };
+		if (arg < MIN_SQLITE_INTEGER || arg > MAX_SQLITE_INTEGER) {
+			throw new RangeError(
+				`SQLite integer bind parameter is out of range: ${arg}`,
+			);
+		}
+		return { kind: "int", intStringValue: arg.toString() };
 	}
 	if (typeof arg === "number") {
 		if (Number.isInteger(arg)) {
+			if (!Number.isSafeInteger(arg)) {
+				throw new RangeError(
+					`SQLite integer bind parameter ${arg} exceeds the safe integer range; pass a bigint instead`,
+				);
+			}
 			return { kind: "int", intValue: arg };
 		}
 		return { kind: "float", floatValue: arg };
@@ -340,7 +362,7 @@ export function wrapJsNativeDatabase(
 	// Detach and explicit close are mutually exclusive terminal operations.
 	// Whichever starts first defines whether the backend is physically closed.
 	let terminalPromise: Promise<void> | undefined;
-	let lastInsertRowId: number | null = null;
+	let lastInsertRowId: number | bigint | null = null;
 
 	const executeNative = async (
 		sql: string,
