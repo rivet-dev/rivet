@@ -111,6 +111,30 @@ export function createEntry(location: Location, kind: EntryKind): Entry {
 	};
 }
 
+const lastCreatedAtByStorage = new WeakMap<Storage, number>();
+
+function recordCreatedAt(storage: Storage, createdAt: number): void {
+	const current = lastCreatedAtByStorage.get(storage);
+	if (current === undefined || createdAt > current) {
+		lastCreatedAtByStorage.set(storage, createdAt);
+	}
+}
+
+function nextCreatedAt(storage: Storage): number {
+	let lastCreatedAt = lastCreatedAtByStorage.get(storage);
+	if (lastCreatedAt === undefined) {
+		lastCreatedAt = 0;
+		for (const existing of storage.entryMetadata.values()) {
+			if (existing.createdAt > lastCreatedAt) {
+				lastCreatedAt = existing.createdAt;
+			}
+		}
+	}
+	const next = Math.max(Date.now(), lastCreatedAt + 1);
+	lastCreatedAtByStorage.set(storage, next);
+	return next;
+}
+
 /**
  * Create or get metadata for an entry.
  */
@@ -124,7 +148,7 @@ export function getOrCreateMetadata(
 			status: "pending",
 			attempts: 0,
 			lastAttemptAt: 0,
-			createdAt: Date.now(),
+			createdAt: nextCreatedAt(storage),
 			rollbackCompletedAt: undefined,
 			rollbackError: undefined,
 			dirty: true,
@@ -169,6 +193,7 @@ export async function loadStorage(driver: EngineDriver): Promise<Storage> {
 		const metadata = deserializeEntryMetadata(entry.value);
 		metadata.dirty = false;
 		storage.entryMetadata.set(entryId, metadata);
+		recordCreatedAt(storage, metadata.createdAt);
 	}
 
 	// Load workflow state
@@ -215,6 +240,7 @@ export async function loadMetadata(
 		const metadata = deserializeEntryMetadata(value);
 		metadata.dirty = false;
 		storage.entryMetadata.set(entryId, metadata);
+		recordCreatedAt(storage, metadata.createdAt);
 		return metadata;
 	}
 

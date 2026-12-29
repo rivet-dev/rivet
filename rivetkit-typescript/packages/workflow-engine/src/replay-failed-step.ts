@@ -119,6 +119,16 @@ export async function replayFailedStep(
 					);
 				}
 				ancestor.kind.data.branches[branchName] = { status: "pending" };
+				const metadata = storage.entryMetadata.get(ancestor.id);
+				if (metadata) {
+					metadata.status = "pending";
+					metadata.error = undefined;
+					metadata.completedAt = undefined;
+					writes.push({
+						key: buildEntryMetadataKey(ancestor.id),
+						value: serializeEntryMetadata(metadata),
+					});
+				}
 				break;
 			}
 			case "step":
