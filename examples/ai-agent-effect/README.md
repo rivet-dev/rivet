@@ -44,7 +44,6 @@ The actor is split into a public contract and a server-only implementation:
 - **Model wiring** ([`src/model.ts`](https://github.com/rivet-dev/rivet/tree/main/examples/ai-agent-effect/src/model.ts)): Composes a `Layer<LanguageModel>` from `OpenAiLanguageModel`, `OpenAiClient`, and `FetchHttpClient`
 - **Server** ([`src/main.ts`](https://github.com/rivet-dev/rivet/tree/main/examples/ai-agent-effect/src/main.ts)): Provides the model Layer to the actor layer and serves it with `Registry.serve`
 - **Client** ([`src/client.ts`](https://github.com/rivet-dev/rivet/tree/main/examples/ai-agent-effect/src/client.ts)): An Effect client using the typed `Agent.client` accessor
-- **Test** ([`tests/agent.test.ts`](https://github.com/rivet-dev/rivet/tree/main/examples/ai-agent-effect/tests/agent.test.ts)): Runs the actor against a real engine and a real in-process mock LLM server, swapping in a mock model Layer
 
 ## Resources
 

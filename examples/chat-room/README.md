@@ -23,7 +23,7 @@ npm run dev
 
 The chat room demonstrates core Rivet Actor patterns for real-time communication:
 
-- **Actor Definition** ([`src/backend/registry.ts`](https://github.com/rivet-dev/rivet/tree/main/examples/chat-room/src/backend/registry.ts)): Defines the `chatRoom` actor with message history state and actions for sending messages and retrieving history
+- **Actor Definition** ([`src/index.ts`](https://github.com/rivet-dev/rivet/tree/main/examples/chat-room/src/index.ts)): Defines the `chatRoom` actor with message history state and actions for sending messages and retrieving history
 
 ## Resources
 

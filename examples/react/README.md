@@ -23,7 +23,7 @@ npm run dev
 
 This example demonstrates React frontend integration with Rivet Actors:
 
-- **Actor Definition** ([`src/backend/registry.ts`](https://github.com/rivet-dev/rivet/tree/main/examples/react/src/backend/registry.ts)): Backend actors with React frontend integration using type-safe hooks
+- **Actor Definition** ([`src/index.ts`](https://github.com/rivet-dev/rivet/tree/main/examples/react/src/index.ts)): Backend actors with React frontend integration using type-safe hooks
 
 ## Resources
 

@@ -34,7 +34,6 @@ against an owned Rivet Engine.
 ## Implementation
 
 - [Workflow](https://github.com/rivet-dev/rivet/blob/main/examples/workflow-sdk/workflows/order.ts)
-- [Integration test](https://github.com/rivet-dev/rivet/blob/main/examples/workflow-sdk/workflows/order.integration.test.ts)
 - [HTTP server](https://github.com/rivet-dev/rivet/blob/main/examples/workflow-sdk/src/server.ts)
 
 ## Resources

@@ -37,10 +37,10 @@ The architecture uses two durable streams per conversation:
 
 Key implementation details:
 
-- **AI Agent Actor** ([`src/backend/registry.ts`](https://github.com/rivet-dev/rivet/tree/main/examples/experimental-durable-streams-ai-agent/src/backend/registry.ts)): Defines the `aiAgent` actor that consumes prompts from durable streams and writes AI responses back
-- **Frontend** ([`src/frontend/App.tsx`](https://github.com/rivet-dev/rivet/tree/main/examples/experimental-durable-streams-ai-agent/src/frontend/App.tsx)): React chat UI that reads/writes to durable streams
+- **AI Agent Actor** ([`src/index.ts`](https://github.com/rivet-dev/rivet/tree/main/examples/experimental-durable-streams-ai-agent/src/index.ts)): Defines the `aiAgent` actor that consumes prompts from durable streams and writes AI responses back
+- **Frontend** ([`frontend/App.tsx`](https://github.com/rivet-dev/rivet/tree/main/examples/experimental-durable-streams-ai-agent/frontend/App.tsx)): React chat UI that reads/writes to durable streams
 - **Streams Server** ([`src/streams-server/server.ts`](https://github.com/rivet-dev/rivet/tree/main/examples/experimental-durable-streams-ai-agent/src/streams-server/server.ts)): In-memory durable streams server for development
-- **Message Types** ([`src/backend/types.ts`](https://github.com/rivet-dev/rivet/tree/main/examples/experimental-durable-streams-ai-agent/src/backend/types.ts)): TypeScript types for prompt and response messages
+- **Message Types** ([`src/shared/types.ts`](https://github.com/rivet-dev/rivet/tree/main/examples/experimental-durable-streams-ai-agent/src/shared/types.ts)): TypeScript types for prompt and response messages
 
 ## Resources
 

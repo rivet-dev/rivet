@@ -24,7 +24,7 @@ npm run dev
 
 This example demonstrates raw WebSocket handling for real-time chat:
 
-- **Actor Definition** ([`src/backend/registry.ts`](https://github.com/rivet-dev/rivet/tree/main/examples/raw-websocket-handler/src/backend/registry.ts)): Uses `onWebSocket` handler for low-level WebSocket protocol control
+- **Actor Definition** ([`src/index.ts`](https://github.com/rivet-dev/rivet/tree/main/examples/raw-websocket-handler/src/index.ts)): Uses `onWebSocket` handler for low-level WebSocket protocol control
 
 ## Resources
 

@@ -23,7 +23,7 @@ npm run dev
 
 This example demonstrates advanced inter-actor communication patterns:
 
-- **Actor Definitions** ([`src/backend/registry.ts`](https://github.com/rivet-dev/rivet/tree/main/examples/cross-actor-actions/src/backend/registry.ts)): Defines multiple actors (`cart`, `inventory`) that communicate with each other to implement a checkout workflow
+- **Actor Definitions** ([`src/index.ts`](https://github.com/rivet-dev/rivet/tree/main/examples/cross-actor-actions/src/index.ts)): Defines multiple actors (`cart`, `inventory`) that communicate with each other to implement a checkout workflow
 
 ## Resources
 
