@@ -76,6 +76,12 @@ jobs:
           # Deny warnings
           RUSTFLAGS: --cfg tokio_unstable -D warnings -A unsafe-op-in-unsafe-fn
 
+      - name: Check wasm client
+        run: cargo check -p rivetkit-client --target wasm32-unknown-unknown
+        env:
+          # Deny warnings
+          RUSTFLAGS: --cfg tokio_unstable -D warnings -A unsafe-op-in-unsafe-fn
+
       # The RivetError macros write engine/artifacts/errors/*.json while
       # compiling. Those files feed the published error codes reference
       # (docs/api/error-registry.json), so a commit that changes an error

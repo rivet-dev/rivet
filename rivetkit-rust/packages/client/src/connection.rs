@@ -1,5 +1,9 @@
 use anyhow::Result;
-use futures_util::{future::BoxFuture, FutureExt};
+#[cfg(not(target_arch = "wasm32"))]
+use futures_util::future::BoxFuture;
+#[cfg(target_arch = "wasm32")]
+use futures_util::future::LocalBoxFuture;
+use futures_util::FutureExt;
 use parking_lot::Mutex as SyncMutex;
 use scc::{hash_map::Entry as SccEntry, HashMap as SccHashMap};
 use serde_json::Value;
@@ -15,7 +19,7 @@ use crate::{
 	drivers::*,
 	protocol::{query::ActorQuery, *},
 	remote_manager::RemoteManager,
-	EncodingKind, TransportKind,
+	runtime, EncodingKind, TransportKind,
 };
 use tracing::debug;
 
@@ -28,11 +32,26 @@ struct InFlightRpc {
 	/// the actor, so a sent action never gets a reply after its socket closes.
 	sent: bool,
 }
+#[cfg(not(target_arch = "wasm32"))]
 type EventCallback = dyn Fn(Event) + Send + Sync;
+#[cfg(target_arch = "wasm32")]
+type EventCallback = dyn Fn(Event);
+#[cfg(not(target_arch = "wasm32"))]
 type VoidCallback = dyn Fn() + Send + Sync;
+#[cfg(target_arch = "wasm32")]
+type VoidCallback = dyn Fn();
+#[cfg(not(target_arch = "wasm32"))]
 type ErrorCallback = dyn Fn(&str) + Send + Sync;
+#[cfg(target_arch = "wasm32")]
+type ErrorCallback = dyn Fn(&str);
+#[cfg(not(target_arch = "wasm32"))]
 type StatusCallback = dyn Fn(ConnectionStatus) + Send + Sync;
+#[cfg(target_arch = "wasm32")]
+type StatusCallback = dyn Fn(ConnectionStatus);
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) type ParamsCallback = dyn Fn() -> BoxFuture<'static, Result<Value>> + Send + Sync;
+#[cfg(target_arch = "wasm32")]
+pub(crate) type ParamsCallback = dyn Fn() -> LocalBoxFuture<'static, Result<Value>>;
 
 /// Where a connection gets the params it sends on each dial.
 pub(crate) enum ConnParams {
@@ -681,6 +700,7 @@ impl ActorConnectionInner {
 		}
 	}
 
+	#[cfg(not(target_arch = "wasm32"))]
 	pub async fn on_event<F>(self: &Arc<Self>, event_name: &str, callback: F) -> SubscriptionHandle
 	where
 		F: Fn(&Vec<Value>) + Send + Sync + 'static,
@@ -692,6 +712,19 @@ impl ActorConnectionInner {
 		.await
 	}
 
+	#[cfg(target_arch = "wasm32")]
+	pub async fn on_event<F>(self: &Arc<Self>, event_name: &str, callback: F) -> SubscriptionHandle
+	where
+		F: Fn(&Vec<Value>) + 'static,
+	{
+		self.add_event_subscription(
+			event_name.to_string(),
+			Box::new(move |event| callback(&event.args)),
+		)
+		.await
+	}
+
+	#[cfg(not(target_arch = "wasm32"))]
 	pub async fn on_event_raw<F>(
 		self: &Arc<Self>,
 		event_name: &str,
@@ -704,7 +737,45 @@ impl ActorConnectionInner {
 			.await
 	}
 
+	#[cfg(target_arch = "wasm32")]
+	pub async fn on_event_raw<F>(
+		self: &Arc<Self>,
+		event_name: &str,
+		callback: F,
+	) -> SubscriptionHandle
+	where
+		F: Fn(Event) + 'static,
+	{
+		self.add_event_subscription(event_name.to_string(), Box::new(callback))
+			.await
+	}
+
+	#[cfg(not(target_arch = "wasm32"))]
 	pub async fn once_event<F>(
+		self: &Arc<Self>,
+		event_name: &str,
+		callback: F,
+	) -> SubscriptionHandle
+	where
+		F: FnOnce(Event) + Send + 'static,
+	{
+		self.once_event_inner(event_name, callback).await
+	}
+
+	#[cfg(target_arch = "wasm32")]
+	pub async fn once_event<F>(
+		self: &Arc<Self>,
+		event_name: &str,
+		callback: F,
+	) -> SubscriptionHandle
+	where
+		F: FnOnce(Event) + 'static,
+	{
+		self.once_event_inner(event_name, callback).await
+	}
+
+	#[cfg(not(target_arch = "wasm32"))]
+	async fn once_event_inner<F>(
 		self: &Arc<Self>,
 		event_name: &str,
 		callback: F,
@@ -729,7 +800,7 @@ impl ActorConnectionInner {
 				}
 
 				let unsubscribe_handle = unsubscribe_handle.clone();
-				tokio::spawn(async move {
+				runtime::spawn_detached(async move {
 					unsubscribe_handle.unsubscribe().await;
 				});
 
@@ -744,6 +815,48 @@ impl ActorConnectionInner {
 		handle
 	}
 
+	#[cfg(target_arch = "wasm32")]
+	async fn once_event_inner<F>(
+		self: &Arc<Self>,
+		event_name: &str,
+		callback: F,
+	) -> SubscriptionHandle
+	where
+		F: FnOnce(Event) + 'static,
+	{
+		let id = self
+			.event_subscription_counter
+			.fetch_add(1, Ordering::SeqCst);
+		let handle = SubscriptionHandle::new(self, event_name.to_string(), id);
+		// Event callbacks are synchronous, so a FnOnce lives behind a short sync lock.
+		let callback = Arc::new(SyncMutex::new(Some(callback)));
+		let unsubscribe_handle = handle.clone();
+		let fired = Arc::new(AtomicBool::new(false));
+		self.insert_event_subscription(
+			event_name.to_string(),
+			id,
+			Box::new(move |event| {
+				if fired.swap(true, Ordering::SeqCst) {
+					return;
+				}
+
+				let unsubscribe_handle = unsubscribe_handle.clone();
+				runtime::spawn_detached(async move {
+					unsubscribe_handle.unsubscribe().await;
+				});
+
+				let Some(callback) = callback.lock().take() else {
+					return;
+				};
+				callback(event);
+			}),
+		)
+		.await;
+
+		handle
+	}
+
+	#[cfg(not(target_arch = "wasm32"))]
 	pub async fn on_open<F>(self: &Arc<Self>, callback: F)
 	where
 		F: Fn() + Send + Sync + 'static,
@@ -751,6 +864,15 @@ impl ActorConnectionInner {
 		self.on_open_callbacks.lock().await.push(Box::new(callback));
 	}
 
+	#[cfg(target_arch = "wasm32")]
+	pub async fn on_open<F>(self: &Arc<Self>, callback: F)
+	where
+		F: Fn() + 'static,
+	{
+		self.on_open_callbacks.lock().await.push(Box::new(callback));
+	}
+
+	#[cfg(not(target_arch = "wasm32"))]
 	pub async fn on_close<F>(self: &Arc<Self>, callback: F)
 	where
 		F: Fn() + Send + Sync + 'static,
@@ -761,6 +883,18 @@ impl ActorConnectionInner {
 			.push(Box::new(callback));
 	}
 
+	#[cfg(target_arch = "wasm32")]
+	pub async fn on_close<F>(self: &Arc<Self>, callback: F)
+	where
+		F: Fn() + 'static,
+	{
+		self.on_close_callbacks
+			.lock()
+			.await
+			.push(Box::new(callback));
+	}
+
+	#[cfg(not(target_arch = "wasm32"))]
 	pub async fn on_error<F>(self: &Arc<Self>, callback: F)
 	where
 		F: Fn(&str) + Send + Sync + 'static,
@@ -771,9 +905,32 @@ impl ActorConnectionInner {
 			.push(Box::new(callback));
 	}
 
+	#[cfg(target_arch = "wasm32")]
+	pub async fn on_error<F>(self: &Arc<Self>, callback: F)
+	where
+		F: Fn(&str) + 'static,
+	{
+		self.on_error_callbacks
+			.lock()
+			.await
+			.push(Box::new(callback));
+	}
+
+	#[cfg(not(target_arch = "wasm32"))]
 	pub async fn on_status_change<F>(self: &Arc<Self>, callback: F)
 	where
 		F: Fn(ConnectionStatus) + Send + Sync + 'static,
+	{
+		self.on_status_change_callbacks
+			.lock()
+			.await
+			.push(Box::new(callback));
+	}
+
+	#[cfg(target_arch = "wasm32")]
+	pub async fn on_status_change<F>(self: &Arc<Self>, callback: F)
+	where
+		F: Fn(ConnectionStatus) + 'static,
 	{
 		self.on_status_change_callbacks
 			.lock()
@@ -876,7 +1033,7 @@ pub fn start_connection(
 
 	let conn = conn.clone();
 
-	tokio::spawn(async move {
+	runtime::spawn_detached(async move {
 		{
 			let mut stop_rx = conn.disconnection_rx.lock().await;
 			if stop_rx.is_some() {

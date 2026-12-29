@@ -3,17 +3,19 @@ use std::sync::Arc;
 use crate::{
 	protocol::{query, to_client, to_server},
 	remote_manager::RemoteManager,
+	runtime::{TaskAbortHandle, TaskHandle},
 	EncodingKind, TransportKind,
 };
 use anyhow::Result;
 use serde_json::Value;
-use tokio::{
-	sync::mpsc,
-	task::{AbortHandle, JoinHandle},
-};
+use tokio::sync::mpsc;
 use tracing::debug;
 
 pub mod sse;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod ws;
+#[cfg(target_arch = "wasm32")]
+#[path = "ws_wasm.rs"]
 pub mod ws;
 
 pub(crate) fn close_stop_reason(reason: &str) -> DriverStopReason {
@@ -49,12 +51,15 @@ pub enum DriverStopReason {
 
 #[derive(Debug)]
 pub struct DriverHandle {
-	abort_handle: AbortHandle,
+	abort_handle: TaskAbortHandle,
 	sender: mpsc::UnboundedSender<MessageToServer>,
 }
 
 impl DriverHandle {
-	pub fn new(sender: mpsc::UnboundedSender<MessageToServer>, abort_handle: AbortHandle) -> Self {
+	pub fn new(
+		sender: mpsc::UnboundedSender<MessageToServer>,
+		abort_handle: TaskAbortHandle,
+	) -> Self {
 		Self {
 			sender,
 			abort_handle,
@@ -82,7 +87,7 @@ impl Drop for DriverHandle {
 pub type DriverConnection = (
 	DriverHandle,
 	mpsc::UnboundedReceiver<MessageToClient>,
-	JoinHandle<DriverStopReason>,
+	TaskHandle<DriverStopReason>,
 );
 
 pub struct DriverConnectArgs {

@@ -414,12 +414,23 @@ impl ActorHandle {
 	/// still be in flight; its result is discarded, and no socket opened with it survives the
 	/// disconnect. There is no separate timeout: a future that never resolves keeps the
 	/// connection in `Connecting` until it is disconnected.
+	#[cfg(not(target_arch = "wasm32"))]
 	pub fn connect_with_params<F, Fut>(&self, get_params: F) -> ActorConnection
 	where
 		F: Fn() -> Fut + Send + Sync + 'static,
 		Fut: Future<Output = Result<JsonValue>> + Send + 'static,
 	{
 		let get_params: Box<ParamsCallback> = Box::new(move || get_params().boxed());
+		self.start_connection(ConnParams::Callback(get_params))
+	}
+
+	#[cfg(target_arch = "wasm32")]
+	pub fn connect_with_params<F, Fut>(&self, get_params: F) -> ActorConnection
+	where
+		F: Fn() -> Fut + 'static,
+		Fut: Future<Output = Result<JsonValue>> + 'static,
+	{
+		let get_params: Box<ParamsCallback> = Box::new(move || get_params().boxed_local());
 		self.start_connection(ConnParams::Callback(get_params))
 	}
 

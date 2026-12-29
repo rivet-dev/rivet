@@ -17,11 +17,14 @@ use serde::{Deserialize, Serialize};
 use serde_cbor;
 use std::{collections::HashMap, str::FromStr, sync::Arc};
 use tokio::sync::OnceCell;
+#[cfg(not(target_arch = "wasm32"))]
 use tokio_tungstenite::{
 	connect_async_tls_with_config, tungstenite::client::IntoClientRequest, Connector,
 };
 use tracing_opentelemetry::OpenTelemetrySpanExt as _;
 
+#[cfg(not(target_arch = "wasm32"))]
+use crate::tls;
 use crate::{
 	common::{
 		ActorKey, EncodingKind, RawWebSocket, HEADER_RIVET_ACTOR, HEADER_RIVET_NAMESPACE,
@@ -31,7 +34,6 @@ use crate::{
 		WS_PROTOCOL_TOKEN,
 	},
 	protocol::query::ActorQuery,
-	tls,
 };
 
 #[derive(Clone)]
@@ -48,6 +50,7 @@ pub struct RemoteManager {
 	/// returns it, because `Client::new` cannot fail.
 	connection_error: Option<String>,
 	client: reqwest::Client,
+	#[cfg(not(target_arch = "wasm32"))]
 	websocket_tls: Arc<rustls::ClientConfig>,
 }
 
@@ -146,7 +149,14 @@ impl RemoteManager {
 		max_input_size: Option<usize>,
 		disable_metadata_lookup: bool,
 	) -> Self {
-		let tls_config = tls::client_config();
+		#[cfg(not(target_arch = "wasm32"))]
+		let (client, websocket_tls) = {
+			let tls_config = tls::client_config();
+			(tls::http_client(&tls_config), tls_config)
+		};
+		#[cfg(target_arch = "wasm32")]
+		let client = reqwest::Client::new();
+
 		Self {
 			endpoint,
 			token,
@@ -157,8 +167,9 @@ impl RemoteManager {
 			disable_metadata_lookup,
 			resolved_config: Arc::new(OnceCell::new()),
 			connection_error: None,
-			client: tls::http_client(&tls_config),
-			websocket_tls: tls_config,
+			client,
+			#[cfg(not(target_arch = "wasm32"))]
+			websocket_tls,
 		}
 	}
 
@@ -776,13 +787,7 @@ impl RemoteManager {
 			protocols.push(format!("{}{}", WS_PROTOCOL_CONN_TOKEN, ct));
 		}
 
-		let mut request = ws_url.into_client_request()?;
-		self.apply_websocket_headers(request.headers_mut(), protocols)?;
-
-		let connector = Connector::Rustls(self.websocket_tls.clone());
-		let (ws_stream, _) =
-			connect_async_tls_with_config(request, None, false, Some(connector)).await?;
-		Ok(ws_stream)
+		self.connect_websocket(ws_url, protocols).await
 	}
 
 	pub async fn open_raw_websocket(
@@ -817,13 +822,46 @@ impl RemoteManager {
 			all_protocols.extend(protocols);
 		}
 
+		self.connect_websocket(ws_url, all_protocols).await
+	}
+
+	#[cfg(not(target_arch = "wasm32"))]
+	async fn connect_websocket(
+		&self,
+		ws_url: String,
+		protocols: Vec<String>,
+	) -> Result<RawWebSocket> {
 		let mut request = ws_url.into_client_request()?;
-		self.apply_websocket_headers(request.headers_mut(), all_protocols)?;
+		self.apply_websocket_headers(request.headers_mut(), protocols)?;
 
 		let connector = Connector::Rustls(self.websocket_tls.clone());
 		let (ws_stream, _) =
 			connect_async_tls_with_config(request, None, false, Some(connector)).await?;
 		Ok(ws_stream)
+	}
+
+	#[cfg(target_arch = "wasm32")]
+	async fn connect_websocket(
+		&self,
+		ws_url: String,
+		mut protocols: Vec<String>,
+	) -> Result<RawWebSocket> {
+		for (key, value) in &self.headers {
+			if is_trace_context_header(key) {
+				continue;
+			}
+			if key.eq_ignore_ascii_case("Sec-WebSocket-Protocol") {
+				protocols.push(value.clone());
+				continue;
+			}
+			// Browsers only allow subprotocols, not arbitrary headers, on WebSocket.
+			tracing::debug!(
+				header = %key,
+				"ignoring custom websocket header: not supported by browser WebSocket"
+			);
+		}
+
+		crate::wasm::ws::connect(&ws_url, &protocols).await
 	}
 
 	fn websocket_url(&self, url: &str) -> Result<String> {
@@ -837,6 +875,7 @@ impl RemoteManager {
 	}
 
 	/// Configured subprotocols follow `protocols`, which carry the token.
+	#[cfg(not(target_arch = "wasm32"))]
 	fn apply_websocket_headers(
 		&self,
 		headers: &mut tokio_tungstenite::tungstenite::http::HeaderMap,
