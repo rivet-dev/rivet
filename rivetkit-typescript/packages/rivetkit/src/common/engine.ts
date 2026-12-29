@@ -19,6 +19,7 @@ export function isLocalEngineEndpoint(endpoint: string): boolean {
 	const hostname = url.hostname.toLowerCase();
 	return (
 		hostname === "localhost" ||
+		hostname.endsWith(".localhost") ||
 		hostname === "0.0.0.0" ||
 		hostname === "::" ||
 		hostname === "[::]" ||
