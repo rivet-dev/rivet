@@ -10,6 +10,8 @@ export interface Actor {
     namespace: string;
     /** Name of the node pool the actor runs in. */
     pool: string;
+    /** Key of the node hosting the running actor, matching the pool's node listing. Otherwise `null`. Older servers may omit this field. */
+    nodeKey?: string | null;
     /** When the actor was created, in Unix milliseconds. */
     createTs: number;
     /**

@@ -55,6 +55,7 @@ Matching actors and a cursor for the next page. `pagination.cursor` is `null` on
 | `actors[].key` | `string` | Actor key. Multi-part keys are joined with `/`, see [Actor Keys](/docs/api/actor-keys). |
 | `actors[].namespace` | `string` | Name of the namespace the actor belongs to. |
 | `actors[].pool` | `string` | Name of the node pool the actor runs in. |
+| `actors[].node_key` | `string \| null` | Key of the node hosting the running actor, matching the pool's node listing. Otherwise `null`. Older servers may omit this field. |
 | `actors[].create_ts` | `integer` | When the actor was created, in Unix milliseconds. |
 | `actors[].start_ts` | `integer \| null` | When the actor first started. Not recorded, so always `null`. Deprecated. |
 | `actors[].pending_allocation_ts` | `integer \| null` | When the actor started waiting for a node. Not recorded, so always `null`. An actor waiting on its pool's scale-up endpoint reports it in `pending_scale_up_ts`. Deprecated. |
@@ -77,6 +78,7 @@ Matching actors and a cursor for the next page. `pagination.cursor` is `null` on
       "key": "my-key",
       "namespace": "my-namespace",
       "pool": "default",
+      "node_key": null,
       "create_ts": 1700000000000,
       "pending_scale_up_ts": null,
       "connectable_ts": null,
