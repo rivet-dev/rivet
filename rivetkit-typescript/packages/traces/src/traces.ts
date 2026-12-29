@@ -815,6 +815,50 @@ export function createTraces(
 		return isActive(handle) ? handle : null;
 	}
 
+	type RawChunk = {
+		bucketStartSec: number;
+		chunkId: number;
+		chunk: Chunk;
+	};
+
+	type ChunkPosition = {
+		bucketStartSec: number;
+		chunkId: number;
+		recordIndex: number;
+	};
+
+	type RawBaseRecord = {
+		entry: {
+			record: TraceRecord;
+			strings: readonly string[];
+			absNs: bigint;
+		};
+		position: ChunkPosition;
+	};
+
+	function compareChunkPositions(a: ChunkPosition, b: ChunkPosition): number {
+		if (a.bucketStartSec !== b.bucketStartSec) {
+			return a.bucketStartSec - b.bucketStartSec;
+		}
+		if (a.chunkId !== b.chunkId) {
+			return a.chunkId - b.chunkId;
+		}
+		return a.recordIndex - b.recordIndex;
+	}
+
+	function captureCurrentChunk(): RawChunk {
+		return {
+			bucketStartSec: currentChunk.bucketStartSec,
+			chunkId: currentChunk.chunkId,
+			chunk: {
+				baseUnixNs: currentChunk.baseUnixNs,
+				strings: currentChunk.strings.slice(),
+				records: currentChunk.records.slice(),
+				activeSpans: Array.from(activeSpanRefs.values()),
+			},
+		};
+	}
+
 	async function readRangeWire(
 		options: ReadRangeOptions,
 	): Promise<ReadRangeWire> {
@@ -835,14 +879,113 @@ export function createTraces(
 		const startNs = BigInt(startMs) * 1_000_000n;
 		const endNs = BigInt(endMs) * 1_000_000n;
 
+		// Snapshot in-memory chunks before the first await. A chunk flushed while the
+		// store is listed is removed from pending once its write lands; keeping the
+		// snapshot guarantees it is still read either here or from the store.
+		const pendingSnapshot: RawChunk[] = pendingChunks.map((pending) => ({
+			bucketStartSec: pending.bucketStartSec,
+			chunkId: pending.chunkId,
+			chunk: pending.chunk,
+		}));
+		const currentSnapshot = captureCurrentChunk();
+
+		const diskChunks = await listRangeChunks(startNs, endNs, bucketSizeSec);
 		const previousChunk = await findPreviousChunk(startNs, bucketSizeSec);
-		const activeRefs = previousChunk?.activeSpans ?? [];
+
+		const rawSources: RawChunk[] = [];
+		const seenChunkKeys = new Set<string>();
+		const addSource = (source: RawChunk) => {
+			const key = `${source.bucketStartSec}:${source.chunkId}`;
+			if (seenChunkKeys.has(key)) {
+				return;
+			}
+			seenChunkKeys.add(key);
+			rawSources.push(source);
+		};
+		for (const disk of diskChunks) {
+			addSource({
+				bucketStartSec: disk.bucketStartSec,
+				chunkId: disk.chunkId,
+				chunk: disk.chunk,
+			});
+		}
+		for (const pending of pendingSnapshot) {
+			addSource(pending);
+		}
+		addSource(currentSnapshot);
+		rawSources.sort(compareChunkKey);
+
+		// Spans that started before the range but still have a record in it need
+		// their earlier records replayed as a base. Record those positions so a
+		// snapshot or update before the range is not dropped with the rest.
+		const inRangeSpans = new Set<string>();
+		for (const source of rawSources) {
+			for (const record of source.chunk.records) {
+				const absNs = source.chunk.baseUnixNs + record.timeOffsetNs;
+				if (absNs < startNs || absNs >= endNs) {
+					continue;
+				}
+				inRangeSpans.add(spanKey(recordSpanId(record.body)));
+			}
+		}
+
+		const rawBaseBySpan = new Map<string, RawBaseRecord>();
+		for (const source of rawSources) {
+			for (let i = 0; i < source.chunk.records.length; i++) {
+				const record = source.chunk.records[i];
+				const absNs = source.chunk.baseUnixNs + record.timeOffsetNs;
+				if (absNs >= startNs) {
+					continue;
+				}
+				const span = spanKey(recordSpanId(record.body));
+				if (
+					!inRangeSpans.has(span) ||
+					(record.body.tag !== "SpanStart" &&
+						record.body.tag !== "SpanSnapshot")
+				) {
+					continue;
+				}
+				const position: ChunkPosition = {
+					bucketStartSec: source.bucketStartSec,
+					chunkId: source.chunkId,
+					recordIndex: i,
+				};
+				const previous = rawBaseBySpan.get(span);
+				if (
+					previous &&
+					compareChunkPositions(previous.position, position) > 0
+				) {
+					continue;
+				}
+				rawBaseBySpan.set(span, {
+					entry: {
+						record,
+						strings: source.chunk.strings,
+						absNs,
+					},
+					position,
+				});
+			}
+		}
+
 		const baseChunks: Chunk[] = [];
+		const activeRefPositions = new Map<string, ChunkPosition>();
+		const activeRefs = previousChunk?.chunk.activeSpans ?? [];
 		for (const ref of activeRefs) {
+			const span = spanKey(ref.spanId);
+			if (!inRangeSpans.has(span) || rawBaseBySpan.has(span)) {
+				continue;
+			}
 			const baseRecord = await loadBaseRecord(ref);
 			if (!baseRecord) {
 				continue;
 			}
+			const refKey = ref.latestSnapshotKey ?? ref.startKey;
+			activeRefPositions.set(span, {
+				bucketStartSec: Number(refKey.bucketStartSec),
+				chunkId: refKey.chunkId,
+				recordIndex: refKey.recordIndex,
+			});
 			const baseUnixNs =
 				baseRecord.absNs - baseRecord.record.timeOffsetNs;
 			baseChunks.push({
@@ -853,27 +996,58 @@ export function createTraces(
 			});
 		}
 
+		// Keep every pre-start record of an in-range span after its base record.
+		// Copies of the same chunk are deduplicated above, so source order here is
+		// the record order the span wrote.
+		for (const source of rawSources) {
+			const records: TraceRecord[] = [];
+			for (let i = 0; i < source.chunk.records.length; i++) {
+				const record = source.chunk.records[i];
+				const absNs = source.chunk.baseUnixNs + record.timeOffsetNs;
+				if (absNs >= startNs) {
+					continue;
+				}
+				const span = spanKey(recordSpanId(record.body));
+				if (!inRangeSpans.has(span)) {
+					continue;
+				}
+				const rawBase = rawBaseBySpan.get(span);
+				const position: ChunkPosition = {
+					bucketStartSec: source.bucketStartSec,
+					chunkId: source.chunkId,
+					recordIndex: i,
+				};
+				if (rawBase) {
+					if (compareChunkPositions(position, rawBase.position) < 0) {
+						continue;
+					}
+				} else {
+					const activePosition = activeRefPositions.get(span);
+					if (
+						!activePosition ||
+						compareChunkPositions(position, activePosition) <= 0
+					) {
+						continue;
+					}
+				}
+				records.push(record);
+			}
+			if (records.length > 0) {
+				baseChunks.push({
+					baseUnixNs: source.chunk.baseUnixNs,
+					strings: source.chunk.strings,
+					records,
+					activeSpans: [],
+				});
+			}
+		}
+
 		const chunks: Chunk[] = [];
-		const diskChunks = await listRangeChunks(startNs, endNs, bucketSizeSec);
-		for (const chunk of diskChunks) {
-			const filtered = filterChunkRecords(chunk.chunk, startNs, endNs);
+		for (const source of rawSources) {
+			const filtered = filterChunkRecords(source.chunk, startNs, endNs);
 			if (filtered) {
 				chunks.push(filtered);
 			}
-		}
-		for (const pending of pendingChunks) {
-			const filtered = filterChunkRecords(pending.chunk, startNs, endNs);
-			if (filtered) {
-				chunks.push(filtered);
-			}
-		}
-		const currentFiltered = filterChunkRecords(
-			currentChunkAsChunk(),
-			startNs,
-			endNs,
-		);
-		if (currentFiltered) {
-			chunks.push(currentFiltered);
 		}
 
 		const reachedSpanLimit = countUniqueSpanIds(chunks, limit);
@@ -966,19 +1140,30 @@ export function createTraces(
 		startNs: bigint,
 		endNs: bigint,
 		bucketSize: number,
-	): Promise<Array<{ key: Uint8Array; chunk: Chunk }>> {
+	): Promise<Array<RawChunk & { key: Uint8Array }>> {
 		const startBucket = computeBucketStartSec(startNs, bucketSize);
 		const endBucket = computeBucketStartSec(endNs, bucketSize);
 		const startKey = buildChunkKey(startBucket, 0);
 		const endKey = buildChunkKey(endBucket + bucketSize, 0);
 		const entries = await driver.listRange(startKey, endKey);
-		const output: Array<{ key: Uint8Array; chunk: Chunk }> = [];
+		const output: Array<RawChunk & { key: Uint8Array }> = [];
 		for (const entry of entries) {
 			const chunk = deserializeChunkSafe(entry.value);
 			if (!chunk) {
 				continue;
 			}
-			output.push({ key: entry.key, chunk });
+			let meta: { bucketStartSec: number; chunkId: number };
+			try {
+				meta = decodeChunkKey(entry.key);
+			} catch {
+				continue;
+			}
+			output.push({
+				key: entry.key,
+				bucketStartSec: meta.bucketStartSec,
+				chunkId: meta.chunkId,
+				chunk,
+			});
 		}
 		return output;
 	}
@@ -986,7 +1171,7 @@ export function createTraces(
 	async function findPreviousChunk(
 		startNs: bigint,
 		bucketSize: number,
-	): Promise<Chunk | null> {
+	): Promise<PendingChunk | null> {
 		const startBucket = computeBucketStartSec(startNs, bucketSize);
 		let cursor = {
 			bucketStartSec: startBucket,
@@ -1004,7 +1189,7 @@ export function createTraces(
 				return null;
 			}
 			if (candidate.maxRecordNs < startNs) {
-				return candidate.chunk;
+				return candidate;
 			}
 			cursor = {
 				bucketStartSec: candidate.bucketStartSec,

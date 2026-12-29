@@ -154,16 +154,19 @@ function collectRecordEntries(
 
 function buildBaseRecordMap(
 	chunks: readonly Chunk[],
-): Map<string, BaseRecordEntry> {
-	const map = new Map<string, BaseRecordEntry>();
+): Map<string, BaseRecordEntry[]> {
+	const map = new Map<string, BaseRecordEntry[]>();
 	for (const chunk of chunks) {
 		for (const record of chunk.records) {
 			const absNs = chunk.baseUnixNs + record.timeOffsetNs;
-			map.set(spanKey(recordSpanId(record.body)), {
-				record,
-				strings: chunk.strings,
-				absNs,
-			});
+			const key = spanKey(recordSpanId(record.body));
+			const entries = map.get(key);
+			const entry = { record, strings: chunk.strings, absNs };
+			if (entries) {
+				entries.push(entry);
+			} else {
+				map.set(key, [entry]);
+			}
 		}
 	}
 	return map;
@@ -171,7 +174,7 @@ function buildBaseRecordMap(
 
 function buildSpansFromRecords(
 	records: RecordEntry[],
-	baseRecords: Map<string, BaseRecordEntry>,
+	baseRecords: Map<string, BaseRecordEntry[]>,
 	limit: number,
 ): { spans: SpanBuilder[]; reachedSpanLimit: boolean } {
 	const spans = new Map<string, SpanBuilder>();
@@ -187,13 +190,9 @@ function buildSpansFromRecords(
 				reachedSpanLimit = true;
 				continue;
 			}
-			const baseRecord = baseRecords.get(key);
-			if (baseRecord) {
-				span = initSpanFromBaseRecord(
-					baseRecord.record.body,
-					baseRecord.strings,
-					baseRecord.absNs,
-				);
+			const baseEntries = baseRecords.get(key);
+			if (baseEntries) {
+				span = initSpanFromBaseRecords(baseEntries);
 			}
 			if (!span) {
 				span = initSpanFromRecord(body, entry.absNs, entry.strings);
@@ -237,6 +236,43 @@ function initSpanFromBaseRecord(
 		default:
 			return undefined;
 	}
+}
+
+/**
+ * Initializes a span from its pre-range records in order: a start or snapshot
+ * record first, then every update, event and snapshot that precedes the range.
+ */
+function initSpanFromBaseRecords(
+	baseRecords: readonly BaseRecordEntry[],
+): SpanBuilder | undefined {
+	let span: SpanBuilder | undefined;
+	let nextIndex = 0;
+	for (let i = 0; i < baseRecords.length; i++) {
+		const base = baseRecords[i];
+		if (
+			base.record.body.tag !== "SpanStart" &&
+			base.record.body.tag !== "SpanSnapshot"
+		) {
+			continue;
+		}
+		span = initSpanFromBaseRecord(
+			base.record.body,
+			base.strings,
+			base.absNs,
+		);
+		if (span) {
+			nextIndex = i + 1;
+			break;
+		}
+	}
+	if (!span) {
+		return undefined;
+	}
+	for (let i = nextIndex; i < baseRecords.length; i++) {
+		const base = baseRecords[i];
+		applyRecord(span, base.record.body, base.absNs, base.strings);
+	}
+	return span;
 }
 
 function initSpanFromRecord(
