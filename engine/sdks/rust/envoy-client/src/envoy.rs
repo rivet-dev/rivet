@@ -151,6 +151,7 @@ impl ActorEntry {
 #[derive(Default)]
 pub struct PendingActorEvents {
 	pub events: Vec<protocol::EventWrapper>,
+	pub ack_waiters: Vec<crate::events::EventAckWaiter>,
 	pub retired_at: Option<crate::time::Instant>,
 }
 
@@ -210,7 +211,7 @@ pub enum ToEnvoyMessage {
 		ray_id: Option<String>,
 	},
 	SendEvents {
-		events: Vec<protocol::EventWrapper>,
+		events: Vec<crate::events::OutgoingEvent>,
 	},
 	/// **When**
 	///
@@ -286,6 +287,7 @@ pub enum ToEnvoyMessage {
 		generation: Option<u32>,
 		alarm_ts: Option<i64>,
 		ack_tx: Option<oneshot::Sender<()>>,
+		delivery_tx: Option<oneshot::Sender<anyhow::Result<()>>>,
 	},
 	AckAlarm {
 		actor_id: String,
@@ -824,15 +826,33 @@ async fn envoy_loop(
 							let _ = entry.handle.send(ToActor::Lost { error });
 						}
 					}
-					ToEnvoyMessage::SetAlarm { actor_id, generation, alarm_ts, ack_tx } => {
+					ToEnvoyMessage::SetAlarm { actor_id, generation, alarm_ts, ack_tx, delivery_tx } => {
 						if let Some(entry) = ctx.get_actor(&actor_id, generation) {
-							if let Err(error) = entry.handle.send(ToActor::SetAlarm { alarm_ts, ack_tx }) {
-								if let ToActor::SetAlarm { ack_tx: Some(ack_tx), .. } = error.0 {
-									let _ = ack_tx.send(());
+							if let Err(error) = entry.handle.send(ToActor::SetAlarm {
+								alarm_ts,
+								ack_tx,
+								delivery_tx,
+							}) {
+								if let ToActor::SetAlarm { ack_tx, delivery_tx, .. } = error.0 {
+									if let Some(ack_tx) = ack_tx {
+										let _ = ack_tx.send(());
+									}
+									if let Some(delivery_tx) = delivery_tx {
+										let _ = delivery_tx.send(Err(anyhow::anyhow!(
+											"actor {actor_id} stopped before alarm event could be queued"
+										)));
+									}
 								}
 							}
-						} else if let Some(ack_tx) = ack_tx {
-							let _ = ack_tx.send(());
+						} else {
+							if let Some(ack_tx) = ack_tx {
+								let _ = ack_tx.send(());
+							}
+							if let Some(delivery_tx) = delivery_tx {
+								let _ = delivery_tx.send(Err(anyhow::anyhow!(
+									"actor {actor_id} is not hosted on this envoy"
+								)));
+							}
 						}
 					}
 					ToEnvoyMessage::AckAlarm { actor_id, generation, through_ts } => {
@@ -956,6 +976,7 @@ async fn envoy_loop(
 	}
 	fail_sqlite_requests_with_shutdown(&mut ctx);
 	fail_remote_sqlite_requests_with_shutdown(&mut ctx);
+	crate::events::fail_all_event_ack_waiters(&mut ctx, || anyhow::anyhow!(EnvoyShutdownError));
 
 	ctx.actors.clear();
 	clear_shared_actors(&ctx.shared);
@@ -1171,6 +1192,7 @@ fn stop_all_actors_lost(ctx: &mut EnvoyContext) -> usize {
 	}
 	fail_sqlite_requests_with_shutdown(ctx);
 	fail_remote_sqlite_requests_with_shutdown(ctx);
+	crate::events::fail_all_event_ack_waiters(ctx, || anyhow::anyhow!(EnvoyShutdownError));
 
 	let hosted: usize = ctx.actors.values().map(|gens| gens.len()).sum();
 	if hosted > 0 {

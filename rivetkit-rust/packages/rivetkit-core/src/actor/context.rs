@@ -37,7 +37,7 @@ use crate::actor::lifecycle_hooks::Reply;
 use crate::actor::messages::{ActorEvent, Request, StateDelta, WorkflowKvWrite};
 use crate::actor::metrics::ActorMetrics;
 use crate::actor::queue::{QueueInspectorUpdateCallback, QueueMetadata, QueueWaitActivityCallback};
-use crate::actor::schedule::{InternalKeepAwakeCallback, LocalAlarmCallback};
+use crate::actor::schedule::{AlarmSyncState, InternalKeepAwakeCallback, LocalAlarmCallback};
 use crate::actor::sleep::{CanSleep, SleepState};
 use crate::actor::state::{PendingSave, PersistedActor, RequestSaveOpts, StateTransactionSlot};
 use crate::actor::task::LifecycleEvent;
@@ -109,8 +109,9 @@ pub(crate) struct ActorContextInner {
 	// accessors and are never held across `.await`.
 	pub(super) current_state: RwLock<Vec<u8>>,
 	pub(super) persisted: RwLock<PersistedActor>,
-	/// The alarm this generation last pushed to the engine, used only to skip repeated pushes.
-	pub(super) last_pushed_alarm: RwLock<Option<i64>>,
+	/// Tracks the alarm last pushed and last acknowledged by the engine in this generation.
+	// Forced-sync: read and updated around envoy alarm pushes, never held across `.await`.
+	pub(super) alarm_sync_state: Mutex<AlarmSyncState>,
 	pub(super) run_wake_at: RwLock<Option<i64>>,
 	pub(super) run_wake_revision: AtomicU64,
 	pub(super) state_save_interval: Duration,
@@ -447,7 +448,7 @@ impl ActorContext {
 			fork_chain: RwLock::new(Vec::new()),
 			current_state: RwLock::new(Vec::new()),
 			persisted: RwLock::new(PersistedActor::default()),
-			last_pushed_alarm: RwLock::new(None),
+			alarm_sync_state: Mutex::new(AlarmSyncState::default()),
 			run_wake_at: RwLock::new(None),
 			run_wake_revision: AtomicU64::new(0),
 			state_save_interval,

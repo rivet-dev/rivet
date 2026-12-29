@@ -1131,12 +1131,8 @@ impl ActorContext {
 			.inc_state_mutation(StateMutationReason::InternalReplace);
 	}
 
-	pub(crate) fn load_last_pushed_alarm(&self, alarm_ts: Option<i64>) {
-		*self.0.last_pushed_alarm.write() = alarm_ts;
-	}
-
 	pub(crate) fn last_pushed_alarm(&self) -> Option<i64> {
-		*self.0.last_pushed_alarm.read()
+		self.0.alarm_sync_state.lock().last_pushed_alarm()
 	}
 
 	pub(crate) fn load_run_wake_at(&self, wake_at: Option<i64>) {

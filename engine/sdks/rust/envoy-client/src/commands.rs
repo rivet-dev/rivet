@@ -324,7 +324,7 @@ async fn report_unhosted_generation_stopped(
 			}),
 		}),
 	};
-	crate::events::handle_send_events(ctx, vec![event]).await;
+	crate::events::handle_send_events(ctx, vec![crate::events::OutgoingEvent::new(event)]).await;
 }
 
 /// Ack only the given actors' latest processed command index. A failed send is
