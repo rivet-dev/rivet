@@ -2328,11 +2328,12 @@ pub(crate) fn applied(
 		volume.due_boot_ms = Some(fx.now_boot_ms().saturating_add(delay));
 		fx.arm_timer_after(MaintainerTimer::FilesystemDue(key.clone()), delay);
 	}
-	if (volume.flush_requested && !flush_scheduled)
-		|| volume.unflushed_bytes >= state.config.write_to_cold_above_bytes
-		|| pressure
-	{
+	if volume.unflushed_bytes >= state.config.write_to_cold_above_bytes || pressure {
 		request_flush(state, &key, fx);
+	} else if volume.flush_requested && !flush_scheduled {
+		// Preserve an existing throttled/release flush request without escalating it
+		// into a prompt cold_batch_delay_ms pass on a single additional write.
+		request_due_flush(state, &key, fx);
 	} else {
 		let due = volume
 			.due_boot_ms
@@ -2481,10 +2482,10 @@ pub(crate) fn request_flush(state: &mut MaintainerState, key: &VolumeLogKey, fx:
 }
 
 fn release_flush_delay(state: &MaintainerState) -> u64 {
-	state
-		.config
-		.memtable_flush_throttle_ms
-		.min(state.config.tuning().close_notice_wait_ms)
+	// Respect the operator's configured memtable_flush_throttle_ms instead of
+	// silently clamping release flushes to close_notice_wait_ms (default 500 ms).
+	// Unload still waits for replica status notices via close_notice_wait_ms.
+	state.config.memtable_flush_throttle_ms
 }
 
 /// A released filesystem can join the next release batch as soon as it has something to
@@ -3794,5 +3795,163 @@ pub fn wake_lagging_opens(state: &mut MaintainerState, key: &VolumeLogKey, appli
 				.store_queue
 				.push_back(super::store::StoreWork::FilesystemQuery { request_id: id }),
 		}
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+	use crate::tablet_maintainer_machine::types::{MaintainerConfig, MaintainerTuning};
+	use rivet_data::generated::{
+		depot_tablet_manifest_v1::Tablet,
+		shared_depot_types_v1::{
+			PartitionKeyHashRange, StorageWorkerDisk, TabletPhase, TabletReplicaSet,
+			VolumeKey as WireVolumeKey, VolumeLogKey as WireVolumeLogKey,
+		},
+	};
+	use rivet_env::Clocks;
+	use rivet_state_machine::RuntimeEffect;
+
+	fn test_state(memtable_flush_throttle_ms: u64) -> MaintainerState {
+		let worker = [1u8; 16];
+		let tablet = Tablet {
+			id: [2u8; 16],
+			hash_range: PartitionKeyHashRange {
+				start: [0u8; 16],
+				end: None,
+			},
+			maintainer: Some(worker),
+			tablet_grant_epoch: 1,
+			granted_at: 0,
+			replica_set: TabletReplicaSet {
+				disks: vec![StorageWorkerDisk {
+					worker_id: worker,
+					disk_incarnation: [3u8; 16],
+				}],
+				tablet_replica_set_version: 1,
+				members: vec![worker],
+				phase: TabletPhase::Stable,
+			},
+			phase_started_at: 0,
+			split: None,
+			parent_tablet_id: None,
+			parent_range_start: None,
+			version_marks: Vec::new(),
+		};
+		let config = MaintainerConfig {
+			tuning: MaintainerTuning {
+				close_notice_wait_ms: 500,
+				cold_batch_delay_ms: 10,
+				..MaintainerTuning::PRODUCTION
+			},
+			memtable_flush_throttle_ms,
+			..MaintainerConfig::default()
+		};
+		MaintainerState::new(tablet, config).expect("valid test maintainer state")
+	}
+
+	fn test_volume_key() -> VolumeLogKey {
+		VolumeLogKey(WireVolumeLogKey {
+			volume_key: WireVolumeKey {
+				partition_key: bytes::Bytes::from_static(b"test-partition"),
+				name: None,
+			},
+			volume_incarnation: [4u8; 16],
+		})
+	}
+
+	#[test]
+	fn release_flush_delay_respects_memtable_flush_throttle_ms() {
+		let state = test_state(300_000);
+		assert_eq!(release_flush_delay(&state), 300_000);
+		assert_eq!(state.config.tuning().close_notice_wait_ms, 500);
+	}
+
+	#[test]
+	fn applied_keeps_existing_flush_request_throttled_below_thresholds() {
+		let throttle_ms = 300_000;
+		let now_boot_ms = 1_000;
+		let mut state = test_state(throttle_ms);
+		let mut fx = Effects::new(Clocks {
+			boot_ms: now_boot_ms,
+			unix_ms: now_boot_ms as i64,
+		});
+		let key = test_volume_key();
+		let initial = VolumeLogPosition {
+			volume_seq: 1,
+			client_epoch: 1,
+		};
+		let through = VolumeLogPosition {
+			volume_seq: 2,
+			client_epoch: 1,
+		};
+		let record = FsVolumeRecord {
+			incarnation_epoch: 1,
+			recent_writes: Vec::new(),
+			base_chain: Vec::new(),
+			retention: None,
+			partition_key: key.0.volume_key.partition_key.clone(),
+			name: key.0.volume_key.name.clone(),
+			volume_incarnation: key.0.volume_incarnation,
+			status: FsVolumeStatus::Live,
+			cold: initial.clone(),
+			fork_pinned_through: None,
+			created_at_fork: None,
+			deleted_at_fork: None,
+			lazy_fork: None,
+			metadata_local: false,
+		};
+		state.filesystem.volumes.insert(
+			key.clone(),
+			Volume {
+				record: record.into(),
+				record_persisted: true,
+				applied: initial.clone(),
+				settled: initial.clone(),
+				resolver: depot_fs_core::txn::Resolver::new(0, initial.clone()),
+				epochs: Box::new([(1, 1)]),
+				unflushed_bytes: 0,
+				due_boot_ms: Some(now_boot_ms + 60_000),
+				flush_requested: false,
+				retention_checked_boot_ms: now_boot_ms,
+				retention_checkpoint_seq: None,
+				retry_wait: false,
+				unavailable_sources: BTreeSet::new(),
+				entry_bytes: 0,
+			},
+		);
+		state.filesystem.request_flush(&key);
+		assert!(state.filesystem.flush_scheduled.is_none());
+
+		let op_id = state.begin(
+			Operation::FilesystemApply {
+				resolved: depot_fs_core::txn::Resolver::new(0, through.clone()),
+				applied_bytes: 128,
+				receipts: Vec::new(),
+				epochs: vec![through.clone()],
+				retention: None,
+				releases_holds: false,
+				key: key.clone(),
+				through: through.clone(),
+				bytes: 128,
+				first_write_unix_ms: now_boot_ms as i64,
+			},
+			&mut fx,
+		);
+		applied(&mut state, op_id, Ok(through), &mut fx);
+
+		assert!(!state.filesystem.prompt_flush_wanted);
+		assert_eq!(
+			state.filesystem.flush_scheduled,
+			Some(now_boot_ms + throttle_ms)
+		);
+		let flush_timer = fx.as_slice().iter().find_map(|item| match item {
+			RuntimeEffect::ArmTimer {
+				timer: MaintainerTimer::FilesystemFlushBatch,
+				at_boot_ms,
+			} => Some(*at_boot_ms),
+			_ => None,
+		});
+		assert_eq!(flush_timer, Some(now_boot_ms + throttle_ms));
 	}
 }
