@@ -446,8 +446,49 @@ impl EnvoyHandle {
 				generation,
 				alarm_ts,
 				ack_tx,
+				delivery_tx: None,
 			},
 		);
+	}
+
+	/// Sets the actor's engine alarm and returns a receiver that resolves once the engine
+	/// acknowledges the `EventActorSetAlarm` checkpoint via `ToEnvoyAckEvents`.
+	///
+	/// `ack_tx`, when provided, still fires as soon as the actor task has queued the event
+	/// ahead of any later stop report. The returned receiver resolves with `Ok(())` only
+	/// after the engine durably acknowledges the event, or `Err(...)` if the actor or envoy
+	/// stops before acknowledgement arrives.
+	pub fn set_alarm_and_watch_ack(
+		&self,
+		actor_id: String,
+		alarm_ts: Option<i64>,
+		generation: Option<u32>,
+		ack_tx: Option<oneshot::Sender<()>>,
+	) -> oneshot::Receiver<anyhow::Result<()>> {
+		let (delivery_tx, delivery_rx) = oneshot::channel();
+		if let Err(error) = crate::envoy::send_to_envoy_tx(
+			&self.shared,
+			ToEnvoyMessage::SetAlarm {
+				actor_id,
+				generation,
+				alarm_ts,
+				ack_tx,
+				delivery_tx: Some(delivery_tx),
+			},
+		) {
+			if let ToEnvoyMessage::SetAlarm {
+				ack_tx,
+				delivery_tx: Some(delivery_tx),
+				..
+			} = error.0
+			{
+				if let Some(ack_tx) = ack_tx {
+					let _ = ack_tx.send(());
+				}
+				let _ = delivery_tx.send(Err(anyhow::anyhow!(crate::utils::EnvoyShutdownError)));
+			}
+		}
+		delivery_rx
 	}
 
 	/// Reports that every schedule entry due at or before `through_ts` has finished. Must be

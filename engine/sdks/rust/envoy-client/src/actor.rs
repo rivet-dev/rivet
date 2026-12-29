@@ -1,5 +1,5 @@
 use std::{
-	collections::{BTreeMap, HashMap},
+	collections::{BTreeMap, HashMap, VecDeque},
 	sync::Arc,
 };
 
@@ -89,6 +89,7 @@ pub enum ToActor {
 	SetAlarm {
 		alarm_ts: Option<i64>,
 		ack_tx: Option<oneshot::Sender<()>>,
+		delivery_tx: Option<oneshot::Sender<anyhow::Result<()>>>,
 	},
 	/// The runtime finished every schedule entry due at or before `through_ts`.
 	AckAlarm {
@@ -219,10 +220,11 @@ async fn reject_queued_requests(
 	shared: &Arc<SharedContext>,
 	actor_id: &str,
 	generation: u32,
+	buffered: &mut VecDeque<ToActor>,
 	rx: &mut mpsc::UnboundedReceiver<ToActor>,
 ) {
 	rx.close();
-	while let Ok(message) = rx.try_recv() {
+	while let Some(message) = buffered.pop_front().or_else(|| rx.try_recv().ok()) {
 		if let ToActor::ReqStart {
 			message_id,
 			req,
@@ -358,30 +360,67 @@ async fn actor_inner(
 	let mut pending_stop: Option<PendingStop> = None;
 	let mut rx_closed = false;
 
-	// Call on_actor_start
-	let start_result = shared
-		.config
-		.callbacks
-		.on_actor_start(
+	// Call on_actor_start while still servicing `ToActor::SetAlarm`. Startup hooks
+	// (`onCreate`, `onStart`, `init_alarms`) may push alarms and wait for engine
+	// acknowledgement before returning; the engine accepts `EventActorSetAlarm` while the
+	// actor is in `Starting`. Every other message waits in FIFO order until startup ends.
+	let mut buffered_during_start = VecDeque::new();
+	let start_result = {
+		let start_fut = shared.config.callbacks.on_actor_start(
 			handle.clone(),
 			actor_id.clone(),
 			generation,
 			config,
 			preloaded_kv,
 			fork,
-		)
-		.await;
+		);
+		tokio::pin!(start_fut);
+		loop {
+			tokio::select! {
+				biased;
+				result = &mut start_fut => break result,
+				msg = rx.recv() => match msg {
+					Some(ToActor::SetAlarm {
+						alarm_ts,
+						ack_tx,
+						delivery_tx,
+					}) => {
+						send_alarm_event(&mut ctx, alarm_ts, ack_tx, delivery_tx);
+					}
+					Some(other) => buffered_during_start.push_back(other),
+					None => {
+						rx_closed = true;
+						break start_fut.await;
+					}
+				},
+			}
+		}
+	};
 
 	if let Err(error) = start_result {
 		handle.take_pending_hibernation_restore(&actor_id, Some(generation));
 		if error.is::<crate::callbacks::ActorStartStopped>() {
-			reject_queued_requests(&shared, &actor_id, generation, &mut rx).await;
+			reject_queued_requests(
+				&shared,
+				&actor_id,
+				generation,
+				&mut buffered_during_start,
+				&mut rx,
+			)
+			.await;
 			send_stopped_event(&mut ctx, protocol::StopCode::Ok, None);
 			return;
 		}
 		let error_chain = error.chain().map(ToString::to_string).collect::<Vec<_>>();
 		tracing::error!(?error, error_chain = ?error_chain, "actor start failed");
-		reject_queued_requests(&shared, &actor_id, generation, &mut rx).await;
+		reject_queued_requests(
+			&shared,
+			&actor_id,
+			generation,
+			&mut buffered_during_start,
+			&mut rx,
+		)
+		.await;
 		send_event(
 			&mut ctx,
 			protocol::Event::EventActorStateUpdate(protocol::EventActorStateUpdate {
@@ -400,7 +439,14 @@ async fn actor_inner(
 	{
 		if let Err(error) = handle_hws_restore(&mut ctx, &handle, meta_entries).await {
 			tracing::error!(?error, "actor hibernation restore failed");
-			reject_queued_requests(&shared, &actor_id, generation, &mut rx).await;
+			reject_queued_requests(
+				&shared,
+				&actor_id,
+				generation,
+				&mut buffered_during_start,
+				&mut rx,
+			)
+			.await;
 			send_event(
 				&mut ctx,
 				protocol::Event::EventActorStateUpdate(protocol::EventActorStateUpdate {
@@ -442,7 +488,9 @@ async fn actor_inner(
 				}
 			}
 			msg = async {
-				if rx_closed {
+				if let Some(msg) = buffered_during_start.pop_front() {
+					Some(msg)
+				} else if rx_closed {
 					std::future::pending::<Option<ToActor>>().await
 				} else {
 					rx.recv().await
@@ -511,14 +559,12 @@ async fn actor_inner(
 							StopProgress::Pending(stop) => pending_stop = Some(stop),
 						}
 					}
-					ToActor::SetAlarm { alarm_ts, ack_tx } => {
-						send_event(
-							&mut ctx,
-							protocol::Event::EventActorSetAlarm(protocol::EventActorSetAlarm { alarm_ts }),
-						);
-						if let Some(ack_tx) = ack_tx {
-							let _ = ack_tx.send(());
-						}
+					ToActor::SetAlarm {
+						alarm_ts,
+						ack_tx,
+						delivery_tx,
+					} => {
+						send_alarm_event(&mut ctx, alarm_ts, ack_tx, delivery_tx);
 					}
 					ToActor::AckAlarm { through_ts } => {
 						send_event(
@@ -629,14 +675,50 @@ async fn actor_inner(
 	tracing::debug!("envoy actor stopped");
 }
 
+fn send_alarm_event(
+	ctx: &mut ActorContext,
+	alarm_ts: Option<i64>,
+	ack_tx: Option<oneshot::Sender<()>>,
+	delivery_tx: Option<oneshot::Sender<anyhow::Result<()>>>,
+) {
+	send_event_with_delivery_ack(
+		ctx,
+		protocol::Event::EventActorSetAlarm(protocol::EventActorSetAlarm { alarm_ts }),
+		delivery_tx,
+	);
+	if let Some(ack_tx) = ack_tx {
+		let _ = ack_tx.send(());
+	}
+}
+
 fn send_event(ctx: &mut ActorContext, inner: protocol::Event) {
+	send_event_with_delivery_ack(ctx, inner, None);
+}
+
+fn send_event_with_delivery_ack(
+	ctx: &mut ActorContext,
+	inner: protocol::Event,
+	delivery_tx: Option<oneshot::Sender<anyhow::Result<()>>>,
+) {
 	let checkpoint = increment_checkpoint(ctx);
-	let _ = crate::envoy::send_to_envoy_tx(
+	if let Err(error) = crate::envoy::send_to_envoy_tx(
 		&ctx.shared,
 		crate::envoy::ToEnvoyMessage::SendEvents {
-			events: vec![protocol::EventWrapper { checkpoint, inner }],
+			events: vec![crate::events::OutgoingEvent::with_delivery_ack(
+				protocol::EventWrapper { checkpoint, inner },
+				delivery_tx,
+			)],
 		},
-	);
+	) {
+		if let crate::envoy::ToEnvoyMessage::SendEvents { events } = error.0 {
+			for outgoing in events {
+				if let Some(delivery_tx) = outgoing.delivery_tx {
+					let _ =
+						delivery_tx.send(Err(anyhow::anyhow!(crate::utils::EnvoyShutdownError)));
+				}
+			}
+		}
+	}
 }
 
 async fn begin_stop(

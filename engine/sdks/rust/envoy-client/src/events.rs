@@ -1,4 +1,5 @@
 use rivet_envoy_protocol as protocol;
+use tokio::sync::oneshot;
 
 use crate::connection::ws_send;
 use crate::deadlines::DeadlineKey;
@@ -8,40 +9,72 @@ use crate::stringify::stringify_event_wrapper;
 pub(crate) const TERMINAL_EVENT_RETENTION: std::time::Duration =
 	std::time::Duration::from_secs(60 * 60);
 
-pub async fn handle_send_events(ctx: &mut EnvoyContext, events: Vec<protocol::EventWrapper>) {
-	tracing::info!(event_count = events.len(), "sending events");
-	for event in &events {
-		tracing::info!(event = %stringify_event_wrapper(event), "sending event");
+/// Waits for the engine to acknowledge an actor event checkpoint via `ToEnvoyAckEvents`.
+pub struct EventAckWaiter {
+	pub checkpoint_index: i64,
+	pub tx: oneshot::Sender<anyhow::Result<()>>,
+}
+
+/// An actor event paired with an optional waiter for engine acknowledgement of its checkpoint.
+pub struct OutgoingEvent {
+	pub event: protocol::EventWrapper,
+	pub delivery_tx: Option<oneshot::Sender<anyhow::Result<()>>>,
+}
+
+impl OutgoingEvent {
+	pub fn new(event: protocol::EventWrapper) -> Self {
+		Self {
+			event,
+			delivery_tx: None,
+		}
 	}
 
-	for event in &events {
+	pub fn with_delivery_ack(
+		event: protocol::EventWrapper,
+		delivery_tx: Option<oneshot::Sender<anyhow::Result<()>>>,
+	) -> Self {
+		Self { event, delivery_tx }
+	}
+}
+
+pub async fn handle_send_events(ctx: &mut EnvoyContext, outgoing: Vec<OutgoingEvent>) {
+	tracing::info!(event_count = outgoing.len(), "sending events");
+	let mut events = Vec::with_capacity(outgoing.len());
+
+	for OutgoingEvent { event, delivery_tx } in outgoing {
+		tracing::info!(event = %stringify_event_wrapper(&event), "sending event");
+		let actor_id = event.checkpoint.actor_id.to_string();
+		let generation = event.checkpoint.generation;
+		let checkpoint_index = event.checkpoint.index;
 		let pending = ctx
 			.pending_events
-			.entry((
-				event.checkpoint.actor_id.clone().to_string(),
-				event.checkpoint.generation,
-			))
+			.entry((actor_id.clone(), generation))
 			.or_default();
 		pending.events.push(event.clone());
+		if let Some(tx) = delivery_tx {
+			pending.ack_waiters.push(EventAckWaiter {
+				checkpoint_index,
+				tx,
+			});
+		}
 		if let protocol::Event::EventActorStateUpdate(update) = &event.inner {
-			let actor_id = &event.checkpoint.actor_id;
-			let generation = event.checkpoint.generation;
 			match &update.state {
 				protocol::ActorState::ActorStateRunning => {
-					if let Some(actor) = ctx.get_actor_entry_mut(actor_id, generation) {
+					if let Some(actor) = ctx.get_actor_entry_mut(&actor_id, generation) {
 						actor.mark_running();
 					}
 				}
 				protocol::ActorState::ActorStateStopped(_) => {
-					retire(ctx, actor_id, generation);
+					retire(ctx, &actor_id, generation);
 					// A failed start stops without a stop command from the engine. Removing
 					// the hosted generation also keeps a floor that drops a resent start.
-					if ctx.get_actor_entry_mut(actor_id, generation).is_some() {
-						ctx.remove_actor(actor_id, generation);
+					if ctx.get_actor_entry_mut(&actor_id, generation).is_some() {
+						ctx.remove_actor(&actor_id, generation);
 					}
 				}
 			}
 		}
+		events.push(event);
 	}
 
 	// Send if connected
@@ -55,6 +88,7 @@ pub fn handle_ack_events(ctx: &mut EnvoyContext, ack: protocol::ToEnvoyAckEvents
 			pending
 				.events
 				.retain(|event| event.checkpoint.index > checkpoint.index);
+			resolve_acked_waiters(&mut pending.ack_waiters, checkpoint.index);
 			if pending.events.is_empty() {
 				ctx.pending_events.remove(&key);
 				ctx.deadlines
@@ -65,6 +99,31 @@ pub fn handle_ack_events(ctx: &mut EnvoyContext, ack: protocol::ToEnvoyAckEvents
 	if ctx.pending_events.is_empty() {
 		for waiter in ctx.pending_events_ack_waiters.drain(..) {
 			let _ = waiter.send(());
+		}
+	}
+}
+
+fn resolve_acked_waiters(waiters: &mut Vec<EventAckWaiter>, acked_index: i64) {
+	let mut remaining = Vec::with_capacity(waiters.len());
+	for waiter in waiters.drain(..) {
+		if waiter.checkpoint_index <= acked_index {
+			let _ = waiter.tx.send(Ok(()));
+		} else {
+			remaining.push(waiter);
+		}
+	}
+	*waiters = remaining;
+}
+
+/// Fails every pending per-event acknowledgement waiter when the envoy loses its actors or
+/// shuts down before the engine acknowledges those events.
+pub(crate) fn fail_all_event_ack_waiters(
+	ctx: &mut EnvoyContext,
+	make_error: impl Fn() -> anyhow::Error,
+) {
+	for pending in ctx.pending_events.values_mut() {
+		for waiter in pending.ack_waiters.drain(..) {
+			let _ = waiter.tx.send(Err(make_error()));
 		}
 	}
 }
@@ -115,7 +174,13 @@ pub(crate) fn expire_terminal_events(
 		);
 		return;
 	}
-	ctx.pending_events.remove(&key);
+	if let Some(mut pending) = ctx.pending_events.remove(&key) {
+		for waiter in pending.ack_waiters.drain(..) {
+			let _ = waiter.tx.send(Err(anyhow::anyhow!(
+				"actor events expired before engine acknowledgement"
+			)));
+		}
+	}
 	tracing::warn!(
 		actor_id = %key.0,
 		generation = key.1,
