@@ -362,6 +362,21 @@ export class NapiCoreRuntime implements CoreRuntime {
 		);
 	}
 
+	registryNodeKey(registry: RegistryHandle): string | undefined {
+		return asNativeRegistry(registry).nodeKey() ?? undefined;
+	}
+
+	onRegistryNodeKeyChange(
+		registry: RegistryHandle,
+		callback: (key: string) => void,
+		cancelToken: CancellationTokenHandle,
+	): void {
+		asNativeRegistry(registry).onNodeKeyChange(
+			callback,
+			asNativeCancellationToken(cancelToken),
+		);
+	}
+
 	registryActiveActorCount(registry: RegistryHandle): number {
 		return asNativeRegistry(registry).activeActorCount();
 	}

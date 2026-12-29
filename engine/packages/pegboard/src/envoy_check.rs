@@ -98,6 +98,11 @@ pub async fn envoy_check(
 	let Some(envoy) = envoy else {
 		return Ok(EnvoyCheck::Lost);
 	};
+	// An operator said the envoy's process is gone, which nothing the record says about its
+	// connection or heartbeat can contradict.
+	if envoy.evicted_unix_ms.is_some() {
+		return Ok(EnvoyCheck::Lost);
+	}
 	// A drained envoy was stopping too, but it holds no epoch any more, so nothing will report
 	// this one stopped.
 	if envoy.drained_unix_ms.is_some() {

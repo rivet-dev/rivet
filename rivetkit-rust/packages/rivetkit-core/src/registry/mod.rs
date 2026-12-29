@@ -76,7 +76,7 @@ mod websocket;
 pub mod worker_pool;
 
 use inspector::build_actor_inspector;
-pub use serving_envoy::{ActiveActorCountChanges, ServingEnvoy};
+pub use serving_envoy::{ActiveActorCountChanges, NodeKeyChanges, ServingEnvoy};
 #[cfg(feature = "native-runtime")]
 use worker_pool::{
 	ActorFactoryLease, ActorWorkerPool, ActorWorkerPoolCallbacks, ActorWorkerPoolConfig,
@@ -140,6 +140,12 @@ impl CoreEnvoyHandle {
 
 	pub fn is_stopped(&self) -> bool {
 		self.handle.is_stopped()
+	}
+
+	/// The key this process's node is listed and evicted under. It is fixed for this handle, but
+	/// an envoy that replaces this one registers under a new key.
+	pub fn node_key(&self) -> &str {
+		self.handle.get_envoy_key()
 	}
 
 	/// Resolves after the Engine sends the envoy initialization message.
@@ -688,19 +694,29 @@ impl CoreRegistry {
 		config: ServeConfig,
 		shutdown: CancellationToken,
 	) -> Result<()> {
-		self.serve_with_config_and_handle_observer(config, shutdown, |_| {})
-			.await
+		self.serve_with_config_and_handle_observer(
+			config,
+			shutdown,
+			ServingEnvoy::default(),
+			|_| {},
+		)
+		.await
 	}
 
+	/// Serves until `shutdown`, reporting the envoy in two steps. Every envoy is attached to
+	/// `serving` as it starts, before it connects, so its node key is known before the engine can
+	/// give it an actor. `on_handle` runs once the first envoy is ready to serve, and for every
+	/// replacement. The caller closes `serving` once this returns.
 	pub async fn serve_with_config_and_handle_observer(
 		self,
 		config: ServeConfig,
 		shutdown: CancellationToken,
+		serving: ServingEnvoy,
 		on_handle: impl Fn(CoreEnvoyHandle) + Send + 'static,
 	) -> Result<()> {
 		#[cfg(feature = "native-runtime")]
 		let worker_pool = self.worker_pool.clone();
-		let serve = self.serve_until_shutdown(config, shutdown, on_handle);
+		let serve = self.serve_until_shutdown(config, shutdown, serving, on_handle);
 		#[cfg(feature = "native-runtime")]
 		let result = match &worker_pool {
 			Some(worker_pool) => {
@@ -726,6 +742,7 @@ impl CoreRegistry {
 		self,
 		config: ServeConfig,
 		shutdown: CancellationToken,
+		serving: ServingEnvoy,
 		on_handle: impl Fn(CoreEnvoyHandle) + Send + 'static,
 	) -> Result<()> {
 		#[cfg(feature = "sqlite-local")]
@@ -785,7 +802,7 @@ impl CoreRegistry {
 						(name, rivet_envoy_client::config::ActorName { metadata })
 					})
 					.collect();
-				start_envoy_sync(rivet_envoy_client::config::EnvoyConfig {
+				let handle = start_envoy_sync(rivet_envoy_client::config::EnvoyConfig {
 					version: config.version,
 					endpoint: config.endpoint.clone(),
 					token: config.token.clone(),
@@ -806,7 +823,9 @@ impl CoreRegistry {
 						rivet_envoy_client::config::DEFAULT_STOPPED_GENERATION_FLOOR_CAPACITY,
 					callbacks: callbacks.clone(),
 					connector: None,
-				})
+				});
+				serving.attach(CoreEnvoyHandle::new(handle.clone()));
+				handle
 			}
 		};
 		let mut handle = start_envoy();

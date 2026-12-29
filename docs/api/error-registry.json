@@ -1082,6 +1082,41 @@
 			]
 		},
 		{
+			"name": "node",
+			"description": null,
+			"errors": [
+				{
+					"code": "eviction_failed",
+					"message": "The node could not be evicted right now; retry.",
+					"statuses": [
+						{
+							"status": 503,
+							"surfaces": [
+								"control plane"
+							]
+						}
+					]
+				},
+				{
+					"code": "eviction_pending",
+					"message": "The node is evicted, but its connection is not confirmed closed yet; retry.",
+					"statuses": [
+						{
+							"status": 503,
+							"surfaces": [
+								"control plane"
+							]
+						}
+					]
+				},
+				{
+					"code": "not_found",
+					"message": "The node does not exist.",
+					"statuses": []
+				}
+			]
+		},
+		{
 			"name": "pool",
 			"description": null,
 			"errors": [

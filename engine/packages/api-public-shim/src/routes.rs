@@ -291,6 +291,19 @@ pub async fn list_pool_nodes(
 	})))
 }
 
+/// Evicts one node of a pool: the caller vouches that the node's process is gone, so the engine
+/// stops waiting out its heartbeat and lost threshold. Repeating it is safe.
+pub async fn evict_pool_node(
+	State(ctx): State<EngineContext>,
+	Path((pool, node)): Path<(String, String)>,
+	Query(query): Query<NamespaceQuery>,
+) -> Result<Json<Value>, ApiError> {
+	let namespace = namespace(&ctx, query.namespace.as_deref()).await?;
+	pegboard::validation::pool_name(&pool)?;
+	pegboard::envoy_evict::evict_envoy(&ctx, &namespace.name, &pool, &node).await?;
+	Ok(Json(json!({})))
+}
+
 /// One node of a pool listing, with main's runner fields under node names.
 fn node_json(
 	namespace: &str,

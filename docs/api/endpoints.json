@@ -946,6 +946,28 @@
           "responses": {
             "200": "A page of live nodes."
           }
+        },
+        {
+          "spec": "engine",
+          "method": "post",
+          "path": "/pools/{pool}/nodes/{node}/evict",
+          "slug": "evict-node",
+          "title": "Evict Pool Node",
+          "description": "Tell the control plane that a node is gone, so its actors can start elsewhere without waiting for the node's heartbeat to expire.",
+          "notes": "Call this only once the node's machine is confirmed gone, for example after your cloud provider reports the VM terminated. The control plane stops waiting for the node, so evicting one that is still running lets an actor start on another node before the old one has stopped its code. If the node was still connected, its running actors usually restart on other nodes, paced by the pool's `actor_eviction_period` and `actor_eviction_rate`. Any that do not start again on their next request or alarm. An evicted key is refused for good. A node process that turns out to be running stops its actors and stays disconnected until you restart it. To shut down a healthy node, stop its process instead. Repeat the request when it fails with `node.eviction_pending` or `node.eviction_failed`.",
+          "typescript": "examples/docs/api/pools-evict-node.ts",
+          "examples": {
+            "path": {
+              "pool": "$RIVET_POOL",
+              "node": "$RIVET_NODE"
+            },
+            "query": {
+              "namespace": "$RIVET_NAMESPACE"
+            }
+          },
+          "responses": {
+            "200": "The node was evicted."
+          }
         }
       ],
       "pages": [
@@ -953,7 +975,7 @@
           "title": "Worker Connection",
           "href": "/docs/api/worker-connect",
           "badge": "WS",
-          "after": "list-nodes"
+          "after": "evict-node"
         }
       ]
     },

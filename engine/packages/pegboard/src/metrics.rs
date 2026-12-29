@@ -323,6 +323,15 @@ lazy_static::lazy_static! {
 		*REGISTRY
 	).unwrap();
 
+	pub static ref EVICTED_ENVOY_REALLOCATIONS: IntCounterVec = register_int_counter_vec_with_registry!(
+		Opts::new(
+			"pegboard_evicted_envoy_reallocations_total",
+			"Actors reported for a restart elsewhere because an operator evicted their envoy, by namespace and pool.",
+		),
+		&["namespace", "pool_name"],
+		*REGISTRY
+	).unwrap();
+
 	pub static ref ENVOY_VERSION_EVICTIONS: IntCounterVec = register_int_counter_vec_with_registry!(
 		Opts::new("pegboard_envoy_version_evictions_total",
 		"Actors asked to move off an envoy superseded by a newer version in a pool that drains on version upgrade, by namespace and pool."),

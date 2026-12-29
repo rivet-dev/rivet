@@ -28,6 +28,19 @@ impl std::fmt::Display for Superseded {
 
 impl std::error::Error for Superseded {}
 
+/// An operator evicted this envoy. This connection must close, and no other connection may take
+/// the envoy's key again.
+#[derive(Debug)]
+pub(crate) struct Evicted;
+
+impl std::fmt::Display for Evicted {
+	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+		f.write_str("envoy evicted")
+	}
+}
+
+impl std::error::Error for Evicted {}
+
 /// The pool rejected renewal of this connection's admission. It cannot be
 /// renewed again; the runtime must reconnect and obtain a fresh admission.
 #[derive(Debug)]
@@ -68,6 +81,7 @@ impl RecordState {
 			heartbeat_unix_ms: now_unix_ms,
 			stopping_unix_ms: None,
 			drained_unix_ms: None,
+			evicted_unix_ms: None,
 			connected: true,
 		};
 		Self {
@@ -94,8 +108,12 @@ impl RecordState {
 	/// connection is one of its own writes that landed after a lost reply, so it is adopted and
 	/// the write retried. A record of an older connection, such as the close of the connection
 	/// this one replaced landing after this one read the record, is written over. A record of a
-	/// newer connection ends this one.
+	/// newer connection ends this one, and so does an evicted record, whichever connection it
+	/// names: writing over it would undo the eviction.
 	pub(crate) fn resolve_mismatch(&mut self, stored: &wire::EnvoyData) -> Result<()> {
+		if stored.evicted_unix_ms.is_some() {
+			return Err(Evicted.into());
+		}
 		if stored.connection_id == self.entry.connection_id
 			|| stored.connection_epoch < self.entry.connection_epoch
 		{

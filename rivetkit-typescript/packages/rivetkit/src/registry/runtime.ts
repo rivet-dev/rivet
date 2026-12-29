@@ -544,6 +544,12 @@ export interface CoreRuntime {
 	registryShutdownBudgetMs?(
 		registry: RegistryHandle,
 	): Promise<number | undefined>;
+	registryNodeKey?(registry: RegistryHandle): string | undefined;
+	onRegistryNodeKeyChange?(
+		registry: RegistryHandle,
+		callback: (key: string) => void,
+		cancelToken: CancellationTokenHandle,
+	): void;
 	registryActiveActorCount?(registry: RegistryHandle): number;
 	onRegistryActiveActorCountChange?(
 		registry: RegistryHandle,

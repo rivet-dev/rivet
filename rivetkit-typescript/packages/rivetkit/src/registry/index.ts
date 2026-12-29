@@ -23,8 +23,8 @@ import {
 	type ConfiguredRegistry,
 } from "./native";
 import { convertNativeHttpResponse } from "./native-http";
+import { NativeSubscription } from "./native-subscription";
 import type {
-	CancellationTokenHandle,
 	CoreRuntime,
 	RuntimeApplicationFetch,
 	RuntimeHttpResponseBodyStream,
@@ -206,10 +206,29 @@ export class Registry<A extends RegistryActors> {
 	#shutdownInFlight: Promise<void> | null = null;
 	#signalHandlers: Partial<Record<ShutdownSignal, () => void>> = {};
 	#envoyConfiguredRegistry?: ConfiguredRegistry;
-	#activeActorCountListeners = new Set<(count: number) => void>();
-	#activeActorCountToken?: CancellationTokenHandle;
-	#lastActiveActorCount?: number;
-	#activeActorCountSupported?: boolean;
+	readonly #nodeKeyChanges = new NativeSubscription<string>(
+		"node key",
+		(runtime, registry, callback, token) => {
+			if (!runtime.onRegistryNodeKeyChange) {
+				throw new Error(
+					"node key subscriptions are not supported by this runtime",
+				);
+			}
+			runtime.onRegistryNodeKeyChange(registry, callback, token);
+		},
+	);
+	readonly #activeActorCountChanges = new NativeSubscription<number>(
+		"active actor count",
+		(runtime, registry, callback, token) => {
+			if (!runtime.onRegistryActiveActorCountChange) {
+				throw new Error(
+					"active actor count subscriptions are not supported by this runtime",
+				);
+			}
+			runtime.onRegistryActiveActorCountChange(registry, callback, token);
+		},
+	);
+	#servesAsNode?: boolean;
 
 	constructor(config: RegistryConfigInput<A>, deps?: Partial<RegistryDeps>) {
 		this.#config = config;
@@ -746,14 +765,8 @@ export class Registry<A extends RegistryActors> {
 			configuredRegistryPromise.then(
 				(configured) => {
 					this.#envoyConfiguredRegistry = configured;
-					try {
-						this.#syncActiveActorCountSubscription();
-					} catch (error) {
-						logger().error(
-							{ error },
-							"failed to subscribe to the active actor count",
-						);
-					}
+					this.#nodeKeyChanges.attach(configured);
+					this.#activeActorCountChanges.attach(configured);
 				},
 				// The serve lifecycle below reports build failures.
 				() => undefined,
@@ -1126,11 +1139,57 @@ export class Registry<A extends RegistryActors> {
 	}
 
 	/**
+	 * Returns the key this process's node is listed under in its pool, or
+	 * `undefined` while it is not serving as a node. The control plane's evict
+	 * endpoint takes this key. Requires the native runtime.
+	 *
+	 * The node has its key before it first connects, so a key alone does not mean
+	 * the node is listed. Await {@link startAndWait} for that.
+	 *
+	 * The key changes while the process runs: a node that loses the control plane
+	 * for longer than its lost threshold registers again under a new key. To keep a
+	 * copy elsewhere, use {@link onNodeKeyChange}.
+	 */
+	public nodeKey(): string | undefined {
+		this.#assertServesAsNode("nodeKey");
+		const configured = this.#envoyConfiguredRegistry;
+		if (!configured) return undefined;
+		const { runtime, registry } = configured;
+		if (!runtime.registryNodeKey) {
+			throw new Error(
+				"registry.nodeKey() is not supported by this runtime",
+			);
+		}
+		return runtime.registryNodeKey(registry);
+	}
+
+	/**
+	 * Calls `callback` with this process's node key and again with each new key,
+	 * so a supervisor outside the process can evict the node when its machine
+	 * dies. The first key arrives before the node connects, so before it can host
+	 * an actor. The callback is never called for the gap in which the node has no key, so the
+	 * last key received is the one to evict. Each key is delivered once: retry
+	 * inside the callback if passing it on can fail.
+	 * Returns a function that unsubscribes. Requires the native runtime.
+	 *
+	 * @example
+	 * ```ts
+	 * const unsubscribe = registry.onNodeKeyChange((key) => {
+	 * 	reportToSupervisor(key);
+	 * });
+	 * ```
+	 */
+	public onNodeKeyChange(callback: (key: string) => void): () => void {
+		this.#assertServesAsNode("onNodeKeyChange");
+		return this.#nodeKeyChanges.listen(callback);
+	}
+
+	/**
 	 * Returns the number of actors hosted by this process's envoy, which is zero
 	 * while it is not serving. Requires the native runtime.
 	 */
 	public activeActorCount(): number {
-		this.#assertActiveActorCountSupported("activeActorCount");
+		this.#assertServesAsNode("activeActorCount");
 		const configured = this.#envoyConfiguredRegistry;
 		if (!configured) return 0;
 		const { runtime, registry } = configured;
@@ -1157,86 +1216,16 @@ export class Registry<A extends RegistryActors> {
 	public onActiveActorCountChange(
 		callback: (count: number) => void,
 	): () => void {
-		this.#assertActiveActorCountSupported("onActiveActorCountChange");
-		// Wrap so the same callback can subscribe twice and unsubscribe independently.
-		const listener = (count: number) => callback(count);
-		this.#activeActorCountListeners.add(listener);
-		this.#syncActiveActorCountSubscription();
-
-		// Start late listeners from the stream, not a direct read, which could see a
-		// change the stream coalesced away and never corrects.
-		const lastCount = this.#lastActiveActorCount;
-		if (lastCount !== undefined) {
-			queueMicrotask(() => {
-				if (this.#activeActorCountListeners.has(listener)) {
-					this.#deliverActiveActorCount(listener, lastCount);
-				}
-			});
-		}
-
-		return () => {
-			this.#activeActorCountListeners.delete(listener);
-			this.#syncActiveActorCountSubscription();
-		};
+		this.#assertServesAsNode("onActiveActorCountChange");
+		return this.#activeActorCountChanges.listen(callback);
 	}
 
-	#assertActiveActorCountSupported(method: string): void {
-		this.#activeActorCountSupported ??=
-			this.parseConfig().runtime !== "wasm";
-		if (!this.#activeActorCountSupported) {
+	#assertServesAsNode(method: string): void {
+		this.#servesAsNode ??= this.parseConfig().runtime !== "wasm";
+		if (!this.#servesAsNode) {
 			throw new Error(
 				`registry.${method}() requires the native runtime; WebAssembly registries do not host an envoy`,
 			);
-		}
-	}
-
-	/** Holds one native subscription while any listener is registered. */
-	#syncActiveActorCountSubscription(): void {
-		const configured = this.#envoyConfiguredRegistry;
-		if (!configured) return;
-		const { runtime, registry } = configured;
-		const token = this.#activeActorCountToken;
-
-		if (this.#activeActorCountListeners.size === 0) {
-			if (token !== undefined) {
-				this.#activeActorCountToken = undefined;
-				this.#lastActiveActorCount = undefined;
-				runtime.cancelCancellationToken(token);
-			}
-			return;
-		}
-		if (token !== undefined) return;
-
-		if (!runtime.onRegistryActiveActorCountChange) {
-			throw new Error(
-				"active actor count subscriptions are not supported by this runtime",
-			);
-		}
-		const nextToken = runtime.createCancellationToken();
-		this.#activeActorCountToken = nextToken;
-		runtime.onRegistryActiveActorCountChange(
-			registry,
-			(count) => {
-				// Drop calls still queued from a released subscription.
-				if (this.#activeActorCountToken !== nextToken) return;
-				this.#lastActiveActorCount = count;
-				// Iterate a copy so listeners added by a callback are not called twice.
-				for (const listener of [...this.#activeActorCountListeners]) {
-					this.#deliverActiveActorCount(listener, count);
-				}
-			},
-			nextToken,
-		);
-	}
-
-	#deliverActiveActorCount(
-		listener: (count: number) => void,
-		count: number,
-	): void {
-		try {
-			listener(count);
-		} catch (error) {
-			logger().error({ error }, "active actor count listener threw");
 		}
 	}
 

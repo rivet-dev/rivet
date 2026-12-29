@@ -8,7 +8,7 @@ use pegboard::{
 	index::{IndexDeleteActiveEnvoy, IndexInsertEnvoy, IndexUpsertActiveEnvoy},
 	keys::{
 		partition::ActiveEnvoyIndexVolume, partition::EnvoyIndexVolume, partition::EnvoyVolume,
-		ups::EnvoySubject, ups::EnvoySupersedeSubject,
+		ups::EnvoyEvictSubject, ups::EnvoySubject, ups::EnvoySupersedeSubject,
 	},
 	wire,
 };
@@ -204,6 +204,20 @@ pub async fn run(
 			return Err(rejection.error);
 		}
 	};
+
+	// An evicted key never connects again, so an envoy evicted while cut off stops its actors
+	// here instead of resuming epochs the engine has since started elsewhere.
+	if stored
+		.as_ref()
+		.is_some_and(|stored| stored.evicted_unix_ms.is_some())
+	{
+		let rejection = crate::rejection::Rejection::evicted();
+		lifetime.reason = CloseReason::Evicted;
+		if let Err(error) = socket.send(Message::Close(Some(rejection.frame))).await {
+			tracing::debug!(?error, "failed to send evicted envoy rejection");
+		}
+		return Err(rejection.error);
+	}
 
 	let connection_id =
 		connection_id.unwrap_or_else(|| ctx.env().rng("envoy.connection_id").uuid_v4());
@@ -437,12 +451,25 @@ pub async fn run(
 	});
 
 	// A newer connection of this envoy asks this one to close, so commands sent to this connection
-	// are not acknowledged onto a lane nobody reads.
+	// are not acknowledged onto a lane nobody reads. An eviction asks it to close for good.
+	let mut evict_sub = ctx
+		.ups()?
+		.subscribe_request(EnvoyEvictSubject::new(connection_id))?;
 	let mut supersede_sub = ctx
 		.ups()?
 		.subscribe_request(EnvoySupersedeSubject::new(connection_id))?;
-	let supersede_task = tasks.spawn_result(async move {
-		if let Some(request) = supersede_sub.next().await? {
+	let conn2 = conn.clone();
+	let close_notice_task = tasks.spawn_result(async move {
+		let superseded = rivet_env::select_biased!("an eviction outranks a newer connection",
+			request = evict_sub.next() => {
+				if let Some(request) = request? {
+					return close_evicted(&conn2, request).await;
+				}
+				None
+			},
+			request = supersede_sub.next() => request?,
+		);
+		if let Some(request) = superseded {
 			let _ = request.reply(&[]);
 			tracing::info!("closing envoy connection superseded by a newer connection");
 			return Err(crate::envoy_record::Superseded.into());
@@ -528,7 +555,7 @@ pub async fn run(
 	};
 	let control = async {
 		rivet_env::select!( ctx.env().rng("envoy.control");
-			res = supersede_task => res?.context("task cancelled")?,
+			res = close_notice_task => res?.context("task cancelled")?,
 			error = event_failures.recv() => Err(error.context("actor event failure channel closed")?),
 			_ = conn.ring.superseded.notified() => {
 				tracing::info!("closing envoy connection whose ring index state belongs to a newer connection");
@@ -559,14 +586,20 @@ pub async fn run(
 		*service.stopping.borrow(),
 	);
 
+	let evicted = res
+		.as_ref()
+		.err()
+		.is_some_and(|error| error.is::<crate::envoy_record::Evicted>());
+
 	// Every gateway stream gets its final answer while its task still runs.
 	end_tunnels(&conn).await;
 	tasks.shutdown().await;
 	// Leave the writer before the disconnect removes the index rows, so no flush writes them back.
 	conn.index_writer.leave(&conn).await;
 
-	// Clear the record's connection within the shutdown budget. A superseded connection no
-	// longer owns the record; a final failure is covered by readers' delivery rules.
+	// Clear the record's connection within the shutdown budget. An evicted connection still
+	// leaves the active index here, but its record belongs to the eviction. A superseded
+	// connection no longer owns the record; a final failure is covered by readers' delivery rules.
 	let superseded = res
 		.as_ref()
 		.err()
@@ -575,7 +608,79 @@ pub async fn run(
 		disconnect(ctx, &conn).await;
 	}
 
+	// The connection's tasks have ended, so it accepts no stop command any more, and it no longer
+	// counts as open while its actors are restarted elsewhere.
+	if evicted {
+		drop(lifetime);
+		restart_evicted_actors(ctx, conn, &service).await;
+	}
+
 	res
+}
+
+/// Restarts the actors of a connection an eviction closed on other envoys, until this engine
+/// starts shutting down.
+async fn restart_evicted_actors(
+	ctx: &EngineContext,
+	conn: Arc<Connection>,
+	service: &crate::Service,
+) {
+	let bound = bound_actors(&conn).await;
+	if bound.is_empty() {
+		return;
+	}
+
+	// A paced restart can take as long as the pool's eviction period, so the connection's buffers
+	// are released first.
+	let scope = conn.scope.clone();
+	let envoy_key = conn.envoy_key.clone();
+	let pacing = drain_pacing(&conn);
+	drop(conn);
+
+	let mut stopping = service.stopping.subscribe();
+	let restarted = rivet_env::select_biased!("an engine shutdown outranks restarting actors",
+		_ = stopping.wait_for(|stopping| *stopping) => {
+			tracing::debug!(
+				%envoy_key,
+				"engine shutting down before every actor of an evicted envoy was restarted; the rest restart on their next request or alarm"
+			);
+			return;
+		},
+		restarted =
+			crate::drain::reallocate_evicted(ctx, &scope, &envoy_key, pacing, bound) => restarted,
+	);
+	if let Err(error) = restarted {
+		tracing::warn!(
+			?error,
+			%envoy_key,
+			"clock unavailable while restarting an evicted envoy's actors; the process is likely shutting down"
+		);
+	}
+}
+
+/// How the pool of `conn` paces moving actors, as captured at connect.
+fn drain_pacing(conn: &Connection) -> crate::drain::Pacing {
+	conn.pool_config
+		.get()
+		.map(crate::drain::Pacing::of_pool)
+		.unwrap_or_default()
+}
+
+/// The actors whose current epoch runs or starts on `conn`.
+async fn bound_actors(conn: &Connection) -> Vec<crate::drain::BoundActor> {
+	let mut bound = Vec::new();
+	conn.actor_handles
+		.iter_async(|actor_id, handle| {
+			if let Some(epoch) = handle.epoch.get() {
+				bound.push(crate::drain::BoundActor {
+					actor_id: actor_id.clone(),
+					epoch,
+				});
+			}
+			true
+		})
+		.await;
+	bound
 }
 
 /// Legacy: the uncached read of `namespace`'s current group that a legacy-bound storage open on
@@ -736,11 +841,7 @@ async fn evict_draining_actors(ctx: &EngineContext, conn: &Connection) -> Result
 	if !conn.drain.is_draining().await {
 		return Ok(());
 	}
-	let pacing = conn
-		.pool_config
-		.get()
-		.map(crate::drain::Pacing::of_pool)
-		.unwrap_or_default();
+	let pacing = drain_pacing(conn);
 	if live_pool_heartbeat(
 		conn.pool_heartbeat_unix_ms.load(Ordering::Acquire),
 		ctx.env().clock().observe()?.unix_ms,
@@ -749,18 +850,7 @@ async fn evict_draining_actors(ctx: &EngineContext, conn: &Connection) -> Result
 	{
 		return Ok(());
 	}
-	let mut bound = Vec::new();
-	conn.actor_handles
-		.iter_async(|actor_id, handle| {
-			if let Some(epoch) = handle.epoch.get() {
-				bound.push(crate::drain::BoundActor {
-					actor_id: actor_id.clone(),
-					epoch,
-				});
-			}
-			true
-		})
-		.await;
+	let bound = bound_actors(conn).await;
 	conn.drain
 		.evict_due(
 			ctx,
@@ -803,7 +893,12 @@ async fn disconnect(ctx: &EngineContext, conn: &Connection) {
 		.await;
 		match result {
 			Ok(()) => return,
-			Err(error) if error.is::<crate::envoy_record::Superseded>() => return,
+			Err(error)
+				if error.is::<crate::envoy_record::Superseded>()
+					|| error.is::<crate::envoy_record::Evicted>() =>
+			{
+				return;
+			}
 			Err(error) if attempt == ATTEMPTS => {
 				tracing::warn!(
 					?error,
@@ -1939,6 +2034,10 @@ async fn handle_ws_msg(
 			match connect(ctx, conn, names).await {
 				Ok(()) => {}
 				Err(error) if error.is::<crate::envoy_record::Superseded>() => return Err(error),
+				// The eviction landed after this connection read the record.
+				Err(error) if error.is::<crate::envoy_record::Evicted>() => {
+					return Ok(Some(crate::rejection::Rejection::evicted()));
+				}
 				Err(error) => {
 					let mut rejection = crate::rejection::Rejection::connect(
 						error,
@@ -2263,6 +2362,27 @@ async fn connect(ctx: &EngineContext, conn: &Arc<Connection>, names: Vec<String>
 	Ok(())
 }
 
+/// Closes this connection because an operator evicted its envoy, and returns the error it ends
+/// with. Nothing the envoy sends after the reply is handled. The close frame tells an envoy that
+/// is alive after all to stop its actors; one whose host is gone never reads it, so a full socket
+/// holds the connection open only for the shutdown close timeout.
+async fn close_evicted(conn: &Connection, request: universalpubsub::RequestMessage) -> Result<()> {
+	tracing::debug!(envoy_key = %conn.envoy_key, "closing the connection of an evicted envoy");
+	conn.rejected.store(true, Ordering::Release);
+	let _ = request.reply(&[]);
+
+	let rejection = crate::rejection::Rejection::evicted();
+	if conn.send_control(ToEnvoyFrame::Reject(rejection)).is_ok() {
+		// The socket writer ends the connection once it wrote the frame.
+		rivet_env::sleep(
+			conn.ctx.env().clock().as_ref(),
+			shutdown_close_queue_timeout(conn.ctx.config().pegboard()),
+		)
+		.await?;
+	}
+	Err(crate::envoy_record::Evicted.into())
+}
+
 /// Asks the connection `previous` names to close.
 async fn supersede(ctx: &EngineContext, previous: &wire::EnvoyData) -> Result<()> {
 	let worker = universalpubsub::WorkerId::from_bytes(
@@ -2467,6 +2587,8 @@ pub(crate) enum CloseReason {
 	PingTimeout,
 	/// A newer connection of the same node owns its record.
 	Superseded,
+	/// An operator evicted the node.
+	Evicted,
 	/// The pool refused to renew this connection's admission or was deleted.
 	AdmissionLost,
 	/// The connect failed or the node sent a message that could not be decoded.
@@ -2482,6 +2604,7 @@ impl CloseReason {
 			Self::Shutdown => "shutdown",
 			Self::PingTimeout => "ping_timeout",
 			Self::Superseded => "superseded",
+			Self::Evicted => "evicted",
 			Self::AdmissionLost => "admission_lost",
 			Self::Rejected => "rejected",
 			Self::Error => "error",
@@ -2503,6 +2626,8 @@ impl CloseReason {
 			Self::PingTimeout
 		} else if error.is::<crate::envoy_record::Superseded>() {
 			Self::Superseded
+		} else if error.is::<crate::envoy_record::Evicted>() {
+			Self::Evicted
 		} else if error.is::<crate::envoy_record::PoolAdmissionLost>() {
 			Self::AdmissionLost
 		} else if rejected {

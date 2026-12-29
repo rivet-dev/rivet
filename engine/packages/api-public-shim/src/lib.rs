@@ -61,6 +61,10 @@ pub fn router_with_retry_budget(
 		.route("/datacenters", get(routes::list_datacenters))
 		.route("/pools", get(routes::list_pools))
 		.route("/pools/{pool}/nodes", get(routes::list_pool_nodes))
+		.route(
+			"/pools/{pool}/nodes/{node}/evict",
+			post(routes::evict_pool_node),
+		)
 		.route("/namespaces", get(routes::list_namespaces))
 		.route("/namespaces", post(routes::create_namespace))
 		.route(
@@ -241,7 +245,7 @@ impl IntoResponse for ApiError {
 			return (StatusCode::INTERNAL_SERVER_ERROR, Json(body)).into_response();
 		};
 		let status = match (structured.group(), structured.code()) {
-			("actor" | "namespace" | "pool", "not_found") => StatusCode::NOT_FOUND,
+			("actor" | "namespace" | "pool" | "node", "not_found") => StatusCode::NOT_FOUND,
 			(
 				"namespace",
 				"name_not_unique" | "pending" | "archived" | "failed" | "has_forks" | "has_nodes"
@@ -257,6 +261,8 @@ impl IntoResponse for ApiError {
 			// A grant of an operation an older engine worker cannot read yet, refused before
 			// anything was written or signed. No release answered it.
 			("auth", "operation_unavailable") => StatusCode::SERVICE_UNAVAILABLE,
+			// Repeating an eviction is always safe.
+			("node", "eviction_failed" | "eviction_pending") => StatusCode::SERVICE_UNAVAILABLE,
 			// Refused at admission, before any work, for every method. No release answered it,
 			// and released clients retry a 5xx but treat this refusal as a 400 as fatal.
 			("namespace", "creating") => StatusCode::SERVICE_UNAVAILABLE,

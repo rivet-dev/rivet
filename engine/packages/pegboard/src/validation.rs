@@ -239,6 +239,38 @@ pub fn pool_name(pool: &str) -> Result<()> {
 #[error("pool", "not_found", "The node pool does not exist.")]
 pub struct PoolNotFound;
 
+#[derive(Debug, RivetError)]
+#[error("node", "not_found", "The node does not exist.")]
+pub struct NodeNotFound;
+
+/// Nothing was evicted, and repeating the request after `retry_after_ms` is safe. Either a storage
+/// worker from before evictions may still run, which could not store one, or the node's record
+/// kept changing while the eviction was written.
+#[derive(Debug, RivetError, Serialize, Deserialize)]
+#[error(
+	"node",
+	"eviction_failed",
+	"The node could not be evicted right now; retry.",
+	"The node could not be evicted right now; retry after {retry_after_ms} ms."
+)]
+pub struct NodeEvictionFailed {
+	pub retry_after_ms: u64,
+}
+
+/// The node is evicted, but the engine worker holding its last connection did not confirm the
+/// close and its lease has not ended, so a node that is in fact alive may still be served.
+/// Evicting it again after `retry_after_ms` is safe and confirms the close.
+#[derive(Debug, RivetError, Serialize, Deserialize)]
+#[error(
+	"node",
+	"eviction_pending",
+	"The node is evicted, but its connection is not confirmed closed yet; retry.",
+	"The node is evicted, but its connection is not confirmed closed yet; retry after {retry_after_ms} ms."
+)]
+pub struct NodeEvictionPending {
+	pub retry_after_ms: u64,
+}
+
 /// An individual actor fork that failed for good: its database copy failed and the new actor
 /// was destroyed with its key released, or the source never started and nothing was created.
 /// `reason` says which.

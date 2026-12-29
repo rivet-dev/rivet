@@ -103,31 +103,31 @@ const HELM: Pin = Pin {
 	],
 };
 
-// kubectl: works with clusters one minor version either side, and the kit creates EKS 1.34 and
-// GKE on the regular channel, so 1.35. Checksums from
-// https://dl.k8s.io/release/v1.35.11/bin/<os>/<arch>/kubectl.sha256.
+// kubectl: works with clusters one minor version either side, and the kit creates EKS 1.37 and
+// GKE on the regular channel (1.36), so 1.36. Checksums from
+// https://dl.k8s.io/release/v1.36.8/bin/<os>/<arch>/kubectl.sha256.
 const KUBECTL: Pin = Pin {
-	version: "1.35.11",
+	version: "1.36.8",
 	checksums: [
 		(
 			"linux",
 			"amd64",
-			"eeddea383a302f9a633a292af1d886054c7cf152fb407f827f12bfe286dc46d6",
+			"ce77dd448bc306a1dee7b5913fa805b2dd1d6039340b8032b17be1b1c0c79f4d",
 		),
 		(
 			"linux",
 			"arm64",
-			"e69973a0b8c23412f2f6bba6a91b98579a1787c4d731fb4cb5987ba273763318",
+			"3ad73beb978d0457a1f5368c79dd8bbc0b2205bce24ed74c7a14c305bb7b7beb",
 		),
 		(
 			"darwin",
 			"amd64",
-			"528798e1517180416df80b800ba520c3a33077d9fb7ce8999b75cebd4fc8fd01",
+			"3266fe6a3af0e866d93ec3d81fe2d46b75469f673d03054911918f9f2e7623fd",
 		),
 		(
 			"darwin",
 			"arm64",
-			"2eb5ac1342e3f5e18b95536e40691940995a9923e72c031b763ff3acbd7107b9",
+			"b25a51b25b06b80e594916ed7eea9011db3847f10cd12e1c9bf7010084961fb8",
 		),
 	],
 };

@@ -189,6 +189,11 @@
 					"badge": "GET"
 				},
 				{
+					"title": "Evict Pool Node",
+					"href": "/docs/api/pools/evict-node",
+					"badge": "POST"
+				},
+				{
 					"title": "Worker Connection",
 					"href": "/docs/api/worker-connect",
 					"badge": "WS"

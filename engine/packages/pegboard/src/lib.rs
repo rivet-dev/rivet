@@ -4,6 +4,7 @@ pub mod actor_machine;
 pub mod catalog;
 pub mod commands;
 pub mod envoy_check;
+pub mod envoy_evict;
 pub mod envoy_lb;
 pub mod envoy_protocol;
 pub mod envoy_ring;
@@ -28,7 +29,7 @@ pub mod services;
 pub mod validation;
 pub use metrics::{
 	ACTOR_FORKS, ENVOY_DRAIN_EVICTIONS, ENVOY_INDEX_UPSERTS, ENVOY_VERSION_EVICTIONS,
-	STARTUP_PHASE_DURATION, STORAGE_OPERATION_DURATION,
+	EVICTED_ENVOY_REALLOCATIONS, STARTUP_PHASE_DURATION, STORAGE_OPERATION_DURATION,
 };
 
 pub const DEFAULT_NAMESPACE: &str = "default";

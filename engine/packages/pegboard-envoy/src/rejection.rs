@@ -8,6 +8,10 @@ use rivet_error::*;
 use serde::{Deserialize, Serialize};
 use vbare::DecodeError;
 
+/// The close reason of an evicted envoy. The Envoy client ends on it instead of reconnecting:
+/// it stops its actors and never uses its key again.
+const EVICTION_REASON: &str = "ws.eviction";
+
 /// WebSocket close code for a message whose payload is invalid.
 const INVALID_PAYLOAD: u16 = 1007;
 
@@ -71,6 +75,17 @@ impl Rejection {
 				reason: reason.into(),
 			},
 			error,
+		}
+	}
+
+	/// Closes a connection of an envoy an operator evicted, live or connecting.
+	pub(crate) fn evicted() -> Self {
+		Rejection {
+			frame: CloseFrame {
+				code: crate::routes::POLICY_VIOLATION,
+				reason: EVICTION_REASON.into(),
+			},
+			error: crate::envoy_record::Evicted.into(),
 		}
 	}
 

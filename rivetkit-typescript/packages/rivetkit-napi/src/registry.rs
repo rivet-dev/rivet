@@ -380,13 +380,12 @@ impl CoreRegistry {
 			*registry.serving_envoy.lock() = None;
 			let serving_envoy = registry.serving_envoy.clone();
 			let serving_envoy_ready = registry.serving_envoy_ready.clone();
-			let active_actor_envoy = registry.active_actor_envoy.clone();
 			let result = core_registry
 				.serve_with_config_and_handle_observer(
 					serve_config,
 					registry.shutdown_token.clone(),
+					registry.active_actor_envoy.clone(),
 					move |handle| {
-						active_actor_envoy.attach(handle.clone());
 						*serving_envoy.lock() = Some(handle);
 						serving_envoy_ready.notify_waiters();
 					},
@@ -544,6 +543,46 @@ impl CoreRegistry {
 				None => Ok(None),
 			}
 		})
+	}
+
+	/// Current key of this process's node, or `null` while it is not serving. It changes when
+	/// the node registers again after losing the engine.
+	#[napi(js_name = "nodeKey")]
+	pub fn node_key(&self) -> Option<String> {
+		self.active_actor_envoy.node_key()
+	}
+
+	/// Calls `callback` with the current node key and every new one until `cancelToken` is
+	/// cancelled or the registry stops serving.
+	#[napi(
+		js_name = "onNodeKeyChange",
+		ts_args_type = "callback: (key: string) => void, cancelToken: CancellationToken"
+	)]
+	pub fn on_node_key_change(
+		&self,
+		env: Env,
+		callback: JsFunction,
+		cancel_token: &CancellationToken,
+	) -> napi::Result<()> {
+		let mut tsfn: NodeKeyTsfn =
+			callback.create_threadsafe_function(0, |ctx: ThreadSafeCallContext<String>| {
+				Ok(vec![ctx.env.create_string_from_std(ctx.value)?])
+			})?;
+		tsfn.unref(&env)?;
+
+		let mut changes = self.active_actor_envoy.node_key_changes();
+		let cancel_token = cancel_token.inner().clone();
+		napi::bindgen_prelude::spawn(async move {
+			tokio::select! {
+				_ = cancel_token.cancelled() => {}
+				_ = async {
+					while let Some(key) = changes.next().await {
+						deliver_node_key(&tsfn, key);
+					}
+				} => {}
+			}
+		});
+		Ok(())
 	}
 
 	/// Number of actors hosted by the serverful envoy, or zero while it is not serving.
@@ -916,6 +955,15 @@ impl CoreRegistry {
 struct ApplicationFetchPayload {
 	request: ApplicationRequest,
 	response_stream: HttpResponseBodyStream,
+}
+
+type NodeKeyTsfn = ThreadsafeFunction<String, ErrorStrategy::Fatal>;
+
+fn deliver_node_key(tsfn: &NodeKeyTsfn, key: String) {
+	let status = tsfn.call(key, ThreadsafeFunctionCallMode::NonBlocking);
+	if status != napi::Status::Ok {
+		tracing::warn!(?status, "failed to deliver node key callback");
+	}
 }
 
 type ActiveActorCountTsfn = ThreadsafeFunction<u32, ErrorStrategy::Fatal>;

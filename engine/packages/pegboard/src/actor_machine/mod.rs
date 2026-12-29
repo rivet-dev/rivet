@@ -1059,13 +1059,30 @@ impl DurableStateMachine for ActorStateMachine {
 				}
 				// A lost report, even a repeated one, does not end the epoch: it may be wrong
 				// while the envoy still hosts it. The stopped report, the envoy's proven
-				// absence or the stop deadline ends it.
+				// absence or the stop deadline ends it. An acknowledged stop's next resend may be
+				// a whole envoy lost threshold away, so a lost report sends it at once: the resend
+				// is what proves the envoy gone. A lost report nobody waits on does not change what
+				// follows the stop, so an actor that was going to sleep still sleeps.
 				RuntimeEvent::Input(wire::ActorEvent::Reallocate(event)) => {
 					if event.epoch == state.epoch {
-						set_pending_action(
-							&mut state.pending_action,
-							wire::PendingAction::PendingReallocate,
-						);
+						if !event.lost || event.waiter.is_some() {
+							set_pending_action(
+								&mut state.pending_action,
+								wire::PendingAction::PendingReallocate,
+							);
+						}
+						if event.lost && phase.delivery == wire::CommandDelivery::Acknowledged {
+							let allocation = phase.allocation.clone();
+							let jitter_ms = entropy.rng().gen_range(0..STOP_RESEND_JITTER_MS);
+							resend_stop(
+								state,
+								effects,
+								allocation,
+								stop_deadline
+									.envoy_lost_threshold_ms
+									.saturating_add(jitter_ms),
+							);
+						}
 						store_start_waiter(
 							state,
 							event.waiter,

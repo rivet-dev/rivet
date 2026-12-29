@@ -15,7 +15,7 @@ use std::sync::Arc;
 use crate::connection;
 
 /// WebSocket close code for a policy violation, used for rejected connects.
-const POLICY_VIOLATION: u16 = 1008;
+pub(crate) const POLICY_VIOLATION: u16 = 1008;
 
 /// WebSocket close code for "try again later", used for connects shed at admission.
 pub(crate) const TRY_AGAIN_LATER: u16 = 1013;
@@ -510,7 +510,7 @@ pub async fn connect(
 			let result = ctx.ingress().until_cancelled(connection).await;
 			tasks.shutdown().await;
 			if let Some(Err(err)) = result {
-				if ended_by_shutdown_or_reconnect(&err) {
+				if ended_as_expected(&err) {
 					tracing::info!(%err, "envoy connection closed");
 				} else {
 					tracing::warn!(%err, "Envoy connection closed");
@@ -531,14 +531,15 @@ fn trace_connection_id(allocate: impl FnOnce() -> uuid::Uuid) -> Option<uuid::Uu
 }
 
 /// Whether a connection ended for an expected reason: this process cancelled its tasks while
-/// shutting down, a newer connection superseded it, or its pool admission must be obtained again
-/// through a fresh connection.
-fn ended_by_shutdown_or_reconnect(error: &anyhow::Error) -> bool {
+/// shutting down, a newer connection superseded it, an operator evicted the envoy, or its pool
+/// admission must be obtained again through a fresh connection.
+fn ended_as_expected(error: &anyhow::Error) -> bool {
 	let cancelled = error
 		.downcast_ref::<JoinError>()
 		.is_some_and(JoinError::is_cancelled);
 
 	cancelled
 		|| error.is::<crate::envoy_record::Superseded>()
+		|| error.is::<crate::envoy_record::Evicted>()
 		|| error.is::<crate::envoy_record::PoolAdmissionLost>()
 }

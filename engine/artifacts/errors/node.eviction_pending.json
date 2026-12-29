@@ -1,0 +1,5 @@
+{
+  "code": "eviction_pending",
+  "group": "node",
+  "message": "The node is evicted, but its connection is not confirmed closed yet; retry."
+}

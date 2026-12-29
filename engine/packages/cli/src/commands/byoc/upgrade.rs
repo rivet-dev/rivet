@@ -11,6 +11,7 @@ use anyhow::{Context, Result, bail};
 use clap::Parser;
 use futures_util::StreamExt;
 
+use super::eks;
 use super::work::{self, ClusterArgs};
 use super::{
 	APPLY_COMMITTED, ApplyRun, Cloud, apply_checks, apply_in, cluster, init_work, root_cloud, tool,
@@ -548,6 +549,23 @@ impl UpgradeOpts {
 		init_work(&mut work, false).await?;
 		work.check_stale(self.force)?;
 
+		// EKS clusters on an older Kubernetes than the new kit creates step up to it before
+		// Terraform runs, since EKS moves one minor version at a time and the kit ignores the
+		// version after creation. AWS's upgrade insights are checked first, before anything changes.
+		let eks_target = match cloud {
+			Cloud::Aws => eks::kit_minor(&new)?,
+			Cloud::Gcp => None,
+		};
+		let eks_clusters = match eks_target {
+			Some(target) => {
+				let clusters =
+					eks::with_live_versions(eks::created_clusters(&work.state().await?)?).await?;
+				eks::check_insights(&clusters, target).await?;
+				clusters
+			}
+			None => Vec::new(),
+		};
+
 		let cluster_name = work.record.identity.cluster.clone();
 		let (from, to, plan) = match &latest {
 			Some(version) => {
@@ -571,6 +589,11 @@ impl UpgradeOpts {
 				(from, to, plan)
 			}
 		};
+		if let Some(target) = eks_target {
+			for line in eks::plan_lines(&eks_clusters, target) {
+				eprintln!("{line}");
+			}
+		}
 		if !self.yes {
 			// Asked only now, so a cluster that is already up to date says so first.
 			if !is_interactive() {
@@ -594,6 +617,12 @@ impl UpgradeOpts {
 				eprintln!("Nothing was changed.");
 				return Ok(());
 			}
+		}
+
+		// Before the folder changes: a step that fails leaves the folder as it was, and running
+		// upgrade again picks up from the version the cluster reached.
+		if let Some(target) = eks_target {
+			eks::step_up(&eks_clusters, target).await?;
 		}
 
 		// The folder's files as they are now, put back if setup is declined or fails before it

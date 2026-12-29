@@ -224,6 +224,13 @@ fn is_actor_collection_route(path: &str) -> bool {
 	matches!(path, "/actors/names" | "/actors/lost" | "/actors/lost/wake")
 }
 
+/// Whether the path is `/pools/{pool}/nodes/{node}/evict`. Neither name can hold a slash here,
+/// because the path is still percent-encoded.
+fn is_node_eviction(path: &str) -> bool {
+	let segments = path.split('/').collect::<Vec<_>>();
+	matches!(segments.as_slice(), ["", "pools", _, "nodes", _, "evict"])
+}
+
 fn is_fork(method: &str, path: &str) -> bool {
 	method == "POST" && path.starts_with("/actors/") && path.ends_with("/fork")
 }
@@ -256,6 +263,7 @@ pub(crate) fn route_access(
 		("GET", p) if p.starts_with("/pools/") && p.ends_with("/nodes") => {
 			(ResourceKind::Runner, OperationKind::List)
 		}
+		("POST", p) if is_node_eviction(p) => (ResourceKind::Runner, OperationKind::Update),
 		(_, p) if p.starts_with("/pools/") => (
 			ResourceKind::RunnerPool,
 			match method {

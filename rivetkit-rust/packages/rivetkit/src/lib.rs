@@ -23,7 +23,7 @@ pub use crate::{
 		ActionCall, ConnClosed, ConnOpen, Destroy, Event, EventEntry, EventSet, HttpCall,
 		HttpReply, RuntimeEvent, Sleep, Subscribe, WsOpen,
 	},
-	registry::Registry,
+	registry::{Node, NodeKeyChanges, Registry},
 	sqlite::{SqliteDbExt, SqliteTransactionOptions},
 	start::{Events, Hibernated, Input, Start, run_actor},
 	typed_client::{IntoActorKey, TypedActorConnection, TypedActorHandle, TypedClientExt},

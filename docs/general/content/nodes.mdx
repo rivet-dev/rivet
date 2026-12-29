@@ -135,6 +135,37 @@ Run more copies of your app with the same namespace and pool. Use your hosting p
 
 When a node stops, its Actors sleep and can wake on another node in the pool. See [Versions & Upgrades](/docs/versions) for rolling deployments.
 
+## Evict a node whose machine is gone
+
+When a node disappears without shutting down, the control plane cannot tell a dead machine from a network problem. It waits for the node's lost threshold (40 seconds by default) before starting the node's Actors elsewhere, so that an Actor never runs in two places.
+
+If you already know the machine is gone, for example because your cloud provider reports the VM terminated, evict the node to skip that wait:
+
+```bash
+curl -X POST "$RIVET_API/pools/default/nodes/$RIVET_NODE/evict?namespace=$RIVET_NAMESPACE" \
+  -H "Authorization: Bearer $RIVET_TOKEN"
+```
+
+`$RIVET_NODE` is the node's `key` from the [node list](#read-pools-and-nodes). A node leaves the list soon after its heartbeats stop, so record the key outside the machine while the node is running:
+
+```ts
+registry.onNodeKeyChange((key) => {
+  reportToSupervisor(key);
+});
+```
+
+The callback receives the first key just before the node connects, and then each new one, because a node that loses the control plane for longer than its lost threshold registers again under a new key. Each key is delivered once, so retry if passing it on fails. `registry.nodeKey()` returns the current key. In Rust, use `registry.node()` with `key_changes()` and `key()`.
+
+If the control plane still held the node's connection, it usually restarts the Actors that were running there on other nodes, paced by the pool's `actor_eviction_period` and `actor_eviction_rate`. Any other Actor starts on another node on its next request or alarm. The control plane drops a silent node's connection after about 15 seconds by default, so evict as early as you can.
+
+<Warning>
+Evict a node only once its machine is confirmed gone. If the node is still running but cut off from the control plane, its Actors can run there and on another node at the same time until it notices the lost connection.
+</Warning>
+
+An evicted node is refused for good. If its process turns out to be running, it stops its Actors when it reaches the control plane and does not reconnect, so restart the process to bring it back under a new key. To shut down a healthy node, [stop its process](#node-shutdown) instead.
+
+A `503` with `node.eviction_pending` or `node.eviction_failed` means the request should be repeated. Repeating an eviction is always safe.
+
 ## Remove a pool
 
 Stop the pool's nodes first. The control plane refuses to delete a pool while nodes are connected.

@@ -377,6 +377,67 @@ export class Pools {
         }
     }
 
+    /**
+     * Evicts a node known to be gone, so its actors can start elsewhere without waiting out the
+     * node's lost threshold. The node is refused for good, so call this only once its machine is
+     * confirmed gone.
+     */
+    public async evictNode(
+        pool: string,
+        node: string,
+        request: Rivet.PoolsEvictNodeRequest = {},
+        requestOptions?: Pools.RequestOptions,
+    ): Promise<Rivet.PoolsEvictNodeResponse> {
+        const _queryParams: Record<string, string> = {};
+        if (request.namespace != null) _queryParams["namespace"] = request.namespace;
+
+        const _response = await (this._options.fetcher ?? core.fetcher)({
+            url: urlJoin(
+                (await core.Supplier.get(this._options.baseUrl)) ??
+                    (await core.Supplier.get(this._options.environment)),
+                `pools/${encodeURIComponent(pool)}/nodes/${encodeURIComponent(node)}/evict`,
+            ),
+            method: "POST",
+            headers: {
+                Authorization: await this._getAuthorizationHeader(),
+                "X-Fern-Language": "JavaScript",
+                "X-Fern-Runtime": core.RUNTIME.type,
+                "X-Fern-Runtime-Version": core.RUNTIME.version,
+                ...requestOptions?.headers,
+            },
+            contentType: "application/json",
+            queryParameters: _queryParams,
+            requestType: "json",
+            timeoutMs: requestOptions?.timeoutInSeconds != null ? requestOptions.timeoutInSeconds * 1000 : 180000,
+            maxRetries: requestOptions?.maxRetries,
+            abortSignal: requestOptions?.abortSignal,
+        });
+        if (_response.ok) {
+            return serializers.PoolsEvictNodeResponse.parseOrThrow(_response.body, { skipValidation: true });
+        }
+
+        if (_response.error.reason === "status-code") {
+            throw new errors.RivetError({
+                statusCode: _response.error.statusCode,
+                body: _response.error.body,
+            });
+        }
+
+        switch (_response.error.reason) {
+            case "non-json":
+                throw new errors.RivetError({
+                    statusCode: _response.error.statusCode,
+                    body: _response.error.rawBody,
+                });
+            case "timeout":
+                throw new errors.RivetTimeoutError("Timeout exceeded when calling POST /pools/{pool}/nodes/{node}/evict.");
+            case "unknown":
+                throw new errors.RivetError({
+                    message: _response.error.errorMessage,
+                });
+        }
+    }
+
     protected async _getAuthorizationHeader(): Promise<string> {
         return `Bearer ${await core.Supplier.get(this._options.token)}`;
     }

@@ -1,5 +1,5 @@
-//! The envoy a serverful registry currently serves through, including replacements after a
-//! lost connection.
+//! The envoy a serverful registry currently serves through, from before it first connects,
+//! including replacements after a lost connection.
 
 use std::sync::Arc;
 
@@ -44,6 +44,21 @@ impl ServingEnvoy {
 		}
 	}
 
+	/// The current node key, known before the envoy connects. It changes when a fresh envoy
+	/// replaces a lost one. `None` while no envoy is attached or the attached envoy has stopped.
+	pub fn node_key(&self) -> Option<String> {
+		self.current()
+			.filter(|handle| !handle.is_stopped())
+			.map(|handle| handle.node_key().to_owned())
+	}
+
+	pub fn node_key_changes(&self) -> NodeKeyChanges {
+		NodeKeyChanges {
+			state: self.state.subscribe(),
+			last: None,
+		}
+	}
+
 	/// Zero while no envoy is attached or the attached envoy has stopped.
 	pub fn active_actor_count(&self) -> usize {
 		match self.current() {
@@ -56,6 +71,35 @@ impl ServingEnvoy {
 		ActiveActorCountChanges {
 			state: self.state.subscribe(),
 			last: None,
+		}
+	}
+}
+
+/// The node keys a registry serves under, one after another.
+pub struct NodeKeyChanges {
+	state: watch::Receiver<ServingEnvoyState>,
+	last: Option<String>,
+}
+
+impl NodeKeyChanges {
+	/// Resolve with the next node key, starting with the current one. The gap between losing a
+	/// node and its replacement yields nothing, so the last key yielded is always the newest.
+	/// Returns `None` once the registry closes.
+	pub async fn next(&mut self) -> Option<String> {
+		loop {
+			let state = self.state.borrow_and_update().clone();
+			match state {
+				ServingEnvoyState::Pending => {}
+				ServingEnvoyState::Closed => return None,
+				ServingEnvoyState::Serving(handle) => {
+					if self.last.as_deref() != Some(handle.node_key()) {
+						let key = handle.node_key().to_owned();
+						self.last = Some(key.clone());
+						return Some(key);
+					}
+				}
+			}
+			self.state.changed().await.ok()?;
 		}
 	}
 }

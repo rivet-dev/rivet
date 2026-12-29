@@ -27,6 +27,7 @@ mod ci;
 mod cluster;
 mod docker;
 mod doctor;
+mod eks;
 mod endpoints;
 mod install_code;
 mod kube_error;

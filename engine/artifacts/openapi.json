@@ -1158,6 +1158,159 @@
         ]
       }
     },
+    "/pools/{pool}/nodes/{node}/evict": {
+      "post": {
+        "tags": [
+          "pools"
+        ],
+        "summary": "Evicts a node known to be gone, such as one whose machine was destroyed, so its actors can start elsewhere without waiting out the node's lost threshold. The node is refused for good: a node process that is still running stops its actors and does not reconnect.",
+        "operationId": "pools_evict_node",
+        "parameters": [
+          {
+            "name": "pool",
+            "in": "path",
+            "required": true,
+            "description": "Name of the node pool. A DNS label of 1 to 63 lowercase letters, digits and hyphens.",
+            "schema": {
+              "type": "string",
+              "pattern": "^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$",
+              "maxLength": 63
+            }
+          },
+          {
+            "name": "node",
+            "in": "path",
+            "required": true,
+            "description": "Key of the node, as the pool's node list returns it.",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "namespace",
+            "in": "query",
+            "required": false,
+            "description": "Name of the namespace to operate in. Defaults to `default`.",
+            "schema": {
+              "type": "string",
+              "default": "default",
+              "pattern": "^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$",
+              "maxLength": 63
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The node is evicted. Repeating the request succeeds.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PoolsEvictNodeResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "`envoy.invalid_pool_name`: the pool name is not valid. `envoy.invalid_namespace_name`: the `namespace` value is not a DNS label of 1 to 63 lowercase letters, digits and hyphens.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse",
+                  "example": {
+                    "group": "envoy",
+                    "code": "invalid_pool_name",
+                    "message": "Pool name must be a DNS label of 1 to 63 lowercase letters, digits and hyphens."
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "`auth.invalid_token`: the request carries no token, or the token is not valid. `auth.token_expired`: the token has expired.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse",
+                  "example": {
+                    "group": "auth",
+                    "code": "invalid_token",
+                    "message": "Authentication token is invalid."
+                  }
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "`auth.insufficient_permissions`: the token's grants do not cover this request.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse",
+                  "example": {
+                    "group": "auth",
+                    "code": "insufficient_permissions",
+                    "message": "Insufficient permissions to access this resource."
+                  }
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "`node.not_found`: no node with this key has connected to the pool. `namespace.not_found`: the namespace does not exist.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse",
+                  "example": {
+                    "group": "node",
+                    "code": "not_found",
+                    "message": "The node does not exist."
+                  }
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "`core.internal_error`: an unexpected failure. Details are only logged on the server.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse",
+                  "example": {
+                    "group": "core",
+                    "code": "internal_error",
+                    "message": "An internal error occurred"
+                  }
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "`node.eviction_pending`: the eviction is recorded, but the node's connection is not confirmed closed yet. Repeat the request. `node.eviction_failed`: the node was not evicted, for example because the control plane is still being upgraded to a version that supports evictions. Repeat the request. `auth.verification_unavailable`: token verification keys are temporarily unavailable. Retry the request.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse",
+                  "example": {
+                    "group": "node",
+                    "code": "eviction_pending",
+                    "message": "The node is evicted, but its connection is not confirmed closed yet; retry."
+                  }
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          },
+          {
+            "rivet_token_header": []
+          }
+        ]
+      }
+    },
     "/namespaces": {
       "get": {
         "tags": [
@@ -4222,6 +4375,10 @@
         "additionalProperties": false
       },
       "PoolsDeleteResponse": {
+        "type": "object",
+        "additionalProperties": false
+      },
+      "PoolsEvictNodeResponse": {
         "type": "object",
         "additionalProperties": false
       },

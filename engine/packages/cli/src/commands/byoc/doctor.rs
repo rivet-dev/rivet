@@ -1723,6 +1723,50 @@ pub fn access_denied(error: &str) -> bool {
 	.any(|sign| error.contains(sign))
 }
 
+/// The warning for an EKS cluster that AWS bills, or will bill, at the extended support rate:
+/// its version is past standard support, or its upgrade policy keeps it there once it is.
+pub fn support_finding(
+	cluster: &str,
+	support: &super::eks::Support,
+	setup_flag: &str,
+) -> Option<Finding> {
+	let summary = if support.status == "EXTENDED_SUPPORT" {
+		format!(
+			"Kubernetes {} is in AWS extended support, billed at 6x the standard rate",
+			support.version
+		)
+	} else if support.policy == "EXTENDED" {
+		format!(
+			"AWS will bill it at 6x the standard rate after {}, when Kubernetes {} leaves standard support",
+			support.standard_ends, support.version
+		)
+	} else {
+		return None;
+	};
+	Some(Finding {
+		severity: Severity::Warning,
+		subject: cluster.to_owned(),
+		summary,
+		advice: format!("Run rivet byoc upgrade{setup_flag} to fix it."),
+		logs: None,
+		kind: "eks-support".into(),
+		count: 1,
+	})
+}
+
+/// The note for an EKS cluster whose support doctor could not read.
+fn support_unchecked(cluster: &str, error: &str) -> Finding {
+	Finding {
+		severity: Severity::Note,
+		subject: cluster.to_owned(),
+		summary: format!("could not check its AWS support: {error}"),
+		advice: "Nothing is broken; this only affects the cluster's AWS bill.".to_owned(),
+		logs: None,
+		kind: "eks-support-unchecked".into(),
+		count: 1,
+	}
+}
+
 /// What to say when the cluster `found` (when known) does not accept the user's login, with how
 /// to give it access on its cloud.
 pub fn no_access_message(found: Option<&super::cluster::Cluster>) -> String {
@@ -2680,6 +2724,50 @@ impl DoctorOpts {
 				&findings,
 				&[],
 				"hostnames",
+				&setup_flag,
+			)
+			.await;
+		}
+
+		// AWS support: a version past standard support costs six times as much per hour.
+		if let Some(found) = &found
+			&& found.cloud == super::Cloud::Aws
+		{
+			let support = tokio::time::timeout(
+				std::time::Duration::from_secs(30),
+				super::eks::support(&found.kubernetes_cluster, &found.region),
+			)
+			.await;
+			let findings: Vec<Finding> = match support {
+				Ok(Ok(support)) => {
+					support_finding(&found.kubernetes_cluster, &support, &setup_flag)
+						.into_iter()
+						.collect()
+				}
+				// Only a cost check: a failed read is worth a note, not a problem.
+				Ok(Err(error)) => vec![support_unchecked(
+					&found.kubernetes_cluster,
+					&error.to_string(),
+				)],
+				Err(_) => vec![support_unchecked(
+					&found.kubernetes_cluster,
+					"AWS did not answer within 30 seconds",
+				)],
+			};
+			tally(&findings);
+			let healthy = match findings.first() {
+				None => "on AWS standard support",
+				Some(finding) if finding.severity == Severity::Note => "not checked",
+				Some(_) => "not on AWS standard support",
+			};
+			problems += report(
+				&kube,
+				"Kubernetes",
+				"",
+				(healthy, false),
+				&findings,
+				&[],
+				"clusters",
 				&setup_flag,
 			)
 			.await;

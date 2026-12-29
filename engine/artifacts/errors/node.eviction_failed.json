@@ -1,0 +1,5 @@
+{
+  "code": "eviction_failed",
+  "group": "node",
+  "message": "The node could not be evicted right now; retry."
+}

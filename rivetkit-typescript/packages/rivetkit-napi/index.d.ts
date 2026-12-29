@@ -621,6 +621,16 @@ export declare class CoreRegistry {
    * shutdown takes, or `None` before the envoy received the engine's metadata.
    */
   shutdownBudgetMs(): Promise<number | null>
+  /**
+   * Current key of this process's node, or `null` while it is not serving. It changes when
+   * the node registers again after losing the engine.
+   */
+  nodeKey(): string | null
+  /**
+   * Calls `callback` with the current node key and every new one until `cancelToken` is
+   * cancelled or the registry stops serving.
+   */
+  onNodeKeyChange(callback: (key: string) => void, cancelToken: CancellationToken): void
   /** Number of actors hosted by the serverful envoy, or zero while it is not serving. */
   activeActorCount(): number
   /**

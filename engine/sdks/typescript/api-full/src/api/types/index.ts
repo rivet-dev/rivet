@@ -34,6 +34,7 @@ export * from "./Pool";
 export * from "./PoolResponse";
 export * from "./PoolScaleUp";
 export * from "./PoolsDeleteResponse";
+export * from "./PoolsEvictNodeResponse";
 export * from "./PoolsListNodesResponse";
 export * from "./PoolsListResponse";
 export * from "./RivetId";

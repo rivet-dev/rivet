@@ -84,6 +84,7 @@ pub mod ups {
 		(19, V2_MIGRATOR, "v2-migrator"),
 		(20, REPLICA_READINESS, "replica-readiness"),
 		(21, RETIRE_WORKER, "retire-worker"),
+		(22, EVICT, "evict"),
 		// 40: reserved for the filesystem API.
 		// 41: reserved for volume limits.
 		(43, NAMESPACE, "namespace"),

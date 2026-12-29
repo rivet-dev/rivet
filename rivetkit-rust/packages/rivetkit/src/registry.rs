@@ -3,7 +3,8 @@ use std::{future::Future, sync::Arc};
 use anyhow::Result;
 use rivet_error::RivetError;
 use rivetkit_core::metrics::{RenderedMetrics, render_prometheus_metrics};
-use rivetkit_core::registry::CoreEnvoyHandle;
+pub use rivetkit_core::registry::NodeKeyChanges;
+use rivetkit_core::registry::{CoreEnvoyHandle, ServingEnvoy};
 use rivetkit_core::serverless::CoreServerlessRuntime;
 use rivetkit_core::{
 	ActorConfig, ActorFactory as CoreActorFactory, ActorStart, CoreRegistry, RuntimeMode,
@@ -19,12 +20,40 @@ use crate::{
 
 pub struct Registry {
 	inner: CoreRegistry,
+	serving: ServingEnvoy,
+}
+
+/// Reads the node a [`Registry`] serves as. Take it with [`Registry::node`] before serving,
+/// which consumes the registry.
+#[derive(Clone)]
+pub struct Node {
+	serving: ServingEnvoy,
+}
+
+impl Node {
+	/// The key this process's node is listed under in its pool, which the control plane's evict
+	/// endpoint takes. `None` while the registry is not serving, and always in serverless mode.
+	/// The node has its key before it first connects, so a key alone does not mean it is listed.
+	///
+	/// The key changes while the process runs: a node that loses the control plane for longer than
+	/// its lost threshold registers again under a new key. To keep a
+	/// copy elsewhere, follow [`Node::key_changes`].
+	pub fn key(&self) -> Option<String> {
+		self.serving.node_key()
+	}
+
+	/// The keys this node serves under: the current one first, then each new one. It ends when the
+	/// registry stops serving.
+	pub fn key_changes(&self) -> NodeKeyChanges {
+		self.serving.node_key_changes()
+	}
 }
 
 impl Registry {
 	pub fn new() -> Self {
 		Self {
 			inner: CoreRegistry::new(),
+			serving: ServingEnvoy::default(),
 		}
 	}
 
@@ -75,8 +104,16 @@ impl Registry {
 		self
 	}
 
+	/// The node this registry serves as, readable while it serves.
+	pub fn node(&self) -> Node {
+		Node {
+			serving: self.serving.clone(),
+		}
+	}
+
 	pub async fn serve(self, shutdown: CancellationToken) -> Result<()> {
-		self.inner.serve(shutdown).await
+		self.serve_with_config(ServeConfig::from_env()?, shutdown)
+			.await
 	}
 
 	pub async fn serve_with_config(
@@ -84,7 +121,8 @@ impl Registry {
 		config: ServeConfig,
 		shutdown: CancellationToken,
 	) -> Result<()> {
-		self.inner.serve_with_config(config, shutdown).await
+		self.serve_with_config_and_handle_observer(config, shutdown, |_| {})
+			.await
 	}
 
 	pub(crate) async fn serve_with_config_and_handle_observer(
@@ -93,9 +131,13 @@ impl Registry {
 		shutdown: CancellationToken,
 		on_handle: impl Fn(CoreEnvoyHandle) + Send + 'static,
 	) -> Result<()> {
-		self.inner
-			.serve_with_config_and_handle_observer(config, shutdown, on_handle)
-			.await
+		let serving = self.serving;
+		let result = self
+			.inner
+			.serve_with_config_and_handle_observer(config, shutdown, serving.clone(), on_handle)
+			.await;
+		serving.close();
+		result
 	}
 
 	/// Converts the registry into a serverless runtime. The returned runtime

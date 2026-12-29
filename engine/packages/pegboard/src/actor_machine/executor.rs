@@ -1755,10 +1755,10 @@ impl rivet_state_machine_durable::Executor<ActorStateMachine> for Executor {
 							error = second;
 						}
 
-						// The stop reached no connection. An envoy that drained holds no epoch,
-						// and one disconnected past its lost threshold has stopped every actor
-						// it held, so the epoch can end without its stopped report; otherwise the
-						// stop timer sends it again.
+						// The stop reached no connection. An envoy that drained or was evicted
+						// holds no epoch, and one disconnected past its lost threshold has stopped
+						// every actor it held, so the epoch can end without its stopped report;
+						// otherwise the stop timer sends it again.
 						if !envoy_gone(
 							envoy.as_ref(),
 							read_unix_ms,
@@ -1777,7 +1777,7 @@ impl rivet_state_machine_durable::Executor<ActorStateMachine> for Executor {
 							?error,
 							envoy_key = %allocation.envoy_key,
 							epoch,
-							"envoy drained or is gone past its lost threshold; ending the epoch without its stopped report"
+							"envoy drained, was evicted or is gone past its lost threshold; ending the epoch without its stopped report"
 						);
 						self2
 							.report(
@@ -2346,6 +2346,10 @@ pub(crate) fn legacy_destroy_clears_skipped(
 /// inherited from an earlier connection. A reconnect writes a record without the drained time,
 /// so a record that still shows it names an envoy that holds no epoch.
 ///
+/// An evicted record is gone at once too: an operator said the envoy's process no longer runs,
+/// and the engine refuses every later connection under its key, so the envoy never reports a
+/// stop. The operator vouches that nothing still runs the epoch.
+///
 /// Otherwise a record still marked connected is never gone, even when its worker died or its
 /// connection closed without the disconnect write: its heartbeat is only the last record write,
 /// so it bounds nothing about the envoy's last contact. The stop timer keeps resending until the
@@ -2358,7 +2362,7 @@ pub(crate) fn envoy_gone(
 	let Some(envoy) = envoy else {
 		return true;
 	};
-	if envoy.drained_unix_ms.is_some() {
+	if envoy.drained_unix_ms.is_some() || envoy.evicted_unix_ms.is_some() {
 		return true;
 	}
 	if envoy.connected {
@@ -2382,7 +2386,7 @@ pub(crate) fn envoy_gone(
 /// connections: a released worker closed them first, and a worker fences its own lease by its
 /// deadline, before any other worker sees it expire, and then exits with every connection it
 /// held.
-async fn connection_ended(
+pub(crate) async fn connection_ended(
 	ctx: &EngineContext,
 	envoy: &wire::EnvoyData,
 	error: &anyhow::Error,
@@ -2409,7 +2413,7 @@ async fn connection_ended(
 /// connection's own late disconnect write wins over it, and a connection that is in fact still
 /// live writes itself connected again with its next record write, which only delays a gone
 /// verdict. Best effort; the next resend retries.
-async fn mark_disconnected(
+pub(crate) async fn mark_disconnected(
 	ctx: &EngineContext,
 	envoy_volume: &rivet_keys::keys::VolumeKey,
 	stored: &wire::EnvoyData,

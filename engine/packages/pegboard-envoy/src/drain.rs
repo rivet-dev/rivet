@@ -27,6 +27,7 @@
 //! epoch of a start that reached no connection at once, instead of waiting out the envoy's lost
 //! threshold for proof that the envoy stopped it.
 use anyhow::Result;
+use futures_util::StreamExt;
 use pegboard::wire;
 use rivet_engine_context::EngineContext;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -34,6 +35,12 @@ use std::sync::atomic::{AtomicBool, Ordering};
 /// The first envoy protocol version whose envoys wait for the engine to stop their actors when
 /// they shut down.
 pub(crate) const PACED_DRAIN_PROTOCOL_VERSION: u16 = 10;
+
+/// How often a paced restart of an evicted envoy's actors reports its next batch.
+const EVICTED_BATCH_INTERVAL: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// Actors of one evicted envoy reported at the same time.
+const EVICTED_REPORT_CONCURRENCY: usize = 16;
 
 /// How a pool paces the eviction of a draining envoy's actors.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -150,6 +157,83 @@ pub(crate) struct BoundActor {
 	/// The epoch of the actor running on the connection, which fences the move request so a
 	/// later incarnation of the actor is never stopped by it.
 	pub epoch: u32,
+}
+
+/// Restarts `bound`, the actors an evicted envoy's connection held, on other envoys. An eviction
+/// is an operator moving the actors, like a drain, except that the envoy cannot stop them: each
+/// is reported lost, and the actor machine ends its epoch on the eviction in the envoy's record.
+///
+/// Call it only once the connection stopped taking commands, so no stop is acknowledged onto a
+/// lane nobody reads. The pool's eviction period and rate pace it. The delay is skipped, because
+/// the actors are already down.
+///
+/// Best effort: a failed report, or an engine that shuts down before the last batch, leaves the
+/// actor to its next request or alarm.
+pub(crate) async fn reallocate_evicted(
+	ctx: &EngineContext,
+	scope: &crate::routes::EnvoyScope,
+	envoy_key: &str,
+	pacing: Pacing,
+	mut bound: Vec<BoundActor>,
+) -> Result<()> {
+	let pacing = Pacing {
+		delay_ms: 0,
+		..pacing
+	};
+	tracing::debug!(
+		namespace = %scope.namespace,
+		pool_name = %scope.pool_name,
+		%envoy_key,
+		actors = bound.len(),
+		"restarting an evicted envoy's actors elsewhere"
+	);
+
+	let since_boot_ms = ctx.env().clock().observe()?.boot_ms;
+	let mut last_batch_boot_ms = None;
+	loop {
+		let now_boot_ms = ctx.env().clock().observe()?.boot_ms;
+		let count =
+			pacing.due_evictions(bound.len(), since_boot_ms, last_batch_boot_ms, now_boot_ms);
+		last_batch_boot_ms = Some(now_boot_ms);
+
+		let batch = bound.split_off(bound.len() - count);
+		tracing::debug!(
+			%envoy_key,
+			batch = batch.len(),
+			remaining = bound.len(),
+			"reporting an evicted envoy's actors lost"
+		);
+		futures_util::stream::iter(batch)
+			.for_each_concurrent(EVICTED_REPORT_CONCURRENCY, |actor| async move {
+				if let Err(error) = report_evicted(ctx, scope, &actor).await {
+					tracing::warn!(
+						?error,
+						actor_id = %actor.actor_id,
+						"could not restart an evicted envoy's actor; its next request or alarm restarts it"
+					);
+				}
+			})
+			.await;
+		if bound.is_empty() {
+			return Ok(());
+		}
+		rivet_env::sleep(ctx.env().clock().as_ref(), EVICTED_BATCH_INTERVAL).await?;
+	}
+}
+
+/// Reports one actor of an evicted envoy lost, fenced by the epoch the envoy held.
+async fn report_evicted(
+	ctx: &EngineContext,
+	scope: &crate::routes::EnvoyScope,
+	actor: &BoundActor,
+) -> Result<()> {
+	let actor_id = rivet_util_id::Id::parse(&actor.actor_id)?;
+	let group = scope.actor_group(ctx, actor_id).await?;
+	pegboard::envoy_check::report_reallocate(ctx, group, actor_id, actor.epoch, true).await?;
+	pegboard::EVICTED_ENVOY_REALLOCATIONS
+		.with_label_values(&[&scope.namespace, &scope.pool_name])
+		.inc();
+	Ok(())
 }
 
 impl State {
