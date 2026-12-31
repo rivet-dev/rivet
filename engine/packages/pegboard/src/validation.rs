@@ -43,7 +43,10 @@ pub struct InvalidActorId;
 
 /// Parses a public actor ID, refusing a malformed one as `actor.invalid_id`.
 pub fn actor_id(actor_id: &str) -> Result<Id> {
-	Id::parse(actor_id).map_err(|_| InvalidActorId.build())
+	Id::parse(actor_id).map_err(|err| {
+		tracing::warn!(%err, "invalid actor id");
+		InvalidActorId.build()
+	})
 }
 
 #[derive(Debug, RivetError, Serialize, Deserialize)]
