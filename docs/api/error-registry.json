@@ -121,6 +121,11 @@
 					"statuses": []
 				},
 				{
+					"code": "invalid_id",
+					"message": "Actor ID is invalid.",
+					"statuses": []
+				},
+				{
 					"code": "invalid_include_destroyed",
 					"message": "The actor listing include_destroyed flag must be true or false.",
 					"statuses": []

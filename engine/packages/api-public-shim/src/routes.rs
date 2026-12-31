@@ -1624,7 +1624,7 @@ async fn fork_actor_inner(
 	}
 	let namespace = namespace(ctx, query.namespace.as_deref()).await?;
 	namespace_label.clone_from(&namespace.name);
-	let source_id = Id::parse(&source_id)?;
+	let source_id = pegboard::validation::actor_id(&source_id)?;
 	let key = body.key.as_deref().map(canonical_key).transpose()?;
 	pegboard::validation::actor_key(key.as_deref())?;
 	let input = decode_input(body.input)?;
@@ -2014,7 +2014,7 @@ pub async fn list_actors(
 		ActorListing::Ids(ids) => {
 			let mut missing = Vec::new();
 			for id in ids.split(',') {
-				let actor_id = Id::parse(id)?;
+				let actor_id = pegboard::validation::actor_id(id)?;
 				let (_group, read) = resolve_actor(&ctx, &namespace, actor_id).await?;
 				match lookup_actor(&ctx, actor_id, read, &namespace, include_destroyed).await? {
 					Some(actor) => actors.push(actor),
@@ -2521,7 +2521,7 @@ pub async fn get_actor(
 	Query(query): Query<NamespaceQuery>,
 ) -> Result<Json<Value>, ApiError> {
 	let namespace = namespace_for_read(&ctx, query.namespace.as_deref()).await?;
-	let actor_id = Id::parse(&actor_id)?;
+	let actor_id = pegboard::validation::actor_id(&actor_id)?;
 	let (_group, read) = resolve_actor(&ctx, &namespace, actor_id).await?;
 	let Some(actor) = read
 		.and_then(read_actor_of)
@@ -2555,7 +2555,7 @@ pub async fn destroy_actor(
 	Query(query): Query<NamespaceQuery>,
 ) -> Result<Response, ApiError> {
 	let namespace = namespace_for_read(&ctx, query.namespace.as_deref()).await?;
-	let actor_id = Id::parse(&actor_id)?;
+	let actor_id = pegboard::validation::actor_id(&actor_id)?;
 	if pegboard::catalog::legacy_lists_skipped(&namespace, actor_id) {
 		legacy_destroy_skipped(&ctx, &namespace, actor_id).await?;
 		return Ok(Json(json!({})).into_response());
@@ -2619,7 +2619,7 @@ pub async fn sleep_actor(
 	Query(query): Query<NamespaceQuery>,
 ) -> Result<Response, ApiError> {
 	let namespace = namespace(&ctx, query.namespace.as_deref()).await?;
-	let actor_id = Id::parse(&actor_id)?;
+	let actor_id = pegboard::validation::actor_id(&actor_id)?;
 	let v2_call = (Method::POST, format!("/actors/{actor_id}/sleep"));
 	Ok(send_actor_event(&ctx, &namespace, actor_id, wire::ActorEvent::Sleep, v2_call).await?)
 }
@@ -2635,7 +2635,7 @@ pub async fn reschedule_actor(
 	Query(query): Query<NamespaceQuery>,
 ) -> Result<Json<Value>, ApiError> {
 	let namespace = namespace(&ctx, query.namespace.as_deref()).await?;
-	let actor_id = Id::parse(&actor_id)?;
+	let actor_id = pegboard::validation::actor_id(&actor_id)?;
 	let (group, read) = resolve_actor(&ctx, &namespace, actor_id).await?;
 	let Some(res) = read else {
 		return Err(ActorNotFound.build().into());

@@ -173,7 +173,9 @@ pub async fn authorize(
 	// The id names the resource's copy in the request's namespace, whose group holds its
 	// volumes; the same id in another namespace is another resource.
 	let target = if path.starts_with("/actors/") && !is_actor_collection_route(path) {
-		let id = Id::parse(path["/actors/".len()..].split('/').next().unwrap_or(""))?;
+		let id = pegboard::validation::actor_id(
+			path["/actors/".len()..].split('/').next().unwrap_or(""),
+		)?;
 		let standing = pegboard::catalog::namespace_standing(ctx, &namespace).await?;
 		let (_group, read) = super::routes::resolve_actor(ctx, &standing, id).await?;
 		let found = read

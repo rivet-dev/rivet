@@ -74,7 +74,7 @@ The actors that were woken and the IDs that were skipped. `pagination.cursor` is
 
 ### 400
 
-`actor.invalid_limit`, `actor.invalid_cursor`: the page selector is malformed. `envoy.invalid_namespace_name`: the `namespace` value is not a DNS label of 1 to 63 lowercase letters, digits and hyphens.
+`actor.invalid_limit`, `actor.invalid_cursor`: the page selector is malformed. `envoy.invalid_namespace_name`: the `namespace` value is not a DNS label of 1 to 63 lowercase letters, digits and hyphens. `actor.invalid_id`: an actor ID is not a valid Rivet ID.
 
 | Field | Type | Description |
 | --- | --- | --- |
@@ -162,7 +162,7 @@ Content type: `text/plain`.
 
 ### 500
 
-`core.internal_error`: an unexpected failure, including an actor ID that is not a valid Rivet ID.
+`core.internal_error`: an unexpected failure. Details are only logged on the server.
 
 | Field | Type | Description |
 | --- | --- | --- |
