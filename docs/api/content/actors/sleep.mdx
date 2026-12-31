@@ -50,7 +50,7 @@ The sleep was accepted.
 
 ### 400
 
-`envoy.invalid_namespace_name`: the `namespace` value is not a DNS label of 1 to 63 lowercase letters, digits and hyphens.
+`envoy.invalid_namespace_name`: the `namespace` value is not a DNS label of 1 to 63 lowercase letters, digits and hyphens. `actor.invalid_id`: the `actor_id` is not a valid Rivet ID.
 
 | Field | Type | Description |
 | --- | --- | --- |
@@ -126,7 +126,7 @@ The sleep was accepted.
 
 ### 500
 
-`core.internal_error`: an unexpected failure, including an `actor_id` that is not a valid Rivet ID.
+`core.internal_error`: an unexpected failure. Details are only logged on the server.
 
 | Field | Type | Description |
 | --- | --- | --- |

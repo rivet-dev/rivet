@@ -1165,7 +1165,7 @@ fn direct_actor_id(headers: &HeaderMap, websocket: bool) -> Result<Id> {
 	let Some(actor_id) = actor_id else {
 		return Err(MissingHeader { header }.build());
 	};
-	Id::parse(actor_id).context("invalid actor id in request headers")
+	pegboard::validation::actor_id(actor_id).context("invalid actor id in request headers")
 }
 
 /// The gateway query of a request that [`targets_actor`] names. Its namespace comes from
@@ -1719,8 +1719,8 @@ impl Target {
 		let group = namespace.group_id();
 		let Some(method) = query.method else {
 			let actor_id = match selector.split_once('@') {
-				Some((actor_id, _token)) => Id::parse(actor_id)?,
-				None => Id::parse(selector).context(
+				Some((actor_id, _token)) => pegboard::validation::actor_id(actor_id)?,
+				None => pegboard::validation::actor_id(selector).context(
 					"invalid actor selector (parsing as ID). include rvt-method to use name-key selection instead",
 				)?,
 			};

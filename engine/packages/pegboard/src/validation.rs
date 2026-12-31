@@ -3,6 +3,7 @@
 //! Envoy connect check them before anything is written.
 use anyhow::Result;
 use rivet_error::RivetError;
+use rivet_util::Id;
 use serde::{Deserialize, Serialize};
 
 /// The largest actor name, in bytes.
@@ -33,6 +34,19 @@ pub struct InvalidActorName {
 )]
 pub struct InvalidActorKey {
 	pub max_bytes: usize,
+}
+
+/// A public actor ID that is not a valid Rivet ID.
+#[derive(Debug, RivetError)]
+#[error("actor", "invalid_id", "Actor ID is invalid.")]
+pub struct InvalidActorId;
+
+/// Parses a public actor ID, refusing a malformed one as `actor.invalid_id`.
+pub fn actor_id(actor_id: &str) -> Result<Id> {
+	Id::parse(actor_id).map_err(|err| {
+		tracing::warn!(%err, "invalid actor id");
+		InvalidActorId.build()
+	})
 }
 
 #[derive(Debug, RivetError, Serialize, Deserialize)]
