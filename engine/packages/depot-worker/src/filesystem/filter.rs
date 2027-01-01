@@ -228,15 +228,35 @@ impl CompactionFilterSupplier for VersionFilterSupplier {
 		&self,
 		context: &CompactionJobContext,
 	) -> Result<Box<dyn CompactionFilter>, CompactionFilterError> {
-		let reclaim_permit = match self.reclamation.merge_admission(context.destination) {
-			MergeAdmission::Unmetered => None,
-			MergeAdmission::Held(permit) => Some(permit),
-			MergeAdmission::Wait(permits) => Some(
-				permits
-					.acquire_owned()
-					.await
-					.map_err(|error| CompactionFilterError::CreationError(Box::new(error)))?,
-			),
+		let (reclaim_permit, reclaim_complete_input_through) =
+			match self.reclamation.merge_admission(context.destination) {
+				MergeAdmission::Unmetered {
+					complete_input_through,
+				} => (None, complete_input_through),
+				MergeAdmission::Held {
+					permit,
+					complete_input_through,
+				} => (Some(permit), complete_input_through),
+				MergeAdmission::Wait {
+					permits,
+					complete_input_through,
+				} => {
+					(
+						Some(permits.acquire_owned().await.map_err(|error| {
+							CompactionFilterError::CreationError(Box::new(error))
+						})?),
+						complete_input_through,
+					)
+				}
+			};
+		let complete_input_through = match (
+			context.complete_input_through,
+			reclaim_complete_input_through,
+		) {
+			(Some(a), Some(b)) => Some(a.max(b)),
+			(Some(a), None) => Some(a),
+			(None, Some(b)) if context.is_dest_last_run => Some(b),
+			_ => None,
 		};
 		let compaction_permit = self
 			.compactions
@@ -257,7 +277,7 @@ impl CompactionFilterSupplier for VersionFilterSupplier {
 			retention: None,
 			ownership: self.hash_range.clone().map(OwnedRange::new),
 			bottom: context.is_dest_last_run,
-			complete_input_through: context.complete_input_through,
+			complete_input_through,
 			previous: None,
 			satisfied: Satisfied::From(0),
 			generation: 0,
@@ -568,8 +588,9 @@ impl CompactionFilter for VersionFilter {
 					&& loaded
 						.cold_barrier
 						.zip(self.complete_input_through)
-						.is_some_and(|(cold, input)| cold <= input)
-					&& seq <= cold && loaded.every_pin_contains(claim_log, seq);
+						.is_some_and(|(cold, input)| cold <= input && entry.seq <= input)
+					&& seq <= cold
+					&& loaded.every_pin_contains(claim_log, seq);
 				if !drop
 					&& loaded
 						.durable_pin
@@ -769,4 +790,504 @@ pub fn storage_policy_with_reclamation(
 			.with_read_ahead_bytes(4096),
 	};
 	(policy, reclamation)
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+	use bytes::Bytes;
+	use depot_fs_core::{
+		keys::slatedb as keys,
+		store::{Row, RowKey},
+	};
+	use depot_types::VolumeKey;
+	use rivet_env::{Clocks, capabilities::clock::ClockError};
+	use slatedb::{
+		Db,
+		config::{
+			CompactorOptions, DurabilityLevel, FlushOptions, FlushType, PutOptions, ScanOptions,
+			Settings, SizeTieredCompactionSchedulerOptions, WriteOptions,
+		},
+	};
+	use std::{
+		future::Future,
+		pin::Pin,
+		sync::atomic::{AtomicU64, Ordering},
+		time::Duration,
+	};
+
+	struct TestClock {
+		boot_ms: AtomicU64,
+	}
+
+	impl TestClock {
+		fn new(boot_ms: u64) -> Arc<Self> {
+			Arc::new(Self {
+				boot_ms: AtomicU64::new(boot_ms),
+			})
+		}
+
+		fn advance(&self, delta_ms: u64) {
+			self.boot_ms.fetch_add(delta_ms, Ordering::Relaxed);
+		}
+	}
+
+	impl Clock for TestClock {
+		fn observe(&self) -> Result<Clocks, ClockError> {
+			let ms = self.boot_ms.load(Ordering::Relaxed);
+			Ok(Clocks {
+				boot_ms: ms,
+				unix_ms: ms as i64,
+			})
+		}
+
+		fn sleep_until(
+			&self,
+			_boot_ms: u64,
+		) -> Pin<Box<dyn Future<Output = Result<(), ClockError>> + Send>> {
+			Box::pin(async { Ok(()) })
+		}
+	}
+
+	fn kv_entry(
+		scope: &Scope,
+		key: &[u8],
+		volume_seq: u64,
+		value: Option<&[u8]>,
+		entry_seq: u64,
+	) -> RowEntry {
+		let row = value.map(|v| Row::Bytes(Bytes::copy_from_slice(v)));
+		let (encoded_key, encoded_val) = keys::encode_row(
+			scope,
+			&RowKey::Kv(1, key.to_vec()),
+			ROOT_CLAIM_LOG,
+			volume_seq,
+			row,
+			2,
+		)
+		.expect("encode kv row");
+		RowEntry {
+			key: encoded_key,
+			value: ValueDeletable::Value(encoded_val),
+			seq: entry_seq,
+			create_ts: None,
+			expire_ts: None,
+		}
+	}
+
+	#[tokio::test]
+	async fn bottom_rewrite_drops_kv_tombstones_when_reclaim_supplies_complete_input_through() {
+		let scope = Scope::new(
+			&VolumeKey::named(b"partition-a".to_vec(), b"kv-index".to_vec()),
+			uuid::Uuid::from_u128(1),
+		);
+		let blocked_scope = Scope::new(
+			&VolumeKey::named(b"partition-b".to_vec(), b"detached-fork".to_vec()),
+			uuid::Uuid::from_u128(2),
+		);
+
+		let catalog: Catalog = Arc::new(Mutex::new(BTreeMap::from([
+			(
+				scope.clone(),
+				Retention {
+					cold: PerLog::Root(20),
+					cold_barrier: Some(100),
+					pins: BTreeSet::new(),
+					has_base: false,
+					..Retention::default()
+				},
+			),
+			(
+				blocked_scope.clone(),
+				Retention {
+					cold: PerLog::Root(20),
+					// Barrier 180 is above complete_input_through (150), e.g. recent fork detach.
+					cold_barrier: Some(180),
+					pins: BTreeSet::new(),
+					has_base: false,
+					..Retention::default()
+				},
+			),
+		])));
+
+		let clock = TestClock::new(10_000);
+		let (_, reclamation) = storage_policy_with_reclamation(
+			catalog.clone(),
+			clock.clone(),
+			None,
+			CleanupBudget::new(CleanupLimits {
+				concurrency: 2,
+				..CleanupLimits::default()
+			}),
+			CompactionBudget::default(),
+		);
+		reclamation.install_test_active_rewrite(0, Some(150));
+
+		let supplier = VersionFilterSupplier {
+			catalog: catalog.clone(),
+			clock: clock.clone(),
+			hash_range: None,
+			reclamation: reclamation.clone(),
+			compactions: Arc::new(TabletCompactions::default()),
+		};
+
+		// Simulate SlateDB passing complete_input_through = None because tree.l0 is non-empty.
+		let bottom_ctx = CompactionJobContext {
+			destination: 0,
+			is_dest_last_run: true,
+			complete_input_through: None,
+			compaction_clock_tick: 0,
+			retention_min_seq: None,
+		};
+		let mut filter = supplier
+			.create_compaction_filter(&bottom_ctx)
+			.await
+			.expect("create filter");
+
+		// 1. Deleted KV row (seq 10, entry.seq 120 <= 150) + older live version (seq 5) both drop.
+		let del = kv_entry(&scope, b"k-deleted", 10, None, 120);
+		let old_live = kv_entry(&scope, b"k-deleted", 5, Some(b"old"), 80);
+		assert_eq!(filter.filter(&del).await.unwrap(), Decision::Drop);
+		assert_eq!(filter.filter(&old_live).await.unwrap(), Decision::Drop);
+
+		// 2. Live KV row is kept.
+		let live = kv_entry(&scope, b"k-live", 12, Some(b"alive"), 130);
+		assert_eq!(filter.filter(&live).await.unwrap(), Decision::Keep);
+
+		// 3. Tombstone with entry.seq > complete_input_through (160 > 150) is kept.
+		let beyond = kv_entry(&scope, b"k-beyond", 14, None, 160);
+		assert_eq!(filter.filter(&beyond).await.unwrap(), Decision::Keep);
+
+		// 4. Scope whose cold_barrier (180) > complete_input_through (150) keeps its tombstones.
+		let blocked = kv_entry(&blocked_scope, b"k-blocked", 10, None, 120);
+		assert_eq!(filter.filter(&blocked).await.unwrap(), Decision::Keep);
+
+		drop(filter);
+
+		// 5. Pinned checkpoint at cut 12 keeps tombstone at seq 15 and its older live row at seq 11.
+		catalog
+			.lock()
+			.get_mut(&scope)
+			.unwrap()
+			.pins
+			.insert(PinnedCut::single(12));
+		reclamation.install_test_active_rewrite(0, Some(150));
+		let mut pinned_filter = supplier
+			.create_compaction_filter(&bottom_ctx)
+			.await
+			.expect("create pinned filter");
+		let pinned_del = kv_entry(&scope, b"k-pinned", 15, None, 140);
+		let pinned_old = kv_entry(&scope, b"k-pinned", 11, Some(b"v11"), 90);
+		assert_eq!(
+			pinned_filter.filter(&pinned_del).await.unwrap(),
+			Decision::Keep
+		);
+		assert_eq!(
+			pinned_filter.filter(&pinned_old).await.unwrap(),
+			Decision::Keep
+		);
+		drop(pinned_filter);
+
+		// 6. Non-bottom compaction never drops newest tombstones even with active rewrite.
+		catalog.lock().get_mut(&scope).unwrap().pins.clear();
+		reclamation.install_test_active_rewrite(0, Some(150));
+		let non_bottom_ctx = CompactionJobContext {
+			is_dest_last_run: false,
+			..bottom_ctx
+		};
+		let mut non_bottom_filter = supplier
+			.create_compaction_filter(&non_bottom_ctx)
+			.await
+			.expect("create non-bottom filter");
+		assert_eq!(
+			non_bottom_filter.filter(&del).await.unwrap(),
+			Decision::Keep
+		);
+	}
+
+	#[tokio::test]
+	async fn end_to_end_slatedb_reclaim_drops_kv_tombstones_with_non_empty_l0_and_concurrent_flush()
+	{
+		let store = Arc::new(object_store::memory::InMemory::new());
+		let catalog: Catalog = Arc::new(Mutex::new(BTreeMap::new()));
+		let clock = TestClock::new(1_000);
+
+		let limits = CleanupLimits {
+			concurrency: 2,
+			min_interval_ms: 50,
+			pace_bytes: 1024,
+			max_input_bytes: None,
+			amplification_percent: 1,
+		};
+		let (policy, reclamation) = storage_policy_with_reclamation(
+			catalog.clone(),
+			clock.clone(),
+			None,
+			CleanupBudget::new(limits),
+			CompactionBudget::default(),
+		);
+
+		let mut compactor_options = CompactorOptions {
+			poll_interval: Duration::from_millis(20),
+			manifest_update_timeout: Duration::from_secs(5),
+			max_concurrent_compactions: 4,
+			enable_trivial_move: false,
+			..CompactorOptions::default()
+		};
+		compactor_options.scheduler_options = SizeTieredCompactionSchedulerOptions {
+			min_compaction_sources: 2,
+			max_compaction_sources: 8,
+			include_size_threshold: 4.0,
+			..SizeTieredCompactionSchedulerOptions::default()
+		}
+		.into();
+
+		let mut compactor_builder = slatedb::CompactorBuilder::new("reclaim-test", store.clone())
+			.with_options(compactor_options.clone());
+		if let Some(filter) = policy.compaction_filter {
+			compactor_builder = compactor_builder.with_compaction_filter_supplier(filter);
+		}
+		if let Some(scheduler) = policy.compaction_scheduler {
+			compactor_builder = compactor_builder.with_scheduler_supplier(scheduler);
+		}
+		if let Some(filters) = policy.filters {
+			compactor_builder = compactor_builder.with_filter_policies(filters);
+		}
+
+		let settings = Settings {
+			compactor_options: Some(compactor_options),
+			..Settings::default()
+		};
+
+		let db = Db::builder("reclaim-test", store)
+			.with_settings(settings)
+			.with_compactor_builder(compactor_builder)
+			.build()
+			.await
+			.expect("open slatedb");
+
+		let scope = Scope::new(
+			&VolumeKey::named(b"partition-kv".to_vec(), b"hot-index".to_vec()),
+			uuid::Uuid::from_u128(42),
+		);
+		let put_row = |key: &[u8], volume_seq: u64, value: Option<&[u8]>| {
+			let row = value.map(|v| Row::Bytes(Bytes::copy_from_slice(v)));
+			keys::encode_row(
+				&scope,
+				&RowKey::Kv(1, key.to_vec()),
+				ROOT_CLAIM_LOG,
+				volume_seq,
+				row,
+				2,
+			)
+			.expect("encode row")
+		};
+		let write_opts = WriteOptions::default();
+		let flush_l0 = || async {
+			db.flush_with_options(FlushOptions {
+				flush_type: FlushType::MemTable,
+			})
+			.await
+			.expect("flush memtable");
+		};
+
+		// L0 #1: initial live values (including one key we will keep live, one we will delete,
+		// and one we will delete after a pinned cut).
+		for (k, v) in [
+			(b"k-live".as_slice(), b"live-v1".as_slice()),
+			(b"k-tomb".as_slice(), b"old-v1".as_slice()),
+			(b"k-pinned".as_slice(), b"pinned-v1".as_slice()),
+		] {
+			let (ek, ev) = put_row(k, 1, Some(v));
+			db.put_with_options(&ek, &ev, &PutOptions::default(), &write_opts)
+				.await
+				.unwrap();
+		}
+		flush_l0().await;
+
+		// L0 #2: delete k-tomb at seq 2 and add a large oldest run (~256 KiB) so the later small
+		// sorted run (~8 KiB) cannot be merged by SizeTieredCompactionScheduler (ratio > 4x),
+		// proving that Reclamation's Amplification FullSegment rewrite drops the tombstones while
+		// L0 remains non-empty.
+		let (tomb_key, tomb_val) = put_row(b"k-tomb", 2, None);
+		db.put_with_options(&tomb_key, &tomb_val, &PutOptions::default(), &write_opts)
+			.await
+			.unwrap();
+		for i in 0u32..256 {
+			let (ek, ev) = put_row(format!("pad-a-{i:04}").as_bytes(), 2, Some(&[b'a'; 1024]));
+			db.put_with_options(&ek, &ev, &PutOptions::default(), &write_opts)
+				.await
+				.unwrap();
+		}
+		flush_l0().await;
+
+		// Wait until L0 #1 and L0 #2 drain into the oldest sorted run.
+		for _ in 0..100 {
+			if !db.manifest().compacted().is_empty() {
+				break;
+			}
+			tokio::time::sleep(Duration::from_millis(25)).await;
+		}
+		assert!(
+			!db.manifest().compacted().is_empty(),
+			"expected initial L0 drain into sorted runs"
+		);
+
+		// Register initial retention with cold_barrier at the already-flushed seq and a
+		// checkpoint pin at cut 5 so tombstones at seq 2 drop, while tombstones at seq 6 stay.
+		let initial_barrier = db.manifest().last_l0_seq();
+		catalog.lock().insert(
+			scope.clone(),
+			Retention {
+				cold: PerLog::Root(10),
+				cold_barrier: Some(initial_barrier),
+				pins: BTreeSet::from([PinnedCut::single(5)]),
+				has_base: false,
+				..Retention::default()
+			},
+		);
+
+		// L0 #3 + L0 #4: delete k-pinned at seq 6 (above pin 5 -> MUST stay!) + write another
+		// unpinned tombstone at seq 3 + padding so a second sorted run forms above the oldest run
+		// (triggering Amplification >= 1%).
+		let (pin_tomb_key, pin_tomb_val) = put_row(b"k-pinned", 6, None);
+		db.put_with_options(
+			&pin_tomb_key,
+			&pin_tomb_val,
+			&PutOptions::default(),
+			&write_opts,
+		)
+		.await
+		.unwrap();
+		let (tomb2_key, tomb2_val) = put_row(b"k-tomb-2", 3, None);
+		db.put_with_options(&tomb2_key, &tomb2_val, &PutOptions::default(), &write_opts)
+			.await
+			.unwrap();
+		flush_l0().await;
+
+		for i in 0u32..32 {
+			let (ek, ev) = put_row(format!("pad-b-{i}").as_bytes(), 4, Some(&[b'b'; 256]));
+			db.put_with_options(&ek, &ev, &PutOptions::default(), &write_opts)
+				.await
+				.unwrap();
+		}
+		flush_l0().await;
+
+		// Wait until L0 #3 and L0 #4 drain into a second sorted run.
+		for _ in 0..100 {
+			if db.manifest().compacted().len() >= 2 {
+				break;
+			}
+			tokio::time::sleep(Duration::from_millis(25)).await;
+		}
+		assert!(
+			db.manifest().compacted().len() >= 2,
+			"expected at least 2 sorted runs before reclaim rewrite"
+		);
+
+		// L0 #5: flush ONE newer L0 SST (< min_compaction_sources = 2) so manifest.l0() stays
+		// NON-EMPTY throughout the bottom reclaim rewrite, AND advance retention.cold (simulating
+		// an ordinary durable flush of the hot volume that preserves cold_barrier).
+		let (newer_key, newer_val) = put_row(b"k-newer-l0", 11, Some(b"in-l0"));
+		db.put_with_options(&newer_key, &newer_val, &PutOptions::default(), &write_opts)
+			.await
+			.unwrap();
+		flush_l0().await;
+		assert_eq!(
+			db.manifest().l0().len(),
+			1,
+			"expected 1 uncompacted L0 SST to remain in tree.l0"
+		);
+		// Ordinary durable flush advances cold to 11 while preserving cold_barrier.
+		catalog.lock().get_mut(&scope).unwrap().cold = PerLog::Root(11);
+
+		// Advance clock past min_interval_ms + jitter so the Amplification full rewrite fires
+		// while L0 is NON-EMPTY.
+		clock.advance(60_000);
+
+		let mut dropped = false;
+		for _ in 0..150 {
+			let mut iter = db
+				.scan_with_options(
+					..,
+					&ScanOptions::default().with_durability_filter(DurabilityLevel::Remote),
+				)
+				.await
+				.unwrap();
+			let mut found_tomb = false;
+			let mut found_tomb2 = false;
+			while let Some(kv) = iter.next().await.unwrap() {
+				if kv.key == tomb_key {
+					found_tomb = true;
+				}
+				if kv.key == tomb2_key {
+					found_tomb2 = true;
+				}
+			}
+			if !found_tomb && !found_tomb2 {
+				dropped = true;
+				break;
+			}
+			tokio::time::sleep(Duration::from_millis(30)).await;
+		}
+
+		// Confirm L0 was still non-empty and unpinned tombstones were dropped.
+		assert!(
+			!db.manifest().l0().is_empty(),
+			"L0 should remain non-empty (min_compaction_sources = 2)"
+		);
+		assert!(
+			dropped,
+			"expected bottom reclaim rewrite to drop unpinned KV tombstones even with non-empty L0"
+		);
+
+		// Verify live keys, newer L0 write, and pinned tombstone + older live version are intact.
+		let (live_key, _) = put_row(b"k-live", 1, Some(b"live-v1"));
+		let (pinned_old_key, _) = put_row(b"k-pinned", 1, Some(b"pinned-v1"));
+		let (tomb_old_key, _) = put_row(b"k-tomb", 1, Some(b"old-v1"));
+
+		let mut remaining = BTreeSet::new();
+		let mut iter = db
+			.scan_with_options(
+				..,
+				&ScanOptions::default().with_durability_filter(DurabilityLevel::Remote),
+			)
+			.await
+			.unwrap();
+		while let Some(kv) = iter.next().await.unwrap() {
+			remaining.insert(kv.key);
+		}
+
+		assert!(
+			!remaining.contains(&tomb_key),
+			"unpinned tombstone must be dropped"
+		);
+		assert!(
+			!remaining.contains(&tomb_old_key),
+			"older version behind dropped tombstone must be dropped"
+		);
+		assert!(
+			!remaining.contains(&tomb2_key),
+			"second unpinned tombstone must be dropped"
+		);
+		assert!(
+			remaining.contains(&live_key),
+			"live KV key must be preserved"
+		);
+		assert!(
+			remaining.contains(&newer_key),
+			"newer L0 KV key must be preserved"
+		);
+		assert!(
+			remaining.contains(&pin_tomb_key),
+			"tombstone above checkpoint pin must be preserved"
+		);
+		assert!(
+			remaining.contains(&pinned_old_key),
+			"older version needed by checkpoint pin must be preserved"
+		);
+
+		let _ = reclamation;
+		db.close().await.unwrap();
+	}
 }
