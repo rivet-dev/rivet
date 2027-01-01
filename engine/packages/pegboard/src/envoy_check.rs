@@ -58,6 +58,7 @@ impl Route {
 
 /// What one fresh read of an envoy's record, and its worker's lease, says about the envoy an
 /// actor was allocated to.
+#[derive(Debug, PartialEq, Eq)]
 pub enum EnvoyCheck {
 	/// The envoy serves on the allocation's connection, or is disconnected for now; wait.
 	Serving,
@@ -95,6 +96,38 @@ pub async fn envoy_check(
 		Err(error) if is_volume_gone(&error) => None,
 		Err(error) => return Err(error),
 	};
+	let now_unix_ms = ctx.env().clock().observe()?.unix_ms;
+	let lost_threshold_ms = ctx.config().pegboard().node_lost_threshold();
+	classify_envoy(
+		envoy.as_ref(),
+		&route,
+		route_refused,
+		now_unix_ms,
+		lost_threshold_ms,
+		|| async {
+			match ctx.topology().worker_lease(&route.worker).await {
+				rivet_topology::WorkerLease::Expired | rivet_topology::WorkerLease::Released => {
+					true
+				}
+				rivet_topology::WorkerLease::Live | rivet_topology::WorkerLease::Unknown => false,
+			}
+		},
+	)
+	.await
+}
+
+async fn classify_envoy<F, Fut>(
+	envoy: Option<&wire::EnvoyData>,
+	route: &Route,
+	route_refused: bool,
+	now_unix_ms: i64,
+	lost_threshold_ms: u64,
+	lease_ended: F,
+) -> Result<EnvoyCheck>
+where
+	F: FnOnce() -> Fut,
+	Fut: std::future::Future<Output = bool>,
+{
 	let Some(envoy) = envoy else {
 		return Ok(EnvoyCheck::Lost);
 	};
@@ -108,36 +141,33 @@ pub async fn envoy_check(
 	if envoy.drained_unix_ms.is_some() {
 		return Ok(EnvoyCheck::Lost);
 	}
-	if envoy.stopping_unix_ms.is_some() {
-		return Ok(EnvoyCheck::Stopping);
-	}
 
-	let now = ctx.env().clock().observe()?.unix_ms;
 	// A threshold past the timestamp range never expires.
-	let lost_threshold_ms =
-		i64::try_from(ctx.config().pegboard().node_lost_threshold()).unwrap_or(i64::MAX);
-	let heartbeat_expired = envoy.heartbeat_unix_ms.saturating_add(lost_threshold_ms) < now;
+	let lost_threshold_ms = i64::try_from(lost_threshold_ms).unwrap_or(i64::MAX);
+	let heartbeat_expired = envoy.heartbeat_unix_ms.saturating_add(lost_threshold_ms) < now_unix_ms;
 	if !envoy.connected && heartbeat_expired {
 		return Ok(EnvoyCheck::Lost);
 	}
 
-	let current = Route::of_envoy(&envoy)?;
+	let current = Route::of_envoy(envoy)?;
 	// A restarted engine keeps its worker ID, so its live lease cannot prove that an
 	// old connection ended. A no-responders reply can. Prefer a newer connection
 	// when the record has one; otherwise enter the existing stop protocol, which records
 	// the disconnect and waits out the node's lost threshold before ending the epoch.
-	if envoy.connected && current == route && route_refused {
+	if envoy.connected && current == *route && route_refused {
 		return Ok(EnvoyCheck::Lost);
 	}
-	let lease_ended = match ctx.topology().worker_lease(&route.worker).await {
-		rivet_topology::WorkerLease::Expired | rivet_topology::WorkerLease::Released => true,
-		rivet_topology::WorkerLease::Live | rivet_topology::WorkerLease::Unknown => false,
-	};
 	// An ended worker lease only closes the envoy's connection, and the dead worker may have
 	// left the record marked connected. The envoy keeps its actors until its own lost threshold,
 	// which it learned from this config, so it may still reconnect with them.
-	if lease_ended && heartbeat_expired && current.connection_id == route.connection_id {
+	if heartbeat_expired && current.connection_id == route.connection_id && lease_ended().await {
 		return Ok(EnvoyCheck::Lost);
+	}
+	// A stopping envoy still drains the actors it holds only while it remains live; a stopping
+	// envoy that exited without reporting drained (disconnected past its lost threshold, lost its
+	// route, or sat on an ended worker lease) is already classified Lost above.
+	if envoy.stopping_unix_ms.is_some() {
+		return Ok(EnvoyCheck::Stopping);
 	}
 	if envoy.connected && current.connection_id != route.connection_id {
 		return Ok(EnvoyCheck::Newer(current));
@@ -242,7 +272,141 @@ pub fn retryable_ups_error(error: &anyhow::Error) -> bool {
 				| "unknown_worker"
 				| "endpoint_unresolved"
 				| "wrong_worker"
-				| "timeout" | "consumer_closed"
+				| "timeout"
+				| "consumer_closed"
 				| "transport"
 		)
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	fn sample_route(worker_byte: u8, conn_byte: u8) -> Route {
+		Route {
+			worker: universalpubsub::WorkerId::from_bytes([worker_byte; 16]),
+			connection_id: Uuid::from_bytes([conn_byte; 16]),
+		}
+	}
+
+	fn sample_envoy(route: &Route, heartbeat_unix_ms: i64) -> wire::EnvoyData {
+		wire::EnvoyData {
+			key: "envoy-1".into(),
+			worker_id: route.worker.as_bytes().to_vec().into(),
+			connection_id: route.connection_id.as_bytes().to_vec().into(),
+			connection_epoch: 1,
+			version: 10,
+			names: Vec::new(),
+			create_unix_ms: 1_000,
+			heartbeat_unix_ms,
+			stopping_unix_ms: None,
+			drained_unix_ms: None,
+			evicted_unix_ms: None,
+			connected: true,
+		}
+	}
+
+	#[tokio::test]
+	async fn stopping_connected_envoy_returns_stopping() -> Result<()> {
+		let route = sample_route(1, 10);
+		let mut envoy = sample_envoy(&route, 10_000);
+		envoy.stopping_unix_ms = Some(10_000);
+		// Still connected, route not refused, and worker lease live: even past the lost
+		// threshold a live draining envoy stays Stopping.
+		let result = classify_envoy(Some(&envoy), &route, false, 100_000, 30_000, || async {
+			false
+		})
+		.await?;
+		assert_eq!(result, EnvoyCheck::Stopping);
+		Ok(())
+	}
+
+	#[tokio::test]
+	async fn stopping_disconnected_before_threshold_returns_stopping() -> Result<()> {
+		let route = sample_route(1, 10);
+		let mut envoy = sample_envoy(&route, 10_000);
+		envoy.stopping_unix_ms = Some(10_000);
+		envoy.connected = false;
+		// Within lost_threshold_ms (10_000 + 30_000 >= 40_000), not yet expired.
+		let result = classify_envoy(Some(&envoy), &route, true, 40_000, 30_000, || async {
+			false
+		})
+		.await?;
+		assert_eq!(result, EnvoyCheck::Stopping);
+		Ok(())
+	}
+
+	#[tokio::test]
+	async fn stopping_disconnected_after_threshold_returns_lost() -> Result<()> {
+		let route = sample_route(1, 10);
+		let mut envoy = sample_envoy(&route, 10_000);
+		envoy.stopping_unix_ms = Some(10_000);
+		envoy.connected = false;
+		// Past lost_threshold_ms (10_000 + 30_000 < 40_001) without drained_unix_ms.
+		let result = classify_envoy(Some(&envoy), &route, false, 40_001, 30_000, || async {
+			false
+		})
+		.await?;
+		assert_eq!(result, EnvoyCheck::Lost);
+		Ok(())
+	}
+
+	#[tokio::test]
+	async fn stopping_connected_with_route_refused_returns_lost() -> Result<()> {
+		let route = sample_route(1, 10);
+		let mut envoy = sample_envoy(&route, 10_000);
+		envoy.stopping_unix_ms = Some(10_000);
+		envoy.connected = true;
+		let result = classify_envoy(Some(&envoy), &route, true, 15_000, 30_000, || async {
+			false
+		})
+		.await?;
+		assert_eq!(result, EnvoyCheck::Lost);
+		Ok(())
+	}
+
+	#[tokio::test]
+	async fn stopping_with_ended_lease_and_expired_heartbeat_returns_lost() -> Result<()> {
+		let route = sample_route(1, 10);
+		let mut envoy = sample_envoy(&route, 10_000);
+		envoy.stopping_unix_ms = Some(10_000);
+		envoy.connected = true;
+		let result = classify_envoy(Some(&envoy), &route, false, 40_001, 30_000, || async {
+			true
+		})
+		.await?;
+		assert_eq!(result, EnvoyCheck::Lost);
+		Ok(())
+	}
+
+	#[tokio::test]
+	async fn stopping_reconnected_on_newer_connection_returns_stopping() -> Result<()> {
+		let old_route = sample_route(1, 10);
+		let new_route = sample_route(2, 20);
+		let mut envoy = sample_envoy(&new_route, 10_000);
+		envoy.stopping_unix_ms = Some(10_000);
+		envoy.connected = true;
+		// Even if the old route was refused, the envoy reconnected and is actively stopping on
+		// its newer connection, so callers should treat it as Stopping rather than opening new
+		// streams to the draining connection.
+		let result = classify_envoy(Some(&envoy), &old_route, true, 40_001, 30_000, || async {
+			true
+		})
+		.await?;
+		assert_eq!(result, EnvoyCheck::Stopping);
+		Ok(())
+	}
+
+	#[tokio::test]
+	async fn non_stopping_reconnected_returns_newer() -> Result<()> {
+		let old_route = sample_route(1, 10);
+		let new_route = sample_route(2, 20);
+		let envoy = sample_envoy(&new_route, 10_000);
+		let result = classify_envoy(Some(&envoy), &old_route, true, 15_000, 30_000, || async {
+			false
+		})
+		.await?;
+		assert_eq!(result, EnvoyCheck::Newer(new_route));
+		Ok(())
+	}
 }
