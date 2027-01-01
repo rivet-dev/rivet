@@ -32,12 +32,24 @@ pub(crate) fn observe(
 	let Some(volume) = state.loaded_volumes.get_mut(key) else {
 		return;
 	};
-	if volume.members.get(&worker).is_some_and(|old| {
-		old.status == VolumeLogReplicaStatus::Deleted
-			|| (old.replica_incarnation == observed.replica_incarnation
-				&& old.cold.volume_seq > observed.cold.volume_seq)
-	}) {
-		return;
+	if let Some(old) = volume.members.get(&worker) {
+		if old.status == VolumeLogReplicaStatus::Deleted {
+			// Deleted is terminal for member state, but a fresh Deleted observation for the
+			// same incarnation still proves the worker is reachable for a delete drain
+			// reading its tail.
+			if observed.status == VolumeLogReplicaStatus::Deleted
+				&& observed.replica_incarnation == old.replica_incarnation
+				&& observed.cold.volume_seq >= old.cold.volume_seq
+			{
+				super::filesystem::source_observed(state, key, &worker);
+			}
+			return;
+		}
+		if old.replica_incarnation == observed.replica_incarnation
+			&& old.cold.volume_seq > observed.cold.volume_seq
+		{
+			return;
+		}
 	}
 	volume.members.insert(worker.clone(), observed);
 	// An observation that completes a quorum on a newer tail is the volume's activity.
@@ -477,5 +489,261 @@ pub(crate) fn drive_trims(state: &mut MaintainerState, effects: &mut Effects) {
 	}
 	for (worker, keys) in groups {
 		dispatch_trims(state, worker, keys, effects);
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+	use crate::tablet_maintainer_machine::state::{
+		LoadedVolume, MaintainerConfig, StoredRow, drain, filesystem, members::Members, poll,
+	};
+	use rivet_data::generated::{
+		depot_tablet_manifest_v1::Tablet,
+		shared_depot_fs_v2::{FsVolumeRecord, FsVolumeStatus},
+		shared_depot_types_v1::{
+			ClientIdentity, PartitionKeyHashRange, StorageWorkerDisk, TabletPhase,
+			TabletReplicaSet, VolumeKey, VolumeLogKey as WireVolumeLogKey,
+		},
+	};
+	use rivet_env::Clocks;
+	use rivet_state_machine::RuntimeEffect;
+	use std::collections::BTreeSet;
+
+	fn serving_state(worker: &WorkerId) -> MaintainerState {
+		let worker_bytes = *worker.as_bytes();
+		let tablet = Tablet {
+			id: [1u8; 16],
+			hash_range: PartitionKeyHashRange {
+				start: [0u8; 16],
+				end: None,
+			},
+			maintainer: Some(worker_bytes),
+			tablet_grant_epoch: 1,
+			granted_at: 1,
+			replica_set: TabletReplicaSet {
+				disks: vec![StorageWorkerDisk {
+					worker_id: worker_bytes,
+					disk_incarnation: [2u8; 16],
+				}],
+				tablet_replica_set_version: 1,
+				members: vec![worker_bytes],
+				phase: TabletPhase::Stable,
+			},
+			phase_started_at: 1,
+			split: None,
+			parent_tablet_id: None,
+			parent_range_start: None,
+			version_marks: Vec::new(),
+		};
+		let mut state = MaintainerState::new(tablet, MaintainerConfig::default())
+			.expect("valid maintainer config");
+		state.phase = MaintainerPhase::Serving;
+		state
+	}
+
+	fn test_volume_key() -> VolumeLogKey {
+		VolumeLogKey(WireVolumeLogKey {
+			volume_key: VolumeKey {
+				partition_key: b"test-partition".to_vec().into(),
+				name: Some(b"test-volume".to_vec().into()),
+			},
+			volume_incarnation: [3u8; 16],
+		})
+	}
+
+	fn deleted_replica(cold_seq: u64, appended_seq: u64) -> VolumeLogReplicaState {
+		VolumeLogReplicaState {
+			creation: None,
+			learner_replica_set_version: 0,
+			status: VolumeLogReplicaStatus::Deleted,
+			replica_incarnation: [4u8; 16],
+			claimed_client: None,
+			claimed_holder: None,
+			appended: VolumeLogPosition {
+				client_epoch: 2,
+				volume_seq: appended_seq,
+			},
+			known_committed_volume_seq: cold_seq,
+			cold: VolumeLogPosition {
+				client_epoch: 1,
+				volume_seq: cold_seq,
+			},
+			lost_entries: false,
+		}
+	}
+
+	fn setup_draining_tombstone(
+		state: &mut MaintainerState,
+		worker: &WorkerId,
+		key: &VolumeLogKey,
+		replica: VolumeLogReplicaState,
+		fx: &mut Effects,
+	) {
+		let record = FsVolumeRecord {
+			incarnation_epoch: 0,
+			recent_writes: Vec::new(),
+			base_chain: Vec::new(),
+			retention: None,
+			partition_key: key.0.volume_key.partition_key.clone(),
+			name: key.0.volume_key.name.clone(),
+			volume_incarnation: key.0.volume_incarnation,
+			status: FsVolumeStatus::Live,
+			cold: replica.cold.clone(),
+			fork_pinned_through: None,
+			created_at_fork: None,
+			deleted_at_fork: None,
+			lazy_fork: None,
+			metadata_local: false,
+		};
+		let mut members = Members::new();
+		members.insert(worker.clone(), replica.clone());
+		state.loaded_volumes.insert(
+			key.clone(),
+			LoadedVolume {
+				members,
+				last_activity: 0,
+				creation: None,
+				unacknowledged_cold_open: None,
+				abandoned_create: false,
+				stored_row: StoredRow::Present(record.clone().into()),
+				status: poll::StatusSchedule::default(),
+			},
+		);
+		state.filesystem.volumes.insert(
+			key.clone(),
+			filesystem::Volume {
+				applied: record.cold.clone(),
+				settled: record.cold.clone(),
+				resolver: depot_fs_core::txn::Resolver::new(0, record.cold.clone()),
+				epochs: Default::default(),
+				record: record.into(),
+				record_persisted: true,
+				unflushed_bytes: 0,
+				due_boot_ms: None,
+				flush_requested: false,
+				retention_checked_boot_ms: 0,
+				retention_checkpoint_seq: None,
+				retry_wait: false,
+				unavailable_sources: BTreeSet::new(),
+				entry_bytes: 0,
+			},
+		);
+		drain::start_tail(
+			state,
+			key,
+			ClientIdentity {
+				client_epoch: 2,
+				client_incarnation: [5u8; 16],
+			},
+			replica.appended,
+			fx,
+		);
+	}
+
+	#[test]
+	fn deleted_replica_observation_clears_unavailable_source_for_drain() {
+		let worker = WorkerId::from_bytes([9u8; 16]);
+		let mut state = serving_state(&worker);
+		let key = test_volume_key();
+		let replica = deleted_replica(21, 26);
+		let clocks = Clocks {
+			boot_ms: 1_000,
+			unix_ms: 1_000,
+		};
+		let mut fx = Effects::new(clocks);
+
+		setup_draining_tombstone(&mut state, &worker, &key, replica.clone(), &mut fx);
+		let _ = fx.drain();
+
+		// A transient Poll or FilesystemRead timeout marks the worker unavailable.
+		filesystem::source_failed(&mut state, &key, worker.clone());
+		assert!(
+			state.filesystem.volumes[&key]
+				.unavailable_sources
+				.contains(&worker)
+		);
+
+		// While the only replica is marked unavailable, filesystem::drive cannot read the drain tail.
+		filesystem::mark_candidate(&mut state, &key);
+		filesystem::drive(&mut state, &mut fx);
+		let blocked_reads = fx
+			.drain()
+			.into_iter()
+			.filter(|effect| {
+				matches!(
+					effect,
+					RuntimeEffect::Execute(MaintainerEffect::ReplicaRequest {
+						request: StorageWorkerRequest::ReadVolumeLogEntriesRequest(_),
+						..
+					})
+				)
+			})
+			.count();
+		assert_eq!(blocked_reads, 0);
+
+		// An out-of-order stale InSync observation must neither overwrite Deleted nor clear unavailable_sources.
+		let mut stale_live = replica.clone();
+		stale_live.status = VolumeLogReplicaStatus::InSync;
+		observe(&mut state, &key, worker.clone(), stale_live);
+		assert_eq!(
+			state.loaded_volumes[&key]
+				.members
+				.get(&worker)
+				.unwrap()
+				.status,
+			VolumeLogReplicaStatus::Deleted
+		);
+		assert!(
+			state.filesystem.volumes[&key]
+				.unavailable_sources
+				.contains(&worker)
+		);
+
+		// A Deleted observation for a different replica incarnation must not clear unavailable_sources.
+		let mut other_incarnation = replica.clone();
+		other_incarnation.replica_incarnation = [6u8; 16];
+		observe(&mut state, &key, worker.clone(), other_incarnation);
+		assert!(
+			state.filesystem.volumes[&key]
+				.unavailable_sources
+				.contains(&worker),
+			"Deleted observation for a different incarnation must not clear unavailable_sources"
+		);
+
+		// A stale pre-trim Deleted observation (cold_seq < observed) must not clear unavailable_sources.
+		let mut stale_deleted = replica.clone();
+		stale_deleted.cold.volume_seq = replica.cold.volume_seq - 1;
+		observe(&mut state, &key, worker.clone(), stale_deleted);
+		assert!(
+			state.filesystem.volumes[&key]
+				.unavailable_sources
+				.contains(&worker),
+			"stale pre-trim Deleted observation must not clear unavailable_sources"
+		);
+
+		// A healthy Deleted observation proves the worker is reachable again and unblocks the drain.
+		observe(&mut state, &key, worker.clone(), replica);
+		assert!(
+			!state.filesystem.volumes[&key]
+				.unavailable_sources
+				.contains(&worker),
+			"fresh Deleted observation must clear unavailable_sources"
+		);
+
+		filesystem::drive(&mut state, &mut fx);
+		let dispatched_read = fx.drain().into_iter().any(|effect| {
+			matches!(
+				effect,
+				RuntimeEffect::Execute(MaintainerEffect::ReplicaRequest {
+					request: StorageWorkerRequest::ReadVolumeLogEntriesRequest(req),
+					..
+				}) if req.include_deleted && req.first_volume_seq == 22
+			)
+		});
+		assert!(
+			dispatched_read,
+			"drain must resume reading the deleted tail once the source is re-observed"
+		);
 	}
 }
