@@ -519,13 +519,16 @@ impl SlateDbFactory for ProductionSlateDbFactory {
 				.with_system_clock(Arc::new(SlateClock(self.env.clock())));
 			let admin = builder.build();
 
-			// Child and reader checkpoints retain data even if the current parent
-			// manifest no longer references it. Never bypass any such pin.
+			// Child and unexpired reader checkpoints retain data even if the current
+			// parent manifest no longer references it. Retired databases no longer run
+			// SlateDB GC, so already-expired reader checkpoints remain in the manifest
+			// and must not pin deletion indefinitely.
 			if let Some(manifest) = admin.read_manifest(None).await? {
+				let now = wall_now(self.env.clock().as_ref())?;
 				if manifest
 					.checkpoints()
 					.iter()
-					.any(|cp| cp.id != retained_checkpoint)
+					.any(|cp| cp.id != retained_checkpoint && is_active_checkpoint(cp, now))
 				{
 					return Ok(DeleteDatabaseResult::Pinned);
 				}
@@ -539,11 +542,13 @@ impl SlateDbFactory for ProductionSlateDbFactory {
 				}
 				// A retry may have already removed the retained checkpoint. Re-read
 				// before deletion rather than treating that absence as permission.
-				if admin
-					.read_manifest(None)
-					.await?
-					.is_some_and(|manifest| !manifest.checkpoints().is_empty())
-				{
+				let recheck_now = wall_now(self.env.clock().as_ref())?;
+				if admin.read_manifest(None).await?.is_some_and(|manifest| {
+					manifest
+						.checkpoints()
+						.iter()
+						.any(|cp| is_active_checkpoint(cp, recheck_now))
+				}) {
 					return Ok(DeleteDatabaseResult::Pinned);
 				}
 			}
@@ -783,6 +788,19 @@ impl SlateDbFactory for ProductionSlateDbFactory {
 	}
 }
 
+fn wall_now(clock: &dyn Clock) -> Result<DateTime<Utc>> {
+	let time = clock.observe()?;
+	DateTime::from_timestamp_millis(time.unix_ms).context("wall timestamp is out of range")
+}
+
+/// Matches SlateDB's garbage collector checkpoint retention rule: checkpoints without an
+/// expiry or with an expiry strictly in the future remain active pins.
+fn is_active_checkpoint(checkpoint: &slatedb::Checkpoint, now: DateTime<Utc>) -> bool {
+	checkpoint
+		.expire_time
+		.is_none_or(|expire_time| expire_time > now)
+}
+
 struct SlateClock(Arc<dyn Clock>);
 
 impl std::fmt::Debug for SlateClock {
@@ -818,5 +836,228 @@ impl SystemClock for SlateClock {
 
 	fn ticker<'a>(&'a self, duration: Duration) -> SystemClockTicker<'a> {
 		SystemClockTicker::new(self, duration)
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+	use crate::{ClockError, Clocks, ProductionEnv};
+	use object_store::memory::InMemory;
+	use std::sync::atomic::AtomicI64;
+
+	struct ManualClock {
+		unix_ms: AtomicI64,
+		boot_ms: AtomicU64,
+	}
+
+	impl ManualClock {
+		fn new(unix_ms: i64) -> Self {
+			Self {
+				unix_ms: AtomicI64::new(unix_ms),
+				boot_ms: AtomicU64::new(1_000),
+			}
+		}
+
+		fn advance_secs(&self, secs: i64) {
+			self.unix_ms.fetch_add(secs * 1_000, Ordering::SeqCst);
+			self.boot_ms
+				.fetch_add((secs.max(0) as u64) * 1_000, Ordering::SeqCst);
+		}
+	}
+
+	impl Clock for ManualClock {
+		fn observe(&self) -> std::result::Result<Clocks, ClockError> {
+			Ok(Clocks {
+				boot_ms: self.boot_ms.load(Ordering::SeqCst),
+				unix_ms: self.unix_ms.load(Ordering::SeqCst),
+			})
+		}
+
+		fn sleep_until(
+			&self,
+			_boot_ms: u64,
+		) -> Pin<Box<dyn Future<Output = std::result::Result<(), ClockError>> + Send>> {
+			Box::pin(async {
+				tokio::time::sleep(Duration::from_millis(1)).await;
+				Ok(())
+			})
+		}
+	}
+
+	fn factory_and_admin(
+		clock: Arc<ManualClock>,
+		store: Arc<dyn ObjectStore>,
+		path: &Path,
+	) -> (ProductionSlateDbFactory, slatedb::admin::Admin) {
+		let env = Arc::new(ProductionEnv::with_clock(clock.clone()));
+		let factory = ProductionSlateDbFactory::new(env, store.clone());
+		let admin = slatedb::admin::AdminBuilder::new(path.clone(), store)
+			.with_system_clock(Arc::new(SlateClock(clock)))
+			.build();
+		(factory, admin)
+	}
+
+	async fn open_retired_db(
+		factory: &ProductionSlateDbFactory,
+		path: &Path,
+	) -> Result<(Uuid, slatedb::Db)> {
+		let settings = slatedb::config::Settings {
+			flush_interval: Some(Duration::from_millis(10)),
+			compactor_options: None,
+			garbage_collector_options: None,
+			..Default::default()
+		};
+		let db = factory
+			.open_with_settings(
+				path.clone(),
+				NonZeroU64::new(1).unwrap(),
+				DatabaseCreation::Allow,
+				settings,
+				None,
+			)
+			.await?;
+		db.put(b"k", b"v").await?;
+		db.flush_with_options(slatedb::config::FlushOptions {
+			flush_type: slatedb::config::FlushType::MemTable,
+		})
+		.await?;
+		let retained = db
+			.create_checkpoint(
+				slatedb::config::CheckpointScope::All,
+				&slatedb::config::CheckpointOptions {
+					lifetime: None,
+					..Default::default()
+				},
+			)
+			.await?;
+		Ok((retained.id, db))
+	}
+
+	#[tokio::test]
+	async fn delete_unpinned_database_ignores_expired_checkpoints() -> Result<()> {
+		let clock = Arc::new(ManualClock::new(1_700_000_000_000));
+		let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+		let path = Path::from("retired/expired-only");
+		let (factory, admin) = factory_and_admin(clock.clone(), store, &path);
+		let guard: Arc<dyn MutationGuard> = Arc::new(|| true);
+
+		let (retained_id, db) = open_retired_db(&factory, &path).await?;
+		let reader_cp = db
+			.create_checkpoint(
+				slatedb::config::CheckpointScope::All,
+				&slatedb::config::CheckpointOptions {
+					lifetime: Some(Duration::from_secs(60)),
+					..Default::default()
+				},
+			)
+			.await?;
+		db.close().await?;
+
+		// Unexpired reader checkpoint must keep the database pinned.
+		clock.advance_secs(59);
+		assert_eq!(
+			factory
+				.delete_unpinned_database(path.clone(), retained_id, guard.clone())
+				.await?,
+			DeleteDatabaseResult::Pinned,
+			"unexpired reader checkpoint must pin retired database"
+		);
+		let manifest = admin
+			.read_manifest(None)
+			.await?
+			.expect("manifest must still exist while pinned");
+		assert!(
+			manifest
+				.checkpoints()
+				.iter()
+				.any(|cp| cp.id == reader_cp.id)
+		);
+		assert!(manifest.checkpoints().iter().any(|cp| cp.id == retained_id));
+
+		// Once the reader checkpoint reaches expire_time (expire_time <= now), deletion proceeds.
+		clock.advance_secs(1);
+		assert_eq!(
+			factory
+				.delete_unpinned_database(path.clone(), retained_id, guard)
+				.await?,
+			DeleteDatabaseResult::Deleted,
+			"expired reader checkpoint must not pin retired database"
+		);
+		assert!(
+			admin.read_manifest(None).await?.is_none(),
+			"deleted database prefix must have no manifest left"
+		);
+		Ok(())
+	}
+
+	#[tokio::test]
+	async fn delete_unpinned_database_stays_pinned_for_permanent_checkpoint() -> Result<()> {
+		let clock = Arc::new(ManualClock::new(1_700_000_000_000));
+		let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+		let path = Path::from("retired/permanent-and-expired");
+		let (factory, admin) = factory_and_admin(clock.clone(), store, &path);
+		let guard: Arc<dyn MutationGuard> = Arc::new(|| true);
+
+		let (retained_id, db) = open_retired_db(&factory, &path).await?;
+		let expired_reader_cp = db
+			.create_checkpoint(
+				slatedb::config::CheckpointScope::All,
+				&slatedb::config::CheckpointOptions {
+					lifetime: Some(Duration::from_secs(10)),
+					..Default::default()
+				},
+			)
+			.await?;
+		let clone_pin = db
+			.create_checkpoint(
+				slatedb::config::CheckpointScope::All,
+				&slatedb::config::CheckpointOptions {
+					lifetime: None,
+					..Default::default()
+				},
+			)
+			.await?;
+		db.close().await?;
+
+		// Even after the reader checkpoint expires, a non-expiring clone pin must block deletion.
+		clock.advance_secs(60);
+		assert_eq!(
+			factory
+				.delete_unpinned_database(path.clone(), retained_id, guard.clone())
+				.await?,
+			DeleteDatabaseResult::Pinned,
+			"non-expiring checkpoint must keep retired database pinned"
+		);
+		let manifest = admin
+			.read_manifest(None)
+			.await?
+			.expect("manifest must still exist while clone pin is active");
+		assert!(
+			manifest
+				.checkpoints()
+				.iter()
+				.any(|cp| cp.id == clone_pin.id)
+		);
+		assert!(manifest.checkpoints().iter().any(|cp| cp.id == retained_id));
+		assert!(
+			manifest
+				.checkpoints()
+				.iter()
+				.any(|cp| cp.id == expired_reader_cp.id)
+		);
+
+		// Once the clone detaches (removing its permanent pin), the leftover expired reader
+		// checkpoint must not block deletion.
+		admin.delete_checkpoint(clone_pin.id).await?;
+		assert_eq!(
+			factory
+				.delete_unpinned_database(path.clone(), retained_id, guard)
+				.await?,
+			DeleteDatabaseResult::Deleted,
+			"retired database must delete once only expired checkpoints remain"
+		);
+		assert!(admin.read_manifest(None).await?.is_none());
+		Ok(())
 	}
 }
