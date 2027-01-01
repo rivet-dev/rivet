@@ -36,7 +36,7 @@ use rivet_keys::keys::PrefixAddress;
 use slatedb::{
 	compactor::{
 		CompactionRequest, CompactionScheduler, CompactionSchedulerSupplier, CompactionSpec,
-		CompactionStatus, CompactorStateView, SizeTieredCompactionSchedulerSupplier,
+		CompactionStatus, CompactorStateView, SizeTieredCompactionSchedulerSupplier, SourceId,
 	},
 	config::{
 		CompactorOptions, DurabilityLevel, ScanOptions, SizeTieredCompactionSchedulerOptions,
@@ -244,6 +244,11 @@ impl CompactionScheduler for Scheduler {
 		if let Some(now) = now {
 			self.compactions.release_lapsed(now);
 		}
+		{
+			let mut state = self.reclamation.state.lock();
+			state.observe_manifest(view.manifest());
+			state.forget_finished_rewrite(&self.reclamation.budget.limits, view);
+		}
 		let ordinary = self.tiered.propose(view);
 		if self.reclaims
 			&& let Some(rewrite) = self.propose_rewrite(view, ordinary.is_empty(), now)
@@ -267,18 +272,22 @@ impl CompactionScheduler for Scheduler {
 		self.tiered.validate(view, spec)?;
 		self.compactions.record(view);
 		let mut state = self.reclamation.state.lock();
+		state.observe_manifest(view.manifest());
 		state.forget_finished_rewrite(&self.reclamation.budget.limits, view);
+		let submitted_job = view.compactions().and_then(|jobs| {
+			jobs.recent_compactions()
+				.find(|job| job.status() == CompactionStatus::Submitted && job.spec() == spec)
+		});
 		let proposed = matches!(&state.rewrite, Some(Rewrite::Proposed { spec: proposed, .. }) if proposed == spec);
 		if proposed
-			&& let Some(job) = view.compactions().and_then(|jobs| {
-				jobs.recent_compactions()
-					.find(|job| job.status() == CompactionStatus::Submitted && job.spec() == spec)
-			}) && let Some(destination) = spec.destination()
+			&& let Some(job) = submitted_job
+			&& let Some(destination) = spec.destination()
 			&& let Some(Rewrite::Proposed {
 				permit,
 				proposed_boot_ms,
 				reason,
 				bytes,
+				complete_input_through,
 				..
 			}) = state.rewrite.take()
 		{
@@ -288,6 +297,7 @@ impl CompactionScheduler for Scheduler {
 				destination,
 				permit: Some(permit),
 				reserved_until_boot_ms: proposed_boot_ms.saturating_add(min_interval_ms),
+				complete_input_through,
 			});
 			// Counted here, not at the proposal: a proposal SlateDB never accepted read nothing.
 			crate::metrics::RECLAIM_REWRITES
@@ -296,6 +306,21 @@ impl CompactionScheduler for Scheduler {
 			crate::metrics::RECLAIM_REWRITE_BYTES
 				.with_label_values(&[reason.label()])
 				.inc_by(bytes);
+		} else if let Some(job) = submitted_job
+			&& let Some(destination) = spec.destination()
+			&& let Some(through) = state.compacted_through
+			&& has_sorted_runs(view.manifest())
+			&& view
+				.manifest()
+				.compacted()
+				.iter()
+				.all(|sr| spec.sources().contains(&SourceId::SortedRun(sr.id)))
+		{
+			// An ordinary size-tiered merge that takes every sorted run into the oldest run also
+			// provably covers every entry through `compacted_through`.
+			state
+				.full_coverage
+				.insert(destination, (job.id().into(), through));
 		}
 		Ok(())
 	}
@@ -333,9 +358,10 @@ impl Scheduler {
 			state.pause();
 			return None;
 		};
+		let can_drop_deletes = manifest.l0().is_empty() || state.compacted_through.is_some();
 		if limits.max_input_bytes.is_some_and(|cap| bytes > cap) {
 			state.pause();
-			state.refuse_due_rewrite(&limits, &runs, manifest.l0().is_empty(), now);
+			state.refuse_due_rewrite(&limits, &runs, can_drop_deletes, now);
 			return None;
 		}
 		if now < state.next_compaction_boot_ms {
@@ -343,12 +369,11 @@ impl Scheduler {
 			return None;
 		}
 
-		if state.amplification_due(&limits, &runs, manifest.l0().is_empty(), now)
+		if state.amplification_due(&limits, &runs, can_drop_deletes, now)
 			&& let Some(permits) = self.rewrite_permits()
 			&& let Some(spec) = self.full_rewrite(view)
 		{
-			// A found delete stays queued: this rewrite drops it only if L0 is still empty
-			// when the job starts.
+			// A found delete stays queued: this rewrite drops it up to `complete_input_through`.
 			state.pause();
 			let reason = RewriteReason::Amplification;
 			// Such a rewrite can run for hours and is rare, since its wait grows with its bytes.
@@ -372,22 +397,26 @@ impl Scheduler {
 				spec: spec.clone(),
 				permit: permits.reclaim,
 				reason,
+				complete_input_through: state.compacted_through,
 			};
 			state.begin_rewrite(&limits, proposal, &runs, now);
 			self.reserve_merge(&spec, permits.merge, now);
 			return Some(spec);
 		}
 
-		// A delete is dropped only by a rewrite that holds every SST, which no flush has
-		// added to since the probe read it. A tablet above the pace bytes is not even probed: see
-		// the module docs.
-		if bytes > limits.pace_bytes || !manifest.l0().is_empty() {
+		// A delete is dropped only by a rewrite whose sorted-run inputs cover every write through
+		// `compacted_through`. A tablet above the pace bytes is not even probed: see the module
+		// docs.
+		let Some(durable) = state.compacted_through else {
+			state.pause();
+			return None;
+		};
+		if bytes > limits.pace_bytes {
 			state.pause();
 			return None;
 		}
-		let durable = manifest.last_l0_seq();
 		match std::mem::take(&mut state.probe) {
-			Probe::Allowed(admission) if admission.durable == durable => {
+			Probe::Allowed(admission) if admission.durable <= durable => {
 				state.probe = Probe::Allowed(admission);
 				return None;
 			}
@@ -405,7 +434,7 @@ impl Scheduler {
 					.get(&scope)
 					.and_then(|retention| ready_at(retention, claim_log, seq, durable));
 				state = self.reclamation.state.lock();
-				let droppable = scanned_through == durable && ready_at.is_some_and(|at| at <= now);
+				let droppable = scanned_through <= durable && ready_at.is_some_and(|at| at <= now);
 				if droppable {
 					let Some(permits) = self.rewrite_permits() else {
 						// The worker has no permit free for a rewrite. The found delete waits
@@ -425,6 +454,7 @@ impl Scheduler {
 							spec: spec.clone(),
 							permit: permits.reclaim,
 							reason: RewriteReason::DeleteMarker,
+							complete_input_through: Some(durable),
 						};
 						state.begin_rewrite(&limits, proposal, &runs, now);
 						self.reserve_merge(&spec, permits.merge, now);
@@ -481,11 +511,6 @@ impl Scheduler {
 /// is left to native compaction.
 fn has_sorted_runs(manifest: &slatedb::VersionedManifest) -> bool {
 	manifest.segments().is_empty() && !manifest.compacted().is_empty()
-}
-
-/// Whether a rewrite of the tablet now would hold every SST, as dropping a delete needs.
-fn can_reclaim(manifest: &slatedb::VersionedManifest) -> bool {
-	manifest.l0().is_empty() && has_sorted_runs(manifest)
 }
 
 /// The size of each sorted run, newest first, so the last is the oldest run.
@@ -590,6 +615,8 @@ struct Proposal {
 	spec: CompactionSpec,
 	permit: OwnedSemaphorePermit,
 	reason: RewriteReason,
+	/// Highest SlateDB sequence provably covered by this rewrite's sorted-run inputs.
+	complete_input_through: Option<u64>,
 }
 
 /// The tablet's rewrite and the worker's reclaim permit it holds. The permit is taken when the
@@ -605,6 +632,7 @@ enum Rewrite {
 		reason: RewriteReason,
 		/// The sorted-run bytes the rewrite takes as input.
 		bytes: u64,
+		complete_input_through: Option<u64>,
 	},
 	Active {
 		id: u128,
@@ -614,19 +642,28 @@ enum Rewrite {
 		/// When the permit stops being reserved for a job that has not taken it: one
 		/// `min_interval_ms` after the proposal.
 		reserved_until_boot_ms: u64,
+		complete_input_through: Option<u64>,
 	},
 }
 
 /// How the filter of a compaction gets its reclaim permit.
 pub(super) enum MergeAdmission {
 	/// Not a rewrite this tablet owner proposed. Native and inherited jobs need no reclaim
-	/// permit.
-	Unmetered,
-	/// The permit the rewrite took when it was proposed.
-	Held(OwnedSemaphorePermit),
+	/// permit, but a validated native merge covering every sorted run can still report its
+	/// `complete_input_through` watermark.
+	Unmetered { complete_input_through: Option<u64> },
+	/// The permit the rewrite took when it was proposed, along with the sequence watermark its
+	/// sorted-run inputs provably cover.
+	Held {
+		permit: OwnedSemaphorePermit,
+		complete_input_through: Option<u64>,
+	},
 	/// The permit of the rewrite's proposal went to an earlier attempt's filter or its
 	/// reservation ended, so this attempt waits for a permit.
-	Wait(Arc<Semaphore>),
+	Wait {
+		permits: Arc<Semaphore>,
+		complete_input_through: Option<u64>,
+	},
 }
 
 #[derive(Default)]
@@ -635,6 +672,16 @@ struct State {
 	waiting_for_cold: BTreeMap<Scope, BTreeMap<u16, u64>>,
 	probe: Probe,
 	rewrite: Option<Rewrite>,
+	/// Observed L0 front views `(view_id, last_l0_seq)`. Once a tracked view is no longer in
+	/// `manifest.l0()`, every write through its recorded `last_l0_seq` has been compacted into
+	/// `manifest.compacted()`.
+	observed_l0_fronts: Vec<(u128, u64)>,
+	/// Highest SlateDB sequence provably compacted into `manifest.compacted()` with no entries
+	/// at or below it remaining in `manifest.l0()`.
+	compacted_through: Option<u64>,
+	/// Active native compactions whose validated sources cover every sorted run in
+	/// `manifest.compacted()`, keyed by destination sorted-run ID: `(job_id, through)`.
+	full_coverage: BTreeMap<u32, (u128, u64)>,
 	/// Earliest time of the tablet's next rewrite, whatever it is for. Probes wait for it too,
 	/// since a probe only finds work for a rewrite.
 	next_compaction_boot_ms: u64,
@@ -688,6 +735,12 @@ impl State {
 
 	/// Forgets the tablet's rewrite once no job of it is active.
 	fn forget_finished_rewrite(&mut self, limits: &CleanupLimits, view: &CompactorStateView) {
+		self.full_coverage.retain(|_, (id, _)| {
+			view.compactions().is_some_and(|jobs| {
+				jobs.recent_compactions()
+					.any(|job| job.active() && u128::from(job.id()) == *id)
+			})
+		});
 		let Some(rewrite) = &self.rewrite else { return };
 		let active = view.compactions().is_some_and(|jobs| {
 			jobs.recent_compactions()
@@ -794,6 +847,57 @@ impl State {
 		self.next_refusal_boot_ms = now.saturating_add(limits.min_interval_ms);
 	}
 
+	/// Tracks which L0 SSTs have been compacted into `manifest.compacted()` so a full
+	/// sorted-run rewrite knows the highest SlateDB sequence its inputs provably cover even
+	/// when newer L0 SSTs are still present.
+	fn observe_manifest(&mut self, manifest: &slatedb::VersionedManifest) {
+		if !manifest.segments().is_empty() {
+			return;
+		}
+		let l0_view_ids: Vec<u128> = manifest
+			.l0()
+			.iter()
+			.map(|view| u128::from(view.id))
+			.collect();
+		let has_compacted_l0 =
+			manifest.last_compacted_l0_sst_view_id().is_some() && !manifest.compacted().is_empty();
+		self.observe_l0_state(&l0_view_ids, manifest.last_l0_seq(), has_compacted_l0);
+	}
+
+	fn observe_l0_state(&mut self, l0_view_ids: &[u128], last_l0_seq: u64, has_compacted_l0: bool) {
+		if l0_view_ids.is_empty() {
+			self.observed_l0_fronts.clear();
+			self.compacted_through = Some(self.compacted_through.unwrap_or(0).max(last_l0_seq));
+			return;
+		}
+		// SlateDB assigns strictly increasing sequences across L0 SSTs and only removes SSTs
+		// from the tail of `l0` when compacting them into `compacted`. Once an observed L0
+		// front leaves `l0`, it and every older L0 SST are in `compacted`.
+		if has_compacted_l0 {
+			let mut compacted = self.compacted_through;
+			self.observed_l0_fronts.retain(|&(view_id, seq)| {
+				if l0_view_ids.contains(&view_id) {
+					true
+				} else {
+					compacted = Some(compacted.unwrap_or(0).max(seq));
+					false
+				}
+			});
+			self.compacted_through = compacted;
+		} else {
+			self.observed_l0_fronts
+				.retain(|&(view_id, _)| l0_view_ids.contains(&view_id));
+		}
+		if let Some(&front_id) = l0_view_ids.first()
+			&& !self
+				.observed_l0_fronts
+				.iter()
+				.any(|&(id, _)| id == front_id)
+		{
+			self.observed_l0_fronts.push((front_id, last_l0_seq));
+		}
+	}
+
 	/// Records a proposed rewrite of `runs` and when the tablet may be rewritten next.
 	fn begin_rewrite(
 		&mut self,
@@ -809,6 +913,7 @@ impl State {
 			proposed_boot_ms: now,
 			reason: proposal.reason,
 			bytes,
+			complete_input_through: proposal.complete_input_through,
 		});
 		self.next_compaction_boot_ms = now.saturating_add(rewrite_wait_ms(limits, bytes));
 		self.amplified_boot_ms = None;
@@ -843,17 +948,30 @@ impl Reclamation {
 	/// How the filter of a compaction into `destination` is admitted. Only a rewrite proposed
 	/// and validated by this tablet owner runs under a reclaim permit.
 	pub(super) fn merge_admission(&self, destination: u32) -> MergeAdmission {
-		match &mut self.state.lock().rewrite {
+		let mut state = self.state.lock();
+		match &mut state.rewrite {
 			Some(Rewrite::Active {
 				destination: active,
 				permit,
+				complete_input_through,
 				..
 			}) if *active == destination => match permit.take() {
-				Some(permit) => MergeAdmission::Held(permit),
-				None => MergeAdmission::Wait(self.budget.merges.clone()),
+				Some(permit) => MergeAdmission::Held {
+					permit,
+					complete_input_through: *complete_input_through,
+				},
+				None => MergeAdmission::Wait {
+					permits: self.budget.merges.clone(),
+					complete_input_through: *complete_input_through,
+				},
 			},
 			Some(Rewrite::Active { .. }) | Some(Rewrite::Proposed { .. }) | None => {
-				MergeAdmission::Unmetered
+				MergeAdmission::Unmetered {
+					complete_input_through: state
+						.full_coverage
+						.get(&destination)
+						.map(|&(_, through)| through),
+				}
 			}
 		}
 	}
@@ -926,6 +1044,13 @@ impl Reclamation {
 		let mut state = self.state.lock();
 		state.pause();
 		state.rewrite = None;
+		state.observed_l0_fronts.clear();
+		state.compacted_through = None;
+		state.full_coverage.clear();
+	}
+
+	fn compacted_through(&self) -> Option<u64> {
+		self.state.lock().compacted_through
 	}
 
 	async fn inspect_pending(&self, store: &FilesystemStore) -> Option<bool> {
@@ -1002,7 +1127,11 @@ impl Reclamation {
 	) -> anyhow::Result<Inspection> {
 		let durable = admission.durable;
 		let manifest = store.db.manifest();
-		if manifest.last_l0_seq() != durable || !can_reclaim(&manifest) {
+		if !has_sorted_runs(&manifest)
+			|| self
+				.compacted_through()
+				.is_none_or(|current| current < durable)
+		{
 			return Ok(Inspection::Retry(0));
 		}
 		{
@@ -1075,7 +1204,12 @@ impl Reclamation {
 				_ => at,
 			});
 		}
-		if store.db.manifest().id() != manifest.id() || !self.still_allowed(store, admission) {
+		if !has_sorted_runs(&store.db.manifest())
+			|| self
+				.compacted_through()
+				.is_none_or(|current| current < durable)
+			|| !self.still_allowed(store, admission)
+		{
 			return Ok(Inspection::Retry(0));
 		}
 		for (claim_log, seq) in future_deletes {
@@ -1131,6 +1265,113 @@ impl Drop for ReclamationProbe {
 	fn drop(&mut self) {
 		if let Some(task) = &self.0 {
 			task.abort();
+		}
+	}
+}
+
+#[cfg(test)]
+impl Reclamation {
+	pub(super) fn install_test_active_rewrite(
+		&self,
+		destination: u32,
+		complete_input_through: Option<u64>,
+	) {
+		let permit = self
+			.budget
+			.reclaim_permit()
+			.expect("test cleanup budget should have a free permit");
+		self.state.lock().rewrite = Some(Rewrite::Active {
+			id: 1,
+			destination,
+			permit: Some(permit),
+			reserved_until_boot_ms: u64::MAX,
+			complete_input_through,
+		});
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	#[test]
+	fn observe_l0_advances_compacted_through_when_l0_drains_with_newer_l0_present() {
+		let mut state = State::default();
+
+		// Boot with one uncompacted L0 SST.
+		state.observe_l0_state(&[1], 100, false);
+		assert_eq!(state.compacted_through, None);
+
+		// A second and third L0 SST flush before any drain completes.
+		state.observe_l0_state(&[2, 1], 150, false);
+		state.observe_l0_state(&[3, 2, 1], 200, false);
+		assert_eq!(state.compacted_through, None);
+
+		// L0 SSTs 1 and 2 drain into compacted while L0 SST 3 remains uncompacted.
+		state.observe_l0_state(&[3], 200, true);
+		assert_eq!(state.compacted_through, Some(150));
+
+		// L0 SST 3 drains while L0 SST 4 arrives; compacted_through advances to 200, not 250.
+		state.observe_l0_state(&[4], 250, true);
+		assert_eq!(state.compacted_through, Some(200));
+
+		// Empty L0 advances to last_l0_seq directly.
+		state.observe_l0_state(&[], 250, true);
+		assert_eq!(state.compacted_through, Some(250));
+	}
+
+	#[test]
+	fn observe_l0_does_not_advance_until_observed_front_leaves_l0() {
+		let mut state = State::default();
+
+		// First observation sees [2, 1] together at seq 150 (1 was never observed alone).
+		state.observe_l0_state(&[2, 1], 150, true);
+		assert_eq!(state.compacted_through, None);
+
+		// Only SST 1 drains; SST 2 is still in L0, so 150 is NOT yet fully compacted.
+		state.observe_l0_state(&[3, 2], 200, true);
+		assert_eq!(state.compacted_through, None);
+
+		// Once SST 2 also leaves L0, 150 is provably compacted.
+		state.observe_l0_state(&[3], 200, true);
+		assert_eq!(state.compacted_through, Some(150));
+	}
+
+	#[test]
+	fn merge_admission_pins_complete_input_through_against_later_l0_drains() {
+		let reclamation = Reclamation::with_budget(CleanupBudget::new(CleanupLimits {
+			concurrency: 1,
+			..CleanupLimits::default()
+		}));
+		reclamation.install_test_active_rewrite(0, Some(150));
+
+		// A later L0 drain advances state.compacted_through to 250 while the rewrite is active.
+		reclamation.state.lock().compacted_through = Some(250);
+
+		// An unrelated destination is unmetered with no coverage.
+		assert!(matches!(
+			reclamation.merge_admission(7),
+			MergeAdmission::Unmetered {
+				complete_input_through: None
+			}
+		));
+
+		// The active rewrite receives the 150 watermark captured at proposal time, not 250.
+		match reclamation.merge_admission(0) {
+			MergeAdmission::Held {
+				complete_input_through,
+				..
+			} => assert_eq!(complete_input_through, Some(150)),
+			_ => panic!("expected Held admission for active rewrite"),
+		}
+
+		// A retry of the same active rewrite also stays pinned to 150.
+		match reclamation.merge_admission(0) {
+			MergeAdmission::Wait {
+				complete_input_through,
+				..
+			} => assert_eq!(complete_input_through, Some(150)),
+			_ => panic!("expected Wait admission on retry"),
 		}
 	}
 }

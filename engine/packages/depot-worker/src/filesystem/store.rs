@@ -737,8 +737,15 @@ impl FilesystemStore {
 			// A retention load can follow a staged write. In particular, the
 			// detached fork record can be visible before its copied rows are
 			// durable. A compaction must cover that write before dropping masks.
-			if self.insert_retention_if(scope.clone(), record, checkpoints, loaded, snapshot.seq())
-			{
+			let durable_cold = snapshot.seq() <= self.db.manifest().last_l0_seq();
+			if self.insert_retention_if(
+				scope.clone(),
+				record,
+				checkpoints,
+				loaded,
+				snapshot.seq(),
+				durable_cold,
+			) {
 				return Ok(());
 			}
 		}
@@ -852,6 +859,7 @@ impl FilesystemStore {
 		pins: BTreeSet<PinnedCut>,
 		loaded: u64,
 		cold_barrier: u64,
+		durable_cold: bool,
 	) -> bool {
 		let mut catalog = self.catalog.lock();
 		if catalog.get(&scope).map_or(0, |retention| retention.loads) != loaded {
@@ -863,9 +871,9 @@ impl FilesystemStore {
 			rivet_data::ROOT_CLAIM_LOG => !record.base_chain.is_empty(),
 			_ => old.has_base,
 		};
+		let previous = old.cold_of(claim_log);
+		let current = record.cold.volume_seq;
 		if let Some(reclamation) = &self.reclamation {
-			let previous = old.cold_of(claim_log);
-			let current = record.cold.volume_seq;
 			if current > previous {
 				reclamation.wake_for_cold(&scope, claim_log, current);
 			}
@@ -874,20 +882,30 @@ impl FilesystemStore {
 				&& (current > 0 || old.has_cold())
 				&& (old.knows_base() || claim_log == rivet_data::ROOT_CLAIM_LOG)
 				&& (!old.knows_base()
-					|| old.has_base || (previous == 0 && current > 0)
+					|| old.has_base
+					|| (previous == 0 && current > 0)
 					|| !old.pins.is_subset(&pins))
 			{
 				reclamation.queue(&scope);
 			}
 		}
+		let next_barrier = next_cold_barrier(
+			&old,
+			claim_log,
+			has_base,
+			&pins,
+			current,
+			cold_barrier,
+			durable_cold,
+		);
 		let mut cold = old.cold;
-		cold.insert(claim_log, record.cold.volume_seq);
+		cold.insert(claim_log, current);
 		catalog.insert(
 			scope,
 			Retention {
 				apply_cold: old.apply_cold,
 				cold,
-				cold_barrier: Some(old.cold_barrier.unwrap_or(0).max(cold_barrier)),
+				cold_barrier: next_barrier,
 				pins,
 				has_base,
 				sessions: old.sessions,
@@ -1285,7 +1303,7 @@ impl FilesystemStore {
 				.await;
 			lock_wait += waiting.elapsed();
 			let durable = self.db.manifest().last_l0_seq();
-			if !self.insert_retention_if(scope, record, pinned, loaded, durable) {
+			if !self.insert_retention_if(scope, record, pinned, loaded, durable, true) {
 				// The reload reads SlateDB, so it runs without the guard.
 				drop(ordered);
 				self.load_retention(record).await?;
@@ -1493,5 +1511,181 @@ impl FilesystemStore {
 		} else {
 			SweepOutcome::More(last.expect("nonempty sweep page"))
 		})
+	}
+}
+
+/// Computes the updated `cold_barrier` for a scope's retention entry.
+///
+/// The barrier only needs to advance when tombstones may depend on writes up through
+/// `cold_barrier` being compacted into the same job: initial load, fork detachment (copied
+/// seq-0 base rows), durable pin removal, multi-claim-log volumes, or an unflushed cold
+/// advance observed through a live snapshot. Ordinary durable flushes of a single-claim-log
+/// volume without a base or pin removal keep the existing barrier so concurrent writes do not
+/// push it past an in-flight bottom compaction's `complete_input_through`.
+fn next_cold_barrier(
+	old: &Retention,
+	claim_log: u16,
+	has_base: bool,
+	pins: &BTreeSet<PinnedCut>,
+	current_cold: u64,
+	cold_barrier: u64,
+	durable_cold: bool,
+) -> Option<u64> {
+	let multi_log = matches!(old.cold, super::filter::PerLog::Logs(_))
+		|| (claim_log != rivet_data::ROOT_CLAIM_LOG
+			&& !matches!(old.cold, super::filter::PerLog::Empty));
+	let needs_new_barrier = old.cold_barrier.is_none()
+		|| !old.knows_base()
+		|| (old.has_base && !has_base)
+		|| !old.pins.is_subset(pins)
+		|| multi_log
+		|| (!durable_cold && current_cold > old.cold_of(claim_log));
+	if needs_new_barrier {
+		Some(old.cold_barrier.unwrap_or(0).max(cold_barrier))
+	} else {
+		old.cold_barrier
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+	use crate::filesystem::filter::PerLog;
+
+	#[test]
+	fn ordinary_durable_flush_preserves_cold_barrier() {
+		let old = Retention {
+			cold: PerLog::Root(10),
+			cold_barrier: Some(100),
+			pins: BTreeSet::new(),
+			has_base: false,
+			..Retention::default()
+		};
+		assert_eq!(
+			next_cold_barrier(
+				&old,
+				rivet_data::ROOT_CLAIM_LOG,
+				false,
+				&BTreeSet::new(),
+				25,
+				250,
+				true,
+			),
+			Some(100)
+		);
+	}
+
+	#[test]
+	fn initial_load_sets_cold_barrier() {
+		let old = Retention::default();
+		assert_eq!(
+			next_cold_barrier(
+				&old,
+				rivet_data::ROOT_CLAIM_LOG,
+				false,
+				&BTreeSet::new(),
+				10,
+				120,
+				true,
+			),
+			Some(120)
+		);
+	}
+
+	#[test]
+	fn fork_detachment_advances_cold_barrier() {
+		let old = Retention {
+			cold: PerLog::Root(10),
+			cold_barrier: Some(100),
+			pins: BTreeSet::new(),
+			has_base: true,
+			..Retention::default()
+		};
+		assert_eq!(
+			next_cold_barrier(
+				&old,
+				rivet_data::ROOT_CLAIM_LOG,
+				false,
+				&BTreeSet::new(),
+				10,
+				220,
+				true,
+			),
+			Some(220)
+		);
+	}
+
+	#[test]
+	fn durable_pin_removal_advances_cold_barrier() {
+		let old = Retention {
+			cold: PerLog::Root(10),
+			cold_barrier: Some(100),
+			pins: BTreeSet::from([PinnedCut::single(5)]),
+			has_base: false,
+			..Retention::default()
+		};
+		assert_eq!(
+			next_cold_barrier(
+				&old,
+				rivet_data::ROOT_CLAIM_LOG,
+				false,
+				&BTreeSet::new(),
+				10,
+				230,
+				true,
+			),
+			Some(230)
+		);
+	}
+
+	#[test]
+	fn unflushed_snapshot_cold_advance_updates_cold_barrier() {
+		let old = Retention {
+			cold: PerLog::Root(10),
+			cold_barrier: Some(100),
+			pins: BTreeSet::new(),
+			has_base: false,
+			..Retention::default()
+		};
+		assert_eq!(
+			next_cold_barrier(
+				&old,
+				rivet_data::ROOT_CLAIM_LOG,
+				false,
+				&BTreeSet::new(),
+				15,
+				240,
+				false,
+			),
+			Some(240)
+		);
+		// Re-loading the same cold position from a snapshot does not spuriously bump barrier.
+		assert_eq!(
+			next_cold_barrier(
+				&old,
+				rivet_data::ROOT_CLAIM_LOG,
+				false,
+				&BTreeSet::new(),
+				10,
+				240,
+				false,
+			),
+			Some(100)
+		);
+	}
+
+	#[test]
+	fn multi_claim_log_advances_cold_barrier() {
+		let old = Retention {
+			cold: PerLog::Root(10),
+			cold_barrier: Some(100),
+			pins: BTreeSet::new(),
+			has_base: false,
+			..Retention::default()
+		};
+		assert_eq!(
+			next_cold_barrier(&old, 1, false, &BTreeSet::new(), 12, 260, true),
+			Some(260)
+		);
 	}
 }
