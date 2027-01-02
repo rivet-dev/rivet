@@ -45,6 +45,9 @@ const EMPTY_DB_PAGE_HEADER_PREFIX: [u8; 108] = [
 ];
 
 static NEXT_TEMP_AUX_ID: AtomicU64 = AtomicU64::new(1);
+/// Numbers every registered VFS. SQLite finds a VFS by name in one list for the whole process, and
+/// the same actor ID can be open there more than once, in different namespaces.
+static NEXT_VFS_ID: AtomicU64 = AtomicU64::new(1);
 
 unsafe extern "C" {
 	fn sqlite3_close_v2(db: *mut sqlite3) -> c_int;
@@ -2606,9 +2609,9 @@ fn verify_batch_atomic_writes_at_process_startup_blocking(
 	let probe_id = NEXT_TEMP_AUX_ID.fetch_add(1, Ordering::Relaxed);
 	let file_name = format!("batch-atomic-startup-probe-{probe_id}.db");
 	let vfs = SqliteVfs::register_with_transport_and_initial_pages(
-		&format!("batch-atomic-startup-probe-{probe_id}"),
 		Arc::new(BatchAtomicProbeTransport),
 		file_name.clone(),
+		None,
 		runtime,
 		config,
 		InitialPages::default(),
@@ -3848,9 +3851,9 @@ impl SqliteVfs {
 	}
 
 	pub(crate) fn register_with_transport_and_initial_pages(
-		name: &str,
 		transport: SqliteTransportHandle,
 		actor_id: String,
+		generation: Option<u64>,
 		runtime: Handle,
 		config: VfsConfig,
 		initial_pages: InitialPages,
@@ -3871,9 +3874,9 @@ impl SqliteVfs {
 		io_methods.xSectorSize = Some(io_sector_size);
 		io_methods.xDeviceCharacteristics = Some(io_device_characteristics);
 
-		let generation = name
-			.rsplit_once("-g")
-			.and_then(|(_, generation)| generation.parse::<u64>().ok());
+		let vfs_id = NEXT_VFS_ID.fetch_add(1, Ordering::Relaxed);
+		let name = CString::new(format!("envoy-sqlite-{actor_id}-{vfs_id}"))
+			.map_err(|err| err.to_string())?;
 		let mut ctx = Box::new(VfsContext::new(
 			actor_id,
 			generation,
@@ -3887,13 +3890,12 @@ impl SqliteVfs {
 		tracing::trace!(target: "sqlite_prefetch::trace", event = "open",
             stream_id = %format_args!("sqlite-{:p}", &*ctx), actor_id = %ctx.actor_id, generation = ctx.generation);
 		let ctx_ptr = (&mut *ctx) as *mut VfsContext;
-		let name_cstring = CString::new(name).map_err(|err| err.to_string())?;
 
 		let mut vfs: sqlite3_vfs = unsafe { std::mem::zeroed() };
 		vfs.iVersion = 1;
 		vfs.szOsFile = std::mem::size_of::<VfsFile>() as c_int;
 		vfs.mxPathname = MAX_PATHNAME;
-		vfs.zName = name_cstring.as_ptr();
+		vfs.zName = name.as_ptr();
 		vfs.pAppData = ctx_ptr.cast::<c_void>();
 		vfs.xOpen = Some(vfs_open);
 		vfs.xDelete = Some(vfs_delete);
@@ -3908,7 +3910,7 @@ impl SqliteVfs {
 
 		Ok(Self {
 			_registration: registration,
-			_name: name_cstring,
+			_name: name,
 			ctx,
 		})
 	}

@@ -1288,7 +1288,6 @@ impl Sessions {
 							actor.pages.clone(),
 							fs.clone(),
 							Arc::downgrade(lane),
-							format!("envoy-remote-sqlite-{}", env.rng("sqlite.vfs").uuid_v4()),
 							id.to_string(),
 							epoch,
 							&self.remote.pool,

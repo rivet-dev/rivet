@@ -4,6 +4,7 @@ import type {
 	ActorInvocationTraceContext,
 } from "@/common/actor-telemetry-context";
 import type {
+	SqliteExecuteResult,
 	SqliteNativeMetrics,
 	SqliteProfilingOptions,
 } from "@/common/database/config";
@@ -226,7 +227,7 @@ export type RuntimeSqlBindParam =
 	| ({ kind: "null" } & RuntimeSqlBindNoValues)
 	| {
 			kind: "int";
-			intValue: number;
+			intValue: number | bigint;
 			floatValue?: never;
 			textValue?: never;
 			blobValue?: never;
@@ -262,10 +263,7 @@ export interface RuntimeSqlQueryResult {
 
 export type RuntimeSqlExecResult = RuntimeSqlQueryResult;
 
-export interface RuntimeSqlExecuteResult extends RuntimeSqlQueryResult {
-	changes: number;
-	lastInsertRowId?: number | null;
-}
+export type RuntimeSqlExecuteResult = SqliteExecuteResult;
 
 export interface RuntimeSqlBatchStatement {
 	sql: string;
@@ -273,10 +271,7 @@ export interface RuntimeSqlBatchStatement {
 }
 
 export function normalizeRuntimeSqlExecuteResult(
-	result: RuntimeSqlQueryResult & {
-		changes: number;
-		lastInsertRowId?: number | null;
-	},
+	result: RuntimeSqlExecuteResult,
 ): RuntimeSqlExecuteResult {
 	return result;
 }

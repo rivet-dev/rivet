@@ -195,6 +195,14 @@ class BufferedRemoteWebSocket implements UniversalWebSocket {
 	}
 }
 
+/** A trailing question mark can be part of an existing query value. */
+function gatewayQuerySeparator(path: string): string {
+	const queryIndex = path.indexOf("?");
+	if (queryIndex === -1) return "?";
+	if (queryIndex === path.length - 1 || path.endsWith("&")) return "";
+	return "&";
+}
+
 /**
  * Builds the gateway URL of an actor addressed by ID. The actor's namespace rides as
  * `rvt-namespace`: an actor ID is resolved within its namespace, so without it the gateway
@@ -214,14 +222,7 @@ export function buildActorGatewayUrl(
 		token !== undefined ? `@${encodeURIComponent(token)}` : "";
 	const params = new URLSearchParams();
 	params.append("rvt-namespace", namespace);
-	let separator: string;
-	if (path.endsWith("?") || path.endsWith("&")) {
-		separator = "";
-	} else if (path.includes("?")) {
-		separator = "&";
-	} else {
-		separator = "?";
-	}
+	const separator = gatewayQuerySeparator(path);
 	const gatewayPath = `/gateway/${encodeURIComponent(actorId)}${tokenSegment}${path}${separator}${params.toString()}`;
 	return combineUrlPath(endpoint, gatewayPath);
 }
@@ -295,16 +296,8 @@ export function buildActorQueryGatewayUrl(
 		params.append("rvt-skip-ready-wait", "true");
 	}
 
-	const queryString = params.toString();
-	let separator: string;
-	if (path.endsWith("?") || path.endsWith("&")) {
-		separator = "";
-	} else if (path.includes("?")) {
-		separator = "&";
-	} else {
-		separator = "?";
-	}
-	const gatewayPath = `/gateway/${encodeURIComponent(name)}${path}${separator}${queryString}`;
+	const separator = gatewayQuerySeparator(path);
+	const gatewayPath = `/gateway/${encodeURIComponent(name)}${path}${separator}${params.toString()}`;
 
 	return combineUrlPath(endpoint, gatewayPath);
 }

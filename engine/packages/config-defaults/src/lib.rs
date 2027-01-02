@@ -135,6 +135,13 @@ pub mod cold_store {
 	pub const L0_SST_BYTES: u64 = 64 * 1024 * 1024;
 	pub const MAX_PARTITION_UNFLUSHED_BYTES: u64 = 512 * 1024 * 1024;
 	pub const MIN_COMPACTION_SOURCES: usize = 4;
+	/// How many times the smallest run of a group an older sorted run may be and still join its
+	/// merge. SlateDB's own default is 4; see `storage.cold_store.include_size_threshold` for
+	/// why Depot uses 8.
+	pub const INCLUDE_SIZE_THRESHOLD: f64 = 8.0;
+	/// Sorted runs a partition database holds before its newest runs are merged whatever their
+	/// sizes. See `storage.cold_store.sorted_run_consolidation_threshold` for why 48.
+	pub const SORTED_RUN_CONSOLIDATION_THRESHOLD: usize = 48;
 	pub const L0_MAX_SSTS: usize = 16;
 	pub const COMPACTOR_POLL_INTERVAL_MS: u64 = 5_000;
 	pub const MANIFEST_POLL_INTERVAL_MS: u64 = 5_000;

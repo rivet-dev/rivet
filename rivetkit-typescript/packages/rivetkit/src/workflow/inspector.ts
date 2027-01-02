@@ -37,6 +37,8 @@ function createHistoryEmitter() {
 	};
 }
 
+export const WORKFLOW_INSPECTOR_SYMBOL = Symbol("rivetkit.workflow_inspector");
+
 export type WorkflowInspectorAdapter = PublicWorkflowInspectorAdapter;
 
 export function createWorkflowInspectorAdapter(): {

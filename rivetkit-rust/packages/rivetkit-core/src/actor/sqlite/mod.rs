@@ -379,6 +379,15 @@ impl SqliteDb {
 		self.backend
 	}
 
+	/// Whether a fatal storage error was reported, for example because a newer owner fenced the
+	/// database, a commit ended with an unknown outcome, a transaction could not be rolled back
+	/// or the worker died. Once this is true, no statement or commit can succeed again in this
+	/// generation, and only the next generation reopens the database. It says nothing about
+	/// whether the write that failed reached storage.
+	pub(crate) fn fatal_reported(&self) -> bool {
+		self.worker_fatal_reported.load(Ordering::Acquire)
+	}
+
 	#[doc(hidden)]
 	pub fn with_invocation_telemetry(
 		mut self,

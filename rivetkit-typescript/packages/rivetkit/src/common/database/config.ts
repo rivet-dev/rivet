@@ -20,7 +20,8 @@ export interface SqliteQueryResult {
 
 export interface SqliteExecuteResult extends SqliteQueryResult {
 	changes: number;
-	lastInsertRowId?: number | null;
+	/** Row IDs outside JavaScript's safe integer range are returned as bigint. */
+	lastInsertRowId?: number | bigint | null;
 }
 
 export interface SqliteBatchStatement {

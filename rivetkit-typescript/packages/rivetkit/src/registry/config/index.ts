@@ -440,8 +440,9 @@ export const RegistryConfigSchema = z
 				})
 			: undefined;
 
-		// Validate that publicEndpoint namespace matches backend namespace if specified
+		// A failed endpoint parse leaves a fallback namespace that cannot be compared.
 		if (
+			(!config.endpoint || parsedEndpoint) &&
 			parsedPublicEndpoint?.namespace &&
 			parsedPublicEndpoint.namespace !== namespace
 		) {

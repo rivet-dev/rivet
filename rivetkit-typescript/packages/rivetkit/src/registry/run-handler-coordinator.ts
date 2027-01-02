@@ -68,7 +68,7 @@ export class RunHandlerCoordinator {
 	async run(
 		actorId: string,
 		restart: () => void | Promise<void>,
-		callback: () => void | Promise<void>,
+		callback: (inspector?: RunInspectorConfig) => void | Promise<void>,
 	): Promise<RunHandlerOutcome> {
 		const state = this.#getOrCreate(actorId);
 		state.restart = restart;
@@ -99,7 +99,7 @@ export class RunHandlerCoordinator {
 
 		state.active = true;
 		try {
-			await callback();
+			await callback(state.inspector?.inspector);
 			return "ran";
 		} finally {
 			state.active = false;

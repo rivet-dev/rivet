@@ -7,3 +7,5 @@ pub(crate) mod repair;
 pub(crate) mod repair_claims;
 
 pub(crate) mod split;
+
+pub(crate) mod unsafe_slatedb;

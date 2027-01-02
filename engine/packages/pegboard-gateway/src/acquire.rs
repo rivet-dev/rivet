@@ -629,7 +629,7 @@ impl Acquire<'_> {
 						EnvoyCheck::Lost => {
 							next = self.reallocate(epoch, true).await?;
 						}
-						EnvoyCheck::Stopping => {
+						EnvoyCheck::Stopping(_) => {
 							next = self.reallocate(epoch, false).await?;
 						}
 						EnvoyCheck::Serving => {
@@ -856,7 +856,7 @@ impl Acquire<'_> {
 		match envoy_check(self.ctx, self.namespace, actor, allocation, false).await? {
 			EnvoyCheck::Serving | EnvoyCheck::Newer(_) => Ok(None),
 			EnvoyCheck::Lost => Ok(Some(self.reallocate(epoch, true).await?)),
-			EnvoyCheck::Stopping => Ok(Some(self.reallocate(epoch, false).await?)),
+			EnvoyCheck::Stopping(_) => Ok(Some(self.reallocate(epoch, false).await?)),
 		}
 	}
 

@@ -1876,6 +1876,72 @@ pub struct ColdStoreConfig {
 	/// Minimum number of L0 SSTs required to trigger a compaction. Must be at least 2 and at most
 	/// `l0_max_ssts`. Defaults to 4.
 	pub min_compaction_sources: Option<usize>,
+	/// How many times the smallest sorted run of a group an older run may be and still join that
+	/// group's merge. At least 1. Defaults to 8; SlateDB's own default is 4.
+	///
+	/// A merge needs `min_compaction_sources` neighbouring runs that pass this test, so a run
+	/// more than this many times its newer neighbours is a wall: the runs in front of it wait
+	/// until they have merged and grown to within the threshold. A partition's flushes vary
+	/// widely in size, so at 4 walls are common and its run count climbs without limit, while
+	/// every read checks a filter in nearly every run.
+	///
+	/// Why 8. Replaying a day of the real run history of each partition of a busy cluster:
+	///
+	/// | Threshold | Mean runs | Most runs | Bytes compaction writes |
+	/// |---|---|---|---|
+	/// | 4 | 21.7 | 85 | 1.0x |
+	/// | 8 | 8.3 | 19 | 1.1x |
+	/// | 16 | 6.6 | 10 | 1.2x |
+	///
+	/// 8 takes most of the gain for a tenth more rewriting. 16 adds little, and it has more of
+	/// the cost below.
+	///
+	/// What a higher threshold costs. Larger runs are rewritten along with the small ones they
+	/// are grouped with. And an ordinary merge takes in a partition's oldest run once
+	/// `min_compaction_sources - 1` newer runs are each within the threshold of it: with 4
+	/// sources that is newer data of at least 75% of the oldest run at a threshold of 4, 37.5%
+	/// at 8 and 19% at 16. Below `reclaim_amplification_percent` that merge comes before the
+	/// paced rewrite and is not paced by the `reclaim_*` settings. It needs three large runs of
+	/// similar size, which steady small writes do not produce and a bulk load can.
+	///
+	/// Raise this before lowering `sorted_run_consolidation_threshold`: this lowers the usual
+	/// count, and that only caps it, at the price of rewriting a partition's newest run on
+	/// every drain once the partition sits at the cap.
+	///
+	/// Watch the mean of `depot_cold_store_sorted_runs` and `depot_cold_store_sorted_runs_max`
+	/// for the count, and `depot_cold_store_slatedb_bytes_total` with `stat="compacted"`
+	/// against `stat="l0_flush"` for the cost. `depot_cold_store_include_size_threshold` reports
+	/// the value a worker runs with.
+	pub include_size_threshold: Option<f64>,
+	/// Sorted runs a partition database may hold before compaction merges its newest runs
+	/// whatever their sizes. 0 turns this off; otherwise at least 2. Defaults to 48.
+	///
+	/// Size-tiered compaction only merges `min_compaction_sources` neighbouring runs of similar
+	/// size, and nothing else bounds the number of runs: a space-reclamation rewrite waits for
+	/// bytes, not for a count. A partition's flushes vary from a few KiB to a few MiB, and a
+	/// large run that lands in front of fewer than `min_compaction_sources - 1` smaller ones
+	/// leaves all of them waiting, so the count climbs while the partition stays far below
+	/// `reclaim_amplification_percent`. Every read checks a filter in nearly every run, so the
+	/// count sets read CPU.
+	///
+	/// Above this count, a compaction that finds no similar-sized group merges the newest runs
+	/// instead, just enough of them to return to the count and at most `l0_max_ssts` at once.
+	///
+	/// This is a ceiling, not the way to keep the count low. A partition that reaches it stays
+	/// at it: each drain's new run is merged into the run before it, which is rewritten every
+	/// time and grows until size-tiered compaction or a rewrite for amplification takes it. 48
+	/// is high enough that only a partition far above the usual count reaches it, and low
+	/// enough to bound read cost. A lower value puts more partitions at the ceiling and costs
+	/// more of those rewrites. To lower the usual count instead, lower
+	/// `min_compaction_sources`, which lets smaller groups of similar runs merge.
+	///
+	/// Watch `depot_cold_store_sorted_runs_max` against
+	/// `depot_cold_store_sorted_run_consolidation_threshold`: a partition above the threshold
+	/// for long is either mid-rewrite, which holds its other merges back, or not getting merge
+	/// permits. The count of
+	/// `depot_cold_store_compaction_admission_wait_seconds` with `kind="merge"` and the
+	/// compaction output in `depot_cold_store_slatedb_bytes_total` show what they cost.
+	pub sorted_run_consolidation_threshold: Option<usize>,
 	/// Maximum unflushed memtable bytes a single partition database may hold, capped by its share
 	/// of `unflushed_budget_bytes`. Must be at least 2, and must exceed `l0_sst_bytes` when
 	/// `l0_sst_bytes` is explicitly set. Defaults to 536870912 (512 MiB).
@@ -1925,6 +1991,32 @@ pub struct ColdStoreConfig {
 	/// partitions within `reclaim_pace_bytes` get; set `reclaim_concurrency` to 0 to turn off
 	/// both. Defaults to 50.
 	pub reclaim_amplification_percent: Option<u64>,
+	/// Unsafe, for incidents: SlateDB settings that have no `storage.cold_store` setting of
+	/// their own, merged over the settings each partition database opens with. Unset by
+	/// default.
+	///
+	/// A setting that Depot overrides from SlateDB's default, or that Depot's code depends on,
+	/// is an explicit `storage.cold_store` setting with its own name, default and validation.
+	/// Every other SlateDB setting keeps SlateDB's default and can only be changed here. A
+	/// setting moves from here to an explicit one the first time Depot relies on it.
+	///
+	/// The object uses SlateDB's own setting names and formats, which follow the SlateDB
+	/// version this engine was built with and carry no stability promise: an upgrade can
+	/// rename or remove one. Durations are strings such as `"5s"`. For example,
+	/// `{ "compactor_options": { "manifest_update_timeout": "45s" } }`
+	/// lets the compactor retry a manifest update for 45 seconds before giving up.
+	///
+	/// Set it in the config file. A storage worker reads it at startup and refuses to start when it names a
+	/// setting SlateDB does not have, a value of the wrong type, a setting that has an explicit
+	/// `storage.cold_store` setting, or one that Depot's write path, compaction filter or space
+	/// reclamation depends on. A change applies when the worker restarts.
+	/// `depot_cold_store_unsafe_slatedb_overrides` counts the settings a worker overrides.
+	///
+	/// Left out of the generated config schema, and so out of the config reference, on purpose:
+	/// it is not a supported setting.
+	#[schemars(skip)]
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub unsafe_slatedb: Option<serde_json::Map<String, serde_json::Value>>,
 }
 
 impl ColdStoreConfig {
@@ -1981,6 +2073,17 @@ impl ColdStoreConfig {
 
 	pub fn l0_max_ssts(&self) -> usize {
 		self.l0_max_ssts.unwrap_or(cold_store::L0_MAX_SSTS)
+	}
+
+	pub fn include_size_threshold(&self) -> f64 {
+		self.include_size_threshold
+			.unwrap_or(cold_store::INCLUDE_SIZE_THRESHOLD)
+	}
+
+	/// 0 when consolidation is off.
+	pub fn sorted_run_consolidation_threshold(&self) -> usize {
+		self.sorted_run_consolidation_threshold
+			.unwrap_or(cold_store::SORTED_RUN_CONSOLIDATION_THRESHOLD)
 	}
 
 	pub fn compacted_sst_bytes(&self) -> usize {
@@ -2061,6 +2164,16 @@ impl ColdStoreConfig {
 					"storage.cold_store.min_compaction_sources must not exceed storage.cold_store.l0_max_ssts"
 				);
 			}
+		}
+		if let Some(threshold) = self.include_size_threshold {
+			if !threshold.is_finite() || threshold < 1.0 {
+				bail!("storage.cold_store.include_size_threshold must be a number of at least 1");
+			}
+		}
+		if self.sorted_run_consolidation_threshold == Some(1) {
+			bail!(
+				"storage.cold_store.sorted_run_consolidation_threshold must be 0, which turns consolidation off, or at least 2"
+			);
 		}
 		if let Some(unflushed) = self.max_partition_unflushed_bytes {
 			ensure!(

@@ -1,5 +1,10 @@
 import { decodeBridgeRivetError } from "@/actor/errors";
 import type {
+	RuntimeSqlBatchStatement,
+	RuntimeSqlBindParam,
+	RuntimeSqlBindParams,
+} from "@/registry/runtime";
+import type {
 	SqliteBatchStatement,
 	SqliteBindings,
 	SqliteDatabase,
@@ -10,44 +15,6 @@ import type {
 
 // Matches the name core uses for the transaction behind a native executeBatch call.
 const EXECUTE_BATCH_TRANSACTION_NAME = "rivetkit-execute-batch";
-
-type NativeBindNoValues = {
-	intValue?: never;
-	floatValue?: never;
-	textValue?: never;
-	blobValue?: never;
-};
-
-type NativeBindParam =
-	| ({ kind: "null" } & NativeBindNoValues)
-	| {
-			kind: "int";
-			intValue: number;
-			floatValue?: never;
-			textValue?: never;
-			blobValue?: never;
-	  }
-	| {
-			kind: "float";
-			intValue?: never;
-			floatValue: number;
-			textValue?: never;
-			blobValue?: never;
-	  }
-	| {
-			kind: "text";
-			intValue?: never;
-			floatValue?: never;
-			textValue: string;
-			blobValue?: never;
-	  }
-	| {
-			kind: "blob";
-			intValue?: never;
-			floatValue?: never;
-			textValue?: never;
-			blobValue: Buffer;
-	  };
 
 interface NativeExecResult {
 	columns: string[];
@@ -63,27 +30,15 @@ interface NativeRunResult {
 	changes: number;
 }
 
-interface NativeExecuteResult {
-	columns: string[];
-	rows: unknown[][];
-	changes: number;
-	lastInsertRowId?: number | null;
-}
-
-interface NativeBatchStatement {
-	sql: string;
-	params?: NativeBindParam[] | null;
-}
-
 export interface JsNativeDatabaseLike {
 	exec(sql: string): Promise<NativeExecResult>;
 	execute(
 		sql: string,
-		params?: NativeBindParam[] | null,
-	): Promise<NativeExecuteResult>;
+		params?: RuntimeSqlBindParams,
+	): Promise<SqliteExecuteResult>;
 	executeBatch?(
-		statements: NativeBatchStatement[],
-	): Promise<NativeExecuteResult[]>;
+		statements: RuntimeSqlBatchStatement[],
+	): Promise<SqliteExecuteResult[]>;
 	beginStateTransaction?(
 		timeoutMs?: number,
 		context?: unknown,
@@ -95,12 +50,9 @@ export interface JsNativeDatabaseLike {
 	): Promise<JsNativeTransactionLike>;
 	query(
 		sql: string,
-		params?: NativeBindParam[] | null,
+		params?: RuntimeSqlBindParams,
 	): Promise<NativeQueryResult>;
-	run(
-		sql: string,
-		params?: NativeBindParam[] | null,
-	): Promise<NativeRunResult>;
+	run(sql: string, params?: RuntimeSqlBindParams): Promise<NativeRunResult>;
 	metrics?(): SqliteNativeMetrics | null;
 	takeLastKvError?(): string | null;
 	close(): Promise<void>;
@@ -122,8 +74,8 @@ export interface JsNativeTransactionLike {
 	exec(sql: string): Promise<NativeExecResult>;
 	execute(
 		sql: string,
-		params?: NativeBindParam[] | null,
-	): Promise<NativeExecuteResult>;
+		params?: RuntimeSqlBindParams,
+	): Promise<SqliteExecuteResult>;
 	commit(): Promise<void>;
 	rollback(): Promise<void>;
 }
@@ -162,16 +114,25 @@ function enrichNativeDatabaseError(
 	throw error;
 }
 
-function toNativeBinding(arg: unknown): NativeBindParam {
+function toNativeBinding(arg: unknown): RuntimeSqlBindParam {
 	if (arg === null || arg === undefined) {
 		return { kind: "null" };
 	}
 	if (typeof arg === "bigint") {
-		return { kind: "int", intValue: Number(arg) };
+		if (BigInt.asIntN(64, arg) !== arg) {
+			throw new RangeError(
+				"SQLite integer outside the signed 64-bit range",
+			);
+		}
+		return { kind: "int", intValue: arg };
 	}
 	if (typeof arg === "number") {
-		if (Number.isInteger(arg)) {
+		if (Number.isSafeInteger(arg)) {
 			return { kind: "int", intValue: arg };
+		}
+		// WASM only decodes safe numbers or bigints as i64.
+		if (Number.isInteger(arg) && arg >= -(2 ** 63) && arg < 2 ** 63) {
+			return { kind: "int", intValue: BigInt(arg) };
 		}
 		return { kind: "float", floatValue: arg };
 	}
@@ -182,7 +143,7 @@ function toNativeBinding(arg: unknown): NativeBindParam {
 		return { kind: "int", intValue: arg ? 1 : 0 };
 	}
 	if (arg instanceof Uint8Array) {
-		return { kind: "blob", blobValue: Buffer.from(arg) };
+		return { kind: "blob", blobValue: new Uint8Array(arg) };
 	}
 	throw new Error(`unsupported bind parameter type: ${typeof arg}`);
 }
@@ -228,7 +189,7 @@ function getNamedSqliteBinding(
 function toNativeBindings(
 	sql: string,
 	params?: SqliteBindings,
-): NativeBindParam[] | null {
+): RuntimeSqlBindParams {
 	if (params === undefined) {
 		return null;
 	}
@@ -253,7 +214,7 @@ function toNativeBindings(
 
 function toNativeBatchStatement(
 	statement: SqliteBatchStatement,
-): NativeBatchStatement {
+): RuntimeSqlBatchStatement {
 	return {
 		sql: statement.sql,
 		params: toNativeBindings(statement.sql, statement.params),
@@ -340,7 +301,7 @@ export function wrapJsNativeDatabase(
 	// Detach and explicit close are mutually exclusive terminal operations.
 	// Whichever starts first defines whether the backend is physically closed.
 	let terminalPromise: Promise<void> | undefined;
-	let lastInsertRowId: number | null = null;
+	let lastInsertRowId: number | bigint | null = null;
 
 	const executeNative = async (
 		sql: string,
@@ -412,7 +373,7 @@ export function wrapJsNativeDatabase(
 								undefined,
 								EXECUTE_BATCH_TRANSACTION_NAME,
 							);
-							const transactionResults: NativeExecuteResult[] =
+							const transactionResults: SqliteExecuteResult[] =
 								[];
 							for (const statement of nativeStatements) {
 								transactionResults.push(
@@ -516,7 +477,7 @@ function wrapTransaction(
 	database: JsNativeDatabaseLike,
 	transaction: JsNativeTransactionLike,
 	gate: NativeCloseGate,
-	onExecute: (result: NativeExecuteResult) => void,
+	onExecute: (result: SqliteExecuteResult) => void,
 ): SqliteTransactionDatabase {
 	return {
 		async exec(sql, callback) {

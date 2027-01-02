@@ -54,6 +54,7 @@ depot-client.workspace = true
 object_store = { workspace = true, features = ["aws", "fs"] }
 rivet-config.workspace = true
 rivet-env = { workspace = true, features = ["slatedb"] }
+serde_json.workspace = true
 slatedb = { version = "0.17.0", features = ["wal_disable", "compaction_filters"] }
 slatedb-common = "0.17.0"
 universalpubsub.workspace = true

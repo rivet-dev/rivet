@@ -73,6 +73,12 @@ const rows = await c.db.execute(
 );
 ```
 
+### Integers and binary data
+
+Pass a JavaScript `bigint` for exact 64-bit IDs. SQLite accepts integers from `-9223372036854775808n` to `9223372036854775807n`. Binding a `bigint` outside that range throws a `RangeError`. If an ID arrives as a decimal string, use `BigInt(id)` directly. Converting it to a `number` first can round it.
+
+SQLite returns integers, including `last_insert_rowid()`, as `number` within JavaScript's safe integer range and `bigint` outside it. Convert large IDs to strings before sending them as JSON. SQLite `REAL` values remain numbers. Use `Uint8Array` to bind and read `BLOB` values.
+
 ### Concurrent writes
 
 Actions run concurrently and interleave at every `await`. Reading a value, awaiting, and writing it back can lose an update made by another action in between, so change data with a single statement instead.

@@ -22,6 +22,7 @@ import {
 	getRunInspectorKind,
 	hasRunInspectorConfig,
 	RAW_STATE_SYMBOL,
+	type RunInspectorConfig,
 	type ScheduledEventInfo,
 	type WorkflowInspectorConfig,
 } from "@/actor/config";
@@ -90,6 +91,7 @@ import {
 	getNodePath,
 	importNodeDependencies,
 } from "@/utils/node";
+import { WORKFLOW_INSPECTOR_SYMBOL } from "@/workflow/inspector";
 import { logger } from "./log";
 import { loadNapiRuntime } from "./napi-runtime";
 import {
@@ -2830,6 +2832,7 @@ class NativeConnectionMap implements ReadonlyMap<string, NativeConnAdapter> {
 const NO_INVOCATION_SCOPE = {};
 
 export class ActorContextHandleAdapter {
+	readonly [ACTOR_CONTEXT_INTERNAL_SYMBOL]: NativeWorkflowRuntimeAdapter;
 	#runtime: CoreRuntime;
 	#ctx: ActorContextHandle;
 	#schemas: NativeValidationConfig;
@@ -2882,11 +2885,7 @@ export class ActorContextHandleAdapter {
 			this.#databaseProvider = databaseProvider;
 		}
 		this.#request = request;
-		(
-			this as ActorContextHandleAdapter & {
-				[ACTOR_CONTEXT_INTERNAL_SYMBOL]?: unknown;
-			}
-		)[ACTOR_CONTEXT_INTERNAL_SYMBOL] = new NativeWorkflowRuntimeAdapter(
+		this[ACTOR_CONTEXT_INTERNAL_SYMBOL] = new NativeWorkflowRuntimeAdapter(
 			this,
 			() =>
 				this.#logByInvocationScope.delete(
@@ -3808,6 +3807,8 @@ class NativeWorkflowRuntimeAdapter {
 	#completions = new Map<string, (response?: unknown) => Promise<void>>();
 
 	readonly id: string;
+	/** The Inspector adapter this registry holds for the actor. */
+	[WORKFLOW_INSPECTOR_SYMBOL]?: RunInspectorConfig["workflow"];
 	readonly driver: {
 		kvBatchGet: (
 			actorId: string,
@@ -5602,8 +5603,13 @@ export function buildNativeFactory(
 				) => {
 					const { ctx } = unwrapTsfnPayload(error, payload);
 					const actorId = callNativeSync(() => runtime.actorId(ctx));
-					const executeRun = async () => {
+					const executeRun = async (
+						inspector?: RunInspectorConfig,
+					) => {
 						const actorCtx = makeActorCtx(ctx);
+						actorCtx[ACTOR_CONTEXT_INTERNAL_SYMBOL][
+							WORKFLOW_INSPECTOR_SYMBOL
+						] = inspector?.workflow;
 						try {
 							await run(actorCtx);
 						} finally {

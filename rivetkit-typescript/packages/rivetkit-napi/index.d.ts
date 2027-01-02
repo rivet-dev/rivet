@@ -169,7 +169,7 @@ export interface JsActorConfig {
 }
 export interface JsBindParam {
   kind: string
-  intValue?: number
+  intValue?: number | bigint
   floatValue?: number
   textValue?: string
   blobValue?: Buffer
@@ -179,13 +179,13 @@ export interface ExecuteResult {
 }
 export interface QueryResult {
   columns: Array<string>
-  rows: Array<Array<any>>
+  rows: Array<Array<number | bigint | string | Uint8Array | null>>
 }
 export interface NativeExecuteResult {
   columns: Array<string>
-  rows: Array<Array<any>>
+  rows: Array<Array<number | bigint | string | Uint8Array | null>>
   changes: number
-  lastInsertRowId?: number
+  lastInsertRowId?: number | bigint
 }
 export interface JsSqliteBatchStatement {
   sql: string

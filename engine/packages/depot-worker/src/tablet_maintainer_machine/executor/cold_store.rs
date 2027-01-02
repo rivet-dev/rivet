@@ -64,6 +64,16 @@ pub struct ColdStoreConfig {
 	/// At least `l0_max_ssts`, so one compaction drains a full L0 instead of leaving
 	/// flushes stalled behind a second compaction cycle.
 	pub max_compaction_sources: usize,
+	/// How many times the smallest run of a group an older sorted run may be and still join its
+	/// merge. SlateDB's default is 4; a higher value groups runs across larger steps in size.
+	/// `storage.cold_store.include_size_threshold` says why Depot's default is 8.
+	pub include_size_threshold: f64,
+	/// Sorted runs above which SlateDB's size-tiered scheduler merges the newest runs whatever
+	/// their sizes; 0 leaves that fallback off, which is SlateDB's own default. Depot turns it
+	/// on as a ceiling because nothing else bounds a tablet's run count: its flushes are small
+	/// and uneven, so groups of similar-sized runs form slowly, and a rewrite waits for bytes.
+	/// A tablet at the ceiling rewrites its newest run on every drain, so the ceiling is high.
+	pub sorted_run_consolidation_threshold: usize,
 	/// Open client read sessions this tablet's filesystem store admits at once.
 	pub max_read_sessions: usize,
 	/// How long a read session stays registered after its last read.
@@ -93,6 +103,9 @@ pub struct ColdStoreConfig {
 	/// Block codec for new SSTs, including compaction output. `None` writes uncompressed.
 	/// Each SST records its codec, so existing SSTs stay readable after a change.
 	pub compression_codec: Option<CompressionCodec>,
+	/// `storage.cold_store.unsafe_slatedb`: SlateDB settings none of the fields above set,
+	/// merged over the settings those fields build. See [`super::unsafe_slatedb`].
+	pub unsafe_slatedb: Option<std::sync::Arc<serde_json::Map<String, serde_json::Value>>>,
 }
 
 impl Default for ColdStoreConfig {
@@ -125,8 +138,12 @@ impl Default for ColdStoreConfig {
 			bulk_budget: None,
 			min_compaction_sources: rivet_config_defaults::cold_store::MIN_COMPACTION_SOURCES,
 			max_compaction_sources: rivet_config_defaults::cold_store::L0_MAX_SSTS,
+			include_size_threshold: rivet_config_defaults::cold_store::INCLUDE_SIZE_THRESHOLD,
+			sorted_run_consolidation_threshold:
+				rivet_config_defaults::cold_store::SORTED_RUN_CONSOLIDATION_THRESHOLD,
 			min_filter_keys: 1,
 			compression_codec: Some(CompressionCodec::Lz4),
+			unsafe_slatedb: None,
 		}
 	}
 }
@@ -173,7 +190,7 @@ impl ColdStoreConfig {
 
 	/// The volume log is the write-ahead log. Frozen parents retain their files
 	/// without running compaction or garbage collection while clones are prepared.
-	fn settings(&self, frozen: bool) -> Result<Settings> {
+	pub(crate) fn settings(&self, frozen: bool) -> Result<Settings> {
 		self.checkpoints.validate()?;
 		ensure!(
 			self.l0_sst_size_bytes > 0
@@ -186,9 +203,50 @@ impl ColdStoreConfig {
 				&& self.max_concurrent_compactions > 0
 				&& self.compacted_sst_size_bytes > 0
 				&& self.min_compaction_sources >= 2
-				&& self.max_compaction_sources >= self.min_compaction_sources,
+				&& self.max_compaction_sources >= self.min_compaction_sources
+				&& self.include_size_threshold.is_finite()
+				&& self.include_size_threshold >= 1.0
+				&& self.sorted_run_consolidation_threshold != 1,
 			"invalid cold-store limits"
 		);
+		self.overridden(self.base_settings(frozen), frozen)
+	}
+
+	/// The paths `unsafe_slatedb` sets, after checking that every tablet database of this
+	/// worker can open with them. A storage worker calls this before it maintains a tablet, so
+	/// a bad override stops the worker instead of failing each tablet as it opens.
+	pub(crate) fn check_unsafe_slatedb(&self) -> Result<Vec<String>> {
+		let Some(overrides) = &self.unsafe_slatedb else {
+			return Ok(Vec::new());
+		};
+		self.overridden(self.base_settings(false), false)?;
+		self.overridden(self.base_settings(true), true)?;
+		Ok(super::unsafe_slatedb::paths(overrides))
+	}
+
+	/// `settings` with `unsafe_slatedb` merged over it.
+	fn overridden(&self, settings: Settings, frozen: bool) -> Result<Settings> {
+		let Some(overrides) = &self.unsafe_slatedb else {
+			return Ok(settings);
+		};
+		let reclaims = |settings: &Settings| {
+			settings
+				.compactor_options
+				.as_ref()
+				.is_some_and(|options| self.cleanup_budget.reclaims(options))
+		};
+		let reclaimed = reclaims(&settings);
+		let settings = super::unsafe_slatedb::apply(settings, overrides, frozen)?;
+		ensure!(
+			!reclaimed || reclaims(&settings),
+			"{} would turn cold-store space reclamation off",
+			super::unsafe_slatedb::KEY
+		);
+		Ok(settings)
+	}
+
+	/// The settings this config's own fields build, before `unsafe_slatedb`.
+	fn base_settings(&self, frozen: bool) -> Settings {
 		let mut settings = Settings {
 			wal_enabled: false,
 			flush_interval: None,
@@ -209,7 +267,7 @@ impl ColdStoreConfig {
 		if frozen {
 			settings.garbage_collector_options = None;
 		}
-		Ok(settings)
+		settings
 	}
 
 	fn compactor_options(&self) -> CompactorOptions {
@@ -226,6 +284,14 @@ impl ColdStoreConfig {
 		compactor.scheduler_options.insert(
 			"max_compaction_sources".into(),
 			self.max_compaction_sources.to_string(),
+		);
+		compactor.scheduler_options.insert(
+			"include_size_threshold".into(),
+			self.include_size_threshold.to_string(),
+		);
+		compactor.scheduler_options.insert(
+			"sorted_run_consolidation_threshold".into(),
+			self.sorted_run_consolidation_threshold.to_string(),
 		);
 		if let Some(worker) = compactor.worker.as_mut() {
 			worker.compactions_poll_interval =

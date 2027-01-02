@@ -2630,7 +2630,7 @@ struct WasmConnHibernationEntry {
 #[serde(rename_all = "camelCase")]
 struct WasmBindParam {
 	kind: String,
-	int_value: Option<f64>,
+	int_value: Option<i64>,
 	float_value: Option<f64>,
 	text_value: Option<String>,
 	blob_value: Option<Vec<u8>>,
@@ -3194,7 +3194,10 @@ fn bind_params_from_js(value: JsValue) -> Result<Option<Vec<BindParam>>, JsValue
 fn bind_param_from_wasm(param: WasmBindParam) -> Result<BindParam, JsValue> {
 	match param.kind.as_str() {
 		"null" => Ok(BindParam::Null),
-		"int" => Ok(BindParam::Integer(param.int_value.unwrap_or(0.0) as i64)),
+		"int" => param
+			.int_value
+			.map(BindParam::Integer)
+			.ok_or_else(|| js_error("missing SQLite integer binding")),
 		"float" => Ok(BindParam::Float(param.float_value.unwrap_or(0.0))),
 		"text" => Ok(BindParam::Text(param.text_value.unwrap_or_default())),
 		"blob" => Ok(BindParam::Blob(param.blob_value.unwrap_or_default())),
@@ -3230,7 +3233,7 @@ fn execute_result_to_js(result: rivetkit_core::ExecuteResult) -> JsValue {
 		set(
 			&object,
 			"lastInsertRowId",
-			JsValue::from_f64(last_insert_row_id as f64),
+			sqlite_integer_to_js(last_insert_row_id),
 		)
 		.unwrap_throw();
 	}
@@ -3257,10 +3260,18 @@ fn rows_to_js_array(rows: Vec<Vec<ColumnValue>>) -> Array {
 	array
 }
 
+fn sqlite_integer_to_js(value: i64) -> JsValue {
+	if value.unsigned_abs() <= js_sys::Number::MAX_SAFE_INTEGER as u64 {
+		JsValue::from_f64(value as f64)
+	} else {
+		JsValue::from(value)
+	}
+}
+
 fn column_value_to_js(value: ColumnValue) -> JsValue {
 	match value {
 		ColumnValue::Null => JsValue::NULL,
-		ColumnValue::Integer(value) => JsValue::from_f64(value as f64),
+		ColumnValue::Integer(value) => sqlite_integer_to_js(value),
 		ColumnValue::Float(value) => JsValue::from_f64(value),
 		ColumnValue::Text(value) => JsValue::from_str(&value),
 		ColumnValue::Blob(value) => bytes_to_js(&value),

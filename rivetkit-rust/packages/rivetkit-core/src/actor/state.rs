@@ -741,9 +741,10 @@ impl ActorContext {
 		*self.0.last_save_at.lock() = Some(StdInstant::now());
 	}
 
-	/// Fails every save request that has not been written, including any made later.
-	/// Shutdown calls this once no later save can run, so waiters never resolve as if a
-	/// write had happened and a request made afterwards fails instead of waiting forever.
+	/// Fails every save request that is not known to be written, including any made later.
+	/// The actor task calls this once no later save can succeed, at shutdown or after the
+	/// database reported a fatal storage error, so waiters never resolve as if a write had
+	/// happened and a request made afterwards fails instead of waiting forever.
 	pub(crate) fn fail_unpersisted_save_requests(&self) {
 		self.0
 			.save_failed_revision

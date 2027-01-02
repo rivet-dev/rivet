@@ -36,7 +36,6 @@ pub(super) async fn open_session(
 	pages: Arc<Mutex<Pages>>,
 	filesystem: Arc<depot_client::filesystem::Filesystem>,
 	lane: Weak<Lane>,
-	vfs_name: String,
 	actor_id: String,
 	epoch: u32,
 	pool: &SqlitePool,
@@ -60,7 +59,6 @@ pub(super) async fn open_session(
 	let runtime = tokio::runtime::Handle::current();
 	let database = open_database_from_transport_with_guard(
 		Some(pool),
-		vfs_name,
 		transport,
 		actor_id,
 		u64::from(epoch),

@@ -3706,7 +3706,8 @@ pub struct DeployOpts {
 	port: Option<u16>,
 	/// Seconds to wait after a node starts before checking `/health`. Set it to about how long
 	/// your app takes to start listening, so rollouts don't log "Readiness probe failed ...
-	/// connection refused" while it boots. Defaults to the last deploy's, else 2.
+	/// connection refused" while it boots. Deploy fails if the port is still closed 30 seconds
+	/// after this. Defaults to the last deploy's, else 2.
 	#[arg(long, value_name = "SECONDS")]
 	ready_delay: Option<u32>,
 }
@@ -5076,13 +5077,20 @@ pub fn image_pull_problem(
 	None
 }
 
+/// Whether Kubernetes is deleting `pod`, as when it drains the pod's machine. Its app shuts down
+/// and stops answering, which says nothing about the deploy: a replacement takes its place.
+fn terminating(pod: &serde_json::Value) -> bool {
+	pod.pointer("/metadata/deletionTimestamp").is_some()
+}
+
 /// The pods of `pods` (`kubectl get pods -o json`) that run the image `digest`, so a deploy only
-/// judges its own new Actor nodes, not the old ones it replaces.
+/// judges its own new Actor nodes, not the old ones it replaces nor ones being deleted.
 fn pods_with_digest<'a>(pods: &'a serde_json::Value, digest: &str) -> Vec<&'a serde_json::Value> {
 	pods["items"]
 		.as_array()
 		.into_iter()
 		.flatten()
+		.filter(|pod| !terminating(pod))
 		.filter(|pod| {
 			pod.pointer("/spec/containers")
 				.and_then(serde_json::Value::as_array)
@@ -5121,12 +5129,13 @@ pub fn current_template_hash(replicasets: &str) -> Option<String> {
 }
 
 /// The pods of `pods` (`kubectl get pods -o json`) of the ReplicaSet whose `pod-template-hash` is
-/// `hash`.
+/// `hash`, except ones being deleted.
 fn pods_of_template<'a>(pods: &'a serde_json::Value, hash: &str) -> Vec<&'a serde_json::Value> {
 	pods["items"]
 		.as_array()
 		.into_iter()
 		.flatten()
+		.filter(|pod| !terminating(pod))
 		.filter(|pod| pod["metadata"]["labels"]["pod-template-hash"].as_str() == Some(hash))
 		.collect()
 }
@@ -5284,21 +5293,24 @@ pub fn running_but_unready(pods: &str, hash: Option<&str>, digest: &str) -> bool
 	})
 }
 
-/// How long a new Actor node's app runs with its port refusing the readiness probe before deploy
-/// stops waiting: an app opens its port within seconds of starting.
+/// How long a new Actor node's app runs with its port refusing the readiness probe, counted from
+/// its first probe, before deploy stops waiting: an app opens its port within seconds of starting.
 const HEALTH_REFUSED_AFTER: chrono::Duration = chrono::Duration::seconds(30);
-/// How long a new Actor node's app may answer `/health` with an error before deploy stops
-/// waiting: it answers 503 until it connects to the control plane, which can take a moment.
+/// How long a new Actor node's app may answer `/health` with an error, counted from its first
+/// probe, before deploy stops waiting: it answers 503 until it connects to the control plane,
+/// which can take a moment.
 const HEALTH_STATUS_AFTER: chrono::Duration = chrono::Duration::minutes(2);
 
 /// A new Actor node in `pods` (`kubectl get pods -o json`, new as for [`running_but_unready`])
 /// whose app has run unready long enough, with its readiness probe failing as `events`
-/// (`kubectl get events -o json`) record, to stop waiting: the pod's name and why.
+/// (`kubectl get events -o json`) record, to stop waiting: the pod's name and why. The time counts
+/// from the first probe, `ready_delay` seconds (`--ready-delay`) after the container starts.
 pub fn failing_health(
 	pods: &str,
 	events: &str,
 	hash: Option<&str>,
 	digest: &str,
+	ready_delay: u32,
 	now: chrono::DateTime<chrono::Utc>,
 ) -> Option<(String, doctor::HealthFailure)> {
 	let pods = serde_json::from_str::<serde_json::Value>(pods).ok()?;
@@ -5324,7 +5336,8 @@ pub fn failing_health(
 			doctor::HealthFailure::Status { .. } => HEALTH_STATUS_AFTER,
 			doctor::HealthFailure::Other => return None,
 		};
-		(now - started >= after).then(|| (name.to_owned(), failure))
+		let first_probe = started + chrono::Duration::seconds(i64::from(ready_delay));
+		(now - first_probe >= after).then(|| (name.to_owned(), failure))
 	})
 }
 
@@ -6063,7 +6076,14 @@ impl DeployOpts {
 					)
 					.await
 						&& let Some((pod, failure)) =
-							failing_health(&pods, &events, hash.as_deref(), &digest, now)
+							failing_health(
+								&pods,
+								&events,
+								hash.as_deref(),
+								&digest,
+								ready_delay,
+								now,
+							)
 						&& let Some(message) = failing_health_message(
 							&pod,
 							&failure,

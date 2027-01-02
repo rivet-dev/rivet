@@ -19,6 +19,7 @@ import {
 	defineRunHandler,
 	type RunContext,
 	type RunControl,
+	type WorkflowInspectorConfig,
 } from "@/actor/config";
 import type { AnyStaticActorInstance } from "@/actor/definition";
 import { isActorAbortedError, RivetError } from "@/actor/errors";
@@ -27,7 +28,10 @@ import type { AnyDatabaseProvider } from "@/common/database/config";
 import { stringifyError } from "@/utils";
 import { WorkflowContext } from "./context";
 import { ActorWorkflowControlDriver, ActorWorkflowDriver } from "./driver";
-import { createWorkflowInspectorAdapter } from "./inspector";
+import {
+	createWorkflowInspectorAdapter,
+	WORKFLOW_INSPECTOR_SYMBOL,
+} from "./inspector";
 
 export type {
 	TryBlockCatchKind,
@@ -188,16 +192,12 @@ export function workflow<
 	type WorkflowInspectorRegistration = ReturnType<
 		typeof createWorkflowInspectorAdapter
 	> & { control?: RunControl };
-	const workflowInspectors = new Map<string, WorkflowInspectorRegistration>();
-
-	function getWorkflowInspector(actorId: string) {
-		let workflowInspector = workflowInspectors.get(actorId);
-		if (!workflowInspector) {
-			workflowInspector = createWorkflowInspectorAdapter();
-			workflowInspectors.set(actorId, workflowInspector);
-		}
-		return workflowInspector;
-	}
+	// Keyed by the adapter each registry holds for its own actor. An actor id is
+	// not enough: registries that share this definition can run the same id.
+	const workflowInspectors = new WeakMap<
+		WorkflowInspectorConfig,
+		WorkflowInspectorRegistration
+	>();
 
 	async function run(
 		runCtx: RunContext<
@@ -213,11 +213,16 @@ export function workflow<
 	): Promise<void> {
 		const actor = (
 			runCtx as unknown as {
-				[ACTOR_CONTEXT_INTERNAL_SYMBOL]?: AnyStaticActorInstance;
+				[ACTOR_CONTEXT_INTERNAL_SYMBOL]?: AnyStaticActorInstance & {
+					[WORKFLOW_INSPECTOR_SYMBOL]?: WorkflowInspectorConfig;
+				};
 			}
 		)[ACTOR_CONTEXT_INTERNAL_SYMBOL];
 		invariant(actor, "workflow() requires an actor instance");
-		const workflowInspector = getWorkflowInspector(actor.id);
+		const adapter = actor[WORKFLOW_INSPECTOR_SYMBOL];
+		const workflowInspector: WorkflowInspectorRegistration =
+			(adapter ? workflowInspectors.get(adapter) : undefined) ??
+			createWorkflowInspectorAdapter();
 
 		const driver = new ActorWorkflowDriver(actor, runCtx);
 		const controlDriver = new ActorWorkflowControlDriver(actor, runCtx);
@@ -315,19 +320,16 @@ export function workflow<
 	return defineRunHandler(run, {
 		icon: "diagram-next",
 		inspectorKind: "workflow",
-		createInspector: ({ actorId, control }) => {
-			const workflowInspector = getWorkflowInspector(actorId);
-			workflowInspector.control = control;
-			return {
-				inspector: { workflow: workflowInspector.adapter },
-				dispose: () => {
-					// Do not let a stale disposer remove a newly-created adapter for
-					// the same actor id.
-					if (workflowInspectors.get(actorId) === workflowInspector) {
-						workflowInspectors.delete(actorId);
-					}
-				},
+		createInspector: ({ control }) => {
+			const workflowInspector = {
+				...createWorkflowInspectorAdapter(),
+				control,
 			};
+			workflowInspectors.set(
+				workflowInspector.adapter,
+				workflowInspector,
+			);
+			return { inspector: { workflow: workflowInspector.adapter } };
 		},
 	});
 }

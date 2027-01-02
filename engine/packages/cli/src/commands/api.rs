@@ -28,7 +28,7 @@ Examples:
   rivet api /v2/clusters
   rivet api '/v2/clusters/{cluster}/builds'
   rivet api '/v2/clusters/{cluster}/builds/<build-id>' -X DELETE
-  rivet api '/projects/{project}/namespaces' -X GET -f 'org={org}' -F limit=10
+  rivet api '/projects/{project}/namespaces?org={org}' -X GET -F limit=10
   rivet api '/v2/clusters/{cluster}/regions/<region>/runner-pools/default' -X PUT \\
     -f build_id=<build-id>
   echo '{\"build_id\":\"<build-id>\"}' | rivet api <path> -X PUT --input -

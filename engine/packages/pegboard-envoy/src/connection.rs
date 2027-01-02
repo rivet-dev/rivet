@@ -1089,7 +1089,7 @@ async fn handle_sub_stream(
 		p::ToEnvoy::ToEnvoyRouteBind(bind) => {
 			return Box::pin(park_route(
 				ctx,
-				conn,
+				conn.clone(),
 				tasks,
 				class,
 				peer,
@@ -1097,6 +1097,7 @@ async fn handle_sub_stream(
 				stream_rx,
 				bind,
 				request_version,
+				conn.as_ref(),
 			))
 			.await;
 		}
@@ -1555,6 +1556,7 @@ async fn park_route(
 	mut stream_rx: PacketReceiver,
 	bind: p::ToEnvoyRouteBind,
 	request_version: u16,
+	reads: &impl OwnerReads,
 ) -> Result<()> {
 	let actor_id = bind.actor_id.to_string();
 	let epoch = bind.generation;
@@ -1577,11 +1579,19 @@ async fn park_route(
 	// the stream: a stop after the registration closes its watch, and one before it left a
 	// tombstone or removed the actor's handle.
 	let (mut epoch_closed, mut connection_closed) = conn.parked_routes.park(&actor_id, epoch).await;
-	let hosted = conn
-		.actor_handles
-		.read_async(&actor_id, |_, handle| handle.epoch() == Some(epoch))
-		.await
-		.unwrap_or(false);
+	let hosted = bind_parked_route(
+		&conn,
+		&tasks,
+		&bind,
+		&epoch_closed,
+		&connection_closed,
+		reads,
+	)
+	.await
+	.unwrap_or_else(|error| {
+		tracing::debug!(%actor_id, epoch, ?error, "could not recover parked route ownership");
+		false
+	});
 	let claimed = match hosted {
 		true => {
 			let _parked = crate::metrics::PARKED_ROUTE_STREAMS.inc_guard();
@@ -1622,6 +1632,109 @@ async fn park_route(
 		Some(first_payload),
 	))
 	.await
+}
+
+/// Recovers a running actor's binding on a connection that did not forward its start. The
+/// parked route's watches are installed before reading, so stop and drain can invalidate an
+/// in-flight read even if terminal cleanup removes the actor handle.
+async fn bind_parked_route(
+	conn: &Arc<Connection>,
+	tasks: &Arc<TaskScope>,
+	bind: &p::ToEnvoyRouteBind,
+	epoch_closed: &tokio::sync::watch::Receiver<bool>,
+	connection_closed: &tokio::sync::watch::Receiver<bool>,
+	reads: &impl OwnerReads,
+) -> Result<bool> {
+	let route_open = || !*epoch_closed.borrow() && !*connection_closed.borrow();
+	let actor_id: &str = &bind.actor_id;
+	let existing = conn
+		.actor_handles
+		.read_async(actor_id, |_, handle| handle.clone())
+		.await;
+	if let Some(owned) = existing.as_ref().and_then(|handle| handle.epoch.owned()) {
+		return Ok(route_open() && owned.epoch == bind.generation);
+	}
+	if !route_open() {
+		return Ok(false);
+	}
+
+	let id = rivet_util_id::Id::parse(actor_id)?;
+	let clock = conn.ctx.env().clock();
+	// An HTTP call may already be waiting on this speculative stream. Give the read a
+	// bounded wait even if waiting for a start command is disabled.
+	let budget =
+		std::time::Duration::from_millis(conn.ctx.config().pegboard().node_start_wait_ms())
+			.max(START_READ_GRACE);
+	let lookup = rivet_env::timeout(clock.as_ref(), budget, reads.current(id));
+	let mut stop = epoch_closed.clone();
+	let mut drain = connection_closed.clone();
+	let read = rivet_env::select_biased!("stop and drain cancel parked route recovery",
+		_ = stop.wait_for(|closed| *closed) => return Ok(false),
+		_ = drain.wait_for(|closed| *closed) => return Ok(false),
+		read = lookup => read.map_err(anyhow::Error::from).and_then(|read| read),
+	);
+	let matches_route = |owned: crate::sqlite::OwnedEpoch| {
+		owned.epoch == bind.generation
+			&& bind.group.as_deref() == owned.group.as_ref().map(|group| group.as_slice())
+	};
+	let (group, read) = match read {
+		Ok(read) => read,
+		Err(error) => {
+			// Another bind may have established ownership while this read was in flight.
+			let hosted = conn
+				.actor_handles
+				.read_async(actor_id, |_, handle| {
+					handle.epoch.owned().is_some_and(matches_route)
+				})
+				.await
+				.unwrap_or(false);
+			return if hosted && route_open() {
+				Ok(true)
+			} else {
+				Err(error)
+			};
+		}
+	};
+	let Some(read) = read.filter(|read| {
+		read.epoch == bind.generation && matches!(read.phase, Some(wire::ActorPhase::Running(_)))
+	}) else {
+		return Ok(false);
+	};
+	let unbound = BoundEpoch::default();
+	let bound = existing
+		.as_ref()
+		.map_or(&unbound, |handle| handle.epoch.as_ref());
+	let Some(owned) = record_owner(&conn.scope, group, &conn.envoy_key, read, bound)
+		.filter(|owned| matches_route(*owned))
+	else {
+		return Ok(false);
+	};
+
+	let entry = conn.actor_handles.entry_async(actor_id.to_owned()).await;
+	if !route_open() {
+		return Ok(false);
+	}
+	match entry {
+		scc::hash_map::Entry::Occupied(entry) => {
+			let handle = entry.get();
+			if existing
+				.as_ref()
+				.is_some_and(|existing| !Arc::ptr_eq(existing, handle))
+			{
+				return Ok(false);
+			}
+			Ok(handle.bind_running_route(owned))
+		}
+		scc::hash_map::Entry::Vacant(entry) if existing.is_none() => {
+			let handle = Arc::new(ActorHandle::admit(conn, tasks, actor_id.to_owned())?);
+			if !handle.bind_running_route(owned) {
+				return Ok(false);
+			}
+			entry.insert_entry(handle);
+			Ok(true)
+		}
+		scc::hash_map::Entry::Vacant(_) => Ok(false),
+	}
 }
 
 /// Ends a parked stream no request was forwarded from: answers `ToRivetRouteClosed`, which the
@@ -2859,10 +2972,7 @@ async fn actor_handle_with_incarnation(
 	match conn.actor_handles.entry_async(actor_id.to_owned()).await {
 		scc::hash_map::Entry::Occupied(entry) => Ok(existing(entry.get())),
 		scc::hash_map::Entry::Vacant(entry) => {
-			let permit = conn
-				.actor_handle_budget
-				.try_admit(conn.ctx.env().clock().boot_ms()?)?;
-			let handle = Arc::new(ActorHandle::new(conn, tasks, actor_id.to_owned(), permit));
+			let handle = Arc::new(ActorHandle::admit(conn, tasks, actor_id.to_owned())?);
 			let owned = match binding {
 				ActorHandleBinding::OnInsert(owned) => owned,
 				ActorHandleBinding::Start(owned) => Some(owned),
@@ -2900,6 +3010,13 @@ struct ActorHandle {
 }
 
 impl ActorHandle {
+	fn admit(conn: &Arc<Connection>, tasks: &Arc<TaskScope>, actor_id: String) -> Result<Self> {
+		let permit = conn
+			.actor_handle_budget
+			.try_admit(conn.ctx.env().clock().boot_ms()?)?;
+		Ok(Self::new(conn, tasks, actor_id, permit))
+	}
+
 	fn new(
 		conn: &Arc<Connection>,
 		tasks: &Arc<TaskScope>,
@@ -3225,8 +3342,8 @@ impl ActorHandle {
 							let _ = entry.remove_entry();
 						}
 					}
-					// The epoch's handle is gone or bound to a later epoch, so a stream bound to
-					// this epoch from now on closes without its tombstone.
+					// The stop has reached the actor record. Later route binds can no longer
+					// find this generation on the connection or recover it from the record.
 					conn.parked_routes
 						.forget_epoch(actor_id, checkpoint.generation)
 						.await;
@@ -3235,6 +3352,14 @@ impl ActorHandle {
 		}
 
 		Ok(())
+	}
+
+	fn bind_running_route(&self, owned: crate::sqlite::OwnedEpoch) -> bool {
+		if !self.epoch.bind_recovered(owned) {
+			return false;
+		}
+		advance_epoch(&self.started_elsewhere, owned.epoch);
+		true
 	}
 
 	fn bind_epoch(&self, owned: crate::sqlite::OwnedEpoch) {
@@ -3344,6 +3469,19 @@ struct BoundEpoch {
 impl BoundEpoch {
 	fn bind(&self, owned: crate::sqlite::OwnedEpoch) {
 		*self.bound.lock() = Some(owned);
+	}
+
+	/// An asynchronous owner read may have raced a trusted start or another owner read.
+	/// Never replace another live binding or reopen a stopped generation.
+	fn bind_recovered(&self, owned: crate::sqlite::OwnedEpoch) -> bool {
+		let mut bound = self.bound.lock();
+		if self.is_stopped(owned.epoch)
+			|| bound.is_some_and(|current| current != owned && !self.is_stopped(current.epoch))
+		{
+			return false;
+		}
+		*bound = Some(owned);
+		true
 	}
 
 	/// The bound epoch with its incarnation and group, unless it stopped.
@@ -3591,8 +3729,7 @@ fn record_owned_epoch(
 	bound: &BoundEpoch,
 ) -> Option<crate::sqlite::OwnedEpoch> {
 	let owned = record_owner(scope, group, envoy_key, read, bound)?;
-	bound.bind(owned);
-	Some(owned)
+	bound.bind_recovered(owned).then_some(owned)
 }
 
 /// The epoch and incarnation `read`, the actor's record in `group`, places on this envoy,

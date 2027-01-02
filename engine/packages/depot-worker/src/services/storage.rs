@@ -223,6 +223,7 @@ async fn run(
 ) -> Result<()> {
 	// Validate configuration and construct fenced transports before starting owned tasks.
 	let settings = config.depot();
+	report_unsafe_slatedb(&cold_store_tuning(settings))?;
 	let env = deps.pubsub.env().clone();
 	ensure!(
 		deps.directory.identity.worker_id == *deps.pubsub.worker_id()
@@ -722,6 +723,9 @@ fn cold_store_tuning(settings: &DepotConfig) -> ColdStoreConfig {
 		min_compaction_sources: cold_store
 			.min_compaction_sources
 			.unwrap_or(defaults.min_compaction_sources),
+		include_size_threshold: cold_store.include_size_threshold(),
+		sorted_run_consolidation_threshold: cold_store.sorted_run_consolidation_threshold(),
+		unsafe_slatedb: cold_store.unsafe_slatedb.clone().map(std::sync::Arc::new),
 		// `for_maintained_tablets` lowers both to one database's share of the process budget.
 		max_unflushed_bytes: cold_store
 			.max_partition_unflushed_bytes
@@ -745,6 +749,9 @@ fn cold_store_tuning(settings: &DepotConfig) -> ColdStoreConfig {
 fn report_reclamation(cold_config: &ColdStoreConfig) {
 	let blocked_by = cold_config.reclamation_blocked_by();
 	crate::metrics::COLD_STORE_RECLAMATION_ENABLED.set(i64::from(blocked_by.is_none()));
+	crate::metrics::COLD_STORE_INCLUDE_SIZE_THRESHOLD.set(cold_config.include_size_threshold);
+	crate::metrics::COLD_STORE_SORTED_RUN_CONSOLIDATION_THRESHOLD
+		.set(cold_config.sorted_run_consolidation_threshold as i64);
 	if let Some(setting) = blocked_by {
 		tracing::warn!(
 			setting,
@@ -754,6 +761,21 @@ fn report_reclamation(cold_config: &ColdStoreConfig) {
 			"cold-store space reclamation is off on this worker, so partitions keep overwritten versions and deleted rows; raise the named setting to turn it on"
 		);
 	}
+}
+
+/// Refuses to start on a `storage.cold_store.unsafe_slatedb` override no tablet database could
+/// open with, and publishes how many SlateDB settings are overridden. An override is outside
+/// what Depot is tested with, so a worker that runs with one says so.
+fn report_unsafe_slatedb(cold_config: &ColdStoreConfig) -> Result<()> {
+	let overridden = cold_config.check_unsafe_slatedb()?;
+	crate::metrics::COLD_STORE_UNSAFE_SLATEDB_OVERRIDES.set(overridden.len() as i64);
+	if !overridden.is_empty() {
+		tracing::warn!(
+			settings = ?overridden,
+			"storage.cold_store.unsafe_slatedb overrides SlateDB settings on this worker; these are untested with Depot, carry no stability promise and change only when the worker restarts"
+		);
+	}
+	Ok(())
 }
 
 /// The reclaim limits every partition database of this worker shares.

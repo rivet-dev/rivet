@@ -1,4 +1,3 @@
-use anyhow::Result;
 use clap::{Parser, Subcommand};
 
 mod auth;
@@ -63,7 +62,7 @@ enum Commands {
 }
 
 #[tokio::main]
-async fn main() -> Result<()> {
+async fn main() {
 	init_tracing();
 
 	let cli = Cli::parse();
@@ -84,14 +83,17 @@ async fn main() -> Result<()> {
 		Commands::SetupCi(opts) => opts.execute().await,
 		Commands::Token(opts) => opts.execute().await,
 	};
-	if let Err(error) = &result
-		&& error.is::<commands::deploy::cluster::TemporaryFailure>()
-	{
-		eprintln!("Error: {error:?}");
+	if let Err(error) = result {
+		let label = if util::stderr_color_enabled() {
+			"\x1b[1;31mError:\x1b[0m"
+		} else {
+			"Error:"
+		};
+		eprintln!("{label} {error:?}");
+		let temporary = error.is::<commands::deploy::cluster::TemporaryFailure>();
 		// `EX_TEMPFAIL` in `sysexits.h`.
-		std::process::exit(75);
+		std::process::exit(if temporary { 75 } else { 1 });
 	}
-	result
 }
 
 fn init_tracing() {

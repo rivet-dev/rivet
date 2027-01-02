@@ -26,10 +26,6 @@ pub struct NativeDatabaseHandle {
 	worker: SqliteWorkerHandle,
 }
 
-pub fn vfs_name_for_actor_database(actor_id: &str, generation: u64) -> String {
-	format!("envoy-sqlite-{actor_id}-g{generation}")
-}
-
 struct GenerationFencedTransport {
 	inner: SqliteTransportHandle,
 	generation: u64,
@@ -99,9 +95,8 @@ pub async fn open_database_from_transport_on_pool(
 	rt_handle: Handle,
 	metrics: Option<Arc<dyn SqliteVfsMetrics>>,
 ) -> Result<NativeDatabaseHandle> {
-	let vfs_name = vfs_name_for_actor_database(&actor_id, generation);
 	open_database_from_transport_with_guard(
-		pool, vfs_name, transport, actor_id, generation, rt_handle, metrics, None,
+		pool, transport, actor_id, generation, rt_handle, metrics, None,
 	)
 	.await
 }
@@ -120,10 +115,8 @@ pub async fn open_new_database_from_transport_on_pool(
 	rt_handle: Handle,
 	metrics: Option<Arc<dyn SqliteVfsMetrics>>,
 ) -> Result<NativeDatabaseHandle> {
-	let vfs_name = vfs_name_for_actor_database(&actor_id, generation);
 	open_database(
 		pool,
-		vfs_name,
 		transport,
 		actor_id,
 		generation,
@@ -136,12 +129,10 @@ pub async fn open_new_database_from_transport_on_pool(
 }
 
 /// Like [`open_database_from_transport_on_pool`], with `guard` installed on the connection for
-/// SQL sent by an untrusted peer. `vfs_name` must be unique in the process while the database
-/// is open: registering a second VFS under a live name replaces the first.
+/// SQL sent by an untrusted peer.
 #[allow(clippy::too_many_arguments)]
 pub async fn open_database_from_transport_with_guard(
 	pool: Option<&SqlitePool>,
-	vfs_name: String,
 	transport: SqliteTransportHandle,
 	actor_id: String,
 	generation: u64,
@@ -151,7 +142,6 @@ pub async fn open_database_from_transport_with_guard(
 ) -> Result<NativeDatabaseHandle> {
 	open_database(
 		pool,
-		vfs_name,
 		transport,
 		actor_id,
 		generation,
@@ -174,7 +164,6 @@ enum Preload {
 #[allow(clippy::too_many_arguments)]
 async fn open_database(
 	pool: Option<&SqlitePool>,
-	vfs_name: String,
 	transport: SqliteTransportHandle,
 	actor_id: String,
 	generation: u64,
@@ -229,9 +218,9 @@ async fn open_database(
 
 	let vfs_register_start = Instant::now();
 	let vfs_result = SqliteVfs::register_with_transport_and_initial_pages(
-		&vfs_name,
 		transport,
 		actor_id.clone(),
+		Some(generation),
 		rt_handle,
 		config,
 		initial_pages,

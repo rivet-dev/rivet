@@ -78,12 +78,30 @@ export function tryParseEndpoint(
 		return undefined;
 	}
 
-	// Extract namespace and token from username and password
-	// URL stores these as percent-encoded, so we need to decode them
-	const namespace = url.username
-		? decodeURIComponent(url.username)
-		: undefined;
-	const token = url.password ? decodeURIComponent(url.password) : undefined;
+	// URL accepts malformed percent escapes in credentials.
+	let namespace: string | undefined;
+	try {
+		namespace = url.username ? decodeURIComponent(url.username) : undefined;
+	} catch {
+		ctx.addIssue({
+			code: "custom",
+			message: "invalid percent-encoding in endpoint namespace",
+			path,
+		});
+		return undefined;
+	}
+
+	let token: string | undefined;
+	try {
+		token = url.password ? decodeURIComponent(url.password) : undefined;
+	} catch {
+		ctx.addIssue({
+			code: "custom",
+			message: "invalid percent-encoding in endpoint token",
+			path,
+		});
+		return undefined;
+	}
 
 	// Reject token without namespace (e.g., https://:token@api.rivet.dev)
 	if (token && !namespace) {

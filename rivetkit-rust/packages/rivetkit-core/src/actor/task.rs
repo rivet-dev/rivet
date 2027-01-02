@@ -364,8 +364,11 @@ pub struct ActorTask {
 	/// One owned state-save or workflow attempt, retaining revision and transaction
 	/// epoch until persistence answers. Shutdown joins it after revoking execution.
 	pending_persistence: Option<PendingPersistence>,
-	/// Set when shutdown joined a persistence-bound serialization that was not written.
+	/// Set when a persistence-bound serialization failed to persist and no later save is
+	/// scheduled for it, because shutdown joined it or a fatal storage error was reported.
 	unpersisted_serialization: bool,
+	/// Set once saves are abandoned for this generation, so the warning is logged only once.
+	saves_abandoned: bool,
 	/// An owned, read-only serialization reply. Dropping it during shutdown cannot
 	/// discard a storage operation; the external adapter may still retain its sender.
 	pending_inspector: Option<RuntimeBoxFuture<Result<Vec<StateDelta>>>>,
@@ -465,6 +468,7 @@ impl ActorTask {
 			run_handle: None,
 			pending_persistence: None,
 			unpersisted_serialization: false,
+			saves_abandoned: false,
 			pending_inspector: None,
 			inspector_attach_count,
 			inspector_overlay_tx,
@@ -798,6 +802,12 @@ impl ActorTask {
 			ShutdownKind::Sleep => LifecycleState::SleepGrace,
 			ShutdownKind::Destroy => LifecycleState::DestroyGrace,
 		});
+		// A save deferred behind a transaction that the dead database will never report as
+		// finished gets no further attempt. Its waiters fail here, before the shutdown hook runs,
+		// because a hook that awaits such a save would otherwise hold grace until its deadline.
+		if self.ctx.sql().fatal_reported() {
+			self.abandon_saves_on_fatal_database(None);
+		}
 		self.start_grace(reason);
 		if !self.runtime_gone {
 			self.emit_grace_events(reason);
@@ -990,7 +1000,14 @@ impl ActorTask {
 				}
 				Err(error) => {
 					reply.send(Err(error));
-					self.request_resave_after_failed_persistence();
+					if self.ctx.sql().fatal_reported() {
+						// The flush consumed the adapter's dirty state too, so an empty final
+						// snapshot must not report the abandoned save as written.
+						self.unpersisted_serialization = true;
+						self.abandon_saves_on_fatal_database(None);
+					} else {
+						self.request_resave_after_failed_persistence();
+					}
 				}
 			},
 		}
@@ -2790,6 +2807,14 @@ impl ActorTask {
 		{
 			return;
 		}
+		// This check comes before the transaction checks because a transaction on a dead
+		// database may never report that it finished. It comes before serialization because
+		// the adapter is clean after an abandoned save, and an empty snapshot would mark that
+		// save request as completed.
+		if self.ctx.sql().fatal_reported() {
+			self.abandon_saves_on_fatal_database(None);
+			return;
+		}
 		// A user state transaction owns the state-save exclusion. Leave the save
 		// requested and let `LifecycleEvent::StateTransactionFinished` re-arm it
 		// instead of waiting on the guard here.
@@ -2887,10 +2912,38 @@ impl ActorTask {
 				self.schedule_state_save(true);
 				self.sync_inspector_serialize_deadline();
 			}
+			Err(error) if self.ctx.sql().fatal_reported() => {
+				// The adapter cleared its dirty state for this snapshot, so an empty final
+				// snapshot must not report the abandoned save as written.
+				self.unpersisted_serialization = true;
+				self.abandon_saves_on_fatal_database(Some(&error));
+			}
 			Err(error) => {
 				tracing::error!(?error, "failed to persist actor save tick");
 				self.request_resave_after_failed_persistence();
 			}
+		}
+	}
+
+	/// Stops saving state for the rest of this generation and fails every save waiter, now and
+	/// later. Call it only once the database reported a fatal storage error. Pass the error of
+	/// the save that failed, if there is one, so the warning carries it.
+	///
+	/// A fatal storage error is terminal for the generation, so a retry can never succeed. It
+	/// would only keep save waiters pending, and a sleep hook that awaits one would hold sleep
+	/// grace until its deadline. Retrying on the save throttle like other failures, or bounding
+	/// the retries with a count, would delay the same failure without giving the write another
+	/// chance.
+	fn abandon_saves_on_fatal_database(&mut self, error: Option<&anyhow::Error>) {
+		self.state_save_deadline = None;
+		self.ctx.fail_unpersisted_save_requests();
+		if !self.saves_abandoned {
+			self.saves_abandoned = true;
+			tracing::warn!(
+				actor_id = %self.ctx.actor_id(),
+				?error,
+				"abandoned actor state saves because a fatal storage error was reported, generation is stopping"
+			);
 		}
 	}
 

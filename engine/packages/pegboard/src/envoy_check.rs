@@ -66,8 +66,8 @@ pub enum EnvoyCheck {
 	/// The envoy or its connection is gone. Reallocation stops the old epoch before replacing it.
 	Lost,
 	/// The envoy is stopping and drains the actors it holds, so the epoch ends with its stopped
-	/// report.
-	Stopping,
+	/// report. Holds the record that says so.
+	Stopping(wire::EnvoyData),
 }
 
 /// Reads the envoy's record once and judges it against `allocation`. Nothing is cached: each
@@ -108,9 +108,6 @@ pub async fn envoy_check(
 	if envoy.drained_unix_ms.is_some() {
 		return Ok(EnvoyCheck::Lost);
 	}
-	if envoy.stopping_unix_ms.is_some() {
-		return Ok(EnvoyCheck::Stopping);
-	}
 
 	let now = ctx.env().clock().observe()?.unix_ms;
 	// A threshold past the timestamp range never expires.
@@ -126,7 +123,7 @@ pub async fn envoy_check(
 	// old connection ended. A no-responders reply can. Prefer a newer connection
 	// when the record has one; otherwise enter the existing stop protocol, which records
 	// the disconnect and waits out the node's lost threshold before ending the epoch.
-	if envoy.connected && current == route && route_refused {
+	if envoy.connected && current == route && route_refused && envoy.stopping_unix_ms.is_none() {
 		return Ok(EnvoyCheck::Lost);
 	}
 	let lease_ended = match ctx.topology().worker_lease(&route.worker).await {
@@ -138,6 +135,9 @@ pub async fn envoy_check(
 	// which it learned from this config, so it may still reconnect with them.
 	if lease_ended && heartbeat_expired && current.connection_id == route.connection_id {
 		return Ok(EnvoyCheck::Lost);
+	}
+	if envoy.stopping_unix_ms.is_some() {
+		return Ok(EnvoyCheck::Stopping(envoy));
 	}
 	if envoy.connected && current.connection_id != route.connection_id {
 		return Ok(EnvoyCheck::Newer(current));

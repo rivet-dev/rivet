@@ -382,7 +382,33 @@ impl Executor {
 				Ok(())
 			}
 			EnvoyCheck::Lost => self.report_check(epoch, true).await,
-			EnvoyCheck::Stopping => self.report_check(epoch, false).await,
+			EnvoyCheck::Stopping(envoy) => {
+				if envoy.connected {
+					let current = Route::of_envoy(&envoy)?;
+					if current != route {
+						// The next check asks the connection that holds the epoch now.
+						repair_route(
+							&self.ctx,
+							self.group,
+							self.actor_id,
+							epoch,
+							allocation,
+							current,
+						);
+					} else if route_refused {
+						// The engine crashed before it could record the disconnect. A living envoy
+						// reconnects over this one; for a dead one a later check finds it lost.
+						let volume = keys::partition::EnvoyVolume::new(
+							namespace,
+							data.pool_name.to_string(),
+							envoy.key.to_string(),
+						)
+						.volume_key();
+						mark_disconnected(&self.ctx, &volume, &envoy).await;
+					}
+				}
+				self.report_check(epoch, false).await
+			}
 		}
 	}
 

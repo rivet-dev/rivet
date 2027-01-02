@@ -1281,6 +1281,7 @@ dependencies = [
  "rivet-topology",
  "scc",
  "serde",
+ "serde_json",
  "sha2",
  "slatedb",
  "slatedb-common",
