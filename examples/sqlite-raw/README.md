@@ -4,11 +4,17 @@ This example demonstrates using the raw SQLite driver with RivetKit actors.
 
 ## Getting Started
 
+Use pnpm for workspace dependencies and Rust to build the native bindings and matching Rivet Engine.
+
 ```sh
 git clone https://github.com/rivet-dev/rivet.git
-cd rivet/examples/sqlite-raw
-npm install
-npm run dev
+cd rivet
+pnpm install
+pnpm build --filter='example-sqlite-raw^...'
+cargo build -p rivet-engine
+export RIVET_ENGINE_BINARY="$PWD/target/debug/rivet-engine"
+cd examples/sqlite-raw
+pnpm run dev
 ```
 
 

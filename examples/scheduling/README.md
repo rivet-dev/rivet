@@ -4,11 +4,17 @@ Demonstrates how to schedule tasks and execute code at specific times or interva
 
 ## Getting Started
 
+Use pnpm for workspace dependencies and Rust to build the native bindings and matching Rivet Engine.
+
 ```sh
 git clone https://github.com/rivet-dev/rivet.git
-cd rivet/examples/scheduling
-npm install
-npm run dev
+cd rivet
+pnpm install
+pnpm build --filter='scheduling^...'
+cargo build -p rivet-engine
+export RIVET_ENGINE_BINARY="$PWD/target/debug/rivet-engine"
+cd examples/scheduling
+pnpm run dev
 ```
 
 

@@ -4,17 +4,22 @@ Minimal counter actor built with the [Effect](https://effect.website) SDK for Ri
 
 ## Getting Started
 
+Use pnpm for workspace dependencies and Rust to build the native bindings and matching Rivet Engine.
+
 ```sh
 git clone https://github.com/rivet-dev/rivet.git
-cd rivet/examples/hello-world-effect
-npm install
-npm run dev
+cd rivet
+pnpm install
+pnpm build --filter='example-hello-world-effect^...'
+cargo build -p rivet-engine
+cd examples/hello-world-effect
+pnpm run dev
 ```
 
 In a separate terminal, run the client against the server:
 
 ```sh
-npm run client
+pnpm run client
 ```
 
 ## Features

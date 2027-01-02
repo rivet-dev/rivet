@@ -4,11 +4,12 @@
 	"private": true,
 	"type": "module",
 	"scripts": {
-		"dev": "tsx --watch src/index.ts",
+		"dev": "node --watch --import @rivetkit/sql-loader --import tsx src/index.ts",
 		"check-types": "tsc --noEmit",
-		"start": "tsx src/index.ts"
+		"start": "node --import @rivetkit/sql-loader --import tsx src/index.ts"
 	},
 	"devDependencies": {
+		"@rivetkit/sql-loader": "workspace:*",
 		"@types/node": "^22.13.9",
 		"rivetkit": "workspace:*",
 		"tsx": "^3.12.7",
